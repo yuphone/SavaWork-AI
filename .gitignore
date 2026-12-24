@@ -1,0 +1,85 @@
+# 随应AI SavaWork 项目根目录 Git 忽略规则
+# 原则：依赖、构建产物、本地配置、密钥与证书一律不入库
+
+# ---------- 依赖 ----------
+node_modules/
+
+# ---------- 构建产物 ----------
+dist/
+dist-electron/
+release/
+out/
+build/
+*.tsbuildinfo
+
+# ---------- 包管理器 ----------
+# 本项目使用 pnpm，pnpm-lock.yaml 必须入库；npm/yarn 的锁文件不入库
+package-lock.json
+yarn.lock
+
+# ---------- 环境变量与密钥（严禁入库） ----------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.cer
+*.crt
+*.keystore
+*.jks
+credentials.json
+secrets/
+
+# ---------- 日志 ----------
+logs/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ---------- 测试与覆盖率 ----------
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+
+# ---------- 缓存 ----------
+.cache/
+.vite/
+.turbo/
+.eslintcache
+.stylelintcache
+
+# ---------- 操作系统 ----------
+.DS_Store
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ---------- 编辑器与 IDE ----------
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~
+
+# ---------- Python（服务端/工具脚本） ----------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- 本地数据与临时文件 ----------
+*.local
+tmp/
+temp/
+*.tmp
+*.bak

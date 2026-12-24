@@ -1,0 +1,62 @@
+/**
+ * API 类型占位：正式类型由 OpenAPI 契约生成（契约先行，见 front-arch.md 8.2）。
+ * 生成命令预留：openapi-typescript <contract> -o src/renderer/lib/api/schema.d.ts
+ * 在契约落地前，本文件手写最小字段集供界面与 mock 先行开发；
+ * 字段命名与取值范围按契约预期约定，生成类型到位后以生成结果为准替换。
+ */
+
+/** 当前登录用户：登录成功后由服务端返回，决定界面可见范围（如管理入口仅管理员可见）。 */
+export interface User {
+  /** 用户唯一标识，服务端生成，前端只作引用、不解析其格式。 */
+  id: string
+  /** 登录邮箱，同时作为账号标识展示（如设置页个人信息）。 */
+  email: string
+  /** 显示姓名，用于界面称呼与消息归属展示。 */
+  name: string
+  /** 账号角色：admin 为管理员（可见企业资料库与管理入口），employee 为普通员工。 */
+  role: 'admin' | 'employee'
+}
+
+/** 左侧列表中的一条会话条目：普通对话与自动化任务共用同一列表形态。 */
+export interface Conversation {
+  /** 会话唯一标识，打开会话、拉取消息时以此定位。 */
+  id: string
+  /** 条目类型：chat 为普通对话，task 为任务型会话，决定列表图标与打开方式。 */
+  kind: 'chat' | 'task'
+  /** 会话标题，列表中展示，通常取首问摘要或任务名。 */
+  title: string
+  /** 最近更新时间，ISO 8601 字符串；列表按它排序并格式化为今天/昨天/日期展示。 */
+  updatedAt: string
+}
+
+/** 会话中的一条消息：用户提问与 AI 回答共用，AI 回答可附带出处与评分。 */
+export interface ChatMessage {
+  /** 消息唯一标识，用于渲染 key、评分提交等定位。 */
+  id: string
+  /** 发送方：user 为员工本人，assistant 为 AI，决定气泡左右与样式。 */
+  role: 'user' | 'assistant'
+  /** 消息正文，Markdown 文本；渲染时走转义+消毒管线，不直接当 HTML 注入。 */
+  content: string
+  /**
+   * 回答引用出处（仅 assistant 且命中知识库时有）：逐条标明来源文档，
+   * 让员工能核对答案依据；无出处时省略该字段而非给空数组。
+   */
+  sources?: {
+    /** 来源文档标题，展示在回答下方供点击/核对。 */
+    title: string
+    /** 出处所在页码（PDF 等分页文档才有），无分页概念时省略。 */
+    page?: number
+  }[]
+  /** 员工对该回答的评分；未评分时省略，低分回答会进入管理员复盘清单。 */
+  rating?: number
+}
+
+/** 模型选择器中的一个可选模型：公司统一配置与员工个人 Key 两种来源并列展示。 */
+export interface ModelOption {
+  /** 模型唯一标识，发起对话时以此告知服务端用哪个模型。 */
+  id: string
+  /** 模型显示名，如「公司默认模型」或员工自填的别名。 */
+  name: string
+  /** 模型归属：company 为管理员统一配置，personal 为员工用个人 Key 添加。 */
+  scope: 'company' | 'personal'
+}

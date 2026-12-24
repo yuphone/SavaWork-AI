@@ -1,0 +1,35 @@
+appId: com.savawork.desktop
+productName: SavaWork
+directories:
+  output: release
+files:
+  - dist/**
+  - dist-electron/**
+  - package.json
+# 更新双通道：企业内网源或服务方公网源，构建/部署时以环境变量注入，
+# 管理员可关闭自动更新、可手动升级；更新包签名校验由 electron-updater 完成。
+publish:
+  provider: generic
+  url: ${env.SAVAWORK_UPDATE_URL}
+win:
+  target: [nsis]
+  # Windows 图标：多尺寸 ico（SW 品牌标志，替代 Electron 默认图标）
+  icon: build/icon.ico
+  # 代码签名：证书经 CI 密钥注入（CSC_LINK / CSC_KEY_PASSWORD），不在仓库存放
+mac:
+  target:
+    - target: dmg
+      arch: [x64, arm64]
+  # macOS 图标：icns（含 1024 源图，按 macOS 留白/圆角规范生成）
+  icon: build/icon.icns
+  category: public.app-category.business
+  hardenedRuntime: true
+  # 签名 + 公证：APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID 经 CI 注入
+linux:
+  target: [AppImage, deb]
+  # Linux 图标：多尺寸 PNG 目录
+  icon: build/icons
+  category: Office
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

@@ -1,0 +1,520 @@
+/**
+ * 设置页语言包片段：个人信息、添加模型、个人记忆、本地能力授权、通用设置
+ * 五个分区的全部界面文案（标题、行标签/说明、按钮、占位符、toast、确认弹窗）。
+ * 结构为 { 语言: { settings: {...} } }，由 i18n/index.ts 合并进总语言包；
+ * zh-CN 与 en-US 键名严格一一对应，新增词条两边同步添加。
+ * 其中 caps / authMode / updateChannel 的键与共享层清单（CAPABILITY_META、
+ * AUTH_MODES、UPDATE_CHANNELS）的 id/key 一一对应，页面按 id 取词，
+ * 共享层本身不存展示文案。演示数据（演示模型名、记忆文本等）不在此翻译。
+ */
+export default {
+  'zh-CN': {
+    settings: {
+      // 页面标题
+      title: '设置',
+      // 左侧设置导航：五个分区，顺序即导航顺序
+      tabs: {
+        profile: '个人信息',
+        model: '添加模型',
+        memory: '个人记忆数据管理',
+        capability: '本地能力授权',
+        general: '通用设置',
+      },
+      // 跨分区复用的操作按钮
+      actions: {
+        save: '保存',
+        cancel: '取消',
+        edit: '编辑',
+        delete: '删除',
+      },
+      // 跨分区复用的 toast：{name} 为能力名称（取自 caps.<id>.name）
+      toast: {
+        notAuthorizedCap: '未授权「{name}」，请先在本地能力授权中开启',
+      },
+      // 分区：个人信息（头像、登录账号、邮箱、常用设备，及改密/注销入口；退出登录用 common.logout）
+      profile: {
+        title: '个人信息',
+        avatar: '头像',
+        changeAvatar: '更换头像',
+        changeAvatarTitle: '点击更换头像',
+        avatarChanged: '头像已更换',
+        loginAccount: '登录账号',
+        email: '邮箱',
+        commonDevice: '常用设备',
+        thisDevice: 'MacBook Pro（本机）',
+        changePassword: '修改密码',
+        deleteAccount: '注销账号',
+        confirmDelete: '注销账号后数据将删除，确定注销吗？',
+        deleteSubmitted: '已提交注销申请',
+      },
+      // 修改密码弹框：字段、校验提示与结果 toast
+      password: {
+        title: '修改密码',
+        current: '当前密码',
+        newWithHint: '新密码（至少 8 位）',
+        confirm: '确认新密码',
+        submit: '确认修改',
+        enterCurrent: '请输入当前密码',
+        tooShort: '新密码至少 8 位',
+        mismatch: '两次新密码不一致',
+        sameAsOld: '新密码不能与当前密码相同',
+        changed: '密码已修改',
+      },
+      // 分区：添加模型（模型列表表格与添加/编辑表单；模型名等演示数据不译，
+      // 接口协议的存储值仍为中文枚举，展示时经 proto* 映射取词）
+      model: {
+        listTitle: '模型列表',
+        add: '添加模型',
+        edit: '编辑模型',
+        colModel: '模型',
+        colProtocol: '接口协议',
+        colApiUrl: 'API 地址',
+        colActions: '操作',
+        formName: '服务名称',
+        formNamePlaceholder: '如：公司私有模型',
+        formApiUrl: 'API 地址',
+        formProtocol: '接口协议',
+        formApiKey: 'API Key',
+        apiKeyPlaceholderEdit: '已保存，留空不修改，填写则更换',
+        testConnection: '测试连通',
+        testOk: '模型 API 连通测试成功 ✓',
+        enterName: '请先填写服务名称',
+        duplicateName: '已有同名模型',
+        updated: '模型已更新',
+        updatedWithKey: '模型已更新，API Key 已更换',
+        saved: '模型已保存，已加入聊天模型下拉框',
+        confirmDelete: '确定删除模型「{name}」吗？',
+        deleted: '已删除模型：{name}',
+        protoOpenAI: 'OpenAI 协议',
+        protoAnthropic: 'Anthropic 协议',
+        protoPrivate: '私有化部署',
+      },
+      // 分区：个人记忆数据管理（记忆文本本身为演示数据，不译；只译框架文案）
+      memory: {
+        title: '个人记忆数据管理',
+        desc: '这是 AI 记住的关于你的信息，就是一个文本框，可以直接改，改完保存。',
+        preview: '预览',
+        saved: '记忆已保存',
+        previewToast: '预览：{text}…',
+      },
+      // 分区：本地能力授权（说明文案、默认授权模式标题与变更 toast；
+      // {name} 为能力名或模式名）
+      capability: {
+        title: '本地能力授权',
+        intro:
+          '以下为随应AI可调用的全部本地能力。您可逐项开启或关闭，授权状态随时可查看与撤销，所有变更均记录审计日志。未列出的能力，系统无权调用。',
+        defaultMode: '默认授权模式',
+        capOn: '{name}已开启（变更已写入审计）',
+        capOff: '{name}已关闭（变更已写入审计）',
+        modeSwitched: '默认授权模式已切换为：{name}（变更已写入审计）',
+      },
+      // 16 项本地能力：键为能力 id（与共享层 CAPABILITY_META 对应），
+      // name 名称、desc 说明；高风险两项（run-command、local-network）另有
+      // risk 开启前确认文案。中文与改造前共享层原文逐字一致。
+      caps: {
+        'pick-workspace': {
+          name: '选择工作区文件夹',
+          desc: '任务工作区、默认工作目录；读写限于所选目录',
+        },
+        'pick-files': {
+          name: '选择 / 拖入文件',
+          desc: '上传提问、资料入库',
+        },
+        'read-workspace': {
+          name: '读取工作区文件',
+          desc: 'AI 读取授权目录内文件回答',
+        },
+        'write-workspace': {
+          name: '写入工作区文件',
+          desc: 'AI 生成交付物写入授权目录',
+        },
+        'run-command': {
+          name: '运行本地命令',
+          desc: 'AI 执行脚本、处理文件；默认关闭，每次执行记录审计',
+          risk: '运行本地命令后，AI 可以在你的电脑上执行脚本。确定开启吗？',
+        },
+        'local-network': {
+          name: '访问本地网络',
+          desc: 'AI 经这台电脑访问你所在局域网的其他设备/服务（如打印机、NAS、本地开发服务）；不影响连接企业服务端与公司模型。默认关闭',
+          risk: '访问本地网络后，AI 可以连接你所在内网的服务。确定开启吗？',
+        },
+        notification: {
+          name: '系统通知 + 角标',
+          desc: '审批、自动化结果提醒',
+        },
+        tray: {
+          name: '托盘驻留',
+          desc: '关窗后缩小进托盘，后台继续接收通知',
+        },
+        'auto-launch': {
+          name: '开机自启',
+          desc: '登录系统自动启动随应AI',
+        },
+        'global-shortcut': {
+          name: '全局快捷键',
+          desc: '快速唤起窗口，快捷键可在设置中修改',
+        },
+        'download-export': {
+          name: '下载 / 导出',
+          desc: '对话导出、用量报表、交付物',
+        },
+        'open-external': {
+          name: '打开外链 / 文件',
+          desc: '外链用系统浏览器打开；文件用系统默认程序，可执行文件不直接运行',
+        },
+        'clipboard-write': {
+          name: '剪贴板写入',
+          desc: '复制回答；只写不读',
+        },
+        'clipboard-read': {
+          name: '剪贴板读取',
+          desc: '粘贴图片 / 文件提问',
+        },
+        microphone: {
+          name: '麦克风',
+          desc: '语音录入，录音上传企业服务端识别，识别后删除',
+        },
+        'check-update': {
+          name: '检查更新',
+          desc: '更新源可配置，签名校验，可手动升级（见通用设置）',
+        },
+      },
+      // 三档默认授权模式（键与共享层 AUTH_MODES 对应）+ custom 自定义授权；
+      // tip 为模式提示文案，{name} 为当前模式名，custom 时用 tipCustom。
+      authMode: {
+        readonly: {
+          name: '只读',
+          desc: '只读 = 只开读取工作区文件',
+        },
+        default: {
+          name: '默认权限',
+          desc: '默认权限 = 读取 + 写入授权目录',
+        },
+        full: {
+          name: '完全访问',
+          desc: '完全访问 = 读取 + 写入 + 运行命令 + 访问网络',
+        },
+        custom: {
+          name: '自定义授权',
+        },
+        tip: '当前模式：{name}，下方开关即该模式实际开启的能力，可逐项调整。',
+        tipCustom: '当前为自定义授权（逐项调整后与三档预设不一致）',
+      },
+      // 分区：通用设置（语言、工作目录、全局快捷键、服务端地址、客户端更新、诊断与日志）
+      general: {
+        title: '通用设置',
+        language: '界面语言',
+        languageDesc: '默认跟随系统语言，一期内置中文、英文',
+        followSystem: '跟随系统',
+        // 语言选项用语言自身名称展示，两种界面语言下写法相同
+        languageZh: '简体中文',
+        languageEn: 'English',
+        languageSwitched: '语言已切换',
+        workDir: '默认工作目录',
+        chooseFolder: '选择文件夹',
+        workDirSet: '默认工作目录已设为：{dir}',
+        shortcut: '全局快捷键',
+        shortcutDesc: '在任何软件里按组合键快速唤起随应AI窗口；需先在本地能力授权里开启',
+        pressKeys: '请按组合键…',
+        modify: '修改',
+        shortcutConflict: '快捷键 {combo} 注册失败，可能与其它软件冲突',
+        shortcutChanged: '全局快捷键已改为 {combo}',
+        serverAddr: '企业服务端地址',
+        serverAddrDesc: '管理员预置或员工本地填写，支持内网域名/IP+端口；证书走企业 CA，不关闭校验',
+        enterServerAddr: '请输入企业服务端地址',
+        serverAddrSaved: '服务端地址已保存，下次打开自动连接',
+        clientUpdate: '客户端更新',
+        currentVersion: '当前版本',
+        updateChannel: '更新通道',
+        updateChannelDesc:
+          '企业有管理员走内网更新源；没有维护人员可走服务方公网通道帮忙升级。不强制更新，更新包签名校验，升级后保留企业服务端地址',
+        channelSwitched: '更新通道已切换',
+        checkUpdate: '检查更新',
+        checkUpdateDesc: '有新版本时每次新打开应用提醒一次，没有新版不打扰',
+        checkFailed: '检查更新失败，请检查网络或更新源配置',
+        upToDate: '当前已是最新版本',
+        diagnostics: '诊断与日志',
+        sendDiagnostic: '发送诊断报告',
+        sendDiagnosticDesc: '日志默认只存本地、不外传；点此按钮后脱敏日志才发给服务方排查',
+        diagnosticSent: '诊断报告已发送（脱敏）',
+        diagnosticNotSent: '诊断报告未发送',
+        autoReport: '自动上报异常（管理员）',
+        autoReportDesc: '管理员同意后异常自动上报；未同意只能手动发送或导出',
+        autoReportLabel: '自动上报异常',
+        autoReportOn: '自动上报已开启',
+        autoReportOff: '自动上报已关闭',
+        localLogs: '本地日志',
+        localLogsDesc: '保留最近 30 天且总量上限 100MB，超限自动删除最旧的，不会越积越多',
+        exportLogs: '导出日志',
+        logsExported: '日志已导出',
+        exportCancelled: '已取消导出',
+      },
+      // 更新通道选项：键与共享层 UPDATE_CHANNELS 对应
+      updateChannel: {
+        intranet: '企业内网更新源',
+        public: '服务方公网通道',
+        off: '关闭自动更新（手动升级）',
+      },
+    },
+  },
+  'en-US': {
+    settings: {
+      // Page title
+      title: 'Settings',
+      // Left settings navigation: five sections, in display order
+      tabs: {
+        profile: 'Profile',
+        model: 'Add model',
+        memory: 'Personal memory',
+        capability: 'Local capabilities',
+        general: 'General',
+      },
+      // Action buttons shared across sections
+      actions: {
+        save: 'Save',
+        cancel: 'Cancel',
+        edit: 'Edit',
+        delete: 'Delete',
+      },
+      // Toast shared across sections: {name} is the capability name (caps.<id>.name)
+      toast: {
+        notAuthorizedCap: '"{name}" is not authorized. Turn it on under Local capabilities first.',
+      },
+      // Section: profile (avatar, account, email, device, password/delete entries; log out uses common.logout)
+      profile: {
+        title: 'Profile',
+        avatar: 'Avatar',
+        changeAvatar: 'Change avatar',
+        changeAvatarTitle: 'Click to change avatar',
+        avatarChanged: 'Avatar updated',
+        loginAccount: 'Account',
+        email: 'Email',
+        commonDevice: 'Frequent device',
+        thisDevice: 'MacBook Pro (this device)',
+        changePassword: 'Change password',
+        deleteAccount: 'Delete account',
+        confirmDelete: 'Deleting your account will erase your data. Delete it anyway?',
+        deleteSubmitted: 'Account deletion request submitted',
+      },
+      // Change-password dialog: fields, validation hints and result toast
+      password: {
+        title: 'Change password',
+        current: 'Current password',
+        newWithHint: 'New password (at least 8 characters)',
+        confirm: 'Confirm new password',
+        submit: 'Change password',
+        enterCurrent: 'Enter your current password',
+        tooShort: 'New password must be at least 8 characters',
+        mismatch: 'The two new passwords do not match',
+        sameAsOld: 'New password cannot be the same as the current one',
+        changed: 'Password changed',
+      },
+      // Section: add model (model table and add/edit form; demo model names are not
+      // translated, protocol values stay as stored enums and are mapped via proto*)
+      model: {
+        listTitle: 'Models',
+        add: 'Add model',
+        edit: 'Edit model',
+        colModel: 'Model',
+        colProtocol: 'Protocol',
+        colApiUrl: 'API URL',
+        colActions: 'Actions',
+        formName: 'Service name',
+        formNamePlaceholder: 'e.g. Company private model',
+        formApiUrl: 'API URL',
+        formProtocol: 'Protocol',
+        formApiKey: 'API Key',
+        apiKeyPlaceholderEdit: 'Saved. Leave blank to keep, or enter a new key',
+        testConnection: 'Test connection',
+        testOk: 'Model API connection test succeeded ✓',
+        enterName: 'Enter a service name first',
+        duplicateName: 'A model with this name already exists',
+        updated: 'Model updated',
+        updatedWithKey: 'Model updated, API Key replaced',
+        saved: 'Model saved and added to the chat model list',
+        confirmDelete: 'Delete model "{name}"?',
+        deleted: 'Deleted model: {name}',
+        protoOpenAI: 'OpenAI protocol',
+        protoAnthropic: 'Anthropic protocol',
+        protoPrivate: 'Private deployment',
+      },
+      // Section: personal memory (the memory text itself is demo data, not translated)
+      memory: {
+        title: 'Personal memory',
+        desc: 'This is what the AI remembers about you. It is just a text box — edit it directly, then save.',
+        preview: 'Preview',
+        saved: 'Memory saved',
+        previewToast: 'Preview: {text}…',
+      },
+      // Section: local capability authorization (intro, default-mode heading, change
+      // toasts; {name} is a capability or mode name)
+      capability: {
+        title: 'Local capabilities',
+        intro:
+          'These are all the local capabilities SavaWork can use. Turn each one on or off individually; authorization status can be reviewed and revoked at any time, and every change is written to the audit log. Capabilities not listed here cannot be used by the system.',
+        defaultMode: 'Default authorization mode',
+        capOn: '{name} turned on (change written to audit log)',
+        capOff: '{name} turned off (change written to audit log)',
+        modeSwitched:
+          'Default authorization mode switched to: {name} (change written to audit log)',
+      },
+      // The 16 local capabilities: keys are capability ids (matching CAPABILITY_META
+      // in the shared layer); name/desc per capability, plus a risk confirmation
+      // prompt for the two high-risk ones (run-command, local-network).
+      caps: {
+        'pick-workspace': {
+          name: 'Choose workspace folder',
+          desc: 'Task workspace and default working directory; read/write limited to the selected folder',
+        },
+        'pick-files': {
+          name: 'Choose / drop files',
+          desc: 'Upload files to ask questions or add to the knowledge base',
+        },
+        'read-workspace': {
+          name: 'Read workspace files',
+          desc: 'AI reads files in authorized folders to answer',
+        },
+        'write-workspace': {
+          name: 'Write workspace files',
+          desc: 'AI writes generated deliverables into authorized folders',
+        },
+        'run-command': {
+          name: 'Run local commands',
+          desc: 'AI runs scripts and processes files; off by default, every run is audit-logged',
+          risk: 'With local commands enabled, the AI can run scripts on your computer. Turn it on?',
+        },
+        'local-network': {
+          name: 'Access local network',
+          desc: 'AI accesses other devices/services on your LAN through this computer (e.g. printers, NAS, local dev services); this does not affect connections to the enterprise server or company models. Off by default',
+          risk: 'With local network access enabled, the AI can connect to services on your internal network. Turn it on?',
+        },
+        notification: {
+          name: 'System notifications + badge',
+          desc: 'Alerts for approvals and automation results',
+        },
+        tray: {
+          name: 'Stay in tray',
+          desc: 'Closing the window minimizes to the tray; notifications keep arriving in the background',
+        },
+        'auto-launch': {
+          name: 'Launch at login',
+          desc: 'Start SavaWork automatically when you sign in',
+        },
+        'global-shortcut': {
+          name: 'Global shortcut',
+          desc: 'Quickly bring up the window; the shortcut can be changed in Settings',
+        },
+        'download-export': {
+          name: 'Download / export',
+          desc: 'Chat exports, usage reports, deliverables',
+        },
+        'open-external': {
+          name: 'Open external links / files',
+          desc: 'Links open in the system browser; files open with the default app, and executables are never run directly',
+        },
+        'clipboard-write': {
+          name: 'Clipboard write',
+          desc: 'Copy answers; write-only, never reads',
+        },
+        'clipboard-read': {
+          name: 'Clipboard read',
+          desc: 'Paste images / files to ask questions',
+        },
+        microphone: {
+          name: 'Microphone',
+          desc: 'Voice input; recordings are uploaded to the enterprise server for recognition and deleted afterwards',
+        },
+        'check-update': {
+          name: 'Check for updates',
+          desc: 'Configurable update source with signature verification; manual upgrade available (see General settings)',
+        },
+      },
+      // The three default authorization modes (keys matching AUTH_MODES in the shared
+      // layer) plus custom; tip is the mode hint with {name} as the current mode,
+      // tipCustom is used when the switches match no preset.
+      authMode: {
+        readonly: {
+          name: 'Read only',
+          desc: 'Read only = read workspace files only',
+        },
+        default: {
+          name: 'Default permissions',
+          desc: 'Default permissions = read + write authorized folders',
+        },
+        full: {
+          name: 'Full access',
+          desc: 'Full access = read + write + run commands + network access',
+        },
+        custom: {
+          name: 'Custom authorization',
+        },
+        tip: 'Current mode: {name}. The switches below are the capabilities this mode actually enables; you can adjust them individually.',
+        tipCustom:
+          'Custom authorization (individual switches no longer match any of the three presets)',
+      },
+      // Section: general settings (language, working directory, global shortcut,
+      // server address, client updates, diagnostics & logs)
+      general: {
+        title: 'General',
+        language: 'Interface language',
+        languageDesc: 'Follows the system language by default; Chinese and English are built in',
+        followSystem: 'Follow system',
+        // Language options are shown in their own language, same in both UI languages
+        languageZh: '简体中文',
+        languageEn: 'English',
+        languageSwitched: 'Language switched',
+        workDir: 'Default working directory',
+        chooseFolder: 'Choose folder',
+        workDirSet: 'Default working directory set to: {dir}',
+        shortcut: 'Global shortcut',
+        shortcutDesc:
+          'Press the key combination in any app to quickly bring up the SavaWork window; enable it under Local capabilities first',
+        pressKeys: 'Press a key combination…',
+        modify: 'Change',
+        shortcutConflict:
+          'Shortcut {combo} could not be registered; it may conflict with another app',
+        shortcutChanged: 'Global shortcut changed to {combo}',
+        serverAddr: 'Enterprise server address',
+        serverAddrDesc:
+          'Preset by an admin or entered locally; intranet domains and IP:port are supported. Certificates use the enterprise CA and verification stays on',
+        enterServerAddr: 'Enter the enterprise server address',
+        serverAddrSaved: 'Server address saved; it will connect automatically next launch',
+        clientUpdate: 'Client updates',
+        currentVersion: 'Current version',
+        updateChannel: 'Update channel',
+        updateChannelDesc:
+          'With an admin, use the intranet update source; without maintenance staff, the vendor public channel can handle upgrades. Updates are never forced, packages are signature-verified, and the enterprise server address is kept after upgrading',
+        channelSwitched: 'Update channel switched',
+        checkUpdate: 'Check for updates',
+        checkUpdateDesc:
+          'When a new version is available, you are reminded once each time the app opens; otherwise you are not disturbed',
+        checkFailed: 'Update check failed. Check your network or update source settings',
+        upToDate: 'You are on the latest version',
+        diagnostics: 'Diagnostics & logs',
+        sendDiagnostic: 'Send diagnostic report',
+        sendDiagnosticDesc:
+          'Logs stay on this device by default and are not sent anywhere; only when you click this button are anonymized logs sent to the vendor for troubleshooting',
+        diagnosticSent: 'Diagnostic report sent (anonymized)',
+        diagnosticNotSent: 'Diagnostic report not sent',
+        autoReport: 'Auto-report errors (admin)',
+        autoReportDesc:
+          'With admin consent, errors are reported automatically; without it, reports can only be sent or exported manually',
+        autoReportLabel: 'Auto-report errors',
+        autoReportOn: 'Auto-report turned on',
+        autoReportOff: 'Auto-report turned off',
+        localLogs: 'Local logs',
+        localLogsDesc:
+          'Kept for the last 30 days with a 100MB total cap; the oldest are deleted automatically when over the limit',
+        exportLogs: 'Export logs',
+        logsExported: 'Logs exported',
+        exportCancelled: 'Export cancelled',
+      },
+      // Update channel options: keys matching UPDATE_CHANNELS in the shared layer
+      updateChannel: {
+        intranet: 'Enterprise intranet update source',
+        public: 'Vendor public channel',
+        off: 'Disable automatic updates (manual upgrade)',
+      },
+    },
+  },
+}

@@ -1,0 +1,146 @@
+/**
+ * 语言包片段（第 1 组：外壳与通用组件）。
+ *
+ * 覆盖范围：App.vue（标题栏、状态栏）、MainLayout.vue（品牌区与
+ * 主菜单导航）、Pager.vue（分页器）、UpdatePrompt.vue（新版本
+ * 提醒弹框）。AppIcon / CapSwitch / Modal 三个组件自身没有写死
+ * 的用户可见文案（图标无文字、开关 label 与弹框 title 均由调用方
+ * 传入），故不在本片段内出现，调用方各自抽取。
+ *
+ * 本文件只导出片段，由父级统一合并进 i18n 实例；zh-CN 与 en-US
+ * 的键名严格一一对应，带 {xxx} 的为具名插值占位。
+ * common 命名空间为多组共用、合并时后者覆盖前者，这里只放
+ * 标准译法的最通用词条，避免与其他组冲突。
+ */
+export default {
+  'zh-CN': {
+    // 外壳文案：品牌、标题栏、状态栏、主菜单、分页器与更新弹框
+    shell: {
+      // 品牌区：展开态品牌名、收起态单字、标题栏完整品牌名与标语
+      brand: '随应AI',
+      brandShort: '随',
+      brandFull: '随应AI SavaWork',
+      slogan: '随叫随应，事事有回应',
+      // 标题栏：侧栏开关与 Windows/Linux 自绘窗口按钮（关闭走 common.close）
+      toggleSidebar: '收起/展开左侧菜单',
+      minimize: '最小化',
+      maximizeRestore: '最大化/还原',
+      // 底部状态栏：连接状态、工作区路径、当前模型与快捷键提示
+      statusConnected: '● 已连接公司服务器',
+      statusWorkspace: '工作区：{path}（本地文件夹）',
+      statusModel: '模型：{model}',
+      statusShortcuts: '快捷键：⌘N 新建任务 · ⌘K 搜索会话',
+      // 左侧主菜单导航项
+      navNewChat: '新建任务 / 聊天',
+      navPlugins: '插件 / 连接器 / 技能',
+      navAutomation: '自动化定时任务',
+      navApplications: '我的申请',
+      navAdmin: '管理',
+      navSettings: '设置',
+      // 当前用户行：姓名（演示数据）与角色拼装，角色文案随语言切换
+      roleAdmin: '管理员',
+      roleEmployee: '普通员工',
+      userWithRole: '{name}（{role}）',
+      // 分页器：总条数、默认单位、每页条数选项、页码与翻页按钮
+      pagerTotal: '共 {total} {unit} · 每页',
+      pagerUnitDefault: '条',
+      pagerPerOption: '{n} 条',
+      pagerPageInfo: '第 {page} / {pages} 页',
+      pagerPrev: '上一页',
+      pagerNext: '下一页',
+      // 新版本提醒弹框：标题、更新说明、签名说明与三个操作按钮
+      updateTitle: '发现新版本 v{version}',
+      updateNotes: '更新说明：{notes}',
+      updateNotesFallback: '修复已知问题，提升流式回答稳定性。',
+      updateSignedNote: '更新包已通过签名校验；升级后保留企业服务端地址，依然连接企业内网。',
+      updateNow: '立即更新',
+      updateLater: '稍后再说',
+      updateSkip: '跳过此版本',
+      // 新版本提醒的 toast 反馈
+      toastUpdateDownloading: '开始下载更新，完成后重启升级',
+      toastUpdateDownloadFailed: '更新下载失败，请稍后重试或联系管理员手动升级',
+      toastUpdateLater: '稍后再说，下次打开应用再提醒',
+      toastUpdateSkipped: '已跳过此版本，不再提醒 v{version}',
+    },
+    // 跨页通用词条：只放标准译法，供各组复用同名 key
+    common: {
+      confirm: '确定',
+      cancel: '取消',
+      save: '保存',
+      delete: '删除',
+      edit: '编辑',
+      close: '关闭',
+      search: '搜索',
+      loading: '加载中…',
+      logout: '退出登录',
+    },
+    // 应用品牌：登录页与管理页发送者名等处复用（与 shell.brand 同值）
+    app: { name: '随应AI', slogan: '随叫随应，事事有回应' },
+  },
+  'en-US': {
+    // Shell copy: brand, title bar, status bar, main nav, pager and update prompt
+    shell: {
+      // Brand area: expanded brand name, collapsed mark, full title-bar name and slogan
+      brand: 'SavaWork',
+      brandShort: 'S',
+      brandFull: 'SavaWork',
+      slogan: 'Always there when you call, every request answered',
+      // Title bar: sidebar toggle and Windows/Linux window buttons (close uses common.close)
+      toggleSidebar: 'Collapse/expand sidebar',
+      minimize: 'Minimize',
+      maximizeRestore: 'Maximize/Restore',
+      // Bottom status bar: connection state, workspace path, current model, shortcut hints
+      statusConnected: '● Connected to company server',
+      statusWorkspace: 'Workspace: {path} (local folder)',
+      statusModel: 'Model: {model}',
+      statusShortcuts: 'Shortcuts: ⌘N New task · ⌘K Search chats',
+      // Left main-menu navigation items
+      navNewChat: 'New task / Chat',
+      navPlugins: 'Plugins / Connectors / Skills',
+      navAutomation: 'Scheduled automation',
+      navApplications: 'My applications',
+      navAdmin: 'Admin',
+      navSettings: 'Settings',
+      // Current-user row: name (demo data) combined with the localized role
+      roleAdmin: 'Administrator',
+      roleEmployee: 'Employee',
+      userWithRole: '{name} ({role})',
+      // Pager: total count, default unit, per-page options, page info and prev/next
+      pagerTotal: '{total} {unit} total · Per page',
+      pagerUnitDefault: 'items',
+      pagerPerOption: '{n} items',
+      pagerPageInfo: 'Page {page} of {pages}',
+      pagerPrev: 'Previous',
+      pagerNext: 'Next',
+      // Update prompt dialog: title, release notes, signature note and the three actions
+      updateTitle: 'New version available: v{version}',
+      updateNotes: 'Release notes: {notes}',
+      updateNotesFallback: 'Bug fixes and improved streaming response stability.',
+      updateSignedNote:
+        'The update package has passed signature verification. Your enterprise server address is kept after upgrading, so you stay connected to the company network.',
+      updateNow: 'Update now',
+      updateLater: 'Remind me later',
+      updateSkip: 'Skip this version',
+      // Toast feedback for the update prompt actions
+      toastUpdateDownloading: 'Downloading update; the app will restart to upgrade when done',
+      toastUpdateDownloadFailed:
+        'Update download failed. Please try again later or contact your administrator to upgrade manually',
+      toastUpdateLater: "OK, we'll remind you next time you open the app",
+      toastUpdateSkipped: "Skipped. You won't be reminded about v{version} again",
+    },
+    // Shared copy across pages: standard translations only, reused by every group
+    common: {
+      confirm: 'Confirm',
+      cancel: 'Cancel',
+      save: 'Save',
+      delete: 'Delete',
+      edit: 'Edit',
+      close: 'Close',
+      search: 'Search',
+      loading: 'Loading…',
+      logout: 'Log out',
+    },
+    // App brand: reused by login page and admin sender labels (same as shell.brand)
+    app: { name: 'SavaWork', slogan: 'Always there when you call, every request answered' },
+  },
+}

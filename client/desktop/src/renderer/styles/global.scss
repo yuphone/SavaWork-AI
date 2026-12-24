@@ -1,0 +1,74 @@
+@use './tokens.scss';
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body {
+  font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  color: var(--sw-text);
+  background: #e9e7e3;
+  font-size: 14px;
+}
+button, input, select, textarea { font: inherit; }
+button { cursor: pointer; transition: background .15s, color .15s, box-shadow .15s; }
+
+/* 全局统一按钮规范（原型最终版）：同高 36、同圆角、同边框 */
+button, .primary, .ghostBtn {
+  display: inline-flex; align-items: center; justify-content: center; line-height: 1;
+  height: 36px; padding: 8px 18px; border-radius: 10px;
+  border: 1px solid var(--sw-border-strong); background: #fff; color: var(--sw-text);
+  font-size: 14px;
+}
+button:hover, .ghostBtn:hover { background: #f3f3f1; }
+button:disabled { opacity: .45; cursor: not-allowed; }
+.primary { background: #fff; border-color: var(--sw-border-strong); color: var(--sw-text); font-weight: 600; }
+.primary:hover { background: #f3f3f1; }
+.ghostBtn.danger { color: var(--sw-danger); }
+.link { border: 0; background: none; padding: 0; height: auto; color: var(--sw-accent); text-decoration: none; }
+.link:hover { background: none; text-decoration: underline; }
+
+input[type='text'], input:not([type]), input[type='password'], input[type='email'],
+input[type='date'], input[type='time'] {
+  font-size: 14px; color: var(--sw-text); border: 1px solid var(--sw-border-strong);
+  border-radius: 10px; padding: 8px 14px; line-height: 1; height: 36px; background: #fff;
+}
+select {
+  appearance: none; -webkit-appearance: none; font-size: 14px; color: var(--sw-text);
+  background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2.5'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right 12px center;
+  border: 1px solid var(--sw-border-strong); border-radius: 10px;
+  padding: 8px 34px 8px 14px; cursor: pointer; line-height: 1; height: 36px;
+}
+select:hover { background-color: #f3f3f1; }
+input:focus, select:focus, textarea:focus {
+  outline: none; border-color: #c9c5bd; box-shadow: 0 0 0 3px #eeece8;
+}
+textarea { color: var(--sw-text); }
+
+.muted { color: var(--sw-muted); }
+h2 { margin-top: 0; line-height: 38px; font-size: 20px; color: var(--sw-text-strong); }
+h3 { color: var(--sw-text-strong); }
+
+section.page { flex: 1; overflow: auto; padding: 24px; background: var(--sw-section-bg); min-width: 0; }
+table {
+  width: 100%; background: #fff; border-collapse: collapse; border-radius: 12px;
+  overflow: hidden; border: 1px solid #eef0f3; box-shadow: 0 2px 12px #1f29370a;
+  font-size: 13px; table-layout: fixed;
+}
+th, td { padding: 12px 14px; border-bottom: 1px solid #f3f4f6; text-align: left; font-size: 13px; }
+/* 单元格/表头长英文词/长串允许断行，不撑破固定布局的表格 */
+th, td { overflow-wrap: break-word; }
+th { background: #fbfbfc; color: var(--sw-muted); font-weight: 600; }
+tr:hover td { background: #fcfcfd; }
+td .primary, td button { white-space: nowrap; }
+
+.backBtn {
+  width: 34px; height: 34px; border-radius: 50%; padding: 0; font-size: 20px;
+  line-height: 1; color: #374151; float: left; margin: 2px 14px 0 0;
+}
+.badgeOn { background: #dcfce7; color: #15803d; padding: 2px 10px; border-radius: 99px; font-size: 12px; }
+.badgeOff { background: #f3f4f6; color: var(--sw-muted); padding: 2px 10px; border-radius: 99px; font-size: 12px; }
+.flab { display: block; font-size: 13px; color: var(--sw-muted); margin: 14px 0 6px; }
+.filterRow { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+.reasonCell { max-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: #d9dee6; border-radius: 99px; }
+::-webkit-scrollbar-track { background: transparent; }

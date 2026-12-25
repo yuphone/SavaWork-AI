@@ -3,7 +3,8 @@
  *
  * 覆盖范围：App.vue（标题栏、状态栏）、MainLayout.vue（品牌区与
  * 主菜单导航）、Pager.vue（分页器）、UpdatePrompt.vue（新版本
- * 提醒弹框）。AppIcon / CapSwitch / Modal 三个组件自身没有写死
+ * 提醒弹框）、ConfirmDialog.vue（应用内确认弹窗，标题与按钮
+ * 缺省文案走 common）。AppIcon / CapSwitch / Modal 三个组件自身没有写死
  * 的用户可见文案（图标无文字、开关 label 与弹框 title 均由调用方
  * 传入），故不在本片段内出现，调用方各自抽取。
  *
@@ -64,6 +65,7 @@ export default {
     },
     // 跨页通用词条：只放标准译法，供各组复用同名 key
     common: {
+      confirmTitle: '请确认',
       confirm: '确定',
       cancel: '取消',
       save: '保存',
@@ -130,6 +132,7 @@ export default {
     },
     // Shared copy across pages: standard translations only, reused by every group
     common: {
+      confirmTitle: 'Please confirm',
       confirm: 'Confirm',
       cancel: 'Cancel',
       save: 'Save',

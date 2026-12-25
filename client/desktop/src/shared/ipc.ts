@@ -23,6 +23,7 @@ export const IpcChannel = {
   clipboardRead: 'desktop:clipboard-read',
   exportText: 'desktop:export-text',
   checkUpdate: 'desktop:check-update',
+  deviceName: 'desktop:device-name',
   downloadUpdate: 'desktop:download-update',
   credentialSet: 'credential:set-refresh-token',
   credentialClear: 'credential:clear-refresh-token',
@@ -117,6 +118,12 @@ export interface DesktopApi {
   checkUpdate(): Promise<UpdateCheckResult>
   /** 立即更新：下载并重启升级；无更新源/失败时返回 false */
   downloadUpdate(): Promise<boolean>
+  /**
+   * 本机设备名（主进程 os.hostname，去掉 .local 后缀）：登录时作 deviceName
+   * 记入服务端设备列表，显示真实机器名而非固定文案。取不到时返回 null，
+   * 调用方回退固定文案。仅机器名、不含其他系统信息，不属于 16 项本地能力授权。
+   */
+  getDeviceName(): Promise<string | null>
   /** 把 refresh token 交主进程加密保存（渲染层只写不读，读不到原文） */
   setRefreshToken(token: string): Promise<void>
   /** 清除主进程保存的 refresh token（退出登录时调用） */

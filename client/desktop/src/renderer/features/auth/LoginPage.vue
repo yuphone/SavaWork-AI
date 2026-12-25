@@ -214,6 +214,7 @@ async function doRegister(): Promise<void> {
       regCode.value.trim(),
       regPwd.value,
       regName.value.trim(),
+      t('auth.deviceName'),
     )
     if (!persisted) demo.toast(t('auth.sessionNotPersisted'))
     demo.toast(t('auth.registerSuccess'))
@@ -288,6 +289,7 @@ async function doSetup(): Promise<void> {
       setupEmail.value.trim(),
       setupPwd.value,
       setupName.value.trim(),
+      t('auth.deviceName'),
     )
     if (!persisted) demo.toast(t('auth.sessionNotPersisted'))
     enter()

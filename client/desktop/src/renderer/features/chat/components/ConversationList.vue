@@ -10,6 +10,7 @@ import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useChatStore, type Conv } from '../store'
 import { useDemoStore } from '@/lib/demo/store'
+import { confirmDialog } from '@/components/confirm'
 
 /** 国际化取词函数：本组件全部界面文案经 t() 按当前语言取词。 */
 const { t } = useI18n()
@@ -67,11 +68,12 @@ function saveRename(c: Conv): void {
   editingId.value = null
 }
 /**
- * 删除一条会话：先弹系统确认框，用户确认后从 chat store 列表中移除。
+ * 删除一条会话：先弹应用内确认框，用户确认后从 chat store 列表中移除。
  * @param c 点了删除叉号的会话对象。
+ * @returns 无返回值；确认框等待期间以 Promise 挂起。
  */
-function del(c: Conv): void {
-  if (window.confirm(t('chat.deleteConfirm', { title: c.title }))) {
+async function del(c: Conv): Promise<void> {
+  if (await confirmDialog({ message: t('chat.deleteConfirm', { title: c.title }), danger: true })) {
     chat.convs = chat.convs.filter((x) => x.id !== c.id)
     demo.toast(t('chat.deletedToast'))
   }

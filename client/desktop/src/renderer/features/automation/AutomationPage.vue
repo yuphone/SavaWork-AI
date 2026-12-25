@@ -9,6 +9,7 @@ import { useRouter } from 'vue-router'
 import Modal from '@/components/Modal.vue'
 import { useChatStore } from '@/features/chat/store'
 import { useDemoStore } from '@/lib/demo/store'
+import { confirmDialog } from '@/components/confirm'
 
 // 国际化取词函数：标题、表头、按钮、弹框与 toast 都经它按当前语言取词。
 const { t } = useI18n()
@@ -67,9 +68,10 @@ function toggle(i: number): void {
   task.on = !task.on
   demo.toast(t(task.on ? 'automation.taskEnabled' : 'automation.taskPaused', { name: task.name }))
 }
-// 删除第 i 个定时任务：先弹确认框，用户确认后才从列表移除并 toast。参数 i：任务下标。无返回值。
-function del(i: number): void {
-  if (window.confirm(t('automation.deleteConfirm', { name: demo.autoTasks[i]!.name }))) {
+// 删除第 i 个定时任务：先弹应用内确认框，用户确认后才从列表移除并 toast。
+// 参数 i：任务下标。返回 Promise，确认框等待期间挂起。
+async function del(i: number): Promise<void> {
+  if (await confirmDialog({ message: t('automation.deleteConfirm', { name: demo.autoTasks[i]!.name }), danger: true })) {
     demo.autoTasks.splice(i, 1)
     demo.toast(t('automation.deleted'))
   }

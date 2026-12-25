@@ -79,18 +79,35 @@ export const useAuthStore = defineStore('auth', () => {
    * 由 apiFetch 统一加），成功后 access 令牌进内存、refresh 令牌交主进程加密保管。
    * @param email 登录邮箱（已去首尾空格）。
    * @param password 登录密码，明文只经请求体发给企业服务端，不落盘不记录。
-   * @param deviceName 设备名称，服务端记入登录设备列表展示。
+   * @param deviceName 设备名回退文案；实际优先传主进程的真实本机名，拿不到才用它。
    * @returns refresh 令牌是否已交主进程保管成功；false 表示本次会话可用但重启后需重新登录
    *          （如系统加密存储不可用），调用方应明确提示、不静默。
    * @throws ApiError：401 邮箱或密码不正确、403 账号停用、429 锁定、status 0 服务端不可达。
    */
   async function login(email: string, password: string, deviceName: string): Promise<boolean> {
-    // session：服务端返回的双令牌与真实用户信息
+    // session：服务端返回的双令牌与真实用户信息；deviceName 优先真实本机名
     const session = await apiFetch<AuthSession>('/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ email, password, deviceName }),
+      body: JSON.stringify({ email, password, deviceName: await resolveDeviceName(deviceName) }),
     })
     return applySession(session)
+  }
+
+  /**
+   * 解析登录设备名：优先主进程给的真实本机名（os.hostname，如 MacBook Pro），
+   * 拿不到（浏览器预览、主机名为空、IPC 异常）时回退调用方传的固定文案，
+   * 保证设备列表总有可读名称、不传空串。
+   * @param fallback 固定文案回退值，调用方按当前界面语言取词（如「桌面客户端」）。
+   * @returns 实际发给服务端的 deviceName。
+   */
+  async function resolveDeviceName(fallback: string): Promise<string> {
+    try {
+      // name：主进程返回的本机名，可能为 null 或带首尾空格
+      const name = (await desktop.getDeviceName())?.trim()
+      return name || fallback
+    } catch {
+      return fallback
+    }
   }
 
   /**
@@ -132,6 +149,7 @@ export const useAuthStore = defineStore('auth', () => {
    * @param email 管理员登录邮箱。
    * @param password 管理员密码，至少 8 位。
    * @param name 管理员显示姓名。
+   * @param deviceName 设备名回退文案，同 login；契约暂未收此字段，服务端补上后即生效。
    * @returns refresh 令牌是否已交主进程保管成功，同 login。
    * @throws ApiError：403 初始化令牌不正确、409 系统已初始化、400 参数不合法。
    */
@@ -140,11 +158,18 @@ export const useAuthStore = defineStore('auth', () => {
     email: string,
     password: string,
     name: string,
+    deviceName: string,
   ): Promise<boolean> {
-    // session：创建成功返回的登录会话，与登录走同一落地路径
+    // session：创建成功返回的登录会话，与登录走同一落地路径；deviceName 优先真实本机名
     const session = await apiFetch<AuthSession>('/setup/admin', {
       method: 'POST',
-      body: JSON.stringify({ setupToken, email, password, name }),
+      body: JSON.stringify({
+        setupToken,
+        email,
+        password,
+        name,
+        deviceName: await resolveDeviceName(deviceName),
+      }),
     })
     return applySession(session)
   }
@@ -175,6 +200,7 @@ export const useAuthStore = defineStore('auth', () => {
    * @param code 邮箱收到的 6 位验证码。
    * @param password 登录密码，至少 8 位。
    * @param name 显示姓名。
+   * @param deviceName 设备名回退文案，同 login；契约暂未收此字段，服务端补上后即生效。
    * @returns refresh 令牌是否已交主进程保管成功，同 login。
    * @throws ApiError：400 验证码错误或已过期、403 自注册已关闭、409 邮箱已注册。
    */
@@ -183,11 +209,18 @@ export const useAuthStore = defineStore('auth', () => {
     code: string,
     password: string,
     name: string,
+    deviceName: string,
   ): Promise<boolean> {
-    // session：注册成功返回的登录会话，与登录走同一落地路径
+    // session：注册成功返回的登录会话，与登录走同一落地路径；deviceName 优先真实本机名
     const session = await apiFetch<AuthSession>('/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ email, code, password, name }),
+      body: JSON.stringify({
+        email,
+        code,
+        password,
+        name,
+        deviceName: await resolveDeviceName(deviceName),
+      }),
     })
     return applySession(session)
   }

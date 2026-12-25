@@ -35,6 +35,7 @@ const api: DesktopApi = {
     ipcRenderer.invoke('desktop:export-text', filename, content),
   checkUpdate: () => ipcRenderer.invoke('desktop:check-update'),
   downloadUpdate: () => ipcRenderer.invoke('desktop:download-update'),
+  getDeviceName: () => ipcRenderer.invoke('desktop:device-name'),
   setRefreshToken: (token) => ipcRenderer.invoke('credential:set-refresh-token', token),
   clearRefreshToken: () => ipcRenderer.invoke('credential:clear-refresh-token'),
   refreshSession: () => ipcRenderer.invoke('credential:refresh-session'),

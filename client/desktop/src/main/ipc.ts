@@ -14,6 +14,7 @@ import {
   type BrowserWindow,
 } from 'electron'
 import { writeFileSync } from 'node:fs'
+import { hostname } from 'node:os'
 import { applyAuthMode, LOCAL_CAPABILITIES, type LocalCapability } from '../shared/capabilities'
 import {
   IpcChannel,
@@ -186,6 +187,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null, hooks: IpcHoo
 
   // 客户端更新：检查与立即更新都以当前设置为准（通道、授权在 updater 内判断）
   ipcMain.handle(IpcChannel.checkUpdate, () => checkUpdate(loadSettings()))
+  // 本机设备名：os.hostname 去掉 macOS 的 .local 后缀，登录作 deviceName 记入服务端；
+  // 仅机器名、不含其他系统信息，不属于 16 项本地能力授权（同窗口控制不设门）；取不到返回 null
+  ipcMain.handle(IpcChannel.deviceName, (): string | null => {
+    const name = hostname().replace(/\.local$/i, '').trim()
+    return name || null
+  })
   ipcMain.handle(IpcChannel.downloadUpdate, () => downloadAndInstall(loadSettings()))
 
   // 凭据：refresh token 只进不出——可写入/清除，没有读取通道，渲染层拿不到原文

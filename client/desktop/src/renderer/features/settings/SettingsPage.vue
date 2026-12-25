@@ -14,6 +14,7 @@ import { AUTH_MODES, CAPABILITY_META, authModeOf, type CapabilityMeta } from '@s
 import { UPDATE_CHANNELS, type UpdateChannel } from '@shared/settings'
 import CapSwitch from '@/components/CapSwitch.vue'
 import Modal from '@/components/Modal.vue'
+import { confirmDialog } from '@/components/confirm'
 import UpdatePrompt from '@/components/UpdatePrompt.vue'
 import { useAuthStore } from '@/features/auth/store'
 import { LOCALE_STORAGE_KEY } from '@/i18n'
@@ -108,6 +109,15 @@ function platformLabel(platform: Device['platform']): string {
   if (platform === 'mobile') return t('settings.profile.platformMobile')
   return platform
 }
+/**
+ * 设备副标题是否显示来源端：名称缺失时标题已用来源端兜底、名称是旧固定文案
+ * （桌面客户端 / Desktop client）时再拼来源端会成「桌面客户端桌面端」，这两种不显示；
+ * 真实机器名则显示来源端区分同名设备。参数 device：设备条目。
+ */
+function showPlatform(device: Device): boolean {
+  const name = device.name?.trim()
+  return !!name && name !== '桌面客户端' && name !== 'Desktop client'
+}
 /** 最近活跃时间展示：ISO 8601 转本地日期时间，解析失败原样显示。参数 iso：服务端时间字符串。 */
 function formatActiveAt(iso: string): string {
   // 解析后的日期对象；无效时间回退原文，不显示 Invalid Date
@@ -119,7 +129,7 @@ function formatActiveAt(iso: string): string {
  * 成功重新加载列表；当前设备界面不给移除入口。参数 device：待移除设备条目。
  */
 async function removeDevice(device: Device): Promise<void> {
-  if (!window.confirm(t('settings.profile.deviceConfirmRemove'))) return
+  if (!(await confirmDialog({ message: t('settings.profile.deviceConfirmRemove'), danger: true }))) return
   try {
     await auth.removeDevice(device.id)
     demo.toast(t('settings.profile.deviceRemoved'))
@@ -256,7 +266,7 @@ const capModeTip = computed(() => {
 async function toggleCap(meta: CapabilityMeta): Promise<void> {
   // 该能力当前是否开启；快照未就绪时按关闭处理，切换即为开启。
   const on = caps.value?.[meta.id] ?? false
-  if (!on && meta.hasRisk && !window.confirm(t(`settings.caps.${meta.id}.risk`))) return
+  if (!on && meta.hasRisk && !(await confirmDialog({ message: t(`settings.caps.${meta.id}.risk`) }))) return
   await store.setCapability(meta.id, !on)
   demo.toast(
     t(on ? 'settings.capability.capOff' : 'settings.capability.capOn', {
@@ -510,11 +520,12 @@ function saveModel(): void {
   }
   modelOpen.value = false
 }
-// 删除第 i 个模型：先弹确认框；若删的正是聊天当前模型，自动切到列表第一个（无剩余则置空）。参数 i：模型下标。无返回值。
-function delModel(i: number): void {
+// 删除第 i 个模型：先弹应用内确认框；若删的正是聊天当前模型，自动切到列表第一个（无剩余则置空）。
+// 参数 i：模型下标。返回 Promise，确认框等待期间挂起。
+async function delModel(i: number): Promise<void> {
   // 待删除的模型名，用于确认文案、当前模型比对与 toast。
   const n = demo.models[i]!.name
-  if (!window.confirm(t('settings.model.confirmDelete', { name: n }))) return
+  if (!(await confirmDialog({ message: t('settings.model.confirmDelete', { name: n }), danger: true }))) return
   demo.models.splice(i, 1)
   if (demo.currentModel === n) demo.currentModel = demo.models[0]?.name ?? ''
   demo.toast(t('settings.model.deleted', { name: n }))
@@ -586,7 +597,8 @@ function delModel(i: number): void {
             <span>{{ t('settings.profile.role') }}</span>
             <b>{{ t(auth.isAdmin ? 'shell.roleAdmin' : 'shell.roleEmployee') }}</b>
           </div>
-          <!-- 常用设备真实列表（GET /me/devices）：名称、来源端、最近活跃，当前设备标注且不可移除 -->
+          <!-- 常用设备真实列表（GET /me/devices）：真实机器名、来源端、最近活跃；
+               当前设备按原型标注「（本机）」且不可移除，名称与来源端不重复拼接 -->
           <div class="row">
             <span>{{ t('settings.profile.commonDevice') }}</span>
           </div>
@@ -598,12 +610,17 @@ function delModel(i: number): void {
           </div>
           <div v-for="device in devices" :key="device.id" class="row">
             <span>
-              <b>{{ device.name || platformLabel(device.platform) }}</b>
+              <b>
+                {{ device.name || platformLabel(device.platform)
+                }}<template v-if="device.current">{{
+                  t('settings.profile.deviceThisMachine')
+                }}</template>
+              </b>
               <span class="muted" style="font-size: 12px">
-                {{ platformLabel(device.platform) }} · {{ formatActiveAt(device.lastActiveAt) }}
-                <template v-if="device.current">
-                  · {{ t('settings.profile.deviceCurrent') }}
+                <template v-if="showPlatform(device)">
+                  {{ platformLabel(device.platform) }} ·
                 </template>
+                {{ formatActiveAt(device.lastActiveAt) }}
               </span>
             </span>
             <button v-if="!device.current" class="ghostBtn" @click="removeDevice(device)">

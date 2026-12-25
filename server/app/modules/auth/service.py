@@ -461,6 +461,8 @@ async def setup_admin(
     password: str,
     # 管理员显示姓名
     name: str,
+    # 设备名称，用于常用设备列表展示，未上报可为空，与登录一致
+    device_name: str | None,
     # 来源端标记
     platform: str | None,
     # 请求 IP，可为空
@@ -469,7 +471,7 @@ async def setup_admin(
     """初始化创建第一个管理员，创建成功后接口永久关闭。
 
     入参：session 会话、setup_token 令牌、email/password/name 管理员信息、
-    platform 来源端、ip_address 请求 IP。
+    device_name 设备名、platform 来源端、ip_address 请求 IP。
     返回值：AuthSessionOut 登录会话。
     异常：已初始化 409、令牌不正确 403。
     """
@@ -498,8 +500,8 @@ async def setup_admin(
     )
     # 管理员入库
     session.add(user)
-    # 签发登录会话，建设备与刷新令牌
-    session_out = await _create_session(session, user, platform, None, ip_address)
+    # 签发登录会话，建设备与刷新令牌，设备名记入设备记录
+    session_out = await _create_session(session, user, platform, device_name, ip_address)
     # 记审计
     await _audit(session, user.id, "auth.setup_admin", platform, "user", user.id, ip_address)
     # 提交事务
@@ -679,6 +681,8 @@ async def register(
     password: str,
     # 显示姓名
     name: str,
+    # 设备名称，用于常用设备列表展示，未上报可为空，与登录一致
+    device_name: str | None,
     # 来源端标记，记入注册来源
     platform: str | None,
     # 请求 IP，可为空
@@ -686,8 +690,8 @@ async def register(
 ) -> AuthSessionOut:
     """员工自注册，成功返回登录会话，只有普通员工角色。
 
-    入参：session 会话、email/code/password/name 注册信息、platform 来源端、
-    ip_address 请求 IP。
+    入参：session 会话、email/code/password/name 注册信息、device_name 设备名、
+    platform 来源端、ip_address 请求 IP。
     返回值：AuthSessionOut。
     异常：自注册关闭 403、邮箱已注册 409、验证码错误 400。
     """
@@ -718,8 +722,8 @@ async def register(
     )
     # 用户入库
     session.add(user)
-    # 签发登录会话
-    session_out = await _create_session(session, user, platform, None, ip_address)
+    # 签发登录会话，设备名记入设备记录
+    session_out = await _create_session(session, user, platform, device_name, ip_address)
     # 记审计
     await _audit(session, user.id, "auth.register", platform, "user", user.id, ip_address)
     # 提交事务

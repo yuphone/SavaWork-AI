@@ -9,6 +9,7 @@ import { useI18n } from 'vue-i18n'
 import Modal from '@/components/Modal.vue'
 import Pager from '@/components/Pager.vue'
 import { useDemoStore, type ApplyItem } from '@/lib/demo/store'
+import { confirmDialog } from '@/components/confirm'
 
 // 演示数据 store：资料库、角色、员工、申请、低分回答、审计记录与 toast/addAudit 等共享状态与动作。
 const demo = useDemoStore()
@@ -168,9 +169,10 @@ const libList = computed(() =>
 const libRows = computed(() =>
   libList.value.slice((libPage.value - 1) * libPer.value, libPage.value * libPer.value),
 )
-// 删除一份资料：先弹确认框（删除后 AI 无法再检索），确认后移除、写审计并 toast。参数 name：资料名（唯一标识）。无返回值。
-function delLib(name: string): void {
-  if (!window.confirm(t('admin.lib.delConfirm', { name }))) return
+// 删除一份资料：先弹应用内确认框（删除后 AI 无法再检索），确认后移除、写审计并 toast。
+// 参数 name：资料名（唯一标识）。返回 Promise，确认框等待期间挂起。
+async function delLib(name: string): Promise<void> {
+  if (!(await confirmDialog({ message: t('admin.lib.delConfirm', { name }), danger: true }))) return
   demo.library = demo.library.filter((x) => x.name !== name)
   demo.addAudit('删除资料', name)
   demo.toast(t('admin.lib.delToast', { name }))
@@ -518,14 +520,14 @@ function saveRoleRename(old: string): void {
   demo.addAudit('角色改名', `${old} → ${n}`)
   demo.toast(t('admin.people.roleRenamedToast', { role: n }))
 }
-// 删除角色：仍有在职成员时 toast 拦截（先把人挪走）；系统角色在模板层已禁用删除。确认后移除、写审计并 toast。
-// 参数 r：角色名。无返回值。
-function delRole(r: string): void {
+// 删除角色：仍有在职成员时 toast 拦截（先把人挪走）；系统角色在模板层已禁用删除。应用内确认后移除、写审计并 toast。
+// 参数 r：角色名。返回 Promise，确认框等待期间挂起。
+async function delRole(r: string): Promise<void> {
   // 该角色的在职成员，用于判空与提示人数。
   const mem = roleMembers(r)
   if (mem.length)
     return demo.toast(t('admin.people.roleNotEmptyToast', { role: r, count: mem.length }))
-  if (!window.confirm(t('admin.people.delRoleConfirm', { role: r }))) return
+  if (!(await confirmDialog({ message: t('admin.people.delRoleConfirm', { role: r }), danger: true }))) return
   demo.roles = demo.roles.filter((x) => x !== r)
   demo.addAudit('删除角色', r)
   demo.toast(t('admin.people.roleDeletedToast', { role: r }))
@@ -540,22 +542,22 @@ function setStaffRole(name: string, role: string): void {
   demo.addAudit('调整员工角色', `${name}：${old} → ${role}`)
   demo.toast(t('admin.people.staffRoleToast', { name, role: roleLabel(role) }))
 }
-// 办理员工离职：确认后账号停用、权限全部收回（状态置已离职），对话记录保留供审计；写审计并 toast。
-// 参数 name：员工姓名。无返回值。
-function quitStaff(name: string): void {
+// 办理员工离职：应用内确认后账号停用、权限全部收回（状态置已离职），对话记录保留供审计；写审计并 toast。
+// 参数 name：员工姓名。返回 Promise，确认框等待期间挂起。
+async function quitStaff(name: string): Promise<void> {
   // 目标员工对象（姓名来自表格行，必然存在）。
   const s = demo.staff.find((x) => x.name === name)!
-  if (!window.confirm(t('admin.people.quitConfirm', { name }))) return
+  if (!(await confirmDialog({ message: t('admin.people.quitConfirm', { name }), danger: true }))) return
   s.status = '已离职'
   demo.addAudit('员工离职', `${name}（${s.email}）账号停用、权限收回`)
   demo.toast(t('admin.people.quitToast', { name }))
 }
-// 恢复员工入职：确认后账号重新启用，角色先恢复为普通员工（最基础权限），需要其它权限再重新分配；写审计并 toast。
-// 参数 name：员工姓名。无返回值。
-function rehireStaff(name: string): void {
+// 恢复员工入职：应用内确认后账号重新启用，角色先恢复为普通员工（最基础权限），需要其它权限再重新分配；写审计并 toast。
+// 参数 name：员工姓名。返回 Promise，确认框等待期间挂起。
+async function rehireStaff(name: string): Promise<void> {
   // 目标员工对象（姓名来自表格行，必然存在）。
   const s = demo.staff.find((x) => x.name === name)!
-  if (!window.confirm(t('admin.people.rehireConfirm', { name }))) return
+  if (!(await confirmDialog({ message: t('admin.people.rehireConfirm', { name }) }))) return
   s.status = '在职'
   s.role = '普通员工'
   demo.addAudit('员工恢复入职', `${name}（${s.email}）账号重新启用，角色为普通员工`)
@@ -629,9 +631,10 @@ function confirmReject(): void {
   demo.addAudit('驳回权限申请', `${a.who} 查看${a.target}，理由：${r}`)
   demo.toast(t('admin.apply.rejectToast', { who: a.who }))
 }
-// 撤销已批准的个人授权：确认后立即失效，写审计并 toast。参数 a：要撤销的申请对象。无返回值。
-function revokeApply(a: ApplyItem): void {
-  if (!window.confirm(t('admin.apply.revokeConfirm', { who: a.who, target: a.target }))) return
+// 撤销已批准的个人授权：应用内确认后立即失效，写审计并 toast。
+// 参数 a：要撤销的申请对象。返回 Promise，确认框等待期间挂起。
+async function revokeApply(a: ApplyItem): Promise<void> {
+  if (!(await confirmDialog({ message: t('admin.apply.revokeConfirm', { who: a.who, target: a.target }), danger: true }))) return
   a.status = '已撤销'
   demo.addAudit('撤销个人授权', `${a.who} 查看${a.target}`)
   demo.toast(t('admin.apply.revokeToast', { who: a.who }))

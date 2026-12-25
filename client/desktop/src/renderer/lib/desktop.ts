@@ -106,6 +106,8 @@ const fallback: DesktopApi = {
   checkUpdate: async () => ({ status: 'unconfigured', currentVersion: '0.1.0' }),
   /** 下载并安装更新：浏览器做不到，返回 false 表示未执行。 */
   downloadUpdate: async () => false,
+  /** 本机设备名：浏览器拿不到主机名，如实返回 null，登录回退固定文案。 */
+  getDeviceName: async () => null,
   /** 保存 refresh 令牌：浏览器预览无主进程加密保管，空操作，绝不把令牌存进 localStorage。 */
   setRefreshToken: async () => undefined,
   /** 清除 refresh 令牌：同上，本地本就没存，空操作。 */

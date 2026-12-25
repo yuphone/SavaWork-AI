@@ -104,7 +104,7 @@ async def get_setup_status(
 
 @router.post("/setup/admin", response_model=AuthSessionOut, status_code=201)
 async def setup_admin(
-    # 请求体：初始化令牌、邮箱、密码、姓名
+    # 请求体：初始化令牌、邮箱、密码、姓名、设备名
     body: SetupAdminIn,
     # 数据库会话
     session: DbSession,
@@ -121,7 +121,7 @@ async def setup_admin(
     # 业务层校验令牌并创建管理员
     return await service.setup_admin(
         session, body.setupToken, body.email, body.password, body.name,
-        platform, _client_ip(request),
+        body.deviceName, platform, _client_ip(request),
     )
 
 
@@ -149,7 +149,7 @@ async def send_verification_code(
 
 @router.post("/auth/register", response_model=AuthSessionOut, status_code=201)
 async def register(
-    # 请求体：邮箱、验证码、密码、姓名
+    # 请求体：邮箱、验证码、密码、姓名、设备名
     body: RegisterIn,
     # 数据库会话
     session: DbSession,
@@ -166,7 +166,7 @@ async def register(
     # 业务层注册并签发会话
     return await service.register(
         session, body.email, body.code, body.password, body.name,
-        platform, _client_ip(request),
+        body.deviceName, platform, _client_ip(request),
     )
 
 

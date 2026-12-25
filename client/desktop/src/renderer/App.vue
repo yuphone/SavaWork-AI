@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 应用根组件：窗口外壳（自绘标题栏 + 路由内容区 + 底部状态栏），
- * 以及两个全局浮层——新版本提醒弹框与 toast 提示。
+ * 以及全局浮层——新版本提醒弹框、应用内确认弹窗与 toast 提示。
  *
  * 标题栏按平台分工：macOS 用原生红黄绿按钮（主进程 hiddenInset
  * 嵌入标题栏左侧），这里只留出位置；Windows/Linux 为无边框窗口，
@@ -17,6 +17,7 @@ import { useDemoStore } from '@/lib/demo/store'
 import { useChatStore } from '@/features/chat/store'
 import { shouldRemindUpdate } from '@shared/settings'
 import UpdatePrompt from '@/components/UpdatePrompt.vue'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import { useSettingsStore } from '@/features/settings/store'
 import { desktop } from '@/lib/desktop'
 // 国际化取词函数：标题栏与状态栏文案走 shell/common 语言包，随语言切换刷新
@@ -117,6 +118,8 @@ onMounted(async () => {
       :notes="updatePrompt.notes"
       @close="updatePrompt = null"
     />
+    <!-- 应用内确认弹窗：全局一份，confirmDialog 服务驱动，替代原生确认框 -->
+    <ConfirmDialog />
     <!-- 全局 toast：右下角短暂提示，文案由 demo store 控制显隐 -->
     <div v-if="demo.toastText" class="toast">{{ demo.toastText }}</div>
     <!-- 隐藏占位：引用 chat.mode 保持订阅，不实际展示 -->

@@ -39,7 +39,9 @@ import {
   type Grant,
 } from '@/lib/api/permissions'
 import {
+  ALLOWED_DOCUMENT_ACCEPT,
   MAX_DOCUMENT_SIZE,
+  isAllowedDocumentFile,
   deleteDocument,
   downloadDocument,
   listDocumentCategories,
@@ -449,7 +451,7 @@ async function delLib(doc: KnowledgeDocument): Promise<void> {
   }
 }
 /**
- * 更新资料版本：打开文件选择选一个新文件，校验临时测试 100MB 上限后调 PUT content；
+ * 更新资料版本：打开文件选择选一个新文件，校验 200MB 上限后调 PUT content；
  * 名称与类型都可换、名称随新文件，成功后版本加一、状态变待解析并刷新列表。
  * @param doc 要更新版本的资料条目。
  */
@@ -457,6 +459,8 @@ function updateLib(doc: KnowledgeDocument): void {
   // input：临时文件选择框，选完即弃；行内按钮触发，不占页面布局
   const input = document.createElement('input')
   input.type = 'file'
+  // 一期资料库白名单：选文件先过滤为 TXT/Word/PPT/PDF/Excel/Markdown，提交前再校验扩展名
+  input.accept = ALLOWED_DOCUMENT_ACCEPT
   input.onchange = () => {
     // file：用户所选的新版本文件，未选（取消）直接返回
     const file = input.files?.[0]
@@ -471,6 +475,12 @@ function updateLib(doc: KnowledgeDocument): void {
  * @param file 新版本原文件。
  */
 async function submitUpdateLib(doc: KnowledgeDocument, file: File): Promise<void> {
+  // 一期白名单校验：扩展名不合规直接提示，不发请求（服务端隔离只作防改后缀兜底）
+  if (!isAllowedDocumentFile(file.name)) {
+    libError.value = `${file.name}：${t('admin.lib.fileTypeNotAllowed')}`
+    demo.toast(libError.value)
+    return
+  }
   if (file.size > MAX_DOCUMENT_SIZE) {
     libError.value = `${file.name}：${t('admin.lib.fileTooLarge')}`
     demo.toast(libError.value)
@@ -703,7 +713,7 @@ function removeProgressItem(index: number): void {
 }
 /**
  * 提交上传：校验必选可见范围与分类长度后，逐个文件依次上传（同一范围与分类）；
- * 超临时测试 100MB 的文件前端先拦记为失败，其余照常上传；全部成功且无隔离
+ * 超 200MB 的文件前端先拦记为失败，其余照常上传；全部成功且无隔离
  * 关弹框回第一页，有隔离或部分失败保留弹框逐个显示结果与隔离说明，
  * 成功文件不回滚、失败文件留在选择列表可重试。
  */
@@ -737,6 +747,13 @@ async function submitUpload(): Promise<void> {
       const item = upProgress.value[index]
       // 进度条目与文件同序建好，取不到属异常情况，跳过该文件不中断其余
       if (!item) continue
+      // 一期白名单逐个校验：不合规记失败保留展示可叉掉，其余文件照常上传
+      if (!isAllowedDocumentFile(file.name)) {
+        item.status = 'failed'
+        item.message = t('admin.lib.fileTypeNotAllowed')
+        failedFiles.push(file)
+        continue
+      }
       if (file.size > MAX_DOCUMENT_SIZE) {
         item.status = 'failed'
         item.message = t('admin.lib.fileTooLarge')
@@ -2417,7 +2434,6 @@ function exportReport(): void {
       <b>{{ t('admin.lib.colScope') }}</b>
       <span style="color: #dc2626">{{ t('admin.lib.requiredMark') }}</span>
     </p>
-    <p class="muted" style="margin: 0 0 10px">{{ t('admin.lib.scopeModalHint') }}</p>
     <div class="checkRow">
       <label v-for="o in ['company', 'roles', 'users', 'admin_only'] as const" :key="o">
         <input v-model="docEditScopeType" type="radio" :value="o">
@@ -2472,7 +2488,7 @@ function exportReport(): void {
     <p class="muted" style="margin: 6px 0 12px">{{ t('admin.lib.uploadHint') }}</p>
     <p>
       <label class="uploadPick">{{ t('admin.lib.pickFiles')
-      }}<input type="file" multiple style="display: none" @change="pickFiles"></label>
+      }}<input type="file" multiple :accept="ALLOWED_DOCUMENT_ACCEPT" style="display: none" @change="pickFiles"></label>
       <span class="muted" style="margin-left: 8px">{{
         upFiles.length
           ? t('admin.lib.filesChosen', { count: upFiles.length })
@@ -2571,7 +2587,6 @@ function exportReport(): void {
       <b>{{ t('admin.lib.colScope') }}</b>
       <span style="color: #dc2626">{{ t('admin.lib.requiredMark') }}</span>
     </p>
-    <p class="muted" style="margin: 0 0 10px">{{ t('admin.lib.scopeModalHint') }}</p>
     <div class="checkRow">
       <label v-for="o in ['company', 'roles', 'users', 'admin_only'] as const" :key="o">
         <input v-model="upScopeType" type="radio" :value="o">

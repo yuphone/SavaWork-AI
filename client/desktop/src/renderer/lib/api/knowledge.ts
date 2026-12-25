@@ -10,9 +10,28 @@
 import { apiFetch, apiFetchBlob, apiUpload, type TransferProgressCallback } from './client'
 import type { PageResult } from './permissions'
 
-/** 单文件大小上限（字节）：临时测试值 100MB，供用户用手头文件验证超限拦截；
- * 契约与服务端仍为 200MB 不变，测完改回 200 * 1024 * 1024。超限前端先拦逐个提示。 */
-export const MAX_DOCUMENT_SIZE = 100 * 1024 * 1024
+/** 单文件大小上限（字节）：200MB，与契约及服务端上限一致；超限前端先拦逐个提示。 */
+export const MAX_DOCUMENT_SIZE = 200 * 1024 * 1024
+
+/** 一期资料库允许上传的文件扩展名（小写不带点）：TXT、Word、PPT、PDF、Excel、Markdown 六类；
+ * 同一类多种扩展名都收（Word .doc/.docx、PPT .ppt/.pptx、Excel .xls/.xlsx、Markdown .md/.markdown）。
+ * 前端一期限制：选文件 accept 与提交前逐个校验都用本清单；服务端暂不改白名单，
+ * 其可执行隔离只作防改后缀兜底。聊天框发文件询问不在此限（可执行文件允许发送、文本解读不执行）。 */
+export const ALLOWED_DOCUMENT_EXTENSIONS = [
+  'txt', 'doc', 'docx', 'ppt', 'pptx', 'pdf', 'xls', 'xlsx', 'md', 'markdown',
+] as const
+/** 文件选择框 accept 属性值：由允许扩展名清单生成，选文件时先过滤一层。 */
+export const ALLOWED_DOCUMENT_ACCEPT = ALLOWED_DOCUMENT_EXTENSIONS.map((ext) => `.${ext}`).join(',')
+/**
+ * 判断文件名扩展名是否在一期资料库白名单内（大小写不敏感，无扩展名不通过）。
+ * @param filename 文件名。
+ * @returns true 允许上传，false 不合规须逐个提示失败。
+ */
+export function isAllowedDocumentFile(filename: string): boolean {
+  // ext：小写扩展名（不带点），无点或点在末尾时为空串
+  const ext = filename.includes('.') ? filename.split('.').pop()!.toLowerCase() : ''
+  return (ALLOWED_DOCUMENT_EXTENSIONS as readonly string[]).includes(ext)
+}
 
 /** 可见范围类型（契约 VisibilityScope.type）：四档互斥，一份资料同一时刻只有一档。 */
 export type VisibilityType = 'company' | 'roles' | 'users' | 'admin_only'
@@ -113,7 +132,7 @@ export async function listDocuments(params: DocumentQuery): Promise<PageResult<K
 
 /**
  * 上传资料（POST /documents，管理员）：单文件接口，多文件由页面逐个依次调用，
- * 成功保留、失败逐个提示不整批回滚。格式不限，单文件上限临时测试值 100MB（页面先校验大小，测完改回契约 200MB），
+ * 成功保留、失败逐个提示不整批回滚。一期只允许 TXT/Word/PPT/PDF/Excel/Markdown（前端白名单校验），单文件上限 200MB（页面先校验大小），
  * 可执行文件服务端隔离存放不执行（返回 quarantined 为 true、不排解析任务）；
  * 正常文件上传后状态为 pending_parse 待解析并排解析任务。
  * @param file 要上传的原文件。
@@ -201,7 +220,7 @@ export async function deleteDocument(documentId: string): Promise<void> {
 /**
  * 更新资料版本（PUT /documents/{documentId}/content，管理员）：上传新文件替换内容，
  * 版本号加一，名称与文件类型都可换、名称随新文件变，状态回待解析并重新排解析任务；
- * 旧版本逻辑保留可追溯。格式不限，单文件上限临时测试值 100MB（页面先校验大小，测完改回契约 200MB）。
+ * 旧版本逻辑保留可追溯。一期只允许 TXT/Word/PPT/PDF/Excel/Markdown（前端白名单校验），单文件上限 200MB（页面先校验大小）。
  * @param documentId 资料标识。
  * @param file 新版本原文件。
  * @param onProgress 可选上传进度回调，页面在资料库上方显示进度条。

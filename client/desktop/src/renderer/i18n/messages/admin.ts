@@ -100,8 +100,6 @@ export default {
         editNameLabel: '资料名称',
         editCategoryLabel: '分类（留空清空分类）',
         categoryPlaceholder: '如制度、产品、财务，可输入新分类',
-        scopeModalHint:
-          '四档单选：全公司所有人可见；指定部门角色/指定人再勾选名单；仅管理员只有管理员可见。',
         scopeRequiredToast: '请选择可见范围',
         scopeRolesRequiredToast: '请至少选择一个部门角色',
         scopeUsersRequiredToast: '请至少选择一名员工',
@@ -109,8 +107,7 @@ export default {
         categoryTooLongToast: '分类最多 100 字',
         docSavedToast: '《{name}》已保存',
         uploadModalTitle: '上传资料',
-        uploadHint:
-          '选择文件（可多选、逐个上传），必选可见范围，可填分类；格式不限，单文件上限临时测试 100MB，上传后为待解析。',
+        uploadHint: '仅允许上传TXT、Word、PPT、PDF、Excel、Markdown文件，单文件上限200M',
         pickFiles: '选择文件',
         filesChosen: '已选择 {count} 个文件',
         noFiles: '尚未选择文件',
@@ -130,7 +127,8 @@ export default {
         uploadOkQuarantined: '上传成功，已隔离',
         uploadFailedShort: '上传失败',
         uploadFailed: '上传失败：{reason}',
-        fileTooLarge: '超过单文件临时测试 100MB 上限',
+        fileTooLarge: '超过单文件200M上限',
+        fileTypeNotAllowed: '文件类型不允许：一期只允许 TXT、Word、PPT、PDF、Excel、Markdown',
         uploadToast: '已上传 {count} 份资料，待解析',
         uploadPartialToast: '成功 {ok} 份、失败 {fail} 份，失败原因见弹框逐个提示',
         uploadQuarantinedToast: '已上传 {count} 份，其中 {quarantined} 份已隔离，隔离影响见弹框说明',
@@ -461,8 +459,6 @@ export default {
         editNameLabel: 'Document name',
         editCategoryLabel: 'Category (leave empty to clear)',
         categoryPlaceholder: 'e.g. Policy, Product, Finance; new categories allowed',
-        scopeModalHint:
-          'Pick one: company-wide for everyone; selected roles/people need a list; admins only for admins.',
         scopeRequiredToast: 'Select a visibility option',
         scopeRolesRequiredToast: 'Select at least one role',
         scopeUsersRequiredToast: 'Select at least one employee',
@@ -471,7 +467,7 @@ export default {
         docSavedToast: '"{name}" saved',
         uploadModalTitle: 'Upload documents',
         uploadHint:
-          'Choose files (multiple allowed, uploaded one by one), visibility is required, category optional; any format, temporary test limit 100MB per file, pending parse after upload.',
+          'Only TXT, Word, PPT, PDF, Excel and Markdown files are allowed, up to 200MB per file',
         pickFiles: 'Choose files',
         filesChosen: '{count} file(s) selected',
         noFiles: 'No files selected',
@@ -491,7 +487,8 @@ export default {
         uploadOkQuarantined: 'Uploaded, quarantined',
         uploadFailedShort: 'Failed',
         uploadFailed: 'Failed: {reason}',
-        fileTooLarge: 'Exceeds the temporary test 100MB per-file limit',
+        fileTooLarge: 'Exceeds the 200MB per-file limit',
+        fileTypeNotAllowed: 'File type not allowed: phase 1 allows TXT, Word, PPT, PDF, Excel and Markdown only',
         uploadToast: 'Uploaded {count} document(s), pending parse',
         uploadPartialToast: '{ok} succeeded, {fail} failed; see per-file results in the dialog',
         uploadQuarantinedToast:

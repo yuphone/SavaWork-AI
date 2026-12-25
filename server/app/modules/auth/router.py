@@ -12,6 +12,8 @@ from typing import Annotated
 
 # FastAPI 路由、依赖、请求、文件上传与响应类型
 from fastapi import APIRouter, Depends, File, Header, Request, Response, UploadFile
+# 文件响应类型，头像图片直接返回文件内容
+from fastapi.responses import FileResponse
 # SQLAlchemy 异步会话类型
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -102,7 +104,7 @@ async def get_setup_status(
 
 @router.post("/setup/admin", response_model=AuthSessionOut, status_code=201)
 async def setup_admin(
-    # 请求体：初始化令牌、邮箱、密码、姓名
+    # 请求体：初始化令牌、邮箱、密码、姓名、设备名
     body: SetupAdminIn,
     # 数据库会话
     session: DbSession,
@@ -119,7 +121,7 @@ async def setup_admin(
     # 业务层校验令牌并创建管理员
     return await service.setup_admin(
         session, body.setupToken, body.email, body.password, body.name,
-        platform, _client_ip(request),
+        body.deviceName, platform, _client_ip(request),
     )
 
 
@@ -147,7 +149,7 @@ async def send_verification_code(
 
 @router.post("/auth/register", response_model=AuthSessionOut, status_code=201)
 async def register(
-    # 请求体：邮箱、验证码、密码、姓名
+    # 请求体：邮箱、验证码、密码、姓名、设备名
     body: RegisterIn,
     # 数据库会话
     session: DbSession,
@@ -164,7 +166,7 @@ async def register(
     # 业务层注册并签发会话
     return await service.register(
         session, body.email, body.code, body.password, body.name,
-        platform, _client_ip(request),
+        body.deviceName, platform, _client_ip(request),
     )
 
 
@@ -389,6 +391,25 @@ async def update_avatar(
         session, user, file.filename, file.content_type, content,
         platform, _client_ip(request),
     )
+
+
+@router.get("/avatars/{filename}")
+async def get_avatar(
+    # 路径参数：头像文件名，来自 avatarUrl 末段
+    filename: str,
+    # 数据库会话
+    session: DbSession,
+) -> FileResponse:
+    """头像图片访问，公开可读供 img 标签直接加载。
+
+    入参：filename 头像文件名、session 会话。
+    返回值：图片文件响应；不存在或已删除返回 404 统一 Error。
+    说明：只放行头像类别文件，文件名不可猜测，防路径穿越在业务层。
+    """
+    # 业务层校验并取本地路径与 MIME
+    path, media_type = await service.get_avatar_file(session, filename)
+    # 返回图片文件，缓存一天减少重复拉取（换头像文件名会变，不怕旧缓存）
+    return FileResponse(path, media_type=media_type, headers={"Cache-Control": "public, max-age=86400"})
 
 
 @router.get("/me/devices", response_model=DeviceListOut)

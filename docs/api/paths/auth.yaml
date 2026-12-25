@@ -63,6 +63,10 @@ paths:
                   minLength: 1
                   maxLength: 50
                   example: 李经理
+                # 设备名称，用于「常用设备」列表展示，如「李经理的 MacBook Pro」，可选，与登录一致。
+                deviceName:
+                  type: string
+                  example: 李经理的 MacBook Pro
       responses:
         '201':
           description: 管理员创建成功，返回登录会话，可直接进入主界面
@@ -176,6 +180,10 @@ paths:
                   minLength: 1
                   maxLength: 50
                   example: 张伟
+                # 设备名称，用于「常用设备」列表展示，如「张伟的 MacBook Pro」，可选，与登录一致。
+                deviceName:
+                  type: string
+                  example: 张伟的 MacBook Pro
       responses:
         '201':
           description: 注册成功，返回登录会话，可直接进入主界面

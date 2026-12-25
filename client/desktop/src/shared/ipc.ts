@@ -23,9 +23,12 @@ export const IpcChannel = {
   clipboardRead: 'desktop:clipboard-read',
   exportText: 'desktop:export-text',
   checkUpdate: 'desktop:check-update',
+  deviceName: 'desktop:device-name',
   downloadUpdate: 'desktop:download-update',
   credentialSet: 'credential:set-refresh-token',
   credentialClear: 'credential:clear-refresh-token',
+  credentialRefresh: 'credential:refresh-session',
+  credentialLogout: 'credential:logout-session',
   settingsGet: 'settings:get',
   settingsUpdate: 'settings:update',
   capabilitySet: 'capability:set',
@@ -45,6 +48,32 @@ export interface SettingsSnapshot {
   appVersion: string
   /** 全局快捷键是否已成功注册（能力开启且组合键未被占用） */
   shortcutRegistered: boolean
+}
+
+/**
+ * 主进程用保管的 refresh token 换到的新会话：只回 access token 与用户信息，
+ * 轮换后的新 refresh token 仍只存主进程、永不回渲染层（保持只进不出）。
+ */
+export interface RefreshedSession {
+  /** 新的短期访问令牌，渲染层放内存使用。 */
+  accessToken: string
+  /** accessToken 有效期秒数，渲染层据此安排下一次提前刷新。 */
+  expiresIn: number
+  /** 当前登录用户（与契约 User 同形），恢复登录态与界面显隐用。 */
+  user: {
+    /** 用户唯一标识，服务端生成。 */
+    id: string
+    /** 登录邮箱，账号标识。 */
+    email: string
+    /** 显示姓名。 */
+    name: string
+    /** 账号角色：admin 管理员，employee 普通员工。 */
+    role: 'admin' | 'employee'
+    /** 注册来源端，可能缺省。 */
+    registeredPlatform?: 'desktop' | 'web' | 'mobile'
+    /** 头像地址，未设置时为 null 或缺省。 */
+    avatarUrl?: string | null
+  }
 }
 
 /** 诊断报告发送结果：成功与否必须如实返回，未发送时给出明确原因、不假装成功 */
@@ -89,10 +118,28 @@ export interface DesktopApi {
   checkUpdate(): Promise<UpdateCheckResult>
   /** 立即更新：下载并重启升级；无更新源/失败时返回 false */
   downloadUpdate(): Promise<boolean>
+  /**
+   * 本机设备名（主进程 os.hostname，去掉 .local 后缀）：登录时作 deviceName
+   * 记入服务端设备列表，显示真实机器名而非固定文案。取不到时返回 null，
+   * 调用方回退固定文案。仅机器名、不含其他系统信息，不属于 16 项本地能力授权。
+   */
+  getDeviceName(): Promise<string | null>
   /** 把 refresh token 交主进程加密保存（渲染层只写不读，读不到原文） */
   setRefreshToken(token: string): Promise<void>
   /** 清除主进程保存的 refresh token（退出登录时调用） */
   clearRefreshToken(): Promise<void>
+  /**
+   * 用主进程保管的 refresh token 向服务端换新会话（启动恢复登录态、access 临期刷新）。
+   * 主进程按设置里的服务端地址发请求并保管轮换后的新 refresh token；
+   * 无令牌、令牌失效或服务端不可达时返回 null，界面走重新登录，不假装已登录。
+   */
+  refreshSession(): Promise<RefreshedSession | null>
+  /**
+   * 退出登录：主进程带保管的 refresh token 调服务端吊销（accessToken 作身份头），
+   * 无论服务端是否可达都清除本地凭据；渲染层随后清内存令牌与登录态。
+   * @param accessToken 当前短期访问令牌，未登录或已过期时传 null。
+   */
+  logoutSession(accessToken: string | null): Promise<void>
   /** 读取当前设置快照（设置 + 版本号 + 快捷键注册状态） */
   getSettings(): Promise<SettingsSnapshot>
   /** 更新部分设置（不含 capabilities，授权走 setCapability），返回最新快照 */

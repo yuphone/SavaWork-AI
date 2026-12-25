@@ -59,6 +59,8 @@ class SetupAdminIn(_CamelModel):
     password: str = Field(min_length=8)
     # 管理员显示姓名，1 到 50 字
     name: str = Field(min_length=1, max_length=50)
+    # 设备名称，用于常用设备列表展示，未上报可省略，与登录一致
+    deviceName: str | None = None
 
     @field_validator("email")
     @classmethod
@@ -112,6 +114,8 @@ class RegisterIn(_CamelModel):
     password: str = Field(min_length=8)
     # 显示姓名，1 到 50 字
     name: str = Field(min_length=1, max_length=50)
+    # 设备名称，用于常用设备列表展示，未上报可省略，与登录一致
+    deviceName: str | None = None
 
     @field_validator("email")
     @classmethod

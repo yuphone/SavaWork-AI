@@ -15,6 +15,56 @@ export interface User {
   name: string
   /** 账号角色：admin 为管理员（可见企业资料库与管理入口），employee 为普通员工。 */
   role: 'admin' | 'employee'
+  /** 注册来源端（契约 User.registeredPlatform）：desktop/web/mobile，服务端按请求头记录，可能缺省。 */
+  registeredPlatform?: 'desktop' | 'web' | 'mobile'
+  /** 头像地址（契约 User.avatarUrl）：未设置时为 null 或缺省，界面显示姓名首字默认头像。 */
+  avatarUrl?: string | null
+}
+
+/**
+ * 登录会话（契约 AuthSession）：登录成功后服务端返回的双令牌与用户信息。
+ * accessToken 只存渲染进程内存；refreshToken 交主进程加密保管，渲染层不落盘。
+ */
+export interface AuthSession {
+  /** 短期访问令牌（30 分钟），请求时放 Authorization 头。 */
+  accessToken: string
+  /** 刷新令牌（30 天、每次使用轮换），只交主进程加密保存。 */
+  refreshToken: string
+  /** accessToken 有效期秒数，前端据此提前刷新，避免用到过期令牌。 */
+  expiresIn: number
+  /** 当前登录用户，决定界面可见范围。 */
+  user: User
+}
+
+/**
+ * 登录设备（契约 Device）：常用设备列表条目，一台设备一条，移除即吊销其令牌。
+ * 来源端按登录时的 X-Client-Platform 请求头记录。
+ */
+export interface Device {
+  /** 设备标识，移除设备时以此定位。 */
+  id: string
+  /** 设备名称，登录时客户端上报，未上报时缺省。 */
+  name?: string
+  /** 来源端：desktop 桌面端、web 网页端、mobile 手机端。 */
+  platform: 'desktop' | 'web' | 'mobile'
+  /** 最近活跃时间，ISO 8601 带时区，界面格式化后展示。 */
+  lastActiveAt: string
+  /** 是否为当前请求所在的设备，界面标注「当前设备」且不可移除自己。 */
+  current: boolean
+}
+
+/** 系统初始化状态（契约 GET /setup/status）：false 表示尚无人可用，须先创建首个管理员。 */
+export interface SetupStatus {
+  /** 是否已创建第一个管理员。 */
+  initialized: boolean
+}
+
+/** 发送验证码结果（契约 POST /auth/verification-codes）：前端据此做重发倒计时。 */
+export interface VerificationCodeResult {
+  /** 验证码有效期秒数（契约 600）。 */
+  expiresIn: number
+  /** 距下次可重发的秒数（契约 60）。 */
+  resendAfter: number
 }
 
 /** 左侧列表中的一条会话条目：普通对话与自动化任务共用同一列表形态。 */

@@ -5,6 +5,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import type { LocalCapability } from '@shared/capabilities'
 import type { AppSettings } from '@shared/settings'
+import { setServerBase } from '@/lib/api/client'
 import { desktop } from '@/lib/desktop'
 
 /** 本地设置与授权状态：主进程为数据源，界面只读快照、变更走 IPC */
@@ -25,6 +26,8 @@ export const useSettingsStore = defineStore('settings', () => {
   // 无返回值。
   function apply(snap: { settings: AppSettings; appVersion: string; shortcutRegistered: boolean }) {
     settings.value = snap.settings
+    // 服务端地址同步给 API 层：登录页/通用设置改完地址，后续请求立即走新地址
+    setServerBase(snap.settings.serverUrl)
     appVersion.value = snap.appVersion
     shortcutRegistered.value = snap.shortcutRegistered
   }

@@ -14,6 +14,8 @@ from typing import Any
 
 # FastAPI 应用与请求对象
 from fastapi import FastAPI, Request
+# 跨域中间件，桌面/网页端跨源请求需要
+from fastapi.middleware.cors import CORSMiddleware
 # 参数校验异常类型，转统一 Error 的 details
 from fastapi.exceptions import RequestValidationError
 # JSON 响应构造
@@ -64,6 +66,15 @@ ALLOWED_PLATFORMS = {"desktop", "web", "mobile"}
 
 # FastAPI 应用实例，标题与版本供接口文档展示
 app = FastAPI(title="随应AI SavaWork 服务端", version="0.1.0")
+
+# 跨域配置：联调期允许全部来源，正式部署收紧为企业域名
+# 允许请求头含 Authorization、Content-Type、X-Client-Platform 来源端标记
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.middleware("http")

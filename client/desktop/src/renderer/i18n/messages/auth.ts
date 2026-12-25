@@ -42,14 +42,13 @@ export default {
       forgot: '忘记密码',
       backToLogin: '返回登录',
       // 表单下方提示句（链接前的引导语，英文版带尾随空格与链接隔开）
-      demoAccount: '演示账号：{employee}（普通员工）/ {admin}（董事长·管理员），密码任意',
+      realAccountHint: '使用管理员分配或已注册的企业账号登录',
       noAccount: '还没有账号？',
       rememberedPassword: '想起密码了？',
       haveAccount: '已有账号？',
       registerHint: '注册后只有最基础权限，更多资料权限需向管理员申请。',
-      // 演示登录拼装的显示名（auth/store.ts 取词，登录时写入登录态）
-      demoAdminName: '李经理',
-      demoEmployeeName: '张伟',
+      // 登录设备名：上报服务端记入登录设备列表
+      deviceName: '桌面客户端',
       // 校验与操作反馈 toast
       pendingTray: '🔔 托盘提示：您有 {count} 条权限申请待审批',
       invalidEmail: '请输入正确的邮箱地址',
@@ -67,6 +66,41 @@ export default {
       codeIncorrect: '验证码不正确',
       newPasswordMin: '新密码至少 8 位',
       passwordResetLoggingIn: '密码已重置，正在登录',
+      // 真实登录反馈：进行中、凭据错误、账号停用、锁定、服务端不可达、会话未持久化
+      loggingIn: '登录中…',
+      invalidCredentials: '邮箱或密码不正确，请检查后重试',
+      accountDisabled: '账号已停用，请联系管理员',
+      loginLocked: '登录失败次数过多，已暂时锁定，请稍后再试',
+      serverUnreachable: '连不上企业服务端（{server}），请检查地址与网络，或确认服务端已启动',
+      loginFailed: '登录失败：{message}',
+      sessionNotPersisted: '已登录，但本机加密存储不可用，重启后需重新登录',
+      // 注册/验证码/重置真实接口反馈：邮件未接通时如实提示收不到联系管理员，不假装
+      nameLabel: '姓名',
+      namePlaceholder: '请输入您的姓名',
+      enterName: '请输入姓名',
+      codeSent: '验证码已发送，请查收邮箱；如收不到，请联系管理员',
+      codeSendTooFrequent: '验证码发送太频繁，请稍后再试',
+      codeSendFailed: '验证码发送失败：{message}',
+      enterCode: '请输入 6 位验证码',
+      codeInvalid: '验证码不正确或已过期，请重新获取',
+      registerClosed: '管理员已关闭自注册，请联系管理员创建账号',
+      emailRegistered: '该邮箱已注册，请直接登录',
+      registerFailed: '注册失败：{message}',
+      registering: '注册中…',
+      resetSuccess: '密码已重置，请用新密码登录',
+      resetFailed: '重置失败：{message}',
+      resetting: '重置中…',
+      // 初始化首个管理员：未初始化时登录页引导创建，已初始化不显示
+      setupTitle: '初始化企业服务端',
+      setupSubtitle: '系统尚未初始化，请创建第一个管理员账号',
+      setupTokenLabel: '初始化令牌',
+      setupTokenPlaceholder: '服务端启动日志中打印的一次性令牌',
+      enterSetupToken: '请输入初始化令牌',
+      setupSubmit: '创建管理员并登录',
+      setupCreating: '创建中…',
+      setupTokenInvalid: '初始化令牌不正确，请核对服务端启动日志',
+      setupAlreadyDone: '系统已初始化，请直接登录',
+      setupFailed: '创建管理员失败：{message}',
     },
   },
   // 英文：与中文片段键名严格一一对应
@@ -107,16 +141,15 @@ export default {
       forgot: 'Forgot password',
       backToLogin: 'Back to log in',
       // 表单下方提示句（链接前的引导语，带尾随空格与链接隔开）
-      demoAccount:
-        'Demo accounts: {employee} (employee) / {admin} (chairman · admin), any password',
+      realAccountHint:
+        'Log in with your company account assigned by an admin or already registered',
       noAccount: "Don't have an account? ",
       rememberedPassword: 'Remembered your password? ',
       haveAccount: 'Already have an account? ',
       registerHint:
         'New accounts get basic access only; ask an admin for access to more materials.',
-      // 演示登录拼装的显示名
-      demoAdminName: 'Manager Li',
-      demoEmployeeName: 'Zhang Wei',
+      // Login device name reported to the server for the device list
+      deviceName: 'Desktop client',
       // 校验与操作反馈 toast
       pendingTray: '🔔 Tray alert: you have {count} access requests awaiting approval',
       invalidEmail: 'Please enter a valid email address',
@@ -134,6 +167,45 @@ export default {
       codeIncorrect: 'Incorrect code',
       newPasswordMin: 'New password must be at least 8 characters',
       passwordResetLoggingIn: 'Password reset — logging you in',
+      // Real login feedback: in progress, bad credentials, disabled, locked, unreachable, not persisted
+      loggingIn: 'Logging in…',
+      invalidCredentials: 'Incorrect email or password, please check and try again',
+      accountDisabled: 'This account has been disabled, please contact an admin',
+      loginLocked: 'Too many failed attempts — temporarily locked, please try again later',
+      serverUnreachable:
+        'Cannot reach the enterprise server ({server}). Check the address and network, or confirm the server is running',
+      loginFailed: 'Login failed: {message}',
+      sessionNotPersisted:
+        'Logged in, but secure storage is unavailable on this device — you will need to log in again after restart',
+      // Register/code/reset real API feedback; if mail is not connected, say so honestly
+      nameLabel: 'Name',
+      namePlaceholder: 'Enter your name',
+      enterName: 'Please enter your name',
+      codeSent:
+        'Verification code sent — check your inbox. If it does not arrive, contact an admin',
+      codeSendTooFrequent: 'Codes are being sent too frequently, please try again later',
+      codeSendFailed: 'Failed to send code: {message}',
+      enterCode: 'Please enter the 6-digit code',
+      codeInvalid: 'Incorrect or expired code, please request a new one',
+      registerClosed:
+        'Self-registration is closed by the admin. Ask an admin to create your account',
+      emailRegistered: 'This email is already registered, please log in',
+      registerFailed: 'Registration failed: {message}',
+      registering: 'Registering…',
+      resetSuccess: 'Password reset — please log in with the new password',
+      resetFailed: 'Reset failed: {message}',
+      resetting: 'Resetting…',
+      // First-admin setup: shown only when the server is not initialized yet
+      setupTitle: 'Initialize the enterprise server',
+      setupSubtitle: 'The system is not initialized yet. Create the first admin account',
+      setupTokenLabel: 'Setup token',
+      setupTokenPlaceholder: 'One-time token printed in the server startup log',
+      enterSetupToken: 'Please enter the setup token',
+      setupSubmit: 'Create admin and log in',
+      setupCreating: 'Creating…',
+      setupTokenInvalid: 'Incorrect setup token, please check the server startup log',
+      setupAlreadyDone: 'The system is already initialized, please log in',
+      setupFailed: 'Failed to create admin: {message}',
     },
   },
 }

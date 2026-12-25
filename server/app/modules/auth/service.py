@@ -1464,7 +1464,8 @@ async def authenticate(
     # 类型必须是 access，refresh 不能直接调业务接口
     if payload.get("type") != "access":
         raise ApiError(401, "unauthorized", "未登录或登录已过期")
-    # 按主体查用户
+    # 按主体查用户：身份以数据库当前 role/status 为准，
+    # 令牌里的 role 是签发时声明，降级后不作判权依据
     user = await _get_user_by_id(session, str(payload.get("sub") or ""))
     # 用户不存在、已注销或停用拒绝，停用立即失效
     if user is None or user.status != "active":

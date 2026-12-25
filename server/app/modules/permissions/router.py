@@ -68,17 +68,26 @@ def _client_ip(
 
 
 async def get_current_admin(
+    # 数据库会话，与鉴权共用同一请求会话
+    session: Annotated[AsyncSession, Depends(get_db_session)],
     # 当前登录用户与设备，复用账号域鉴权（401 口径一致）
     current: Annotated[tuple[User, str | None], Depends(get_current_user)],
 ) -> User:
     """管理员接口依赖：已登录且系统身份为管理员。
 
-    入参：current 当前用户与设备。
+    入参：session 会话、current 当前用户与设备。
     返回值：管理员 User 对象。
     异常：已登录但不是管理员抛 403 统一 Error。
+    身份以数据库当前 role 为准：令牌里签发时的旧 role 只作声明不作判权，
+    降级/停用后旧令牌下一次请求即按新身份拒绝。
     """
     # 解包当前用户
     user, _device_id = current
+    # 刷新数据库行，拿到当前 role/status，不信令牌旧值与会话缓存
+    await session.refresh(user)
+    # 已停用或已注销按未登录处理，与账号域鉴权口径一致
+    if user.status != "active" or user.deleted_at is not None:
+        raise ApiError(401, "unauthorized", "未登录或登录已过期")
     # 非管理员拒绝，部门角色不决定管理权限
     if user.role != "admin":
         raise ApiError(403, "forbidden", "需要管理员权限")

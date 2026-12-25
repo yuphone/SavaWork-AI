@@ -240,6 +240,9 @@ export default {
         enterStaffName: '请输入员工姓名',
         enterStaffEmail: '请输入正确的员工邮箱',
         loading: '加载中…',
+        selfDemotedToast: '已把自己降为员工，管理入口已关闭；如需恢复请联系其他管理员',
+        selfDisabledToast: '已停用自己的账号，已退出登录；如需恢复请联系其他管理员',
+        noLongerAdminToast: '你的管理员身份已变更，管理入口已关闭',
       },
       // 权限审批：筛选、表格、批准/驳回弹框与提示
       apply: {
@@ -564,6 +567,11 @@ export default {
         enterStaffName: 'Enter the employee name',
         enterStaffEmail: 'Enter a valid employee email',
         loading: 'Loading…',
+        selfDemotedToast:
+          'You are now an employee and admin access is closed; ask another admin to restore it',
+        selfDisabledToast:
+          'Your account has been disabled and you have been signed out; ask another admin to restore it',
+        noLongerAdminToast: 'Your admin role has changed and admin access is closed',
       },
       // Access approvals: filters, table, approve/reject dialogs and toasts
       apply: {

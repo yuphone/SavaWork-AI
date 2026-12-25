@@ -420,8 +420,8 @@ export async function revokeGrant(grantId: string): Promise<void> {
 
 /**
  * 把接口错误转成可展示文案：按状态码准确提示，不笼统报「失败」。
- * 409 冲突与 400 校验直接用服务端 message/details（唯一管理员、重名等以服务端为准），
- * 401/403/404/429/5xx/网络失败给本地化说明。
+ * 403/409 冲突与 400 校验直接用服务端 message/details（需要管理员权限、唯一管理员、重名等以服务端为准），
+ * 401/404/429/5xx/网络失败给本地化说明。
  * @param err 捕获到的错误，通常为 ApiError。
  * @param t vue-i18n 取词函数，取 common.error* 文案。
  * @returns 展示给用户的错误文案。
@@ -430,6 +430,15 @@ export function apiErrorMessage(err: unknown, t: (key: string) => string): strin
   if (!(err instanceof ApiError)) return err instanceof Error ? err.message : String(err)
   if (err.status === 0) return t('common.errorNetwork')
   if (err.status === 401) return t('common.errorUnauthorized')
+  // 403/409：服务端 message 是具体原因（需要管理员权限、唯一管理员、重名等），
+  // 必须原样展示，不被本地笼统文案盖掉；无服务端文案（默认占位）才回落本地化提示
+  if (
+    (err.status === 403 || err.status === 409) &&
+    err.message &&
+    !/^API \d+:/.test(err.message)
+  ) {
+    return err.message
+  }
   if (err.status === 403) return t('common.errorForbidden')
   if (err.status === 404) return t('common.errorNotFound')
   if (err.status === 429) return t('common.errorTooMany')

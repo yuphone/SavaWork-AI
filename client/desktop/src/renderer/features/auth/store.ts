@@ -268,6 +268,34 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   /**
+   * 重新拉个人信息（GET /me）覆盖本地登录态：系统身份可能被其他管理员
+   * 或自己刚改掉（降级/停用），界面显隐必须以服务端当前 role 为准，
+   * 不能信登录时缓存的旧 role。拉取失败保留本地值并返回 null，调用方兜底。
+   * @returns 服务端最新用户；失败为 null。
+   */
+  async function refreshMe(): Promise<User | null> {
+    try {
+      // me：服务端最新个人信息，含当前系统身份
+      const me = await apiFetch<User>('/me')
+      user.value = me
+      return me
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 本地同步自己的姓名与系统身份：编辑自己成功但 /me 拉取失败时兜底，
+   * 避免界面仍按旧管理员身份显示管理入口。未登录时什么都不做。
+   * @param name 服务端返回的最新姓名。
+   * @param role 服务端返回的最新系统身份。
+   */
+  function applySelfIdentity(name: string, role: User['role']): void {
+    if (user.value) user.value = { ...user.value, name, role }
+    if (role !== 'admin') pendingApplyCount.value = 0
+  }
+
+  /**
    * 修改显示姓名（PATCH /me）：邮箱是账号标识不可改。成功后以服务端返回的
    * 个人信息覆盖本地登录态，界面称呼随即更新。
    * @param name 新的显示姓名，1-50 字。
@@ -394,6 +422,8 @@ export const useAuthStore = defineStore('auth', () => {
     mustChangePassword,
     pendingApplyCount,
     refreshPendingApplyCount,
+    refreshMe,
+    applySelfIdentity,
     login,
     restore,
     logout,

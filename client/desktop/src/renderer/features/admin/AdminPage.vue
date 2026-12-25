@@ -5,7 +5,7 @@
 // 资料库、低分、审计、员工对话仍是演示数据，等各自域接入时再换。
 // 初始子页面由路由 query.sec 决定，便于从其它入口直达（如直达资料库）。
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import Modal from '@/components/Modal.vue'
 import Pager from '@/components/Pager.vue'
@@ -13,6 +13,7 @@ import { useDemoStore } from '@/lib/demo/store'
 import { useAuthStore } from '@/features/auth/store'
 import { confirmDialog } from '@/components/confirm'
 import { formatDateOnly, formatDateTime } from '@/lib/format'
+import { ApiError } from '@/lib/api/client'
 import {
   apiErrorMessage,
   approveAccessRequest,
@@ -43,7 +44,9 @@ const demo = useDemoStore()
 // 登录态 store：待审批角标数与刷新（侧栏/管理首页共用同一计数）。
 const auth = useAuthStore()
 // 国际化取词函数：界面框架文案统一走 admin 语言包（通用词走 common），切语言即时生效。
-const { t } = useI18n()
+const { t, locale } = useI18n()
+// 路由跳转：自己降级/停用或身份已被改掉时离开管理页，不停留在无权空列表
+const router = useRouter()
 // 当前路由：读 query.sec 决定进入管理页时先打开哪个子页面。
 const route = useRoute()
 // 当前子页面标识：home 管理首页 / lib 资料库 / low 低分回答 / audit 操作记录 / emp 员工对话列表 /
@@ -58,6 +61,15 @@ function show(s: string): void {
     void loadGrants()
   }
 }
+// 语言切换后重拉当前子页面数据：避免旧语言错误文案残留或列表停在空状态，
+// 失败会走持久错误条提示，不静默空列表。
+watch(locale, () => {
+  if (sec.value === 'people') void loadPeople()
+  if (sec.value === 'apply') {
+    void loadApplies()
+    void loadGrants()
+  }
+})
 // 进入管理页时：拉待审批数供首页角标，直达管人/审批子页面时一并拉数据。
 onMounted(() => {
   void loadPendingCount()
@@ -518,6 +530,9 @@ const roles = ref<DeptRole[]>([])
 const allUsers = ref<AdminUser[]>([])
 // 管人数据加载中标记，表格空状态区分加载中与真无数据。
 const peopleLoading = ref(false)
+// 管人页持久错误文案：加载/操作失败时常驻页面顶部错误条（toast 只有几秒易错过），
+// 成功刷新后清除；空列表时表格内也显示它，不静默装作无数据。
+const peopleError = ref('')
 // 新建角色的名称与说明输入值；creatingRole 为提交中标记防重复提交。
 const newRole = ref('')
 const newRoleDesc = ref('')
@@ -566,12 +581,42 @@ function identityLabel(role: AdminUser['role']): string {
   return role === 'admin' ? t('admin.people.identityAdmin') : t('admin.people.identityEmployee')
 }
 
-/** 拉角色列表与全部员工名单（成员展示/多选用）；失败按状态码 toast。 */
+/**
+ * 403 后核对自己当前身份：身份可能刚被自己或他人改掉，本地缓存 role 已过期。
+ * 拉 /me 以服务端为准；已不是管理员则提示并离开管理页，避免停留在无权空列表。
+ * @param err 捕获到的错误。
+ * @returns true 表示已确认不再是管理员并已跳转，调用方不用再报普通错误。
+ */
+async function leaveIfNoLongerAdmin(err: unknown): Promise<boolean> {
+  if (!(err instanceof ApiError) || err.status !== 403) return false
+  // me：服务端当前个人信息，role 以此为准不信本地缓存
+  const me = await auth.refreshMe()
+  if (!me || me.role === 'admin') return false
+  demo.toast(t('admin.people.noLongerAdminToast'))
+  await router.push('/')
+  return true
+}
+/**
+ * 报告管人页错误：持久错误条 + toast 双提示，403 先核对身份是否已变更。
+ * @param err 捕获到的错误，文案经 apiErrorMessage（403/409 用服务端 message）。
+ */
+async function reportPeopleError(err: unknown): Promise<void> {
+  if (await leaveIfNoLongerAdmin(err)) return
+  peopleError.value = apiErrorMessage(err, t)
+  demo.toast(peopleError.value)
+}
+/** 拉角色列表与全部员工名单（成员展示/多选用）；失败走持久错误条，不抛给操作流程。 */
 async function loadRolesAndUsers(): Promise<void> {
-  // [roleList, userList]：角色全量与员工全量并行拉取
-  const [roleList, userList] = await Promise.all([listRoles(), listAllAdminUsers()])
-  roles.value = roleList
-  allUsers.value = userList
+  try {
+    // [roleList, userList]：角色全量与员工全量并行拉取
+    const [roleList, userList] = await Promise.all([listRoles(), listAllAdminUsers()])
+    roles.value = roleList
+    allUsers.value = userList
+    peopleError.value = ''
+  } catch (err) {
+    // 刷新失败只报刷新错误，不抛回操作流程把已成功的操作误报成失败
+    await reportPeopleError(err)
+  }
 }
 /** 拉员工列表本页：带筛选与分页参数调真实接口；失败按状态码 toast。 */
 async function loadStaff(): Promise<void> {
@@ -587,8 +632,9 @@ async function loadStaff(): Promise<void> {
     })
     staffRows.value = result.items
     staffTotal.value = result.total
+    peopleError.value = ''
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportPeopleError(err)
   } finally {
     staffLoading.value = false
   }
@@ -598,12 +644,11 @@ async function loadPeople(): Promise<void> {
   peopleLoading.value = true
   try {
     await loadRolesAndUsers()
-  } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
   } finally {
     peopleLoading.value = false
   }
-  await loadStaff()
+  // 已确认不再是管理员并跳转时不再拉员工列表，避免二次 403 覆盖提示
+  if (auth.isAdmin) await loadStaff()
 }
 // 员工分页变化重新拉本页（仅在管人子页面时，避免其他子页面误触发）。
 watch([staffPage, staffPer], () => {
@@ -629,7 +674,7 @@ async function addRole(): Promise<void> {
     demo.toast(t('admin.people.roleCreatedToast', { role: v }))
     await loadRolesAndUsers()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportPeopleError(err)
   } finally {
     creatingRole.value = false
   }
@@ -668,7 +713,7 @@ async function saveEditRole(): Promise<void> {
     await loadRolesAndUsers()
     await loadStaff()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportPeopleError(err)
   } finally {
     savingRole.value = false
   }
@@ -692,7 +737,7 @@ async function delRole(role: DeptRole): Promise<void> {
     await loadRolesAndUsers()
     await loadStaff()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportPeopleError(err)
   }
 }
 // 设置成员弹框状态：membersOpen 是否打开；membersRole 目标角色；membersSel 勾选的员工标识；
@@ -746,7 +791,7 @@ async function saveMembers(): Promise<void> {
     await loadRolesAndUsers()
     await loadStaff()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportPeopleError(err)
   } finally {
     savingMembers.value = false
   }
@@ -804,7 +849,7 @@ async function submitCreateStaff(): Promise<void> {
     await loadRolesAndUsers()
     await loadStaff()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportPeopleError(err)
   } finally {
     creatingStaff.value = false
   }
@@ -852,17 +897,30 @@ async function submitEditStaff(): Promise<void> {
   if (savingStaff.value) return
   savingStaff.value = true
   try {
-    await updateAdminUser(item.id, {
+    // updated：服务端返回的修改后员工，自己身份以此与 /me 为准
+    const updated = await updateAdminUser(item.id, {
       name: editName.value.trim(),
       role: editIdentity.value,
       roleIds: editRoleIds.value,
     })
     staffEditOpen.value = false
+    // 编辑的是自己：先同步本地登录态再决定去留，多管理员时降级自己是成功操作，
+    // 不能再拉管理员列表把随后的 403 误报成降级失败
+    if (auth.user && item.id === auth.user.id) {
+      // me：服务端当前个人信息；拉不到用接口返回的身份兜底
+      const me = await auth.refreshMe()
+      if (!me) auth.applySelfIdentity(updated.name, updated.role)
+      if (!auth.isAdmin) {
+        demo.toast(t('admin.people.selfDemotedToast'))
+        await router.push('/')
+        return
+      }
+    }
     demo.toast(t('admin.people.staffSavedToast', { name: editName.value.trim() }))
     await loadRolesAndUsers()
     await loadStaff()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportPeopleError(err)
   } finally {
     savingStaff.value = false
   }
@@ -882,11 +940,19 @@ async function disableStaff(u: AdminUser): Promise<void> {
     return
   try {
     await disableAdminUser(u.id)
+    // 停用的是自己（多管理员时允许）：服务端已吊销全部令牌，
+    // 直接清本地登录态回登录页，不再拉管理员列表误报失败
+    if (auth.user && u.id === auth.user.id) {
+      demo.toast(t('admin.people.selfDisabledToast'))
+      await auth.logout()
+      await router.push('/login')
+      return
+    }
     demo.toast(t('admin.people.disableToast', { name: u.name }))
     await loadRolesAndUsers()
     await loadStaff()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportPeopleError(err)
   }
 }
 /**
@@ -901,7 +967,7 @@ async function enableStaff(u: AdminUser): Promise<void> {
     await loadRolesAndUsers()
     await loadStaff()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportPeopleError(err)
   }
 }
 
@@ -917,6 +983,17 @@ const applyPer = ref(10)
 const applyRows = ref<AccessRequest[]>([])
 const applyTotal = ref(0)
 const applyLoading = ref(false)
+// 审批页持久错误文案：同管人页，加载/操作失败常驻错误条，成功刷新后清除。
+const applyError = ref('')
+/**
+ * 报告审批页错误：持久错误条 + toast 双提示，403 先核对身份是否已变更。
+ * @param err 捕获到的错误，文案经 apiErrorMessage（403/409 用服务端 message）。
+ */
+async function reportApplyError(err: unknown): Promise<void> {
+  if (await leaveIfNoLongerAdmin(err)) return
+  applyError.value = apiErrorMessage(err, t)
+  demo.toast(applyError.value)
+}
 /** 拉待审批总数供首页角标：走 auth store 与侧栏共用同一计数。 */
 async function loadPendingCount(): Promise<void> {
   await auth.refreshPendingApplyCount()
@@ -933,8 +1010,9 @@ async function loadApplies(): Promise<void> {
     })
     applyRows.value = result.items
     applyTotal.value = result.total
+    applyError.value = ''
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportApplyError(err)
   } finally {
     applyLoading.value = false
   }
@@ -998,7 +1076,7 @@ async function confirmApprove(): Promise<void> {
     await loadGrants()
     await loadPendingCount()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportApplyError(err)
   } finally {
     approving.value = false
   }
@@ -1028,7 +1106,7 @@ async function confirmReject(): Promise<void> {
     await loadApplies()
     await loadPendingCount()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportApplyError(err)
   } finally {
     rejecting.value = false
   }
@@ -1054,8 +1132,9 @@ async function loadGrants(): Promise<void> {
     })
     grantRows.value = result.items
     grantTotal.value = result.total
+    applyError.value = ''
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportApplyError(err)
   } finally {
     grantLoading.value = false
   }
@@ -1098,7 +1177,7 @@ async function revokeGrantItem(g: Grant): Promise<void> {
     demo.toast(t('admin.apply.revokeToast', { who: g.user.name }))
     await loadGrants()
   } catch (err) {
-    demo.toast(apiErrorMessage(err, t))
+    await reportApplyError(err)
   }
 }
 // 导出用量报表为 CSV 并触发浏览器下载（演示数据），写审计并 toast。无参数；无返回值。
@@ -1475,6 +1554,12 @@ function exportReport(): void {
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.people.title') }}</h2>
     <p class="muted">{{ t('admin.people.intro') }}</p>
+    <!-- 管人持久错误条：加载/操作失败常驻提示（如角色已存在、唯一管理员），不靠几秒 toast -->
+    <div v-if="peopleError" class="errorBar" role="alert">
+      <span>{{ peopleError }}</span>
+      <button @click="loadPeople">{{ t('common.retry') }}</button>
+      <button @click="peopleError = ''">{{ t('common.close') }}</button>
+    </div>
     <!-- 管人页签：角色 / 员工管理 -->
     <div class="peopleTabs">
       <button :class="{ on: peopleTab === 'role' }" @click="peopleTab = 'role'">
@@ -1534,7 +1619,7 @@ function exportReport(): void {
           </tr>
           <tr v-if="!roles.length">
             <td colspan="5" class="muted">
-              {{ peopleLoading ? t('admin.people.loading') : t('admin.people.noMembers') }}
+              {{ peopleLoading ? t('admin.people.loading') : peopleError || t('admin.people.noMembers') }}
             </td>
           </tr>
         </tbody>
@@ -1608,7 +1693,7 @@ function exportReport(): void {
           </tr>
           <tr v-if="!staffRows.length">
             <td colspan="6" class="muted">
-              {{ staffLoading ? t('admin.people.loading') : t('admin.people.emptyStaff') }}
+              {{ staffLoading ? t('admin.people.loading') : peopleError || t('admin.people.emptyStaff') }}
             </td>
           </tr>
         </tbody>
@@ -1627,6 +1712,21 @@ function exportReport(): void {
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.apply.title') }}</h2>
     <p class="muted">{{ t('admin.apply.intro') }}</p>
+    <!-- 审批持久错误条：加载/操作失败常驻提示，成功刷新后清除 -->
+    <div v-if="applyError" class="errorBar" role="alert">
+      <span>{{ applyError }}</span>
+      <button
+        @click="
+          () => {
+            void loadApplies()
+            void loadGrants()
+          }
+        "
+      >
+        {{ t('common.retry') }}
+      </button>
+      <button @click="applyError = ''">{{ t('common.close') }}</button>
+    </div>
     <!-- 权限审批筛选行：状态下拉（待审批/已批准/已驳回）与条数统计 -->
     <div class="filterRow">
       <select v-model="applyStatus" @change="applyFilterChanged">
@@ -1675,7 +1775,7 @@ function exportReport(): void {
         </tr>
         <tr v-if="!applyRows.length">
           <td colspan="7" class="muted">
-            {{ applyLoading ? t('admin.apply.loading') : t('admin.apply.empty') }}
+            {{ applyLoading ? t('admin.apply.loading') : applyError || t('admin.apply.empty') }}
           </td>
         </tr>
       </tbody>
@@ -1727,7 +1827,7 @@ function exportReport(): void {
         </tr>
         <tr v-if="!grantRows.length">
           <td colspan="7" class="muted">
-            {{ grantLoading ? t('admin.apply.loading') : t('admin.apply.emptyGrants') }}
+            {{ grantLoading ? t('admin.apply.loading') : applyError || t('admin.apply.emptyGrants') }}
           </td>
         </tr>
       </tbody>
@@ -2017,6 +2117,22 @@ function exportReport(): void {
   justify-content: space-between;
   align-items: center;
   margin-bottom: 10px;
+}
+// 持久错误条：浅红底红字，按钮复用全局既有按钮样式，靠右排列
+.errorBar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  font-size: 13px;
+  span {
+    flex: 1;
+  }
 }
 .peopleTabs {
   display: flex;

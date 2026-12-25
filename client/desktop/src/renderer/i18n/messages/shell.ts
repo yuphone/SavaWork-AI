@@ -82,6 +82,7 @@ export default {
       errorNotFound: '要操作的对象不存在，可能已被删除，请刷新后重试',
       errorTooMany: '操作太频繁，请稍后再试',
       errorServer: '服务端出错，请稍后重试或联系管理员',
+      retry: '重新加载',
     },
     // 应用品牌：登录页与管理页发送者名等处复用（与 shell.brand 同值）
     app: { name: '随应AI', slogan: '随叫随应，事事有回应' },
@@ -157,6 +158,7 @@ export default {
       errorNotFound: 'The item no longer exists and may have been deleted. Refresh and try again',
       errorTooMany: 'Too many requests, please try again later',
       errorServer: 'Server error, please try again later or contact an admin',
+      retry: 'Reload',
     },
     // App brand: reused by login page and admin sender labels (same as shell.brand)
     app: { name: 'SavaWork', slogan: 'Always there when you call, every request answered' },

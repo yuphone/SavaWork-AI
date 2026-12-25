@@ -1,0 +1,392 @@
+# 知识库/资料域：企业资料的上传、处理、可见范围与下载。
+# 资料管理入口仅管理员可见；员工通过问答引用出处接触资料，下载须有该资料权限。
+# 无权内容不进入 AI 上下文，检索在权限过滤之后进行。
+paths:
+  /documents:
+    get:
+      tags: [知识库资料]
+      summary: 资料列表（管理员）
+      description: |
+        企业资料库列表，支持状态、分类、可见范围筛选与名称搜索，页码分页。
+        仅管理员可调用；已逻辑删除的资料不出现。
+      operationId: listDocuments
+      parameters:
+        - name: status
+          in: query
+          description: 按处理状态筛选
+          schema:
+            type: string
+            enum: [processing, ready, failed]
+        - name: category
+          in: query
+          description: 按分类筛选，如制度、产品、财务
+          schema:
+            type: string
+        - name: visibilityType
+          in: query
+          description: 按可见范围类型筛选
+          schema:
+            type: string
+            enum: [company, roles, users, admin_only]
+        - name: keyword
+          in: query
+          description: 名称搜索关键词
+          schema:
+            type: string
+        - $ref: '../openapi.yaml#/components/parameters/Page'
+        - $ref: '../openapi.yaml#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 资料列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '../openapi.yaml#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      # 本页资料条目。
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Document'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+    post:
+      tags: [知识库资料]
+      summary: 上传资料（管理员）
+      description: |
+        上传必须选择可见范围，不选不予入库。上传后异步处理（解析、切分、向量化），
+        状态为 processing，处理完成变 ready 即可被问答引用；失败为 failed 并给出原因。
+        前后端双重校验类型与大小，服务端查真实内容防改后缀；可执行文件不入库只隔离。
+      operationId: uploadDocument
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, visibility]
+              properties:
+                # 资料文件，支持 Word、Excel、PPT、PDF、TXT、Markdown 等。
+                file:
+                  type: string
+                  format: binary
+                # 可见范围，JSON 字符串，结构见 VisibilityScope；必填。
+                visibility:
+                  type: string
+                  example: '{"type":"roles","roleIds":["role_sales"]}'
+                # 分类，如制度、产品、财务，可选。
+                category:
+                  type: string
+                  example: 制度
+      responses:
+        '201':
+          description: 已接收，处理中
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400':
+          description: 未选可见范围、文件类型不支持或超过大小上限
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+  /documents/categories:
+    get:
+      tags: [知识库资料]
+      summary: 资料分类列表（管理员）
+      description: 已有分类去重列表，供上传与筛选时选择，也可输入新分类。
+      operationId: listDocumentCategories
+      responses:
+        '200':
+          description: 分类列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  # 分类名称列表。
+                  items:
+                    type: array
+                    items:
+                      type: string
+                  example: [制度, 产品, 财务]
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+  /documents/{documentId}:
+    get:
+      tags: [知识库资料]
+      summary: 资料详情
+      description: 管理员或对该资料有可见权限的员工可看；无权返回 404，不暴露资料存在。
+      operationId: getDocument
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '200':
+          description: 资料详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+    patch:
+      tags: [知识库资料]
+      summary: 修改资料信息（管理员）
+      description: 改名称、分类或可见范围；改范围立即生效，之后问答按新范围过滤。
+      operationId: updateDocument
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                # 资料名称。
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                # 分类。
+                category:
+                  type: string
+                # 可见范围，结构见 VisibilityScope。
+                visibility:
+                  $ref: '#/components/schemas/VisibilityScope'
+      responses:
+        '200':
+          description: 修改后的资料
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+    delete:
+      tags: [知识库资料]
+      summary: 删除资料（管理员）
+      description: 逻辑删除，只打标记；删除后问答不再引用、用户与 AI 不可见，审计保留追溯。
+      operationId: deleteDocument
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '204':
+          description: 已删除
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /documents/{documentId}/content:
+    put:
+      tags: [知识库资料]
+      summary: 更新资料版本（管理员）
+      description: |
+        上传新文件替换内容，版本号加一并重新处理；旧版本逻辑保留可追溯，
+        处理完成前问答继续引用旧版本，不出现空窗。
+      operationId: updateDocumentContent
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                # 新版本文件。
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: 已接收，重新处理中
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /documents/{documentId}/reprocess:
+    post:
+      tags: [知识库资料]
+      summary: 重新处理资料（管理员）
+      description: 处理失败或解析不理想时重新解析切分；状态回到 processing。
+      operationId: reprocessDocument
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '200':
+          description: 已开始重新处理
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 资料正在处理中，不能重复触发
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+  /documents/{documentId}/download:
+    get:
+      tags: [知识库资料]
+      summary: 下载资料原文件
+      description: 管理员或对该资料有可见权限的员工可下载；下载记入审计（含来源端）。
+      operationId: downloadDocument
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '200':
+          description: 原文件
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          description: 资料不存在或无权查看
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+components:
+  parameters:
+    # 资料标识路径参数，资料域各接口共用。
+    DocumentId:
+      name: documentId
+      in: path
+      required: true
+      description: 资料标识
+      schema:
+        type: string
+  schemas:
+    # 可见范围：四档，决定谁能在问答中引用到这份资料。
+    VisibilityScope:
+      type: object
+      required: [type]
+      properties:
+        # 范围类型：company 全公司、roles 指定角色、users 指定人、admin_only 仅管理员。
+        type:
+          type: string
+          enum: [company, roles, users, admin_only]
+          example: roles
+        # 角色标识列表，type 为 roles 时必填且非空。
+        roleIds:
+          type: array
+          items:
+            type: string
+          example: [role_sales]
+        # 员工标识列表，type 为 users 时必填且非空。
+        userIds:
+          type: array
+          items:
+            type: string
+          example: [usr_01JXYZABCDEF]
+    # 企业资料条目：文件信息、处理状态与可见范围。
+    Document:
+      type: object
+      required: [id, name, size, status, version, visibility, uploadedBy, uploadedAt, updatedAt, platform]
+      properties:
+        # 资料唯一标识，回答出处以此定位。
+        id:
+          type: string
+          example: doc_01JXYZABCDEF
+        # 资料名称，含扩展名。
+        name:
+          type: string
+          example: 报销制度.docx
+        # 文件大小，字节。
+        size:
+          type: integer
+          minimum: 0
+          example: 102400
+        # 分类，如制度、产品、财务。
+        category:
+          type: string
+          example: 制度
+        # 处理状态：processing 处理中、ready 可引用、failed 处理失败。
+        status:
+          type: string
+          enum: [processing, ready, failed]
+          example: ready
+        # 失败原因，status 为 failed 时有，给管理员看并可重新处理。
+        failureReason:
+          type: string
+        # 切分片段数，处理完成后有，反映资料被拆成多少可检索片段。
+        chunkCount:
+          type: integer
+          minimum: 0
+          example: 42
+        # 版本号，从 1 起，每次更新内容加一。
+        version:
+          type: integer
+          minimum: 1
+          example: 1
+        # 可见范围，决定问答引用权限。
+        visibility:
+          $ref: '#/components/schemas/VisibilityScope'
+        # 上传人。
+        uploadedBy:
+          type: object
+          required: [id, name]
+          properties:
+            # 上传人标识。
+            id:
+              type: string
+            # 上传人姓名。
+            name:
+              type: string
+        # 上传时间，ISO 8601 带时区。
+        uploadedAt:
+          type: string
+          format: date-time
+          example: '2026-12-25T08:49:25+08:00'
+        # 最近更新时间（改信息、更新版本、改范围都刷新）。
+        updatedAt:
+          type: string
+          format: date-time
+          example: '2026-12-25T08:49:25+08:00'
+        # 上传来源端：desktop 桌面端、web 网页端、mobile 手机端。
+        platform:
+          type: string
+          enum: [desktop, web, mobile]
+          example: desktop

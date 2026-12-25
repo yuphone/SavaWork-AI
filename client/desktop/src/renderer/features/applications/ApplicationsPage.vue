@@ -13,9 +13,9 @@ import { useDemoStore } from '@/lib/demo/store'
 const { t } = useI18n()
 // 演示数据 store：提供全部权限申请列表 applies，本页从中筛出当前员工的申请。
 const demo = useDemoStore()
-// page：当前页码，从 1 开始，与分页组件双向绑定；per：每页条数，默认 8 条，同样与分页组件双向绑定。
+// page：当前页码，从 1 开始，与分页组件双向绑定；per：每页条数，默认 10 条（可选 10/20/30/50/100），同样与分页组件双向绑定。
 const page = ref(1)
-const per = ref(8)
+const per = ref(10)
 // 计算属性：当前员工（演示账号张伟）提交的全部申请，是表格与分页总数的共同数据源；
 // 正式版应按登录账号过滤，而不是写死姓名。此处按演示数据里的中文姓名过滤，属数据值比较，不翻译。
 const mine = computed(() => demo.applies.filter((a) => a.who === '张伟'))

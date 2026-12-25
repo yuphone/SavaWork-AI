@@ -1,0 +1,472 @@
+# 插件域：MCP 与 Skill 的市场、添加启用、个人插件与管理员管控。
+# 两个来源：管理员上架推荐进市场，员工从市场添加；员工也可添加自己的 MCP。
+# 个人插件仅本人可用、不共享；管理员可全局关闭个人插件，也可单独停用。
+# 插件在服务端执行，只能以添加者本人的权限访问数据；密钥服务端加密存储。
+paths:
+  /plugins:
+    get:
+      tags: [插件]
+      summary: 插件市场列表
+      description: 管理员上架的插件，推荐的排前面；支持类型筛选与名称搜索，页码分页。每条带我是否已添加、是否启用。
+      operationId: listPlugins
+      parameters:
+        - name: type
+          in: query
+          description: 按类型筛选
+          schema:
+            type: string
+            enum: [mcp, skill]
+        - name: keyword
+          in: query
+          description: 名称搜索关键词
+          schema:
+            type: string
+        - $ref: '../openapi.yaml#/components/parameters/Page'
+        - $ref: '../openapi.yaml#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 插件列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '../openapi.yaml#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      # 本页插件条目。
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Plugin'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /plugins/mine:
+    get:
+      tags: [插件]
+      summary: 我的插件
+      description: 我已添加的市场插件加我自己的个人插件，含启用状态。
+      operationId: listMyPlugins
+      responses:
+        '200':
+          description: 我的插件列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  # 插件条目列表。
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Plugin'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /plugins/{pluginId}/add:
+    post:
+      tags: [插件]
+      summary: 添加市场插件
+      description: 添加后默认启用，可在我的插件里停用或移除。
+      operationId: addPlugin
+      parameters:
+        - $ref: '#/components/parameters/PluginId'
+      responses:
+        '200':
+          description: 添加后的插件
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Plugin'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 已添加过该插件
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+  /plugins/{pluginId}:
+    delete:
+      tags: [插件]
+      summary: 移除已添加插件
+      description: 从我的插件中移除，逻辑删除保留记录；市场插件本身不受影响。
+      operationId: removePlugin
+      parameters:
+        - $ref: '#/components/parameters/PluginId'
+      responses:
+        '204':
+          description: 已移除
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /plugins/{pluginId}/enabled:
+    put:
+      tags: [插件]
+      summary: 启用或停用插件
+      description: 停用后 AI 不再调用该插件，添加关系保留。
+      operationId: setPluginEnabled
+      parameters:
+        - $ref: '#/components/parameters/PluginId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                # true 启用，false 停用。
+                enabled:
+                  type: boolean
+      responses:
+        '200':
+          description: 更新后的插件
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Plugin'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /plugins/personal:
+    post:
+      tags: [插件]
+      summary: 添加个人 MCP 插件
+      description: |
+        员工添加自己的 MCP 服务，仅本人可用、不进市场不共享。
+        管理员已全局关闭个人插件时返回 403。密钥服务端加密存储，接口不回显。
+        添加动作记入审计，管理员可见清单并可单独停用。
+      operationId: createPersonalPlugin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PersonalPluginRequest'
+      responses:
+        '201':
+          description: 已添加并启用
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Plugin'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          description: 管理员已关闭个人插件
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+  /plugins/personal/test:
+    post:
+      tags: [插件]
+      summary: 测试个人 MCP 连通性
+      description: 添加前先测服务地址与密钥能否连通并列出工具，不落库。
+      operationId: testPersonalPlugin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PersonalPluginRequest'
+      responses:
+        '200':
+          description: 测试结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  # 是否连通。
+                  ok:
+                    type: boolean
+                  # 连通时该服务提供的工具名称列表。
+                  toolNames:
+                    type: array
+                    items:
+                      type: string
+                  # 不通时的原因提示。
+                  message:
+                    type: string
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /plugins/personal/{pluginId}:
+    delete:
+      tags: [插件]
+      summary: 删除个人插件
+      description: 逻辑删除，密钥一并作废；记录保留审计。
+      operationId: deletePersonalPlugin
+      parameters:
+        - $ref: '#/components/parameters/PluginId'
+      responses:
+        '204':
+          description: 已删除
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /admin/plugins:
+    post:
+      tags: [插件]
+      summary: 管理员上架插件
+      description: 上架 MCP 或 Skill 到市场，可设为推荐；配置与密钥服务端加密存储不回显。
+      operationId: createAdminPlugin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, type]
+              properties:
+                # 插件名称。
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 50
+                # 插件说明，员工在市场里看到。
+                description:
+                  type: string
+                  maxLength: 500
+                # 类型：mcp MCP 服务、skill 技能包。
+                type:
+                  type: string
+                  enum: [mcp, skill]
+                # MCP 服务地址，type 为 mcp 时必填。
+                endpointUrl:
+                  type: string
+                  format: uri
+                # MCP 访问密钥，可选，服务端加密存储不回显。
+                apiKey:
+                  type: string
+                  format: password
+                # 是否推荐，推荐的在市场排前面并带标记。
+                recommended:
+                  type: boolean
+                  default: false
+      responses:
+        '201':
+          description: 已上架
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Plugin'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+  /admin/plugins/{pluginId}:
+    patch:
+      tags: [插件]
+      summary: 修改上架插件（管理员）
+      description: 改名称、说明、推荐标记或上下架状态；下架后员工不能再添加，已添加的自动停用。
+      operationId: updateAdminPlugin
+      parameters:
+        - $ref: '#/components/parameters/PluginId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                # 插件名称。
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 50
+                # 插件说明。
+                description:
+                  type: string
+                  maxLength: 500
+                # 是否推荐。
+                recommended:
+                  type: boolean
+                # 是否上架，false 为下架。
+                listed:
+                  type: boolean
+      responses:
+        '200':
+          description: 修改后的插件
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Plugin'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+    delete:
+      tags: [插件]
+      summary: 删除上架插件（管理员）
+      description: 逻辑删除并下架，员工已添加的自动停用；记录保留审计。
+      operationId: deleteAdminPlugin
+      parameters:
+        - $ref: '#/components/parameters/PluginId'
+      responses:
+        '204':
+          description: 已删除
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /admin/plugins/personal:
+    get:
+      tags: [插件]
+      summary: 全企业个人插件清单（管理员）
+      description: 员工自加的个人插件清单，供审计与管控，页码分页；不含密钥。
+      operationId: listAdminPersonalPlugins
+      parameters:
+        - $ref: '../openapi.yaml#/components/parameters/Page'
+        - $ref: '../openapi.yaml#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 个人插件清单
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '../openapi.yaml#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      # 本页个人插件条目，含添加人。
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Plugin'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+  /admin/plugins/personal/{pluginId}/disable:
+    post:
+      tags: [插件]
+      summary: 管理员停用某个人插件
+      description: 立即停用并通知添加人；记录保留审计。
+      operationId: disablePersonalPlugin
+      parameters:
+        - $ref: '#/components/parameters/PluginId'
+      responses:
+        '200':
+          description: 停用后的插件
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Plugin'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+components:
+  parameters:
+    # 插件标识路径参数。
+    PluginId:
+      name: pluginId
+      in: path
+      required: true
+      description: 插件标识
+      schema:
+        type: string
+  schemas:
+    # 添加个人 MCP 插件的请求。
+    PersonalPluginRequest:
+      type: object
+      required: [name, endpointUrl]
+      properties:
+        # 插件名称，自己起，仅本人可见。
+        name:
+          type: string
+          minLength: 1
+          maxLength: 50
+        # MCP 服务地址。
+        endpointUrl:
+          type: string
+          format: uri
+        # 访问密钥，可选，服务端加密存储不回显。
+        apiKey:
+          type: string
+          format: password
+    # 插件条目：市场插件与个人插件共用，source 区分来源。
+    Plugin:
+      type: object
+      required: [id, name, type, source, recommended, addedByMe, enabledByMe]
+      properties:
+        # 插件唯一标识。
+        id:
+          type: string
+          example: plg_01JXYZABCDEF
+        # 插件名称。
+        name:
+          type: string
+          example: 企业微信通知
+        # 插件说明。
+        description:
+          type: string
+        # 类型：mcp MCP 服务、skill 技能包。
+        type:
+          type: string
+          enum: [mcp, skill]
+        # 来源：admin 管理员上架、personal 员工个人添加。
+        source:
+          type: string
+          enum: [admin, personal]
+        # 是否管理员推荐，市场里排前面带标记；个人插件恒为 false。
+        recommended:
+          type: boolean
+        # 该插件提供的工具名称列表，展示能力范围。
+        toolNames:
+          type: array
+          items:
+            type: string
+        # 我是否已添加。
+        addedByMe:
+          type: boolean
+        # 我是否启用中。
+        enabledByMe:
+          type: boolean
+        # 添加人，个人插件在管理员清单里有。
+        owner:
+          type: object
+          required: [id, name]
+          properties:
+            # 添加人标识。
+            id:
+              type: string
+            # 添加人姓名。
+            name:
+              type: string
+        # 是否已被管理员停用，个人插件被停用时为 true。
+        disabledByAdmin:
+          type: boolean
+        # 创建时间，ISO 8601 带时区。
+        createdAt:
+          type: string
+          format: date-time
+        # 创建来源端：desktop 桌面端、web 网页端、mobile 手机端。
+        platform:
+          type: string
+          enum: [desktop, web, mobile]

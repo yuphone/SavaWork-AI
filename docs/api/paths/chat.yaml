@@ -1,0 +1,902 @@
+# 聊天/任务域：会话、消息、流式回答的发起与控制、评分、导出与分享。
+# 聊天与任务是同一会话实体，用 kind 区分；任务多执行状态字段。
+paths:
+  /conversations:
+    get:
+      tags: [聊天任务]
+      summary: 会话列表（聊天与任务）
+      description: |
+        当前用户的会话，按最近更新倒序。界面按 kind 分「聊天」「任务」两组展示；
+        keyword 按标题搜索。已逻辑删除的会话不出现。
+      operationId: listConversations
+      parameters:
+        - name: kind
+          in: query
+          description: 按类型筛选，不传返回全部
+          schema:
+            type: string
+            enum: [chat, task]
+        - name: keyword
+          in: query
+          description: 标题搜索关键词
+          schema:
+            type: string
+        - $ref: '../openapi.yaml#/components/parameters/Page'
+        - $ref: '../openapi.yaml#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 会话列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '../openapi.yaml#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      # 本页会话条目。
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Conversation'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+    post:
+      tags: [聊天任务]
+      summary: 新建会话
+      description: 创建空会话，标题缺省时由首条提问自动生成。来源端按请求头记录。
+      operationId: createConversation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                # 会话类型：chat 聊天，task 任务。
+                kind:
+                  type: string
+                  enum: [chat, task]
+                  example: chat
+                # 会话标题，可不填，首条提问后自动生成。
+                title:
+                  type: string
+                  maxLength: 100
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Conversation'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /conversations/{conversationId}:
+    get:
+      tags: [聊天任务]
+      summary: 会话详情
+      operationId: getConversation
+      parameters:
+        - $ref: '#/components/parameters/ConversationId'
+      responses:
+        '200':
+          description: 会话详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Conversation'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+    patch:
+      tags: [聊天任务]
+      summary: 重命名会话
+      operationId: renameConversation
+      parameters:
+        - $ref: '#/components/parameters/ConversationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                # 新标题。
+                title:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+      responses:
+        '200':
+          description: 重命名后的会话
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Conversation'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+    delete:
+      tags: [聊天任务]
+      summary: 删除会话
+      description: 逻辑删除，只打标记；删除后列表与搜索不可见，管理员审计仍可追溯。
+      operationId: deleteConversation
+      parameters:
+        - $ref: '#/components/parameters/ConversationId'
+      responses:
+        '204':
+          description: 已删除
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /conversations/{conversationId}/messages:
+    get:
+      tags: [聊天任务]
+      summary: 消息历史（游标分页）
+      description: |
+        首次不传 cursor 返回最新一页，页内按时间正序；上滚时原样传回 nextCursor 取更早消息。
+        长会话分段加载，不一次性全量返回。
+      operationId: listMessages
+      parameters:
+        - $ref: '#/components/parameters/ConversationId'
+        - $ref: '../openapi.yaml#/components/parameters/Cursor'
+        - $ref: '../openapi.yaml#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 消息页
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '../openapi.yaml#/components/schemas/CursorInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      # 本页消息，页内按时间正序。
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Message'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+    post:
+      tags: [聊天任务]
+      summary: 发送消息（发起回答）
+      description: |
+        服务端收下提问并创建一条生成中的回答消息，返回回答编号；
+        客户端随后订阅该编号的流接收增量。断网重连、关窗重开都可凭编号续收。
+        无权内容不进入上下文；问到无权信息时回答中引导一键申请权限。
+      operationId: sendMessage
+      parameters:
+        - $ref: '#/components/parameters/ConversationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageRequest'
+      responses:
+        '202':
+          description: 已接收，回答生成中
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [userMessage, assistantMessageId]
+                properties:
+                  # 已落库的用户提问消息。
+                  userMessage:
+                    $ref: '#/components/schemas/Message'
+                  # 本次回答的消息编号，订阅流与停止生成都以此定位。
+                  assistantMessageId:
+                    type: string
+                    example: msg_01JXYZABCDEF
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 该会话已有回答正在生成，请先停止或等待完成
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+  /messages/{messageId}/stream:
+    get:
+      tags: [聊天任务]
+      summary: 订阅回答流（SSE）
+      description: |
+        以 SSE 推送回答增量。事件类型：started 开始、delta 正文增量、sources 出处、
+        tool_progress 工具进度、waiting_confirmation 待用户确认（信息不全时反问或高风险动作确认）、
+        completed 完成（带完整消息）、error 出错。
+        断线重连时带 Last-Event-ID 头，服务端从断点续推，不重复不丢失。
+      operationId: streamMessage
+      parameters:
+        - name: messageId
+          in: path
+          required: true
+          description: 回答消息编号，来自发送消息的返回
+          schema:
+            type: string
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: 断线重连时带上最后收到的事件编号，服务端从断点续推
+          schema:
+            type: string
+      responses:
+        '200':
+          description: SSE 事件流，每条事件 data 为 StreamEvent 的 JSON
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/StreamEvent'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /messages/{messageId}/stop:
+    post:
+      tags: [聊天任务]
+      summary: 停止生成
+      description: 真正取消服务端生成任务，已生成的部分保留，消息状态变为已停止。
+      operationId: stopMessage
+      parameters:
+        - name: messageId
+          in: path
+          required: true
+          description: 正在生成的回答消息编号
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 停止后的消息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 该回答不在生成中，无需停止
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+  /messages/{messageId}/regenerate:
+    post:
+      tags: [聊天任务]
+      summary: 重新生成回答
+      description: 对同一提问重新生成，新回答作为新消息，旧回答逻辑保留可追溯。
+      operationId: regenerateMessage
+      parameters:
+        - name: messageId
+          in: path
+          required: true
+          description: 要重新生成的回答消息编号
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                # 换一个模型重新生成，不传沿用原模型。
+                modelId:
+                  type: string
+      responses:
+        '202':
+          description: 已发起重新生成，订阅新回答编号的流
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [assistantMessageId]
+                properties:
+                  # 新回答的消息编号。
+                  assistantMessageId:
+                    type: string
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /messages/{messageId}/edit:
+    post:
+      tags: [聊天任务]
+      summary: 修改问题再发
+      description: 修改一条已发提问并重新发起回答；原问答逻辑保留，界面以新问答为准。
+      operationId: editMessage
+      parameters:
+        - name: messageId
+          in: path
+          required: true
+          description: 要修改的用户提问消息编号
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageRequest'
+      responses:
+        '202':
+          description: 已接收，回答生成中
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [userMessage, assistantMessageId]
+                properties:
+                  # 修改后的提问消息。
+                  userMessage:
+                    $ref: '#/components/schemas/Message'
+                  # 本次回答的消息编号。
+                  assistantMessageId:
+                    type: string
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /messages/{messageId}/rating:
+    put:
+      tags: [聊天任务]
+      summary: 给回答评分
+      description: 0 到 10 分，可附纠错反馈；低分回答进入管理员复盘清单。重复评分以最后一次为准。
+      operationId: rateMessage
+      parameters:
+        - name: messageId
+          in: path
+          required: true
+          description: 被评分的回答消息编号
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [score]
+              properties:
+                # 评分，0 到 10 分。
+                score:
+                  type: integer
+                  minimum: 0
+                  maximum: 10
+                  example: 8
+                # 纠错反馈文字，可选，管理员复盘时可见。
+                feedback:
+                  type: string
+                  maxLength: 500
+      responses:
+        '200':
+          description: 评分后的消息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /chat/attachments:
+    post:
+      tags: [聊天任务]
+      summary: 上传提问附件
+      description: |
+        临时上传文件针对其提问，不入库为企业资料。前后端双重校验类型与大小，
+        服务端查真实内容防改后缀；可执行文件只隔离存放不执行。
+      operationId: uploadChatAttachment
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                # 附件文件，支持 Word、Excel、PPT、PDF、TXT、Markdown 等。
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '201':
+          description: 上传成功，发消息时带 attachmentIds 引用
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatAttachment'
+        '400':
+          description: 文件类型不支持或超过大小上限
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+
+  /conversations/{conversationId}/shares:
+    post:
+      tags: [聊天任务]
+      summary: 创建分享链接
+      description: |
+        分享时由用户选择可见范围：internal 企业内部（打开须登录本企业账号，
+        且只能看到其本来有权看的内容），public 公开链接（无需登录，可发给客户沟通）。
+        分享的是创建时刻的对话快照，之后的新消息不会出现在分享里。
+        链接可设有效期、可随时撤销；管理员可全局关闭公开分享。
+        创建分享记入审计，含来源端与可见范围。
+      operationId: createShare
+      parameters:
+        - $ref: '#/components/parameters/ConversationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [visibility]
+              properties:
+                # 可见范围：internal 企业内部，public 公开链接。
+                visibility:
+                  type: string
+                  enum: [internal, public]
+                  example: public
+                # 有效期天数，可选 1、7、30，不传为长期有效（仍可手动撤销）。
+                expiresInDays:
+                  type: integer
+                  enum: [1, 7, 30]
+                  example: 7
+      responses:
+        '201':
+          description: 分享已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Share'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          description: 管理员已关闭公开分享
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+    get:
+      tags: [聊天任务]
+      summary: 本会话的分享列表
+      operationId: listShares
+      parameters:
+        - $ref: '#/components/parameters/ConversationId'
+      responses:
+        '200':
+          description: 分享列表，含已过期与已撤销状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  # 分享条目列表。
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Share'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /shares/{shareId}:
+    delete:
+      tags: [聊天任务]
+      summary: 撤销分享
+      description: 撤销后链接立即失效；记录逻辑删除保留审计。
+      operationId: revokeShare
+      parameters:
+        - name: shareId
+          in: path
+          required: true
+          description: 分享标识
+          schema:
+            type: string
+      responses:
+        '204':
+          description: 已撤销
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /shares/view/{shareToken}:
+    get:
+      tags: [聊天任务]
+      summary: 打开分享链接查看对话
+      description: |
+        public 分享无需登录；internal 分享须登录本企业账号，未登录返回 401。
+        返回创建时刻的对话快照。链接过期或已撤销返回 404。
+      operationId: viewShare
+      security: []
+      parameters:
+        - name: shareToken
+          in: path
+          required: true
+          description: 分享链接中的令牌
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 分享的对话快照
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [title, messages, visibility]
+                properties:
+                  # 会话标题。
+                  title:
+                    type: string
+                  # 可见范围：internal 企业内部，public 公开链接。
+                  visibility:
+                    type: string
+                    enum: [internal, public]
+                  # 快照消息列表，按时间正序。
+                  messages:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Message'
+                  # 分享创建时间，ISO 8601 带时区。
+                  sharedAt:
+                    type: string
+                    format: date-time
+        '401':
+          description: 企业内部分享须先登录
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '404':
+          description: 分享不存在、已过期或已撤销
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+  /conversations/{conversationId}/export:
+    get:
+      tags: [聊天任务]
+      summary: 导出对话
+      description: 把对话导出为文档下载，导出动作记入审计（含来源端与格式）。
+      operationId: exportConversation
+      parameters:
+        - $ref: '#/components/parameters/ConversationId'
+        - name: format
+          in: query
+          description: 导出格式，缺省 markdown
+          schema:
+            type: string
+            enum: [markdown, pdf, docx]
+            default: markdown
+      responses:
+        '200':
+          description: 导出文件
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /chat/suggested-questions:
+    get:
+      tags: [聊天任务]
+      summary: 推荐问题
+      description: 新会话界面展示的常用问题，如公司制度、报销流程，帮助新用户上手。
+      operationId: listSuggestedQuestions
+      responses:
+        '200':
+          description: 推荐问题列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  # 推荐问题文案列表，点选即填入输入框。
+                  items:
+                    type: array
+                    items:
+                      type: string
+                  example: ['报销流程怎么走', '年假制度是什么']
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+
+components:
+  parameters:
+    # 会话标识路径参数，聊天域各接口共用。
+    ConversationId:
+      name: conversationId
+      in: path
+      required: true
+      description: 会话标识
+      schema:
+        type: string
+  schemas:
+    # 会话条目：聊天与任务共用，kind 区分；任务带执行状态，事事有回应。
+    Conversation:
+      type: object
+      required: [id, kind, title, createdAt, updatedAt, createdPlatform]
+      properties:
+        # 会话唯一标识。
+        id:
+          type: string
+          example: conv_01JXYZABCDEF
+        # 类型：chat 聊天，task 任务。
+        kind:
+          type: string
+          enum: [chat, task]
+          example: chat
+        # 会话标题，列表展示；首条提问后自动生成，可重命名。
+        title:
+          type: string
+          example: 报销流程怎么走
+        # 任务执行状态，仅 kind 为 task 时有：pending 已接收、running 处理中、
+        # waiting_confirmation 待确认、completed 已完成、failed 失败。
+        taskStatus:
+          type: string
+          enum: [pending, running, waiting_confirmation, completed, failed]
+        # 创建时间，ISO 8601 带时区。
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-12-25T08:44:28+08:00'
+        # 最近更新时间，列表按它排序并格式化为今天/昨天/日期展示。
+        updatedAt:
+          type: string
+          format: date-time
+          example: '2026-12-25T08:44:28+08:00'
+        # 创建来源端：desktop 桌面端、web 网页端、mobile 手机端。
+        createdPlatform:
+          type: string
+          enum: [desktop, web, mobile]
+          example: desktop
+    # 会话中的一条消息：用户提问与 AI 回答共用，回答可附出处与评分。
+    Message:
+      type: object
+      required: [id, conversationId, role, content, createdAt, platform]
+      properties:
+        # 消息唯一标识，评分、重新生成等操作以此定位。
+        id:
+          type: string
+          example: msg_01JXYZABCDEF
+        # 所属会话标识。
+        conversationId:
+          type: string
+          example: conv_01JXYZABCDEF
+        # 发送方：user 员工本人，assistant AI（主 Agent 统一回复，子 Agent 不单独发消息）。
+        role:
+          type: string
+          enum: [user, assistant]
+          example: assistant
+        # 消息正文，Markdown 文本；渲染时转义显示不执行其中代码。
+        content:
+          type: string
+        # 回答状态，仅 assistant 有：generating 生成中、completed 已完成、
+        # stopped 已停止、failed 失败（附失败原因提示，可重试或切换模型）。
+        status:
+          type: string
+          enum: [generating, completed, stopped, failed]
+        # 回答引用出处，命中知识库或联网搜索时有，逐条标明来源供核对。
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/Source'
+        # 提问时上传的附件，仅 user 消息有。
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatAttachment'
+        # 员工对该回答的评分 0 到 10 分，未评分时省略；低分进入管理员复盘。
+        rating:
+          type: integer
+          minimum: 0
+          maximum: 10
+        # 发送时间，ISO 8601 带时区。
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-12-25T08:44:28+08:00'
+        # 来源端：desktop 桌面端、web 网页端、mobile 手机端；AI 回答记为触发提问的端。
+        platform:
+          type: string
+          enum: [desktop, web, mobile]
+          example: desktop
+    # 回答出处：内部资料标明文件与页码，联网搜索给出来源链接。
+    Source:
+      type: object
+      required: [title]
+      properties:
+        # 来源类型：document 企业资料，web 联网网页。
+        kind:
+          type: string
+          enum: [document, web]
+          example: document
+        # 来源标题，展示在回答下方供点击核对。
+        title:
+          type: string
+          example: 报销制度.docx
+        # 企业资料标识，kind 为 document 时有，点击定位到资料。
+        documentId:
+          type: string
+          example: doc_01JXYZABCDEF
+        # 出处所在页码，分页文档才有。
+        page:
+          type: integer
+          minimum: 1
+          example: 3
+        # 来源链接，kind 为 web 时有。
+        url:
+          type: string
+          format: uri
+    # 提问附件：员工临时上传针对文件提问，不入库为企业资料。
+    ChatAttachment:
+      type: object
+      required: [id, name, size]
+      properties:
+        # 附件唯一标识。
+        id:
+          type: string
+          example: att_01JXYZABCDEF
+        # 文件名，含扩展名。
+        name:
+          type: string
+          example: 销售数据.xlsx
+        # 文件大小，字节。
+        size:
+          type: integer
+          minimum: 0
+          example: 204800
+
+    # 发送消息请求：提问正文与输入框工具行选项，与原型一一对应。
+    SendMessageRequest:
+      type: object
+      required: [content, modelId]
+      properties:
+        # 提问正文，至少一个字符。
+        content:
+          type: string
+          minLength: 1
+        # 选用的模型标识，来自模型列表。
+        modelId:
+          type: string
+          example: mdl_01JXYZABCDEF
+        # 深度思考开关：true 深度思考，false 普通聊天。
+        deepThinking:
+          type: boolean
+          default: false
+        # 智能搜索开关：true 可联网搜索，false 只搜内部资料库；
+        # 选中也不强制联网，服务端判断问题是否需要联网。
+        smartSearch:
+          type: boolean
+          default: false
+        # 本地权限档位：readonly 只读、default 默认权限、full 完全访问。
+        permissionMode:
+          type: string
+          enum: [readonly, default, full]
+          default: default
+        # 工作区名称，任务型会话用；本地路径不上传，只记名称供展示与审计。
+        workspaceName:
+          type: string
+          example: 默认工作区
+        # 提问附件标识列表，先经上传附件接口拿到。
+        attachmentIds:
+          type: array
+          items:
+            type: string
+    # 回答流事件：SSE 每条事件的 data 结构，按 type 区分。
+    StreamEvent:
+      type: object
+      required: [type]
+      properties:
+        # 事件类型：started 开始、delta 正文增量、sources 出处、tool_progress 工具进度、
+        # waiting_confirmation 待确认、completed 完成、error 出错。
+        type:
+          type: string
+          enum: [started, delta, sources, tool_progress, waiting_confirmation, completed, error]
+        # 正文增量，仅 delta 事件有，前端拼接渲染。
+        text:
+          type: string
+        # 出处列表，仅 sources 事件有。
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/Source'
+        # 工具进度说明，仅 tool_progress 事件有，如「正在检索企业资料库」。
+        progressLabel:
+          type: string
+        # 待确认内容，仅 waiting_confirmation 事件有：反问补全信息或高风险动作确认。
+        confirmation:
+          type: object
+          required: [prompt]
+          properties:
+            # 向用户提出的问题或确认说明。
+            prompt:
+              type: string
+            # 可选项，用户点选或自由输入回答，下一条消息即为答复。
+            options:
+              type: array
+              items:
+                type: string
+        # 完整消息，仅 completed 事件有，为落库后的最终形态。
+        message:
+          $ref: '#/components/schemas/Message'
+        # 错误码，仅 error 事件有，如 MODEL_TIMEOUT 模型超时，可重试或切换模型。
+        code:
+          type: string
+        # 错误提示，仅 error 事件有。
+        errorMessage:
+          type: string
+
+    # 分享链接：可见范围由创建者选择，企业内部或公开链接。
+    Share:
+      type: object
+      required: [id, conversationId, visibility, url, status, createdAt, platform]
+      properties:
+        # 分享唯一标识，撤销时以此定位。
+        id:
+          type: string
+          example: shr_01JXYZABCDEF
+        # 被分享的会话标识。
+        conversationId:
+          type: string
+        # 可见范围：internal 企业内部（须登录），public 公开链接（可发客户）。
+        visibility:
+          type: string
+          enum: [internal, public]
+          example: public
+        # 分享链接完整地址，直接复制发送。
+        url:
+          type: string
+          format: uri
+        # 状态：active 有效、expired 已过期、revoked 已撤销。
+        status:
+          type: string
+          enum: [active, expired, revoked]
+          example: active
+        # 过期时间，长期有效时省略。
+        expiresAt:
+          type: string
+          format: date-time
+        # 创建时间，ISO 8601 带时区。
+        createdAt:
+          type: string
+          format: date-time
+        # 创建来源端：desktop 桌面端、web 网页端、mobile 手机端。
+        platform:
+          type: string
+          enum: [desktop, web, mobile]
+          example: desktop

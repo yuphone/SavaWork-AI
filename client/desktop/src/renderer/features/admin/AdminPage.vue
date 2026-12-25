@@ -149,9 +149,9 @@ function avatarChar(name: string): string {
 const libSearch = ref('')
 const libType = ref('全部类型')
 const libScope = ref('全部可见范围')
-// 资料库分页：libPage 当前页码（从 1 起）；libPer 每页条数，默认 8，与分页组件双向绑定。
+// 资料库分页：libPage 当前页码（从 1 起）；libPer 每页条数，默认 10（可选 10/20/30/50/100），与分页组件双向绑定。
 const libPage = ref(1)
-const libPer = ref(8)
+const libPer = ref(10)
 // 计算属性：可见范围筛选下拉的全部选项，即「全部可见范围、全公司、现有全部角色、仅管理员」；角色增删后自动跟随。
 const scopeOptions = computed(() => ['全部可见范围', '全公司', ...demo.roles, '仅管理员'])
 // 计算属性：按名称关键词、类型、可见范围三重过滤后的资料全集，是表格总数与分页的共同数据源；
@@ -331,9 +331,9 @@ const auditObj = ref('')
 // 审计筛选条件（其二）：auditFrom/auditTo 时间段起止日期（YYYY-MM-DD，空为不限）。
 const auditFrom = ref('')
 const auditTo = ref('')
-// 审计列表分页：auditPage 当前页码（从 1 起）；auditPer 每页条数，默认 8。
+// 审计列表分页：auditPage 当前页码（从 1 起）；auditPer 每页条数，默认 10（可选 10/20/30/50/100）。
 const auditPage = ref(1)
-const auditPer = ref(8)
+const auditPer = ref(10)
 // 操作类型筛选下拉的选项清单：首项「全部操作」为不过滤，其余为可筛选的管理员操作类型。
 const auditOps = [
   '全部操作',
@@ -466,10 +466,10 @@ function openEmpConv(who: string, title: string): void {
 const peopleTab = ref<'role' | 'staff'>('role')
 // 新建角色的名称输入框值。
 const newRole = ref('')
-// 员工列表状态：staffSearch 姓名搜索关键词；staffPage 当前页码（从 1 起）；staffPer 每页条数，默认 8。
+// 员工列表状态：staffSearch 姓名搜索关键词；staffPage 当前页码（从 1 起）；staffPer 每页条数，默认 10（可选 10/20/30/50/100）。
 const staffSearch = ref('')
 const staffPage = ref(1)
-const staffPer = ref(8)
+const staffPer = ref(10)
 // 取某角色的在职成员姓名列表（已离职不计入），供角色表展示成员与人数、删除角色前判空。
 // 参数 r：角色名；返回值：成员姓名数组。
 const roleMembers = (r: string) =>
@@ -568,9 +568,9 @@ function rehireStaff(name: string): void {
 // 按状态文案前缀匹配，兼容「已批准 · 至 日期」「已驳回：理由」等带后缀的状态）。
 const applySearch = ref('')
 const applyStatus = ref('全部状态')
-// 审批列表分页：applyPage 当前页码（从 1 起）；applyPer 每页条数，默认 8。
+// 审批列表分页：applyPage 当前页码（从 1 起）；applyPer 每页条数，默认 10（可选 10/20/30/50/100）。
 const applyPage = ref(1)
-const applyPer = ref(8)
+const applyPer = ref(10)
 // 计算属性：按员工与状态过滤后的申请全集，表格总数与分页以它为准。
 const applyList = computed(() =>
   demo.applies.filter(

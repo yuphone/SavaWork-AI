@@ -17,13 +17,16 @@ import { nowStamp } from '@/lib/format'
 import ChatInput from './components/ChatInput.vue'
 import ConversationList from './components/ConversationList.vue'
 import { useChatStore, type Msg } from './store'
+import { useModelsStore } from './modelStore'
 
 /** 国际化取词函数：本页全部界面文案经 t() 按当前语言取词，切换语言即时生效。 */
 const { t } = useI18n()
 /** 聊天 store：当前会话、消息流、模式与发送/重新生成等状态和 action 的来源。 */
 const chat = useChatStore()
-/** 演示 store：toast 反馈、权限申请列表与当前模型等演示数据。 */
+/** 演示 store：toast 反馈与权限申请列表等演示数据（模型已接真实接口）。 */
 const demo = useDemoStore()
+/** 可用模型 store：模型超时消息「切换模型」时切到另一个真实可用模型。 */
+const modelsStore = useModelsStore()
 /** 登录态 store：取当前用户姓名首字做顶栏与消息头像。 */
 const auth = useAuthStore()
 /** 消息列表滚动容器的 DOM 引用，新消息/流式吐字时靠它自动滚到底部。 */
@@ -53,6 +56,17 @@ watch(
  */
 function onSend(q: string, opts: { web: boolean; deep: boolean; attachments: string[] }): void {
   chat.send(q, opts)
+}
+/**
+ * 模型超时消息点「切换模型」：切到另一个可用模型（企业默认优先），
+ * 成功 toast 新模型名；没有其他可用模型时 toast 说明，不假装已切换。
+ */
+function switchModel(): void {
+  // next：切换后的模型条目，无其他可用模型时为 null
+  const next = modelsStore.switchToAnother()
+  demo.toast(
+    next ? t('chat.switchedModelToast', { model: next.name }) : t('chat.noOtherModelToast'),
+  )
 }
 /**
  * 点击欢迎区快捷问题时直接发送，选项取默认（不联网、非深度思考、无附件）。
@@ -183,10 +197,7 @@ function submitApply(): void {
               <!-- 模型超时消息：重试或切换模型 -->
               <div v-if="msg.kind === 'modelerr'" class="errBtns">
                 <button class="primary" @click="regen">{{ t('chat.retry') }}</button>
-                <button
-                  class="ghostBtn"
-                  @click="demo.currentModel = 'DeepSeek'; demo.toast(t('chat.switchedModelToast', { model: 'DeepSeek' }))"
-                >
+                <button class="ghostBtn" @click="switchModel">
                   {{ t('chat.switchModel') }}
                 </button>
               </div>

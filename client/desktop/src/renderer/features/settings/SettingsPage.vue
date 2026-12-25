@@ -2,11 +2,12 @@
 // 文件职责：「设置」页面，左侧导航切换五个分区：个人信息、添加模型、个人记忆数据管理、本地能力授权、通用设置。
 // 真实设置（本地能力开关、工作目录、快捷键、服务端地址、更新通道、自动上报、界面语言）经 settings store 走 IPC 落到主进程；
 // 个人信息走服务端账号域真实接口（改姓名、头像、改密码、常用设备、注销，经 auth store）；
-// 模型列表、个人记忆目前仍是演示数据（demo store），只做界面交互演示。
+// 模型列表、个人记忆、个人偏好（默认模型/通知开关）走模型/设置域真实接口（lib/api/models），
+// 企业模型只读展示、个人模型可增删改；demo store 只剩全局 toast。
 // 当前分区由路由 query.tab 决定，便于从其它页面直达指定分区（如直达本地能力授权）。
 // 界面文案全部经 vue-i18n 的 t() 取自语言包 settings.*（见 i18n/messages/settings.ts），
 // 共享层只提供能力/模式/通道的键，名称与说明按 id 在语言包取词，切换语言即时生效；
-// 演示数据内容（演示模型名、记忆文本、协议存储枚举值等）不翻译。
+// 服务端数据内容（模型名、记忆文本等）不翻译。
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -14,6 +15,7 @@ import { AUTH_MODES, CAPABILITY_META, authModeOf, type CapabilityMeta } from '@s
 import { UPDATE_CHANNELS, type UpdateChannel } from '@shared/settings'
 import CapSwitch from '@/components/CapSwitch.vue'
 import Modal from '@/components/Modal.vue'
+import ModelFormModal from '@/components/ModelFormModal.vue'
 import { confirmDialog } from '@/components/confirm'
 import UpdatePrompt from '@/components/UpdatePrompt.vue'
 import { useAuthStore } from '@/features/auth/store'
@@ -21,6 +23,23 @@ import { LOCALE_STORAGE_KEY } from '@/i18n'
 import { resolveLocale, type LocalePreference } from '@/i18n/locale'
 import { desktop } from '@/lib/desktop'
 import { ApiError, resolveAvatarUrl } from '@/lib/api/client'
+import {
+  createPersonalModel,
+  deletePersonalModel,
+  getAdminSettings,
+  getMyMemory,
+  getMySettings,
+  listModels,
+  testPersonalModel,
+  updateMyMemory,
+  updateMySettings,
+  updatePersonalModel,
+  type ModelEntry,
+  type ModelRequest,
+  type MySettings,
+} from '@/lib/api/models'
+import { apiErrorMessage } from '@/lib/api/permissions'
+import { useModelsStore } from '@/features/chat/modelStore'
 import type { Device } from '@/lib/api/types'
 import { useDemoStore } from '@/lib/demo/store'
 import { useSettingsStore } from './store'
@@ -31,8 +50,10 @@ const route = useRoute()
 const router = useRouter()
 // 登录态 store：提供当前用户信息（姓名、邮箱）与退出登录动作。
 const auth = useAuthStore()
-// 演示数据 store：模型列表、个人记忆文本与全局 toast 提示。
+// 演示数据 store：本页只用其全局 toast 提示（模型/记忆已接真实接口）。
 const demo = useDemoStore()
+// 可用模型 store：与聊天输入框下拉同一份 GET /models 数据，个人模型增删改后刷新它同步下拉。
+const modelsStore = useModelsStore()
 // 设置 store：主进程设置的本地快照与全部变更入口（见同目录 store.ts）。
 const store = useSettingsStore()
 // 国际化取词函数与当前实际语言：t 按当前语言从语言包取文案（模板与 toast/确认框共用），
@@ -42,6 +63,8 @@ const { t, locale } = useI18n()
 onMounted(() => {
   void store.load()
   if (tab.value === 'profile') void loadProfile()
+  if (tab.value === 'model' || tab.value === 'general') void loadModelsAndSettings()
+  if (tab.value === 'memory') void loadMemory()
 })
 // 当前设置分区，与路由 query.tab 双向绑定：读时缺省为 general（通用设置），写时 replace 路由而不新增历史记录，
 // 这样刷新/分享链接能停留在同一分区，浏览器后退也不会在分区之间来回跳。
@@ -79,8 +102,16 @@ watch(
   () => tab.value,
   (v) => {
     if (v === 'profile') void loadProfile()
+    if (v === 'model' || v === 'general') void loadModelsAndSettings()
+    if (v === 'memory') void loadMemory()
   },
 )
+// 切语言重拉当前分区真实数据：错误文案按新语言刷新、列表不空；
+// 记忆文本有未保存改动时不覆盖草稿（loadMemory 内按脏标记判断）。
+watch(locale, () => {
+  if (tab.value === 'model' || tab.value === 'general') void loadModelsAndSettings()
+  if (tab.value === 'memory') void loadMemory()
+})
 /** 保存姓名：非空校验后调 PATCH /me，成功以服务端返回为准并 toast，失败带消息提示。 */
 async function saveName(): Promise<void> {
   // 去首尾空格后的姓名，作为实际保存值
@@ -170,27 +201,35 @@ const pwdOld = ref('')
 const pwdNew = ref('')
 // 修改密码表单：确认新密码输入，须与 pwdNew 一致。
 const pwdNew2 = ref('')
-// 添加/编辑模型弹框是否打开。
+// 模型/设置域常驻错误文案：模型、记忆、个人偏好加载/操作失败时显示服务端 message，
+// 不靠几秒 toast；成功刷新后清除。为空不显示错误条。
+const modelsError = ref('')
+// 我可用的模型列表（GET /models）：启用的企业模型加我的个人模型，默认排第一。
+const modelRows = ref<ModelEntry[]>([])
+// 模型列表加载进行中标记：加载时表格显示占位文案。
+const modelsLoading = ref(false)
+// 企业是否允许添加个人模型：GET /models 不含此开关，进模型分区时尝试 GET /admin/settings
+// （管理员能读到准确值）；员工读不到（403）时先按开启处理，添加被 403 后再置为关闭并说明。
+const personalModelsAllowed = ref(true)
+// 添加/编辑个人模型弹框是否打开。
 const modelOpen = ref(false)
-// 正在编辑的模型在 demo.models 中的下标；-1 表示新增模式，弹框标题与保存逻辑据此区分。
-const editIdx = ref(-1)
-// 模型表单：服务名称，必填且不可与其它模型重名，保存后出现在聊天模型下拉框。
-const mName = ref('')
-// 模型表单：API 地址；留空保存时记为「—」表示未配置地址。
-const mUrl = ref('')
-// 模型表单：接口协议的存储枚举值（演示数据值，不随界面语言变化，展示时经 protoLabel 映射取词），默认 OpenAI 协议。
-const mProto = ref('OpenAI 协议')
-// 模型表单：API Key（密码框）；编辑时留空表示不修改已保存的 Key，填写则更换。演示版不落盘。
-const mKey = ref('')
+// 正在编辑的个人模型；为 null 表示新增模式，弹框标题与保存接口据此区分。
+const editingModel = ref<ModelEntry | null>(null)
+// 个人模型保存请求进行中标记：禁用弹框保存按钮防重复提交。
+const modelSaving = ref(false)
+// 个人设置（GET /me/settings）：默认模型偏好与三个开关；未加载时为 null，开关按契约默认值渲染。
+const mySettings = ref<MySettings | null>(null)
+// 个人记忆文本框当前内容：进入记忆分区时整段回填，编辑后点保存整段提交。
+const memoryText = ref('')
+// 个人记忆最近保存内容快照：与 memoryText 比对判断是否有未保存改动，切语言重拉不覆盖草稿。
+const memorySavedText = ref('')
+// 个人记忆最近更新时间（ISO 8601）；无记录时为 null，不显示更新时间行。
+const memoryUpdatedAt = ref<string | null>(null)
+// 个人记忆加载进行中标记：加载时文本框上方显示占位文案。
+const memoryLoading = ref(false)
+// 个人记忆保存/清空请求进行中标记：禁用保存与清空按钮防重复提交。
+const memorySaving = ref(false)
 
-// 接口协议存储枚举值 → 当前语言展示文案的映射：只改展示、不改数据值，未知枚举原样显示。
-// 参数 proto：模型记录里的协议存储值。返回展示文案。
-function protoLabel(proto: string): string {
-  if (proto === 'OpenAI 协议') return t('settings.model.protoOpenAI')
-  if (proto === 'Anthropic 协议') return t('settings.model.protoAnthropic')
-  if (proto === '私有化部署') return t('settings.model.protoPrivate')
-  return proto
-}
 // 处理头像文件选择：本地先校验图片类型与 5MB 上限，再调 PUT /me/avatar 上传，
 // 成功以服务端返回的新头像地址刷新展示；失败准确 toast，不假装已更换。
 // 参数 e：隐藏 file input 的 change 事件。返回 Promise。
@@ -486,49 +525,236 @@ async function logout(): Promise<void> {
   await auth.logout()
   void router.push('/login')
 }
-// 打开模型表单：i>=0 为编辑第 i 个模型并回填其值，i=-1 为新增并清空表单。
-// 回填时做演示数据归一化：私有化部署按 OpenAI 协议编辑，地址占位符（—/公司服务器）还原为空输入。无返回值。
-function openModelForm(i: number): void {
-  editIdx.value = i
-  // 表单数据来源：编辑时取现有模型，新增时取空模板（协议为存储枚举值）。
-  const md = i >= 0 ? demo.models[i]! : { name: '', proto: 'OpenAI 协议', url: '' }
-  mName.value = md.name
-  mProto.value = md.proto === '私有化部署' ? 'OpenAI 协议' : md.proto
-  mUrl.value = md.url === '—' || md.url === '公司服务器' ? '' : md.url
-  mKey.value = ''
+/**
+ * 报告模型/设置域错误：常驻错误条 + toast 双提示，文案经 apiErrorMessage
+ * （400/403/409 用服务端 message/details，如重名、个人模型已关闭、记忆已关闭）。
+ * @param err 捕获到的错误。
+ */
+function reportModelsError(err: unknown): void {
+  modelsError.value = apiErrorMessage(err, t)
+  demo.toast(modelsError.value)
+}
+
+/**
+ * 加载模型列表与个人设置（模型分区与通用设置个人偏好共用）：
+ * 并行拉 GET /models 与 GET /me/settings；另尝试 GET /admin/settings 探知
+ * 个人模型开关（管理员读得到准确值，员工 403 时按开启处理、添加被拒后再纠正，
+ * 探知失败不报错误条）。失败走常驻错误条，不假装空列表。
+ */
+async function loadModelsAndSettings(): Promise<void> {
+  modelsLoading.value = true
+  try {
+    // [rows, settings]：可用模型与个人设置并行拉取
+    const [rows, settings] = await Promise.all([listModels(), getMySettings()])
+    modelRows.value = rows
+    mySettings.value = settings
+    modelsError.value = ''
+    // 探知个人模型开关（仅模型分区需要，减少员工端无谓的 403 请求）：
+    // 成功以服务端值为准；失败（员工无权等）保持当前判断不报错
+    if (tab.value !== 'model') return
+    try {
+      // adminSettings：企业设置，管理员可读，含 allowPersonalModels 开关
+      const adminSettings = await getAdminSettings()
+      personalModelsAllowed.value = adminSettings.allowPersonalModels ?? true
+    } catch {
+      // 员工读不到企业设置属预期：先按开启展示添加入口，添加时若 403 再隐藏并说明
+    }
+  } catch (err) {
+    reportModelsError(err)
+  } finally {
+    modelsLoading.value = false
+  }
+}
+
+/** 打开个人模型表单：model 为待编辑的个人模型，传 null 为新增。无返回值。 */
+function openModelForm(model: ModelEntry | null): void {
+  editingModel.value = model
   modelOpen.value = true
 }
-// 保存模型表单：名称必填且不可与其它模型重名；编辑时原地更新并同步聊天当前模型名，新增时追加进列表。
-// 无参数（读表单字段）；无返回值。
-function saveModel(): void {
-  // 去首尾空格后的服务名称，作为实际保存与查重的值。
-  const n = mName.value.trim()
-  if (!n) return demo.toast(t('settings.model.enterName'))
-  if (demo.models.some((x, i) => x.name === n && i !== editIdx.value))
-    return demo.toast(t('settings.model.duplicateName'))
-  // 组装好的模型记录：名称、协议（存储枚举值）、地址（地址留空记为 —）。
-  const data = { name: n, proto: mProto.value, url: mUrl.value.trim() || '—' }
-  if (editIdx.value >= 0) {
-    // 编辑前的模型名：若聊天正用着这个模型，改名后需同步更新当前模型指向。
-    const old = demo.models[editIdx.value]!.name
-    demo.models[editIdx.value] = data
-    if (demo.currentModel === old) demo.currentModel = n
-    demo.toast(t(mKey.value ? 'settings.model.updatedWithKey' : 'settings.model.updated'))
-  } else {
-    demo.models.push(data)
-    demo.toast(t('settings.model.saved'))
+
+/**
+ * 保存个人模型表单（弹框 submit 事件）：新增调 POST /me/models，
+ * 编辑调 PATCH /me/models/{modelId}（Key 留空不传不改、勾选清除传空字符串）。
+ * 成功关弹框、重拉列表并刷新聊天模型 store 同步下拉；
+ * 403（企业已关闭个人模型）时隐藏添加入口并常驻说明，其余失败常驻服务端 message 且不关弹框。
+ * @param input 弹框组装的模型入参，见 ModelRequest。
+ */
+async function saveModel(input: ModelRequest): Promise<void> {
+  if (modelSaving.value) return
+  modelSaving.value = true
+  try {
+    if (editingModel.value) {
+      await updatePersonalModel(editingModel.value.id, input)
+      demo.toast(
+        t(input.apiKey ? 'settings.model.updatedWithKey' : 'settings.model.updated'),
+      )
+    } else {
+      await createPersonalModel(input)
+      demo.toast(t('settings.model.saved'))
+    }
+    modelOpen.value = false
+    editingModel.value = null
+    await loadModelsAndSettings()
+    // 刷新聊天模型下拉同一份数据，新增/改名后下拉同步
+    await modelsStore.load().catch(() => undefined)
+  } catch (err) {
+    // 企业开关已关闭：隐藏添加入口并说明，错误条同时显示服务端 message
+    if (err instanceof ApiError && err.status === 403) personalModelsAllowed.value = false
+    reportModelsError(err)
+  } finally {
+    modelSaving.value = false
   }
-  modelOpen.value = false
 }
-// 删除第 i 个模型：先弹应用内确认框；若删的正是聊天当前模型，自动切到列表第一个（无剩余则置空）。
-// 参数 i：模型下标。返回 Promise，确认框等待期间挂起。
-async function delModel(i: number): Promise<void> {
-  // 待删除的模型名，用于确认文案、当前模型比对与 toast。
-  const n = demo.models[i]!.name
-  if (!(await confirmDialog({ message: t('settings.model.confirmDelete', { name: n }), danger: true }))) return
-  demo.models.splice(i, 1)
-  if (demo.currentModel === n) demo.currentModel = demo.models[0]?.name ?? ''
-  demo.toast(t('settings.model.deleted', { name: n }))
+
+/**
+ * 删除个人模型：先弹应用内确认框，确认后调 DELETE /me/models/{modelId}，
+ * 成功重拉列表并刷新聊天模型下拉；失败常驻服务端 message。
+ * @param model 待删除的个人模型条目。
+ */
+async function delModel(model: ModelEntry): Promise<void> {
+  if (
+    !(await confirmDialog({
+      message: t('settings.model.confirmDelete', { name: model.name }),
+      danger: true,
+    }))
+  )
+    return
+  try {
+    await deletePersonalModel(model.id)
+    demo.toast(t('settings.model.deleted', { name: model.name }))
+    await loadModelsAndSettings()
+    await modelsStore.load().catch(() => undefined)
+  } catch (err) {
+    reportModelsError(err)
+  }
+}
+
+/**
+ * 加载个人记忆与个人设置（记忆分区）：并行拉 GET /me/memory 与 GET /me/settings
+ * （memoryEnabled 开关在此分区）。文本框有未保存改动时不覆盖草稿，
+ * 只刷新开关与更新时间；失败走常驻错误条。
+ */
+async function loadMemory(): Promise<void> {
+  memoryLoading.value = true
+  try {
+    // [memory, settings]：记忆文本与个人设置并行拉取
+    const [memory, settings] = await Promise.all([getMyMemory(), getMySettings()])
+    mySettings.value = settings
+    // 无未保存改动才回填文本框，切语言/重进分区不丢草稿
+    if (memoryText.value === memorySavedText.value) {
+      memoryText.value = memory.content
+      memorySavedText.value = memory.content
+    }
+    memoryUpdatedAt.value = memory.updatedAt ?? null
+    modelsError.value = ''
+  } catch (err) {
+    reportModelsError(err)
+  } finally {
+    memoryLoading.value = false
+  }
+}
+
+/**
+ * 保存个人记忆文本框：整段调 PUT /me/memory。记忆开关关闭且内容非空时
+ * 本地先提示先开启（与服务端 409 同口径，不发请求）；成功更新快照与更新时间。
+ */
+async function saveMemory(): Promise<void> {
+  if (memorySaving.value) return
+  if (mySettings.value?.memoryEnabled === false && memoryText.value.trim()) {
+    modelsError.value = t('settings.memory.disabledSaveHint')
+    demo.toast(modelsError.value)
+    return
+  }
+  memorySaving.value = true
+  try {
+    // saved：保存后的记忆文本与更新时间，以服务端返回为准
+    const saved = await updateMyMemory(memoryText.value)
+    memoryText.value = saved.content
+    memorySavedText.value = saved.content
+    memoryUpdatedAt.value = saved.updatedAt ?? null
+    modelsError.value = ''
+    demo.toast(t('settings.memory.saved'))
+  } catch (err) {
+    reportModelsError(err)
+  } finally {
+    memorySaving.value = false
+  }
+}
+
+/** 清空个人记忆：确认后保存空字符串（开关关闭时也允许），成功清空文本框与快照。 */
+async function clearMemory(): Promise<void> {
+  if (memorySaving.value) return
+  if (!(await confirmDialog({ message: t('settings.memory.confirmClear'), danger: true }))) return
+  memorySaving.value = true
+  try {
+    // saved：清空后的记忆（内容为空字符串）
+    const saved = await updateMyMemory('')
+    memoryText.value = saved.content
+    memorySavedText.value = saved.content
+    memoryUpdatedAt.value = saved.updatedAt ?? null
+    modelsError.value = ''
+    demo.toast(t('settings.memory.cleared'))
+  } catch (err) {
+    reportModelsError(err)
+  } finally {
+    memorySaving.value = false
+  }
+}
+
+/**
+ * 修改个人设置单字段并提示已保存：默认模型、记忆开关、通知开关共用。
+ * 只传要改的字段，成功以服务端返回的完整设置刷新本地状态；
+ * 失败常驻服务端 message，本地状态保持原值（开关/下拉自动回弹）。
+ * @param patch 要改的字段，见 MySettings。
+ * @param toastKey 成功 toast 的语言包键。
+ */
+async function saveMySettings(patch: MySettings, toastKey: string): Promise<void> {
+  try {
+    mySettings.value = await updateMySettings(patch)
+    modelsError.value = ''
+    demo.toast(t(toastKey))
+  } catch (err) {
+    reportModelsError(err)
+  }
+}
+
+/**
+ * 切换个人记忆开关：调 PUT /me/settings 的 memoryEnabled，
+ * 关闭不删已有内容；失败开关回弹并常驻提示。
+ */
+async function toggleMemoryEnabled(): Promise<void> {
+  // on：目标开关状态，当前值的取反；未加载时按契约默认开启处理
+  const on = !(mySettings.value?.memoryEnabled ?? true)
+  await saveMySettings(
+    { memoryEnabled: on },
+    on ? 'settings.memory.enabledOn' : 'settings.memory.enabledOff',
+  )
+}
+
+/**
+ * 修改我的默认模型（通用设置个人偏好下拉）：选企业默认传空字符串清除偏好，
+ * 选具体模型传其 id；成功后同步聊天模型 store 选中态。
+ * @param e 下拉 change 事件，value 为模型 id 或空串（企业默认）。
+ */
+async function changeDefaultModel(e: Event): Promise<void> {
+  // modelId：所选模型标识，空串表示跟随企业默认
+  const modelId = (e.target as HTMLSelectElement).value
+  await saveMySettings({ defaultModelId: modelId }, 'settings.personal.defaultModelSaved')
+  // 保存成功（本地设置已更新为所选值）才同步聊天下拉选中，避免失败时误切
+  if ((mySettings.value?.defaultModelId ?? '') === modelId) {
+    if (modelId) modelsStore.select(modelId)
+    else await modelsStore.load().catch(() => undefined)
+  }
+}
+
+/**
+ * 切换通知开关（任务完成/审批结果）：调 PUT /me/settings 对应字段。
+ * @param field 要切换的开关字段名。
+ */
+async function toggleNotify(field: 'notifyTaskDone' | 'notifyApproval'): Promise<void> {
+  // on：目标开关状态，当前值的取反；未加载时按契约默认开启处理
+  const on = !(mySettings.value?.[field] ?? true)
+  await saveMySettings({ [field]: on }, 'settings.personal.saved')
 }
 </script>
 
@@ -637,58 +863,126 @@ async function delModel(i: number): Promise<void> {
             </button>
           </p>
         </template>
-        <!-- 分区：添加模型（模型列表表格 + 添加入口，编辑/删除逐行操作；协议列展示文案经 protoLabel 映射） -->
+        <!-- 分区：添加模型（真实接口：企业模型只读标注来源，个人模型可编辑/删除；
+             企业开关关闭个人模型时隐藏添加入口并说明） -->
         <template v-else-if="tab === 'model'">
           <div style="display: flex; justify-content: space-between; align-items: center">
             <h3 style="margin: 0">{{ t('settings.model.listTitle') }}</h3>
-            <button class="primary" @click="openModelForm(-1)">
+            <button v-if="personalModelsAllowed" class="primary" @click="openModelForm(null)">
               {{ t('settings.model.add') }}
             </button>
           </div>
+          <p class="muted" style="font-size: 13px; line-height: 1.6">{{ t('settings.model.hint') }}</p>
+          <!-- 模型/设置域持久错误条：加载/操作失败常驻提示（服务端 message），不靠几秒 toast -->
+          <div v-if="modelsError" class="errorBar" role="alert">
+            <span>{{ modelsError }}</span>
+            <button class="ghostBtn" @click="loadModelsAndSettings">{{ t('common.retry') }}</button>
+            <button class="ghostBtn" @click="modelsError = ''">{{ t('common.close') }}</button>
+          </div>
+          <p v-if="!personalModelsAllowed" class="muted" style="font-size: 13px; line-height: 1.6">
+            {{ t('settings.model.personalDisabled') }}
+          </p>
           <table style="margin-top: 14px">
             <thead>
               <tr>
                 <th>{{ t('settings.model.colModel') }}</th>
-                <th>{{ t('settings.model.colProtocol') }}</th>
+                <th>{{ t('settings.model.colSource') }}</th>
                 <th>{{ t('settings.model.colApiUrl') }}</th>
+                <th>{{ t('settings.model.colDeepThinking') }}</th>
                 <th style="text-align: right">{{ t('settings.model.colActions') }}</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(md, i) in demo.models" :key="md.name">
+              <tr v-for="md in modelRows" :key="md.id">
                 <td>
                   <b>{{ md.name }}</b>
+                  <span v-if="md.isDefault" class="badgeOn" style="margin-left: 6px">
+                    {{ t('settings.model.defaultBadge') }}
+                  </span>
+                  <div class="muted" style="font-size: 12px">{{ md.modelName }}</div>
                 </td>
-                <td class="muted">{{ protoLabel(md.proto) }}</td>
-                <td class="muted">{{ md.url }}</td>
+                <td class="muted">
+                  {{
+                    md.source === 'company'
+                      ? t('settings.model.sourceCompany')
+                      : t('settings.model.sourcePersonal')
+                  }}
+                </td>
+                <!-- 企业模型地址不下发员工端，显示占位；个人模型显示本人地址 -->
+                <td class="muted">{{ md.baseUrl || '—' }}</td>
+                <td class="muted">
+                  {{
+                    md.supportsDeepThinking
+                      ? t('settings.model.deepSupported')
+                      : t('settings.model.deepUnsupported')
+                  }}
+                </td>
                 <td style="text-align: right; white-space: nowrap">
-                  <button @click="openModelForm(i)">{{ t('settings.actions.edit') }}</button>
-                  <button style="margin-left: 8px" @click="delModel(i)">
-                    {{ t('settings.actions.delete') }}
-                  </button>
+                  <template v-if="md.source === 'personal'">
+                    <button class="ghostBtn" @click="openModelForm(md)">
+                      {{ t('settings.actions.edit') }}
+                    </button>
+                    <button class="ghostBtn danger" style="margin-left: 8px" @click="delModel(md)">
+                      {{ t('settings.actions.delete') }}
+                    </button>
+                  </template>
+                  <span v-else class="muted">{{ t('settings.model.readOnly') }}</span>
+                </td>
+              </tr>
+              <tr v-if="!modelRows.length">
+                <td colspan="5" class="muted">
+                  {{
+                    modelsLoading
+                      ? t('settings.model.loading')
+                      : modelsError || t('settings.model.empty')
+                  }}
                 </td>
               </tr>
             </tbody>
           </table>
         </template>
-        <!-- 分区：个人记忆数据管理（可直接编辑的记忆文本框，保存/预览） -->
+        <!-- 分区：个人记忆数据管理（真实接口：单文本框整段编辑保存/清空 + 记忆开关） -->
         <template v-else-if="tab === 'memory'">
           <h3>{{ t('settings.memory.title') }}</h3>
           <p class="muted">{{ t('settings.memory.desc') }}</p>
-          <textarea v-model="demo.memoryText" class="memText" />
-          <p style="display: flex; gap: 10px">
-            <button class="primary" @click="demo.toast(t('settings.memory.saved'))">
-              {{ t('settings.actions.save') }}
+          <!-- 记忆分区持久错误条：与模型分区共用 modelsError -->
+          <div v-if="modelsError" class="errorBar" role="alert">
+            <span>{{ modelsError }}</span>
+            <button class="ghostBtn" @click="loadMemory">{{ t('common.retry') }}</button>
+            <button class="ghostBtn" @click="modelsError = ''">{{ t('common.close') }}</button>
+          </div>
+          <!-- 记忆开关行：关闭后 AI 不再读写记忆，保存非空被拦截、清空仍可 -->
+          <div class="row">
+            <span>
+              {{ t('settings.memory.enabled') }}<br>
+              <span class="muted" style="font-size: 12px">{{ t('settings.memory.enabledDesc') }}</span>
+            </span>
+            <CapSwitch
+              :on="mySettings?.memoryEnabled ?? true"
+              :label="t('settings.memory.enabled')"
+              @toggle="toggleMemoryEnabled"
+            />
+          </div>
+          <p v-if="memoryLoading" class="muted">{{ t('settings.memory.loading') }}</p>
+          <textarea v-model="memoryText" class="memText" maxlength="10000" />
+          <p class="muted" style="font-size: 12px">
+            {{ t('settings.memory.charCount', { count: memoryText.length }) }}
+            <template v-if="memoryUpdatedAt">
+              · {{ t('settings.memory.updatedAt', { time: formatActiveAt(memoryUpdatedAt) }) }}
+            </template>
+          </p>
+          <p style="display: flex; gap: 10px; flex-wrap: wrap">
+            <button class="primary" :disabled="memorySaving" @click="saveMemory">
+              {{ memorySaving ? t('settings.memory.saving') : t('settings.actions.save') }}
             </button>
             <button
               class="ghostBtn"
-              @click="
-                demo.toast(
-                  t('settings.memory.previewToast', { text: demo.memoryText.slice(0, 40) }),
-                )
-              "
+              @click="demo.toast(t('settings.memory.previewToast', { text: memoryText.slice(0, 40) }))"
             >
               {{ t('settings.memory.preview') }}
+            </button>
+            <button class="ghostBtn danger" :disabled="memorySaving" @click="clearMemory">
+              {{ t('settings.memory.clear') }}
             </button>
           </p>
         </template>
@@ -731,6 +1025,65 @@ async function delModel(i: number): Promise<void> {
         <!-- 分区：通用设置（语言、工作目录、全局快捷键、服务端地址、客户端更新、诊断与日志） -->
         <template v-else>
           <h3>{{ t('settings.general.title') }}</h3>
+          <!-- 个人偏好（服务端个人设置）：默认模型选择与通知开关，改动即调 PUT /me/settings -->
+          <h3 style="margin: 22px 0 4px">{{ t('settings.personal.title') }}</h3>
+          <div v-if="modelsError" class="errorBar" role="alert">
+            <span>{{ modelsError }}</span>
+            <button class="ghostBtn" @click="loadModelsAndSettings">{{ t('common.retry') }}</button>
+            <button class="ghostBtn" @click="modelsError = ''">{{ t('common.close') }}</button>
+          </div>
+          <div class="row">
+            <span>
+              {{ t('settings.personal.defaultModel') }}<br>
+              <span class="muted" style="font-size: 12px">
+                {{ t('settings.personal.defaultModelDesc') }}
+              </span>
+            </span>
+            <select :value="mySettings?.defaultModelId ?? ''" @change="changeDefaultModel">
+              <option value="">{{ t('settings.personal.followCompanyDefault') }}</option>
+              <!-- 偏好模型已被停用/删除时明示失效，不假装跟随企业默认 -->
+              <option
+                v-if="
+                  mySettings?.defaultModelId &&
+                    !modelRows.some((md) => md.id === mySettings?.defaultModelId)
+                "
+                :value="mySettings.defaultModelId"
+              >
+                {{ t('settings.personal.defaultModelStale') }}
+              </option>
+              <option v-for="md in modelRows" :key="md.id" :value="md.id">
+                {{ md.name
+                }}<template v-if="md.source === 'personal'">
+                  （{{ t('settings.model.sourcePersonal') }}）</template>
+              </option>
+            </select>
+          </div>
+          <div class="row">
+            <span>
+              {{ t('settings.personal.notifyTaskDone') }}<br>
+              <span class="muted" style="font-size: 12px">
+                {{ t('settings.personal.notifyTaskDoneDesc') }}
+              </span>
+            </span>
+            <CapSwitch
+              :on="mySettings?.notifyTaskDone ?? true"
+              :label="t('settings.personal.notifyTaskDone')"
+              @toggle="toggleNotify('notifyTaskDone')"
+            />
+          </div>
+          <div class="row">
+            <span>
+              {{ t('settings.personal.notifyApproval') }}<br>
+              <span class="muted" style="font-size: 12px">
+                {{ t('settings.personal.notifyApprovalDesc') }}
+              </span>
+            </span>
+            <CapSwitch
+              :on="mySettings?.notifyApproval ?? true"
+              :label="t('settings.personal.notifyApproval')"
+              @toggle="toggleNotify('notifyApproval')"
+            />
+          </div>
           <div class="row">
             <span>{{ t('settings.general.language') }}<br><span
               class="muted"
@@ -910,36 +1263,17 @@ async function delModel(i: number): Promise<void> {
         </button>
       </div>
     </Modal>
-    <!-- 添加/编辑模型弹框：服务名称、API 地址、接口协议、API Key，含连通测试；
-         协议下拉的 value 为存储枚举值、显示文案经 protoLabel 映射 -->
-    <Modal
+    <!-- 添加/编辑个人模型弹框：共用 ModelFormModal（无协议选择，Key 留空不改，含真实测试连通） -->
+    <ModelFormModal
       v-if="modelOpen"
-      :title="editIdx >= 0 ? t('settings.model.edit') : t('settings.model.add')"
+      :title="editingModel ? t('settings.model.edit') : t('settings.model.add')"
+      :initial="editingModel"
+      label-prefix="settings.model"
+      :test-fn="testPersonalModel"
+      :saving="modelSaving"
       @close="modelOpen = false"
-    >
-      <label class="flab">{{ t('settings.model.formName') }}</label>
-      <input v-model="mName" :placeholder="t('settings.model.formNamePlaceholder')">
-      <label class="flab">{{ t('settings.model.formApiUrl') }}</label>
-      <input v-model="mUrl" placeholder="https://…">
-      <label class="flab">{{ t('settings.model.formProtocol') }}</label>
-      <select v-model="mProto">
-        <option value="OpenAI 协议">{{ protoLabel('OpenAI 协议') }}</option>
-        <option value="Anthropic 协议">{{ protoLabel('Anthropic 协议') }}</option>
-      </select>
-      <label class="flab">{{ t('settings.model.formApiKey') }}</label>
-      <input
-        v-model="mKey"
-        type="password"
-        :placeholder="editIdx >= 0 ? t('settings.model.apiKeyPlaceholderEdit') : '••••••••'"
-      >
-      <div class="modalBtns">
-        <button @click="demo.toast(t('settings.model.testOk'))">
-          {{ t('settings.model.testConnection') }}
-        </button>
-        <button class="primary" @click="saveModel">{{ t('settings.actions.save') }}</button>
-        <button @click="modelOpen = false">{{ t('settings.actions.cancel') }}</button>
-      </div>
-    </Modal>
+      @submit="saveModel"
+    />
   </section>
 </template>
 
@@ -1046,11 +1380,14 @@ section.page {
   table td {
     word-break: break-all;
   }
-  // 模型表：API URL 列加宽、操作列定宽，避免网址在域名中间断行（如 .co/m）
-  table th:nth-child(3) {
-    width: 36%;
+  // 模型表：来源/深度思考列定宽、操作列定宽，API 地址列自适应断行
+  table th:nth-child(2) {
+    width: 92px;
   }
   table th:nth-child(4) {
+    width: 84px;
+  }
+  table th:nth-child(5) {
     width: 176px;
   }
   .memText {
@@ -1067,6 +1404,24 @@ section.page {
   gap: 10px;
   justify-content: center;
   margin-top: 20px;
+}
+// 持久错误条：浅红底红字，按钮复用既有 ghostBtn，靠右排列（与管理页 errorBar 同口径）
+.errorBar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin: 14px 0;
+  font-size: 13px;
+  flex-wrap: wrap;
+  span {
+    flex: 1;
+    min-width: 200px;
+  }
 }
 .modeRows {
   display: flex;

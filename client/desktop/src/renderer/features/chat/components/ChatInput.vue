@@ -5,13 +5,18 @@
  * 职责：收集问题文本与本次发送选项（深度思考、智能搜索联网、附件），
  * 点发送或按 Enter 时通过 send 事件交给父组件处理，本组件不直接发消息；
  * 任务模式下工具行额外出现工作区与权限选择。
+ * 模型下拉接真实接口 GET /models（经 modelStore，与设置页同一份数据），
+ * 默认选中个人偏好或企业默认，深度思考可用性按所选模型 supportsDeepThinking；
+ * 聊天发送本期仍是演示，只换模型数据来源。
  * 上传文件、语音录入属本地能力，调用前先查设置里的授权开关，未授权只提示不执行。
  */
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppIcon from '@/components/AppIcon.vue'
 import { useSettingsStore } from '@/features/settings/store'
 import { useDemoStore } from '@/lib/demo/store'
+import { apiErrorMessage } from '@/lib/api/permissions'
+import { useModelsStore } from '../modelStore'
 import { useChatStore } from '../store'
 
 /**
@@ -25,8 +30,10 @@ const emit = defineEmits<{
 }>()
 /** 国际化取词函数与当前语言：界面文案经 t() 取词，语音识别语言跟随 locale。 */
 const { t, locale } = useI18n()
-/** 演示 store：提供可选模型列表与当前模型，并用 toast 做操作反馈。 */
+/** 演示 store：本组件只用其 toast 做操作反馈（模型已接真实接口）。 */
 const demo = useDemoStore()
+/** 可用模型 store：GET /models 列表与当前选中，默认个人偏好或企业默认。 */
+const modelsStore = useModelsStore()
 /** 设置 store：读取本地能力授权开关（选择文件、麦克风），未授权时拦截对应操作。 */
 const settingsStore = useSettingsStore()
 /** 聊天 store：读取当前模式（聊天/任务）决定工具行形态，并读取生成状态决定是否显示停止按钮。 */
@@ -49,6 +56,27 @@ const recording = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 /** 文本框 DOM 引用，用于自适应高度与回填问题后聚焦。 */
 const area = ref<HTMLTextAreaElement | null>(null)
+/** 当前所选模型是否支持深度思考：不支持时深度思考按钮禁用并自动取消选中。 */
+const deepSupported = computed(() => modelsStore.selected?.supportsDeepThinking ?? false)
+/**
+ * 拉取可用模型列表（挂载与切语言时）：失败 toast 服务端 message，
+ * 下拉显示暂无可用模型，不假装有演示模型可选。
+ */
+async function loadModels(): Promise<void> {
+  try {
+    await modelsStore.load()
+  } catch (err) {
+    demo.toast(t('chat.modelLoadFailed', { message: apiErrorMessage(err, t) }))
+  }
+}
+// 挂载即拉模型列表：默认选中个人偏好或企业默认（modelStore 内口径）
+onMounted(() => void loadModels())
+// 切语言重拉模型列表：错误文案按新语言刷新，选中仍可用时保留不空
+watch(locale, () => void loadModels())
+// 所选模型不支持深度思考时自动取消深度思考选中，避免带着不可用选项发送
+watch(deepSupported, (supported) => {
+  if (!supported) deep.value = false
+})
 /** 是否可发送：文本去空格后非空才允许，发送按钮据此置灰。 */
 const canSend = computed(() => text.value.trim().length > 0)
 /** 输入框占位文案：任务模式引导描述任务，聊天模式说明发送快捷键与拖文件提问；随当前语言取词。 */
@@ -248,11 +276,28 @@ function voiceIn(): void {
         <option value="完全访问">{{ t('chat.permFull') }}</option>
         <option value="只读权限">{{ t('chat.permReadonly') }}</option>
       </select>
-      <button class="tbtn" :class="{ on: deep }" @click="deep = !deep">
+      <button
+        class="tbtn"
+        :class="{ on: deep }"
+        :disabled="!deepSupported"
+        :title="deepSupported ? t('chat.deepThink') : t('chat.deepThinkUnsupported')"
+        @click="deep = !deep"
+      >
         {{ t('chat.deepThink') }}
       </button>
-      <select v-model="demo.currentModel" :title="t('chat.modelLabel')">
-        <option v-for="md in demo.models" :key="md.name">{{ md.name }}</option>
+      <!-- 模型下拉：选项只来自 GET /models，个人模型标注来源；无可用模型时禁用占位 -->
+      <select
+        v-model="modelsStore.selectedId"
+        :title="t('chat.modelLabel')"
+        :disabled="!modelsStore.items.length"
+      >
+        <option v-if="!modelsStore.items.length" value="">
+          {{ modelsStore.loading ? t('chat.modelLoading') : t('chat.modelNone') }}
+        </option>
+        <option v-for="md in modelsStore.items" :key="md.id" :value="md.id">
+          {{ md.name
+          }}<template v-if="md.source === 'personal'">（{{ t('chat.modelSourcePersonal') }}）</template>
+        </option>
       </select>
       <button class="tbtn" @click="pickFiles">
         <AppIcon name="clip" /> {{ t('chat.upload') }}
@@ -367,6 +412,10 @@ function voiceIn(): void {
   .tools .tbtn:hover {
     background: #f3f1ed;
     color: var(--sw-text-strong);
+  }
+  .tbtn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
   .tbtn.on {
     background: var(--sw-sidebar-hover);

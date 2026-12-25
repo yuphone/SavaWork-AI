@@ -1,6 +1,7 @@
 /**
- * 演示数据层（Pinia store）：在正式服务端接口接通前，用本地内存数据
- * 撑起全部页面的演示与评审——聊天、资料库、审批、审计、自动化等状态都在这里。
+ * 演示数据层（Pinia store）：尚未接真实接口的页面用本地内存数据
+ * 撑起演示与评审——审计、自动化、低分回答等状态都在这里；
+ * 模型、个人记忆已接模型/设置域真实接口（lib/api/models），不在此演示。
  * 数据为写死的示例（人名、文档、时间均为演示内容），交互只改内存、不落盘、
  * 刷新即还原；正式接口接入后由 lib/api 的 REST 调用逐项替换，
  * 页面组件只认这里暴露的字段名，不感知数据来源。
@@ -12,16 +13,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { nowStamp } from '@/lib/format'
-
-/** 可选模型条目：模型选择器与管理页模型列表共用。 */
-export interface ModelItem {
-  /** 模型显示名，也是 currentModel 选中态的比对键。 */
-  name: string
-  /** 接入方式说明，如「私有化部署」或「OpenAI 协议」，仅作展示。 */
-  proto: string
-  /** 模型服务地址；公司私有模型写「公司服务器」表示走企业内网、不填公网地址。 */
-  url: string
-}
 
 /** 一条权限申请：员工申请查看无权文档，管理员在审批列表处理。 */
 export interface ApplyItem {
@@ -111,16 +102,6 @@ export const useDemoStore = defineStore('demo', () => {
     clearTimeout(toastTimer)
     toastTimer = setTimeout(() => (toastText.value = ''), 2600)
   }
-
-  /** 可选模型列表：首项为公司私有模型，其余为公网模型示例，供模型选择与管理页展示。 */
-  const models = ref<ModelItem[]>([
-    { name: '公司私有模型', proto: '私有化部署', url: '公司服务器' },
-    { name: 'DeepSeek', proto: 'OpenAI 协议', url: 'https://api.deepseek.com' },
-    { name: 'Qwen', proto: 'OpenAI 协议', url: 'https://dashscope.aliyuncs.com' },
-    { name: 'GPT（API）', proto: 'OpenAI 协议', url: 'https://api.openai.com' },
-  ])
-  /** 当前选中的模型名（与 models 中某项的 name 对应）；默认公司私有模型，体现数据不出企业。 */
-  const currentModel = ref('公司私有模型')
 
   /** 角色列表：部门与职级混合的权限分组，资料可见范围与员工归属都从中取值。 */
   const roles = ref(['销售部', '财务部', '人事部', '高管', '普通员工'])
@@ -321,10 +302,6 @@ export const useDemoStore = defineStore('demo', () => {
       time: '2026-12-23 16:40',
     },
   ])
-  /** 个人记忆演示文本：员工自述偏好与工作背景，设置页可编辑，回答时作为个性化上下文。 */
-  const memoryText = ref(
-    '偏好简洁的回答。\n常用工作区：默认工作区。\n负责华东区销售，每周五要交周报。',
-  )
   /** 已添加的插件名列表：插件页点「添加」后记入，初始为空表示尚未添加任何插件。 */
   const addedPlugins = ref<string[]>([])
 
@@ -333,8 +310,6 @@ export const useDemoStore = defineStore('demo', () => {
     sidebarMini,
     toastText,
     toast,
-    models,
-    currentModel,
     roles,
     staff,
     library,
@@ -344,7 +319,6 @@ export const useDemoStore = defineStore('demo', () => {
     addAudit,
     autoTasks,
     lowAnswers,
-    memoryText,
     addedPlugins,
   }
 })

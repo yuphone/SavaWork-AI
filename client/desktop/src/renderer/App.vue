@@ -15,6 +15,7 @@ import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { useDemoStore } from '@/lib/demo/store'
 import { useChatStore } from '@/features/chat/store'
+import { useModelsStore } from '@/features/chat/modelStore'
 import { shouldRemindUpdate } from '@shared/settings'
 import UpdatePrompt from '@/components/UpdatePrompt.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
@@ -22,8 +23,10 @@ import { useSettingsStore } from '@/features/settings/store'
 import { desktop } from '@/lib/desktop'
 // 国际化取词函数：标题栏与状态栏文案走 shell/common 语言包，随语言切换刷新
 const { t } = useI18n()
-// 演示数据 store：侧栏收起状态、当前模型名、全局 toast 文案
+// 演示数据 store：侧栏收起状态与全局 toast 文案（当前模型已接真实接口）
 const demo = useDemoStore()
+// 可用模型 store：状态栏当前模型名与聊天输入框下拉同一份 GET /models 数据
+const modelsStore = useModelsStore()
 // 聊天 store：模板末尾隐藏引用其 mode 以保持响应式订阅
 const chat = useChatStore()
 // 当前路由：用于判断是否在登录页
@@ -107,7 +110,7 @@ onMounted(async () => {
     <div class="statusbar">
       <span>{{ t('shell.statusConnected') }}</span>
       <span>{{ t('shell.statusWorkspace', { path: settingsStore.settings?.workDir ?? '~/SavaWork' }) }}</span>
-      <span>{{ t('shell.statusModel', { model: demo.currentModel }) }}</span>
+      <span>{{ t('shell.statusModel', { model: modelsStore.selectedName || t('chat.modelNone') }) }}</span>
       <span style="margin-left: auto">{{ t('shell.statusShortcuts') }}</span>
       <span>v{{ settingsStore.appVersion || '0.1.0' }}</span>
     </div>

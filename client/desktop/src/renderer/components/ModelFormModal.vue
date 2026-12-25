@@ -1,0 +1,251 @@
+<script setup lang="ts">
+/**
+ * 模型添加/编辑弹框（设置页个人模型与管理页企业模型共用）：
+ * 服务名称、模型名、API 地址、API Key（密码框）、深度思考开关与测试连通。
+ * 只支持 OpenAI 兼容协议，不设协议选择。Key 编辑时留空表示不修改，
+ * 勾选「清除已保存的 Key」才传空字符串清除；新增时留空为无 Key 模型。
+ * 组件只收集表单并经 submit 事件交回父级调接口（个人/企业接口不同），
+ * 测试连通经父级传入的 testFn 调对应测试接口，结果常驻显示在弹框内，
+ * 失败不关弹框，用户改完可再测。按钮复用既有 ghostBtn/primary 样式。
+ * 文案按 labelPrefix 取词（settings.model 与 admin.models 键名一致）。
+ */
+import { ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+import CapSwitch from '@/components/CapSwitch.vue'
+import Modal from '@/components/Modal.vue'
+import { apiErrorMessage } from '@/lib/api/permissions'
+import type { ModelEntry, ModelRequest, ModelTestResult } from '@/lib/api/models'
+
+/** 组件入参：标题、编辑对象、文案前缀、测试函数与保存中标记。 */
+const props = defineProps<{
+  /** 弹框标题，由父级按当前语言与新增/编辑取词后传入。 */
+  title: string
+  /** 正在编辑的模型；为 null 表示新增模式，表单清空。 */
+  initial: ModelEntry | null
+  /** 文案键前缀：settings.model（个人模型）或 admin.models（企业模型），两处键名一致。 */
+  labelPrefix: 'settings.model' | 'admin.models'
+  /** 测试连通函数：父级传个人或企业测试接口，入参为当前表单组装的 ModelRequest。 */
+  testFn: (input: ModelRequest) => Promise<ModelTestResult>
+  /** 保存请求进行中标记：父级调保存接口期间为 true，禁用保存按钮防重复提交。 */
+  saving: boolean
+}>()
+/** 组件事件：close 关闭弹框；submit 提交表单（父级调保存接口，成功后自行关闭）。 */
+const emit = defineEmits<{
+  /** 用户点取消或遮罩时发出，无参数。 */
+  close: []
+  /** 用户点保存且本地校验通过时发出，input 为组装好的模型入参（Key 语义见文件头）。 */
+  submit: [input: ModelRequest]
+}>()
+/** 国际化取词函数：表单文案按 labelPrefix 前缀取词，切语言即时生效。 */
+const { t } = useI18n()
+
+/** 表单：服务名称，必填 1–50 字，保存后出现在聊天模型下拉框。 */
+const name = ref(props.initial?.name ?? '')
+/** 表单：服务商处真实模型名，必填 1–200 字。 */
+const modelName = ref(props.initial?.modelName ?? '')
+/** 表单：API 地址，必填 ≤1000 字；企业模型可内网，个人模型只许公网 https（服务端校验）。 */
+const baseUrl = ref(props.initial?.baseUrl ?? '')
+/** 表单：API Key（密码框）；编辑时留空不修改，填写则更换，新增时留空为无 Key。 */
+const apiKey = ref('')
+/** 表单：是否清除已保存的 Key（仅编辑模式）：勾选后保存传空字符串，Key 输入框禁用。 */
+const clearKey = ref(false)
+/** 表单：是否支持深度思考，决定聊天输入框深度思考开关可用性。 */
+const deepThinking = ref(props.initial?.supportsDeepThinking ?? false)
+/** 测试连通进行中标记：禁用测试按钮防重复发最小对话请求。 */
+const testing = ref(false)
+/** 测试结果文案：成功带耗时、失败带服务端归类原因，常驻显示在弹框内；为空不显示。 */
+const testResult = ref('')
+/** 测试结果是否成功：决定结果文案颜色（成功绿、失败红）。 */
+const testOk = ref(false)
+/** 表单本地校验/测试接口错误文案：常驻显示在弹框内，不靠几秒 toast；为空不显示。 */
+const formError = ref('')
+
+/**
+ * 组装当前表单为模型入参并做本地必填校验（名称/模型名/地址），
+ * 校验失败把文案写进 formError 常驻提示并返回 null。
+ * Key 语义：勾选清除传空字符串；填写了传填写值；编辑留空不传（不修改）；
+ * 新增留空不传（无 Key 模型）。
+ * @returns 组装好的 ModelRequest；校验未通过时为 null。
+ */
+function buildInput(): ModelRequest | null {
+  formError.value = ''
+  // trimmedName/trimmedModelName/trimmedBaseUrl：去首尾空格后的实际提交值
+  const trimmedName = name.value.trim()
+  const trimmedModelName = modelName.value.trim()
+  const trimmedBaseUrl = baseUrl.value.trim()
+  if (!trimmedName) {
+    formError.value = t(`${props.labelPrefix}.enterName`)
+    return null
+  }
+  if (!trimmedModelName) {
+    formError.value = t(`${props.labelPrefix}.enterModelName`)
+    return null
+  }
+  if (!trimmedBaseUrl) {
+    formError.value = t(`${props.labelPrefix}.enterApiUrl`)
+    return null
+  }
+  return {
+    name: trimmedName,
+    modelName: trimmedModelName,
+    baseUrl: trimmedBaseUrl,
+    ...(clearKey.value ? { apiKey: '' } : apiKey.value ? { apiKey: apiKey.value } : {}),
+    supportsDeepThinking: deepThinking.value,
+  }
+}
+
+/**
+ * 点「测试连通」：用当前表单值调父级传入的测试接口（不落库），
+ * 结果常驻显示在弹框内：成功带耗时毫秒，失败显示服务端归类原因；
+ * 测试接口本身报错（400 地址不合规等）显示服务端 message。
+ * 编辑时 Key 留空按无 Key 测试，弹框内有文案提醒重新填写已保存 Key。
+ */
+async function runTest(): Promise<void> {
+  // input：当前表单组装的测试入参，校验未通过为 null 不发请求
+  const input = buildInput()
+  if (!input || testing.value) return
+  testing.value = true
+  testResult.value = ''
+  try {
+    // result：服务端连通测试结果（ok/耗时/失败原因）
+    const result = await props.testFn(input)
+    testOk.value = result.ok
+    testResult.value = result.ok
+      ? result.latencyMs !== undefined
+        ? t(`${props.labelPrefix}.testOk`, { ms: result.latencyMs })
+        : t(`${props.labelPrefix}.testOkNoLatency`)
+      : result.message
+        ? t(`${props.labelPrefix}.testFail`, { message: result.message })
+        : t(`${props.labelPrefix}.testFailNoMessage`)
+  } catch (err) {
+    testOk.value = false
+    testResult.value = apiErrorMessage(err, t)
+  } finally {
+    testing.value = false
+  }
+}
+
+/** 点「保存」：本地校验通过后经 submit 事件交回父级调保存接口；失败由父级常驻提示且不关弹框。 */
+function submit(): void {
+  // input：组装好的模型入参，校验未通过为 null 不提交
+  const input = buildInput()
+  if (input) emit('submit', input)
+}
+</script>
+
+<template>
+  <!-- 模型表单弹框：复用既有 Modal 面板，字段与按钮样式与既有弹框一致 -->
+  <Modal :title="title" @close="emit('close')">
+    <label class="flab">{{ t(`${labelPrefix}.formName`) }}</label>
+    <input v-model="name" maxlength="50" :placeholder="t(`${labelPrefix}.formNamePlaceholder`)">
+    <label class="flab">{{ t(`${labelPrefix}.formModelName`) }}</label>
+    <input
+      v-model="modelName"
+      maxlength="200"
+      :placeholder="t(`${labelPrefix}.formModelNamePlaceholder`)"
+    >
+    <label class="flab">{{ t(`${labelPrefix}.formApiUrl`) }}</label>
+    <input v-model="baseUrl" maxlength="1000" placeholder="https://…">
+    <p class="muted formHint">{{ t(`${labelPrefix}.formApiUrlHint`) }}</p>
+    <label class="flab">{{ t(`${labelPrefix}.formApiKey`) }}</label>
+    <input
+      v-model="apiKey"
+      type="password"
+      :disabled="clearKey"
+      :placeholder="initial ? t(`${labelPrefix}.apiKeyPlaceholderEdit`) : '••••••••'"
+    >
+    <p class="muted formHint">{{ t(`${labelPrefix}.formApiKeyHint`) }}</p>
+    <!-- 编辑模式才有清除 Key 选项：勾选后保存传空字符串，改为无 Key 模型 -->
+    <label v-if="initial" class="clearKeyRow">
+      <input v-model="clearKey" type="checkbox">
+      {{ t(`${labelPrefix}.clearApiKey`) }}
+    </label>
+    <!-- 深度思考开关：复用既有 CapSwitch 胶囊开关 -->
+    <div class="deepRow">
+      <span>
+        <span class="deepName">{{ t(`${labelPrefix}.formDeepThinking`) }}</span>
+        <span class="muted formHint">{{ t(`${labelPrefix}.formDeepThinkingDesc`) }}</span>
+      </span>
+      <CapSwitch
+        :on="deepThinking"
+        :label="t(`${labelPrefix}.formDeepThinking`)"
+        @toggle="deepThinking = !deepThinking"
+      />
+    </div>
+    <!-- 编辑时测试 Key 口径提醒：留空按无 Key 测，已保存 Key 需重新填写 -->
+    <p v-if="initial" class="muted formHint">{{ t(`${labelPrefix}.testEditKeyHint`) }}</p>
+    <!-- 本地校验错误常驻提示 -->
+    <p v-if="formError" class="formError" role="alert">{{ formError }}</p>
+    <!-- 测试结果常驻提示：成功绿、失败红，改完可再测 -->
+    <p v-if="testResult" class="testResult" :class="{ ok: testOk }" role="status">
+      {{ testResult }}
+    </p>
+    <div class="modalBtns">
+      <button class="ghostBtn" :disabled="testing || saving" @click="runTest">
+        {{ testing ? t(`${labelPrefix}.testing`) : t(`${labelPrefix}.testConnection`) }}
+      </button>
+      <button class="primary" :disabled="saving || testing" @click="submit">
+        {{ saving ? t(`${labelPrefix}.saving`) : t('common.save') }}
+      </button>
+      <button class="ghostBtn" :disabled="saving" @click="emit('close')">
+        {{ t('common.cancel') }}
+      </button>
+    </div>
+  </Modal>
+</template>
+
+<style scoped lang="scss">
+// 字段说明小字：紧贴输入框下方，不撑大弹框
+.formHint {
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 6px 0 0;
+}
+// 清除 Key 勾选行：勾选框与文案同行可点
+.clearKeyRow {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 10px;
+  font-size: 13px;
+  cursor: pointer;
+}
+// 深度思考开关行：左侧名称+说明、右侧胶囊开关，与设置页开关行口径一致
+.deepRow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  margin-top: 16px;
+  .deepName {
+    display: block;
+    font-weight: 600;
+    font-size: 14px;
+  }
+}
+// 本地校验错误：红色常驻文案
+.formError {
+  color: #b91c1c;
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 12px 0 0;
+}
+// 测试结果：失败红色、成功绿色，常驻到下次测试或关弹框
+.testResult {
+  color: #b91c1c;
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 12px 0 0;
+  &.ok {
+    color: #15803d;
+  }
+}
+// 弹框底部按钮行：居中横排，按钮复用既有 ghostBtn/primary
+.modalBtns {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+  margin-top: 20px;
+  flex-wrap: wrap;
+}
+</style>

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // 文件职责：管理员「管理」页面（仅管理员可见），单页内按 sec 切换多个子页面：管理首页（用量统计入口）、
 // 企业资料库、低分回答、操作记录（审计）、员工对话、管人（角色与员工）、权限审批。
-// 管人与权限审批已接权限域真实接口（lib/api/permissions），审计由服务端记录；
-// 资料库、低分、审计、员工对话仍是演示数据，等各自域接入时再换。
+// 管人、权限审批已接权限域真实接口（lib/api/permissions），企业资料库已接知识库域
+// 真实接口（lib/api/knowledge），审计由服务端记录；低分、审计、员工对话仍是演示数据。
 // 初始子页面由路由 query.sec 决定，便于从其它入口直达（如直达资料库）。
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -13,7 +13,7 @@ import { useDemoStore } from '@/lib/demo/store'
 import { useAuthStore } from '@/features/auth/store'
 import { confirmDialog } from '@/components/confirm'
 import { formatDateOnly, formatDateTime } from '@/lib/format'
-import { ApiError } from '@/lib/api/client'
+import { ApiError, type TransferProgress } from '@/lib/api/client'
 import {
   apiErrorMessage,
   approveAccessRequest,
@@ -38,8 +38,25 @@ import {
   type DeptRole,
   type Grant,
 } from '@/lib/api/permissions'
+import {
+  ALLOWED_DOCUMENT_ACCEPT,
+  MAX_DOCUMENT_SIZE,
+  isAllowedDocumentFile,
+  deleteDocument,
+  downloadDocument,
+  listDocumentCategories,
+  listDocuments,
+  reprocessDocument,
+  updateDocument,
+  updateDocumentContent,
+  uploadDocument,
+  type DocumentStatus,
+  type KnowledgeDocument,
+  type VisibilityScope,
+  type VisibilityType,
+} from '@/lib/api/knowledge'
 
-// 演示数据 store：资料库、低分回答、审计记录与 toast/addAudit 等共享状态与动作（管人/审批已接真实接口）。
+// 演示数据 store：低分回答、审计记录与 toast 等共享状态与动作（资料库/管人/审批已接真实接口）。
 const demo = useDemoStore()
 // 登录态 store：待审批角标数与刷新（侧栏/管理首页共用同一计数）。
 const auth = useAuthStore()
@@ -52,9 +69,10 @@ const route = useRoute()
 // 当前子页面标识：home 管理首页 / lib 资料库 / low 低分回答 / audit 操作记录 / emp 员工对话列表 /
 // empConv 员工对话详情 / people 管人 / apply 权限审批（模板 v-else 兜底）；缺省 home。
 const sec = ref((route.query.sec as string) || 'home')
-// 切换到指定子页面：管人/权限审批切入时拉真实接口数据。参数 s：子页面标识（见 sec 说明）。无返回值。
+// 切换到指定子页面：资料库/管人/权限审批切入时拉真实接口数据。参数 s：子页面标识（见 sec 说明）。无返回值。
 function show(s: string): void {
   sec.value = s
+  if (s === 'lib') void loadLibrary(true)
   if (s === 'people') void loadPeople()
   if (s === 'apply') {
     void loadApplies()
@@ -64,15 +82,17 @@ function show(s: string): void {
 // 语言切换后重拉当前子页面数据：避免旧语言错误文案残留或列表停在空状态，
 // 失败会走持久错误条提示，不静默空列表。
 watch(locale, () => {
+  if (sec.value === 'lib') void loadLibrary()
   if (sec.value === 'people') void loadPeople()
   if (sec.value === 'apply') {
     void loadApplies()
     void loadGrants()
   }
 })
-// 进入管理页时：拉待审批数供首页角标，直达管人/审批子页面时一并拉数据。
+// 进入管理页时：拉待审批数供首页角标，直达资料库/管人/审批子页面时一并拉数据。
 onMounted(() => {
   void loadPendingCount()
+  if (sec.value === 'lib') void loadLibrary(true)
   if (sec.value === 'people') void loadPeople()
   if (sec.value === 'apply') {
     void loadApplies()
@@ -80,44 +100,8 @@ onMounted(() => {
   }
 })
 
-// 以下为枚举展示映射：状态/类型/角色等数据值被筛选与逻辑比较依赖，保持中文原值不变，
-// 仅在展示层按值取当前语言文案；未收录的值（演示部门名、未知状态等）原样返回。
-// 角色展示名：系统角色「普通员工/高管」按语言取词，部门等演示角色名原样展示。
-// 参数 role：角色数据值；返回值：展示文案。
-function roleLabel(role: string): string {
-  if (role === '普通员工') return t('admin.roleRegular')
-  if (role === '高管') return t('admin.roleExec')
-  return role
-}
-// 单个可见范围段的展示名：「全公司/仅管理员」取词，其余按角色展示名处理。
-// 参数 seg：可见范围的一段数据值；返回值：展示文案。
-function scopeLabel(seg: string): string {
-  if (seg === '全公司') return t('admin.scopeAll')
-  if (seg === '仅管理员') return t('admin.scopeAdminOnly')
-  return roleLabel(seg)
-}
-// 整串可见范围的展示名：按「 / 」拆段逐段映射后再拼回，与数据值格式一致。
-// 参数 scope：可见范围数据值（如「财务部 / 高管」）；返回值：展示文案。
-function scopeText(scope: string): string {
-  return scope.split(' / ').map(scopeLabel).join(' / ')
-}
-// 可见范围筛选下拉选项的展示名：含「全部可见范围」这一不过滤选项，其余同 scopeLabel。
-// 参数 opt：选项数据值；返回值：展示文案。
-function scopeOptionLabel(opt: string): string {
-  return opt === '全部可见范围' ? t('admin.lib.allScopes') : scopeLabel(opt)
-}
-// 资料处理状态的展示名：已知四种状态取词，未知状态原样展示。
-// 参数 state：处理状态数据值；返回值：展示文案。
-function libStateLabel(state: string): string {
-  const map: Record<string, string> = {
-    '✅ 已入库': 'admin.lib.stateIndexed',
-    '⏳ 处理中': 'admin.lib.stateProcessing',
-    '⏳ 处理中（新版本）': 'admin.lib.stateProcessingNew',
-    '❌ 处理失败：文件损坏': 'admin.lib.stateFailed',
-  }
-  const key = map[state]
-  return key ? t(key) : state
-}
+// 以下为枚举展示映射：演示数据值被筛选与逻辑比较依赖，保持中文原值不变，
+// 仅在展示层按值取当前语言文案；未收录的值原样返回。
 // 审计操作类型的展示名：已知操作类型取词，未收录的原样展示。
 // 参数 op：操作类型数据值；返回值：展示文案。
 function auditOpLabel(op: string): string {
@@ -200,139 +184,627 @@ function avatarChar(name: string): string {
   return senderLabel(name)[0] ?? ''
 }
 
-// 以下为企业资料库子页面：搜索/筛选/分页、上传、设置可见范围、更新版本、重新处理、删除。
+// 以下为企业资料库子页面（真实接口）：列表筛选分页、上传必选可见范围四档、
+// 多文件逐个上传、改名/改分类/改范围、更新版本、重新处理、下载、逻辑删除。
+// 失败走持久错误条显示服务端 message，不静默空列表；审计由服务端记录。
 /* ---------- 企业资料库 ---------- */
-// 资料库筛选条件：libSearch 名称关键词；libType 类型筛选（全部类型/PDF/Word/Excel/PPT/Markdown/TXT/数据库）；
-// libScope 可见范围筛选（全部可见范围/全公司/各角色/仅管理员）。任一变化都应回到第一页（模板里已处理）。
+// 资料库筛选条件：libSearch 名称关键词；libStatus 处理状态（空为全部）；
+// libCategory 分类（空为全部）；libScope 可见范围类型（空为全部）。
 const libSearch = ref('')
-const libType = ref('全部类型')
-const libScope = ref('全部可见范围')
-// 资料库分页：libPage 当前页码（从 1 起）；libPer 每页条数，默认 10（可选 10/20/30/50/100），与分页组件双向绑定。
+const libStatus = ref<'' | DocumentStatus>('')
+const libCategory = ref('')
+const libScope = ref<'' | VisibilityType>('')
+// 资料库分页与列表：libPage 当前页码（从 1 起）；libPer 每页条数默认 10（可选 10/20/30/50/100）；
+// libRows 本页资料；libTotal 符合筛选的总份数；libLoading 加载中标记。
 const libPage = ref(1)
 const libPer = ref(10)
-// 计算属性：可见范围筛选下拉的全部选项，即「全部可见范围、全公司、现有全部角色、仅管理员」；角色增删后自动跟随。
-const scopeOptions = computed(() => ['全部可见范围', '全公司', ...demo.roles, '仅管理员'])
-// 计算属性：按名称关键词、类型、可见范围三重过滤后的资料全集，是表格总数与分页的共同数据源；
-// 可见范围按「 / 」拆分后精确匹配，避免角色名互为子串时误命中。
-const libList = computed(() =>
-  demo.library.filter(
-    (x) =>
-      x.name.includes(libSearch.value.trim()) &&
-      (libType.value === '全部类型' || x.type === libType.value) &&
-      (libScope.value === '全部可见范围' || x.scope.split(' / ').includes(libScope.value)),
-  ),
-)
-// 计算属性：当前页要渲染的资料行，即 libList 按 libPage/libPer 切片的结果。
-const libRows = computed(() =>
-  libList.value.slice((libPage.value - 1) * libPer.value, libPage.value * libPer.value),
-)
-// 删除一份资料：先弹应用内确认框（删除后 AI 无法再检索），确认后移除、写审计并 toast。
-// 参数 name：资料名（唯一标识）。返回 Promise，确认框等待期间挂起。
-async function delLib(name: string): Promise<void> {
-  if (!(await confirmDialog({ message: t('admin.lib.delConfirm', { name }), danger: true }))) return
-  demo.library = demo.library.filter((x) => x.name !== name)
-  demo.addAudit('删除资料', name)
-  demo.toast(t('admin.lib.delToast', { name }))
+const libRows = ref<KnowledgeDocument[]>([])
+const libTotal = ref(0)
+const libLoading = ref(false)
+// 已有分类去重列表（GET /documents/categories）：筛选下拉与上传/编辑分类输入共用。
+const libCategories = ref<string[]>([])
+// 资料库持久错误文案：加载/操作失败常驻页面顶部错误条（toast 只有几秒易错过），
+// 成功刷新后清除；空列表时表格内也显示它，不静默装作无数据。
+const libError = ref('')
+// 正在执行行内操作（更新版本/重新处理/下载/删除）的资料标识，防重复点击；空串表示无。
+const libBusyId = ref('')
+// 资料库行内传输进度（下载/更新版本上传）：kind 区分文案，name 为资料名，
+// loaded/total/percent 为接口层实测进度；total/percent 为 null 表示服务端未给
+// 总大小，界面只显示已传输大小与转圈动画，不编造百分比。无传输时为 null 不占位。
+const libTransfer = ref<{
+  /** 传输类型：download 下载、update 更新版本上传。 */
+  kind: 'download' | 'update'
+  /** 正在传输的资料名称，进度条文案用。 */
+  name: string
+  /** 已传输字节数。 */
+  loaded: number
+  /** 总字节数，未知为 null。 */
+  total: number | null
+  /** 完成百分比 0-100，未知为 null。 */
+  percent: number | null
+} | null>(null)
+/**
+ * 生成行内传输进度回调：把接口层进度快照写入 libTransfer 供进度条渲染。
+ * @param kind 传输类型（download/update），决定进度条文案。
+ * @param name 资料名称。
+ * @returns 传给 downloadDocument/updateDocumentContent 的进度回调。
+ */
+function libTransferCallback(kind: 'download' | 'update', name: string) {
+  return (progress: TransferProgress): void => {
+    libTransfer.value = { kind, name, ...progress }
+  }
 }
-// 上传资料新版本：状态置为处理中并写审计，演示版用定时器模拟重新入库完成、旧版本暂时保留。
-// 参数 name：资料名。无返回值。
-function updateLib(name: string): void {
-  // 目标资料对象（名称来自表格行，必然存在）；直接改其 state 驱动表格状态列刷新。
-  const x = demo.library.find((y) => y.name === name)!
-  x.state = '⏳ 处理中（新版本）'
-  demo.addAudit('更新资料版本', name)
-  demo.toast(t('admin.lib.updateToast', { name }))
-  setTimeout(() => {
-    x.state = '✅ 已入库'
-    demo.toast(t('admin.lib.updateDoneToast', { name }))
-  }, 2500)
+/**
+ * 报告资料库错误：持久错误条 + toast 双提示，403 先核对身份是否已变更。
+ * 404 也优先展示服务端 message（如资料不存在或无权），不被本地笼统文案盖掉。
+ * @param err 捕获到的错误，文案经 apiErrorMessage（400/403/409 用服务端 message/details）。
+ */
+async function reportLibError(err: unknown): Promise<void> {
+  if (await leaveIfNoLongerAdmin(err)) return
+  libError.value =
+    err instanceof ApiError && err.status === 404 && err.message && !/^API \d+:/.test(err.message)
+      ? err.message
+      : apiErrorMessage(err, t)
+  demo.toast(libError.value)
 }
-// 对处理失败的资料重新处理：状态置为处理中，演示版定时模拟处理成功后置为已入库、写审计并 toast。
-// 参数 name：资料名。无返回值。
-function retryLib(name: string): void {
-  // 目标资料对象（名称来自表格行，必然存在）；直接改其 state 驱动表格状态列刷新。
-  const x = demo.library.find((y) => y.name === name)!
-  x.state = '⏳ 处理中'
-  demo.toast(t('admin.lib.retryToast', { name }))
-  setTimeout(() => {
-    x.state = '✅ 已入库'
-    demo.addAudit('重新处理资料', `${name} 处理成功`)
-    demo.toast(t('admin.lib.retryDoneToast', { name }))
-  }, 2000)
+/**
+ * 拉资料库数据：本页资料列表，必要时一并刷新角色/员工名单与分类
+ * （可见范围名单映射展示名、分类下拉要用，复用管人页的 roles/allUsers）。
+ * @param refreshMeta true 时刷新角色、全部员工与分类；操作后内部刷新传 false 只拉列表与分类。
+ */
+async function loadLibrary(refreshMeta = false): Promise<void> {
+  libLoading.value = true
+  try {
+    // 并行拉取：列表必拉；分类每次刷新（上传/改分类后即时跟随）；
+    // 角色/员工名单仅进页面时刷新，避免每次翻页都逐页拉全部员工
+    const [result, categories, meta] = await Promise.all([
+      listDocuments({
+        ...(libStatus.value ? { status: libStatus.value } : {}),
+        ...(libCategory.value ? { category: libCategory.value } : {}),
+        ...(libScope.value ? { visibilityType: libScope.value } : {}),
+        ...(libSearch.value.trim() ? { keyword: libSearch.value.trim() } : {}),
+        page: libPage.value,
+        pageSize: libPer.value,
+      }),
+      listDocumentCategories(),
+      refreshMeta ? Promise.all([listRoles(), listAllAdminUsers()]) : Promise.resolve(null),
+    ])
+    libRows.value = result.items
+    libTotal.value = result.total
+    libCategories.value = categories
+    if (meta) {
+      roles.value = meta[0]
+      allUsers.value = meta[1]
+    }
+    libError.value = ''
+    // 删除等操作后本页被删空但还有数据：回退一页重拉，不停留在空页
+    if (!result.items.length && result.total > 0 && libPage.value > 1) {
+      libPage.value -= 1
+      await loadLibrary()
+    }
+  } catch (err) {
+    await reportLibError(err)
+  } finally {
+    libLoading.value = false
+  }
 }
-// 以下为「设置可见范围」弹框的状态与动作：多选部门/角色，「全公司」与其它选项互斥。
-/* 设置可见范围弹框 */
-// 设置可见范围弹框是否打开。
-const scopeOpen = ref(false)
-// 正在设置可见范围的资料名，弹框标题与保存定位都以它为准。
-const scopeName = ref('')
-// 弹框中当前勾选的可见范围集合；打开时以资料现有范围初始化，保存时以「 / 」拼接落回。
-const scopeSel = ref<string[]>([])
-// 计算属性：可见范围可勾选项（全公司、现有全部角色、仅管理员）；设置范围与上传资料两个弹框共用。
-const scopeOpts = computed(() => ['全公司', ...demo.roles, '仅管理员'])
-// 打开设置可见范围弹框并回填现有范围。参数 name：资料名；cur：当前可见范围文案（以「 / 」分隔）。无返回值。
-function openScope(name: string, cur: string): void {
-  scopeName.value = name
-  scopeSel.value = cur.split(' / ')
-  scopeOpen.value = true
+// 资料分页变化重新拉本页（仅在资料库子页面时，避免其他子页面误触发）。
+watch([libPage, libPer], () => {
+  if (sec.value === 'lib') void loadLibrary()
+})
+// 搜索输入防抖定时器：停止输入 300 毫秒后才查，避免逐字发请求；
+// 手动点搜索/回车/改筛选时清掉待触发的这次，避免重复拉取。
+let libSearchTimer: ReturnType<typeof setTimeout> | null = null
+/** 资料筛选变化：回第一页并拉取（已在第一页时直接拉）。 */
+function libFilterChanged(): void {
+  if (libSearchTimer) {
+    clearTimeout(libSearchTimer)
+    libSearchTimer = null
+  }
+  if (libPage.value !== 1) libPage.value = 1
+  else void loadLibrary()
 }
-// 勾选/取消一个可见范围：勾「全公司」时清空其它选项，勾其它选项时先去掉「全公司」，保证互斥语义。
-// 参数 opt：被操作的选项；checked：勾选后状态。无返回值。
-function scopeToggle(opt: string, checked: boolean): void {
-  if (checked && opt === '全公司') scopeSel.value = ['全公司']
-  else if (checked) scopeSel.value = [...scopeSel.value.filter((x) => x !== '全公司'), opt]
-  else scopeSel.value = scopeSel.value.filter((x) => x !== opt)
+// 搜索词变化自动查（防抖）：输入即查，删空也查——清空后回第一页恢复完整列表，
+// 不必再点搜索按钮；仅资料库子页面时触发，避免其他子页面误拉。
+watch(libSearch, () => {
+  if (sec.value !== 'lib') return
+  if (libSearchTimer) clearTimeout(libSearchTimer)
+  libSearchTimer = setTimeout(() => {
+    libSearchTimer = null
+    libFilterChanged()
+  }, 300)
+})
+// 资料处理状态展示文案：待解析/处理中/已入库可引用/处理失败。
+// 参数 status：契约状态枚举；返回值：展示文案。
+function libStatusLabel(status: DocumentStatus): string {
+  const map: Record<DocumentStatus, string> = {
+    pending_parse: 'admin.lib.statePendingParse',
+    processing: 'admin.lib.stateProcessing',
+    ready: 'admin.lib.stateReady',
+    failed: 'admin.lib.stateFailed',
+  }
+  return t(map[status])
 }
-// 保存可见范围：未选任何范围时 toast 拦截；否则写回资料、关弹框、把新旧范围写入审计并 toast。无参数；无返回值。
-function saveScope(): void {
-  if (!scopeSel.value.length) return demo.toast(t('admin.lib.scopeRequiredToast'))
-  // 目标资料对象（scopeName 来自表格行，必然存在）。
-  const item = demo.library.find((x) => x.name === scopeName.value)!
-  // 修改前的可见范围文案，写入审计以便追溯变更前后。
-  const old = item.scope
-  item.scope = scopeSel.value.join(' / ')
-  scopeOpen.value = false
-  demo.addAudit('修改资料可见范围', `${item.name}：${old} → ${item.scope}`)
-  demo.toast(t('admin.lib.scopeSavedToast', { name: item.name, scope: scopeText(item.scope) }))
+// 可见范围类型展示文案：全公司/指定部门角色/指定人/仅管理员，筛选与弹框单选共用。
+// 参数 type：契约可见范围类型；返回值：展示文案。
+function visibilityTypeLabel(type: VisibilityType): string {
+  if (type === 'company') return t('admin.scopeAll')
+  if (type === 'admin_only') return t('admin.scopeAdminOnly')
+  if (type === 'roles') return t('admin.lib.scopeRoles')
+  return t('admin.lib.scopeUsers')
 }
-// 以下为「上传资料」弹框的状态与动作：先选文件、必选可见范围，提交后逐份进入处理中状态。
+// 资料可见范围展示文案：roles 显示角色名拼接（已删角色标注）、users 显示指定人姓名拼接，
+// company/admin_only 显示档位名；名单为空时回落档位名，不报错。
+// 参数 doc：资料条目；返回值：可见范围列文案。
+function visibilityText(doc: KnowledgeDocument): string {
+  // scope：资料可见范围结构
+  const scope = doc.visibility
+  if (scope.type === 'roles' && scope.roleIds?.length) {
+    return scope.roleIds
+      .map((id) => roleNameById.value.get(id) ?? t('admin.lib.deletedRole'))
+      .join(t('admin.people.memberSeparator'))
+  }
+  if (scope.type === 'users' && scope.userIds?.length) {
+    // nameById：员工标识到姓名映射，指定人名单展示用
+    const nameById = new Map(allUsers.value.map((u) => [u.id, u.name]))
+    return scope.userIds
+      .map((id) => nameById.get(id) ?? t('admin.lib.deletedUser'))
+      .join(t('admin.people.memberSeparator'))
+  }
+  return visibilityTypeLabel(scope.type)
+}
+// 文件大小展示文案：字节换算为 B/KB/MB/GB，保留一位小数（整数不带小数）。
+// 参数 size：文件大小字节数；返回值：展示文案。
+function formatFileSize(size: number): string {
+  if (size < 1024) return `${size} B`
+  // units：逐级单位，逐级除 1024 直到数值小于 1024 或到 GB 为止
+  const units = ['KB', 'MB', 'GB']
+  // value：换算中的数值；unitIndex：当前单位下标
+  let value = size / 1024
+  let unitIndex = 0
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024
+    unitIndex += 1
+  }
+  return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unitIndex]}`
+}
+// 资料类型展示文案：取文件扩展名大写，无扩展名显示占位横线。
+// 参数 name：资料名称；返回值：类型列文案。
+function docTypeLabel(name: string): string {
+  // dot：最后一个点的位置，点在开头或不存在都算无扩展名
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0 || dot === name.length - 1) return '—'
+  return name.slice(dot + 1).toUpperCase()
+}
+/**
+ * 校验可见范围表单并组装契约结构：未选档位、roles/users 名单为空时 toast 拦截。
+ * @param type 所选档位（空串表示未选，上传必选）。
+ * @param roleIds roles 档勾选的部门角色标识列表。
+ * @param userIds users 档勾选的员工标识列表。
+ * @returns 组装好的 VisibilityScope；校验不通过返回 null（已 toast 原因）。
+ */
+function buildVisibility(
+  type: '' | VisibilityType,
+  roleIds: string[],
+  userIds: string[],
+): VisibilityScope | null {
+  if (!type) {
+    demo.toast(t('admin.lib.scopeRequiredToast'))
+    return null
+  }
+  if (type === 'roles') {
+    if (!roleIds.length) {
+      demo.toast(t('admin.lib.scopeRolesRequiredToast'))
+      return null
+    }
+    return { type, roleIds: [...roleIds] }
+  }
+  if (type === 'users') {
+    if (!userIds.length) {
+      demo.toast(t('admin.lib.scopeUsersRequiredToast'))
+      return null
+    }
+    return { type, userIds: [...userIds] }
+  }
+  // company/admin_only 不带名单，旧名单由服务端整体替换清空
+  return { type }
+}
+// 勾选/取消名单中的一项（角色/员工多选共用）：勾上加入、取消移除，不重复。
+// 参数 list：当前勾选标识列表（响应式数组本身）；id：被操作的标识；checked：勾选后状态。无返回值。
+function toggleId(list: string[], id: string, checked: boolean): void {
+  if (checked && !list.includes(id)) list.push(id)
+  if (!checked) {
+    // index：取消项在列表中的位置，找到才移除
+    const index = list.indexOf(id)
+    if (index >= 0) list.splice(index, 1)
+  }
+}
+// 按关键词过滤员工候选（指定人多选共用）：姓名或邮箱包含关键词即命中，空关键词全量。
+// 参数 keyword：搜索关键词；返回值：候选员工列表（含停用，恢复后范围生效）。
+function userCandidates(keyword: string): AdminUser[] {
+  // kw：去空格小写后的关键词，邮箱匹配不分大小写
+  const kw = keyword.trim().toLowerCase()
+  if (!kw) return allUsers.value
+  return allUsers.value.filter(
+    (u) => u.name.includes(keyword.trim()) || u.email.toLowerCase().includes(kw),
+  )
+}
+/**
+ * 删除一份资料：先弹应用内确认框（删除后 AI 无法再检索），确认后调真实接口逻辑删除，
+ * 成功 toast 并刷新列表；失败走持久错误条显示服务端 message。
+ * @param doc 要删除的资料条目。
+ */
+async function delLib(doc: KnowledgeDocument): Promise<void> {
+  if (
+    !(await confirmDialog({ message: t('admin.lib.delConfirm', { name: doc.name }), danger: true }))
+  )
+    return
+  libBusyId.value = doc.id
+  try {
+    await deleteDocument(doc.id)
+    demo.toast(t('admin.lib.delToast', { name: doc.name }))
+    await loadLibrary()
+  } catch (err) {
+    await reportLibError(err)
+  } finally {
+    libBusyId.value = ''
+  }
+}
+/**
+ * 更新资料版本：打开文件选择选一个新文件，校验 200MB 上限后调 PUT content；
+ * 名称与类型都可换、名称随新文件，成功后版本加一、状态变待解析并刷新列表。
+ * @param doc 要更新版本的资料条目。
+ */
+function updateLib(doc: KnowledgeDocument): void {
+  // input：临时文件选择框，选完即弃；行内按钮触发，不占页面布局
+  const input = document.createElement('input')
+  input.type = 'file'
+  // 一期资料库白名单：选文件先过滤为 TXT/Word/PPT/PDF/Excel/Markdown，提交前再校验扩展名
+  input.accept = ALLOWED_DOCUMENT_ACCEPT
+  input.onchange = () => {
+    // file：用户所选的新版本文件，未选（取消）直接返回
+    const file = input.files?.[0]
+    if (!file) return
+    void submitUpdateLib(doc, file)
+  }
+  input.click()
+}
+/**
+ * 提交更新版本文件：大小超限前端先拦，成功 toast 新版本号并刷新，失败错误条提示。
+ * @param doc 要更新版本的资料条目。
+ * @param file 新版本原文件。
+ */
+async function submitUpdateLib(doc: KnowledgeDocument, file: File): Promise<void> {
+  // 一期白名单校验：扩展名不合规直接提示，不发请求（服务端隔离只作防改后缀兜底）
+  if (!isAllowedDocumentFile(file.name)) {
+    libError.value = `${file.name}：${t('admin.lib.fileTypeNotAllowed')}`
+    demo.toast(libError.value)
+    return
+  }
+  if (file.size > MAX_DOCUMENT_SIZE) {
+    libError.value = `${file.name}：${t('admin.lib.fileTooLarge')}`
+    demo.toast(libError.value)
+    return
+  }
+  libBusyId.value = doc.id
+  // 先亮出进度条（0 字节），接口层随后逐次回调真实发送进度
+  libTransfer.value = { kind: 'update', name: file.name, loaded: 0, total: file.size, percent: 0 }
+  try {
+    // updated：更新后的资料，版本号与新名称以服务端为准
+    const updated = await updateDocumentContent(
+      doc.id,
+      file,
+      libTransferCallback('update', file.name),
+    )
+    // 新版本文件被隔离时 toast 明示隔离影响，不误报待解析
+    demo.toast(
+      updated.quarantined
+        ? t('admin.lib.updateQuarantinedToast', { name: updated.name, version: updated.version })
+        : t('admin.lib.updateToast', { name: updated.name, version: updated.version }),
+    )
+    await loadLibrary()
+  } catch (err) {
+    await reportLibError(err)
+  } finally {
+    libBusyId.value = ''
+    libTransfer.value = null
+  }
+}
+/**
+ * 重新处理资料：重新排解析任务、状态回待解析；已在队列或处理中服务端 409，
+ * 错误条显示服务端 message。解析服务接入前只是排队，文案说清不假装完成。
+ * @param doc 要重新处理的资料条目。
+ */
+async function retryLib(doc: KnowledgeDocument): Promise<void> {
+  libBusyId.value = doc.id
+  try {
+    await reprocessDocument(doc.id)
+    demo.toast(t('admin.lib.retryToast', { name: doc.name }))
+    await loadLibrary()
+  } catch (err) {
+    await reportLibError(err)
+  } finally {
+    libBusyId.value = ''
+  }
+}
+/**
+ * 下载资料原文件：带令牌取 blob 再借临时 a 标签保存，文件名用资料名；
+ * 失败走持久错误条显示服务端 message（如无权 404）。
+ * @param doc 要下载的资料条目。
+ */
+async function downloadLib(doc: KnowledgeDocument): Promise<void> {
+  libBusyId.value = doc.id
+  // 先亮出进度条：总大小未知（等响应头 Content-Length），先转圈显示已下载大小
+  libTransfer.value = { kind: 'download', name: doc.name, loaded: 0, total: null, percent: null }
+  try {
+    // blob：当前版本原文件内容；url：临时对象地址，触发保存后立即释放
+    const blob = await downloadDocument(doc.id, libTransferCallback('download', doc.name))
+    const url = URL.createObjectURL(blob)
+    // a：临时下载链接，download 属性定保存文件名
+    const a = document.createElement('a')
+    a.href = url
+    a.download = doc.name
+    a.click()
+    URL.revokeObjectURL(url)
+    demo.toast(t('admin.lib.downloadToast', { name: doc.name }))
+  } catch (err) {
+    await reportLibError(err)
+  } finally {
+    libBusyId.value = ''
+    libTransfer.value = null
+  }
+}
+/**
+ * 资料库行内下拉菜单命令分发：鼠标移上「操作」展开菜单，点选后按命令执行
+ * 编辑/设置范围（同一弹框）、更新版本、重新处理、下载或删除。
+ * @param command 菜单项命令标识（edit/scope/update/retry/download/delete）。
+ * @param doc 该行资料条目。
+ */
+function libAction(command: string, doc: KnowledgeDocument): void {
+  if (command === 'edit' || command === 'scope') openEditDoc(doc)
+  else if (command === 'update') updateLib(doc)
+  else if (command === 'retry') void retryLib(doc)
+  else if (command === 'download') void downloadLib(doc)
+  else if (command === 'delete') void delLib(doc)
+}
+// 以下为「编辑资料」弹框（改名、改分类、设置可见范围同一弹框）：
+// 四档单选，选 roles 出角色多选、选 users 出员工多选，打开时按现有范围回填。
+/* 编辑资料弹框 */
+// 编辑弹框是否打开；docEditItem 为正在编辑的资料（保存定位与标题用）。
+const docEditOpen = ref(false)
+const docEditItem = ref<KnowledgeDocument | null>(null)
+// 编辑表单：名称、分类（留空保存即清空分类）、可见范围档位与两类名单、指定人搜索词。
+const docEditName = ref('')
+const docEditCategory = ref('')
+const docEditScopeType = ref<VisibilityType>('company')
+const docEditRoleIds = ref<string[]>([])
+const docEditUserIds = ref<string[]>([])
+const docEditUserSearch = ref('')
+// 保存中标记，防重复提交。
+const savingDoc = ref(false)
+// 计算属性：编辑弹框指定人候选，按搜索词过滤全部员工。
+const docEditCandidates = computed(() => userCandidates(docEditUserSearch.value))
+/**
+ * 打开编辑资料弹框并回填名称、分类与现有可见范围。
+ * @param doc 要编辑的资料条目。
+ */
+function openEditDoc(doc: KnowledgeDocument): void {
+  docEditItem.value = doc
+  docEditName.value = doc.name
+  docEditCategory.value = doc.category ?? ''
+  docEditScopeType.value = doc.visibility.type
+  docEditRoleIds.value = [...(doc.visibility.roleIds ?? [])]
+  docEditUserIds.value = [...(doc.visibility.userIds ?? [])]
+  docEditUserSearch.value = ''
+  docEditOpen.value = true
+}
+/**
+ * 保存编辑资料：校验名称非空、分类长度与可见范围名单后调 PATCH
+ * （分类传空字符串清空），成功关弹框、toast 并刷新列表与分类。
+ */
+async function saveEditDoc(): Promise<void> {
+  // doc：正在编辑的资料，弹框打开时必有
+  const doc = docEditItem.value
+  if (!doc) return
+  if (!docEditName.value.trim()) return demo.toast(t('admin.lib.nameRequiredToast'))
+  if (docEditCategory.value.trim().length > 100)
+    return demo.toast(t('admin.lib.categoryTooLongToast'))
+  // visibility：组装好的可见范围，校验不通过已 toast 并返回 null
+  const visibility = buildVisibility(
+    docEditScopeType.value,
+    docEditRoleIds.value,
+    docEditUserIds.value,
+  )
+  if (!visibility) return
+  savingDoc.value = true
+  try {
+    // updated：保存后的资料，名称以服务端为准
+    const updated = await updateDocument(doc.id, {
+      name: docEditName.value.trim(),
+      category: docEditCategory.value.trim(),
+      visibility,
+    })
+    docEditOpen.value = false
+    demo.toast(t('admin.lib.docSavedToast', { name: updated.name }))
+    await loadLibrary()
+  } catch (err) {
+    await reportLibError(err)
+  } finally {
+    savingDoc.value = false
+  }
+}
+// 以下为「上传资料」弹框：多文件选择、必选可见范围四档、可填分类，
+// 提交时逐个文件依次调单文件接口，成功保留、失败逐个提示不整批回滚。
 /* 上传资料弹框 */
-// 上传资料弹框是否打开。
+// 上传弹框是否打开。
 const uploadOpen = ref(false)
-// 已选择待上传的文件名列表（演示版只记文件名，不读文件内容）。
-const upFiles = ref<string[]>([])
-// 上传时勾选的可见范围集合，必选；互斥规则与设置范围弹框一致。
-const upSel = ref<string[]>([])
-// 打开上传弹框并清空上次的文件与范围选择，避免残留误提交。无参数；无返回值。
+// 已选择待上传的文件列表（File 对象本身，逐个上传用）。
+const upFiles = ref<File[]>([])
+// 上传表单：分类（可输入新分类）、可见范围档位（空串未选、必选）与两类名单、指定人搜索词。
+const upCategory = ref('')
+const upScopeType = ref<'' | VisibilityType>('')
+const upRoleIds = ref<string[]>([])
+const upUserIds = ref<string[]>([])
+const upUserSearch = ref('')
+// 上传中标记，防重复提交，提交期间禁用按钮与关闭。
+const uploading = ref(false)
+// 逐个文件上传进度与结果：提交时按所选文件逐个建条目，上传中实时更新
+// 已发送字节与百分比，结束标成功/失败（失败带原因保留展示，不整批回滚）。
+interface UploadItemProgress {
+  /** 对应 File 对象：叉掉失败条目时按引用同步移出待重试列表。 */
+  file: File
+  /** 文件名。 */
+  name: string
+  /** 文件大小（字节），逐文件行内展示用。 */
+  size: number
+  /** 已发送字节数（接口层实测，钳制不超过文件大小）。 */
+  loaded: number
+  /** 完成百分比 0-100。 */
+  percent: number
+  /** 状态：waiting 等待、uploading 上传中、done 成功、failed 失败。 */
+  status: 'waiting' | 'uploading' | 'done' | 'failed'
+  /** 失败原因（服务端 message 为准），非失败为空串。 */
+  message: string
+  /** 是否被服务端隔离（可执行等文件）：成功但隔离时明示隔离影响。 */
+  quarantined: boolean
+}
+const upProgress = ref<UploadItemProgress[]>([])
+// 计算属性：已处理文件数（成功+失败），多文件顶部文字报个数用，不再画总进度条。
+const upDoneCount = computed(
+  () => upProgress.value.filter((item) => item.status === 'done' || item.status === 'failed')
+    .length,
+)
+// 计算属性：上传弹框指定人候选，按搜索词过滤全部员工。
+const upCandidates = computed(() => userCandidates(upUserSearch.value))
+// 打开上传弹框并清空上次的文件、分类、范围与结果，避免残留误提交。无参数；无返回值。
 function openUpload(): void {
   upFiles.value = []
-  upSel.value = []
+  upCategory.value = ''
+  upScopeType.value = ''
+  upRoleIds.value = []
+  upUserIds.value = []
+  upUserSearch.value = ''
+  upProgress.value = []
   uploadOpen.value = true
 }
-// 记录用户所选文件的文件名。参数 e：隐藏 file input 的 change 事件。无返回值。
+// 记录用户所选文件（多选）。参数 e：隐藏 file input 的 change 事件。无返回值。
 function pickFiles(e: Event): void {
-  upFiles.value = [...((e.target as HTMLInputElement).files ?? [])].map((f) => f.name)
+  upFiles.value = [...((e.target as HTMLInputElement).files ?? [])]
+  upProgress.value = []
 }
-// 勾选/取消上传可见范围，互斥规则同 scopeToggle。参数 opt：被操作的选项；checked：勾选后状态。无返回值。
-function upToggle(opt: string, checked: boolean): void {
-  if (checked && opt === '全公司') upSel.value = ['全公司']
-  else if (checked) upSel.value = [...upSel.value.filter((x) => x !== '全公司'), opt]
-  else upSel.value = upSel.value.filter((x) => x !== opt)
+// 叉掉已选列表中单个文件（未提交时）：只移出选择列表，不关弹框。
+// 参数 index：已选列表下标。无返回值。
+function removePickedFile(index: number): void {
+  upFiles.value = upFiles.value.filter((_, i) => i !== index)
 }
-// 提交上传：每份文件按扩展名推断类型、以所选范围插入资料库顶部并置为处理中，写审计、关弹框、回到第一页并 toast。
-// 无参数（读 upFiles/upSel）；无返回值。按钮在未选文件或未选范围时已禁用，这里不再重复校验。
-function submitUpload(): void {
-  // 拼接好的可见范围文案，同时用于新资料的 scope、审计记录与 toast。
-  const v = upSel.value.join(' / ')
-  for (const n of upFiles.value) {
-    // 由文件扩展名推断的资料类型（大写）；无扩展名时为空字符串。
-    const ext = (n.split('.').pop() ?? '').toUpperCase()
-    demo.library.unshift({ name: n, type: ext, scope: v, state: '⏳ 处理中' })
+// 叉掉进度列表中单个条目（上传结束后的成功/失败条目）：不关弹框；
+// 失败条目同时按 File 引用移出待重试列表，重新提交不再重试它；
+// 成功条目只是关掉结果展示，已上传资料不回滚不删除。
+// 上传中不显示叉按钮（接口层无取消通道），避免中断正在传的文件与下标错位。
+// 参数 index：进度列表下标。无返回值。
+function removeProgressItem(index: number): void {
+  // item：要移除的进度条目，取不到直接返回
+  const item = upProgress.value[index]
+  if (!item || uploading.value) return
+  if (item.status === 'failed') {
+    upFiles.value = upFiles.value.filter((file) => file !== item.file)
   }
-  demo.addAudit('上传资料', `${upFiles.value.join('、')}（可见范围：${v}）`)
-  uploadOpen.value = false
-  libPage.value = 1
-  demo.toast(t('admin.lib.uploadToast', { count: upFiles.value.length, scope: scopeText(v) }))
+  upProgress.value = upProgress.value.filter((_, i) => i !== index)
+}
+/**
+ * 提交上传：校验必选可见范围与分类长度后，逐个文件依次上传（同一范围与分类）；
+ * 超 200MB 的文件前端先拦记为失败，其余照常上传；全部成功且无隔离
+ * 关弹框回第一页，有隔离或部分失败保留弹框逐个显示结果与隔离说明，
+ * 成功文件不回滚、失败文件留在选择列表可重试。
+ */
+async function submitUpload(): Promise<void> {
+  if (!upFiles.value.length) return demo.toast(t('admin.lib.noFiles'))
+  if (upCategory.value.trim().length > 100) return demo.toast(t('admin.lib.categoryTooLongToast'))
+  // visibility：组装好的可见范围，校验不通过已 toast 并返回 null
+  const visibility = buildVisibility(upScopeType.value, upRoleIds.value, upUserIds.value)
+  if (!visibility) return
+  uploading.value = true
+  // 逐个文件建进度条目（等待状态），随后依次上传实时更新
+  upProgress.value = upFiles.value.map((file) => ({
+    file,
+    name: file.name,
+    size: file.size,
+    loaded: 0,
+    percent: 0,
+    status: 'waiting' as const,
+    message: '',
+    quarantined: false,
+  }))
+  // failedFiles：上传失败的文件，保留在选择列表供改范围/分类后重试
+  const failedFiles: File[] = []
+  // okCount：成功份数，汇总 toast 用
+  let okCount = 0
+  // quarantinedCount：成功但被隔离份数，有隔离时保留弹框明示影响
+  let quarantinedCount = 0
+  try {
+    for (const [index, file] of upFiles.value.entries()) {
+      // item：该文件的进度条目，上传过程与结果都写回它
+      const item = upProgress.value[index]
+      // 进度条目与文件同序建好，取不到属异常情况，跳过该文件不中断其余
+      if (!item) continue
+      // 一期白名单逐个校验：不合规记失败保留展示可叉掉，其余文件照常上传
+      if (!isAllowedDocumentFile(file.name)) {
+        item.status = 'failed'
+        item.message = t('admin.lib.fileTypeNotAllowed')
+        failedFiles.push(file)
+        continue
+      }
+      if (file.size > MAX_DOCUMENT_SIZE) {
+        item.status = 'failed'
+        item.message = t('admin.lib.fileTooLarge')
+        failedFiles.push(file)
+        continue
+      }
+      item.status = 'uploading'
+      try {
+        // created：已创建资料，quarantined 为 true 表示文件被隔离存放
+        const created = await uploadDocument(file, visibility, upCategory.value, (progress) => {
+          // 已发送字节钳制到文件大小内（multipart 边界开销不算进文件进度）
+          item.loaded = Math.min(progress.loaded, file.size)
+          item.percent =
+            progress.percent ?? (file.size ? Math.round((item.loaded / file.size) * 100) : 0)
+        })
+        item.loaded = file.size
+        item.percent = 100
+        item.status = 'done'
+        // 隔离标记写回条目，行内明示已隔离与影响，不误报待解析
+        item.quarantined = created.quarantined
+        if (created.quarantined) quarantinedCount += 1
+        okCount += 1
+      } catch (err) {
+        // 单个文件失败不中断其余文件，原因逐个记录展示（服务端 message 为准）
+        item.status = 'failed'
+        item.message = apiErrorMessage(err, t)
+        failedFiles.push(file)
+        if (await leaveIfNoLongerAdmin(err)) return
+      }
+    }
+    if (!failedFiles.length && !quarantinedCount) {
+      uploadOpen.value = false
+      libPage.value = 1
+      demo.toast(t('admin.lib.uploadToast', { count: okCount }))
+    } else if (!failedFiles.length) {
+      // 全部成功但有隔离文件：保留弹框展示隔离说明，清空选择防重复提交，
+      // 用户看完点取消关闭，列表里也有已隔离标记
+      upFiles.value = []
+      libPage.value = 1
+      demo.toast(
+        t('admin.lib.uploadQuarantinedToast', { count: okCount, quarantined: quarantinedCount }),
+      )
+    } else {
+      upFiles.value = failedFiles
+      demo.toast(t('admin.lib.uploadPartialToast', { ok: okCount, fail: failedFiles.length }))
+    }
+    // 无论成败都刷新列表与分类：成功文件已入库，失败不回滚
+    if (okCount > 0) await loadLibrary()
+  } finally {
+    uploading.value = false
+  }
 }
 
 // 以下为低分回答子页面：管理员查看 ≤4 分回答原文，补资料、核对或忽略，处理结果都留痕。
@@ -1289,10 +1761,16 @@ function exportReport(): void {
     </table>
   </section>
 
-  <!-- 企业资料库 -->
+  <!-- 企业资料库（真实接口）：列表筛选分页、上传、编辑范围、更新版本、重新处理、下载、删除 -->
   <section v-else-if="sec === 'lib'" class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.lib.title') }}</h2>
+    <!-- 资料库持久错误条：加载/操作失败常驻提示（服务端 message），不靠几秒 toast -->
+    <div v-if="libError" class="errorBar" role="alert">
+      <span>{{ libError }}</span>
+      <button @click="loadLibrary(true)">{{ t('common.retry') }}</button>
+      <button @click="libError = ''">{{ t('common.close') }}</button>
+    </div>
     <!-- 资料库工具栏：名称搜索 + 上传资料入口 -->
     <div class="libBar">
       <span class="filterRow" style="margin: 0">
@@ -1300,75 +1778,166 @@ function exportReport(): void {
           v-model="libSearch"
           :placeholder="t('admin.lib.searchPlaceholder')"
           style="width: 260px"
-          @input="libPage = 1"
+          @keydown.enter="libFilterChanged"
         >
-        <button @click="libPage = 1">{{ t('common.search') }}</button>
+        <button @click="libFilterChanged">{{ t('common.search') }}</button>
       </span>
       <button class="primary" @click="openUpload">{{ t('admin.lib.uploadBtn') }}</button>
     </div>
-    <!-- 资料库筛选行：类型、可见范围下拉，及权限说明 -->
+    <!-- 资料库筛选行：处理状态、分类、可见范围下拉，及权限说明 -->
     <div class="filterRow">
-      <select v-model="libType" @change="libPage = 1">
-        <option value="全部类型">{{ t('admin.lib.allTypes') }}</option>
-        <option>PDF</option>
-        <option>Word</option>
-        <option>Excel</option>
-        <option>PPT</option>
-        <option>Markdown</option>
-        <option>TXT</option>
-        <option value="数据库">{{ t('admin.lib.typeDatabase') }}</option>
+      <select v-model="libStatus" @change="libFilterChanged">
+        <option value="">{{ t('admin.lib.allStatuses') }}</option>
+        <option value="pending_parse">{{ t('admin.lib.statePendingParse') }}</option>
+        <option value="processing">{{ t('admin.lib.stateProcessing') }}</option>
+        <option value="ready">{{ t('admin.lib.stateReady') }}</option>
+        <option value="failed">{{ t('admin.lib.stateFailed') }}</option>
       </select>
-      <select v-model="libScope" @change="libPage = 1">
-        <option v-for="o in scopeOptions" :key="o" :value="o">{{ scopeOptionLabel(o) }}</option>
+      <select v-model="libCategory" @change="libFilterChanged">
+        <option value="">{{ t('admin.lib.allCategories') }}</option>
+        <option v-for="c in libCategories" :key="c" :value="c">{{ c }}</option>
+      </select>
+      <select v-model="libScope" @change="libFilterChanged">
+        <option value="">{{ t('admin.lib.allScopes') }}</option>
+        <option value="company">{{ visibilityTypeLabel('company') }}</option>
+        <option value="roles">{{ visibilityTypeLabel('roles') }}</option>
+        <option value="users">{{ visibilityTypeLabel('users') }}</option>
+        <option value="admin_only">{{ visibilityTypeLabel('admin_only') }}</option>
       </select>
       <span class="muted">{{ t('admin.lib.scopeHint') }}</span>
     </div>
-    <!-- 资料列表表格：资料、类型、可见范围、处理状态与行内操作（设置范围/更新版本/重新处理/删除） -->
-    <table>
+    <!-- 行内传输进度条：下载/更新版本时显示；有总大小显示百分比，
+         无总大小转圈并只报已传输大小，不假造进度 -->
+    <div v-if="libTransfer" class="transferBar" role="status">
+      <span class="transferName">
+        {{
+          libTransfer.kind === 'download'
+            ? t('admin.lib.downloading', { name: libTransfer.name })
+            : t('admin.lib.updatingVersion', { name: libTransfer.name })
+        }}
+      </span>
+      <span v-if="libTransfer.percent === null" class="transferSpinner" aria-hidden="true" />
+      <el-progress
+        class="transferProgress"
+        :percentage="libTransfer.percent ?? 100"
+        :indeterminate="libTransfer.percent === null"
+        :duration="2"
+        color="#ea580c"
+      />
+      <span class="muted">
+        {{
+          libTransfer.total
+            ? t('admin.lib.transferredOf', {
+              loaded: formatFileSize(libTransfer.loaded),
+              total: formatFileSize(libTransfer.total),
+            })
+            : t('admin.lib.transferredOnly', { loaded: formatFileSize(libTransfer.loaded) })
+        }}
+      </span>
+    </div>
+    <!-- 资料列表表格：资料、分类、可见范围、状态、版本、大小、上传人、更新时间与行内操作；
+         更新时间列定宽不折行，表格设最小宽度窄窗口横向滚动不塌陷 -->
+    <table class="libTable">
+      <colgroup>
+        <col>
+        <col style="width: 92px">
+        <col style="width: 150px">
+        <col style="width: 156px">
+        <col style="width: 58px">
+        <col style="width: 80px">
+        <col style="width: 92px">
+        <col style="width: 152px">
+        <col style="width: 104px">
+      </colgroup>
       <thead>
         <tr>
-          <th style="width: 27%">{{ t('admin.lib.colDoc') }}</th>
-          <th style="width: 9%">{{ t('admin.colType') }}</th>
-          <th style="width: 15%">{{ t('admin.lib.colScope') }}</th>
-          <th style="width: 15%">{{ t('admin.lib.colState') }}</th>
+          <th>{{ t('admin.lib.colDoc') }}</th>
+          <th>{{ t('admin.lib.colCategory') }}</th>
+          <th>{{ t('admin.lib.colScope') }}</th>
+          <th>{{ t('admin.lib.colState') }}</th>
+          <th>{{ t('admin.lib.colVersion') }}</th>
+          <th>{{ t('admin.lib.colSize') }}</th>
+          <th>{{ t('admin.lib.colUploader') }}</th>
+          <th class="nowrapCell">{{ t('admin.lib.colUpdated') }}</th>
           <th style="text-align: right">{{ t('admin.colAction') }}</th>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="x in libRows" :key="x.name">
-          <td>{{ x.name }}</td>
-          <td>{{ x.type }}</td>
+        <tr v-for="x in libRows" :key="x.id">
           <td>
-            <b>{{ scopeText(x.scope) }}</b>
+            {{ x.name }}
+            <span class="muted">({{ docTypeLabel(x.name) }})</span>
           </td>
-          <td>{{ libStateLabel(x.state) }}</td>
-          <!-- 操作按钮允许折行：窄窗口下堆叠显示，不溢出表格 -->
-          <td class="libBtns" style="text-align: right">
-            <button @click="openScope(x.name, x.scope)">{{ t('admin.lib.setScope') }}</button>
-            <button style="margin-left: 6px" @click="updateLib(x.name)">
-              {{ t('admin.lib.updateVersion') }}
-            </button>
-            <button
-              v-if="x.state.startsWith('❌')"
-              style="margin-left: 6px"
-              @click="retryLib(x.name)"
+          <td>{{ x.category || t('admin.lib.noCategory') }}</td>
+          <td>
+            <b>{{ visibilityText(x) }}</b>
+          </td>
+          <td>
+            <!-- 隔离资料状态列明示：已隔离标记 + 影响说明，不冒充待解析 -->
+            <template v-if="x.quarantined">
+              <el-tag type="danger" size="small">{{ t('admin.lib.quarantinedTag') }}</el-tag>
+              <div class="muted libQuarantineHint">{{ t('admin.lib.quarantinedHint') }}</div>
+            </template>
+            <template v-else>
+              {{ libStatusLabel(x.status) }}
+              <div v-if="x.status === 'failed' && x.failureReason" class="muted">
+                {{ x.failureReason }}
+              </div>
+            </template>
+          </td>
+          <td>v{{ x.version }}</td>
+          <td>{{ formatFileSize(x.size) }}</td>
+          <td>{{ x.uploadedBy.name }}</td>
+          <td class="nowrapCell">{{ formatDateTime(x.updatedAt) }}</td>
+          <!-- 操作收进下拉菜单：鼠标移上「操作」展开，按钮复用既有 ghostBtn 样式 -->
+          <td style="text-align: right">
+            <el-dropdown
+              trigger="hover"
+              placement="bottom-end"
+              :disabled="libBusyId === x.id"
+              @command="(command: string) => libAction(command, x)"
             >
-              {{ t('admin.lib.retry') }}
-            </button>
-            <button style="margin-left: 6px" @click="delLib(x.name)">
-              {{ t('common.delete') }}
-            </button>
+              <button class="ghostBtn libActionBtn" :disabled="libBusyId === x.id">
+                {{ t('admin.lib.actions') }} ▾
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="edit">{{ t('common.edit') }}</el-dropdown-item>
+                  <el-dropdown-item command="scope">
+                    {{ t('admin.lib.setScope') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item command="update">
+                    {{ t('admin.lib.updateVersion') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item
+                    v-if="x.status !== 'ready'"
+                    command="retry"
+                    :disabled="x.status === 'processing' || x.quarantined"
+                  >
+                    {{ t('admin.lib.retry') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item command="download">
+                    {{ t('admin.lib.download') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item command="delete" divided class="libDangerItem">
+                    {{ t('common.delete') }}
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </td>
         </tr>
         <tr v-if="!libRows.length">
-          <td colspan="5" class="muted">{{ t('admin.lib.empty') }}</td>
+          <td colspan="9" class="muted">
+            {{ libLoading ? t('admin.lib.loading') : libError || t('admin.lib.empty') }}
+          </td>
         </tr>
       </tbody>
     </table>
     <Pager
       v-model:page="libPage"
       v-model:per="libPer"
-      :total="libList.length"
+      :total="libTotal"
       :unit="t('admin.lib.unit')"
     />
   </section>
@@ -1619,7 +2188,11 @@ function exportReport(): void {
           </tr>
           <tr v-if="!roles.length">
             <td colspan="5" class="muted">
-              {{ peopleLoading ? t('admin.people.loading') : peopleError || t('admin.people.noMembers') }}
+              {{
+                peopleLoading
+                  ? t('admin.people.loading')
+                  : peopleError || t('admin.people.noMembers')
+              }}
             </td>
           </tr>
         </tbody>
@@ -1693,7 +2266,11 @@ function exportReport(): void {
           </tr>
           <tr v-if="!staffRows.length">
             <td colspan="6" class="muted">
-              {{ staffLoading ? t('admin.people.loading') : peopleError || t('admin.people.emptyStaff') }}
+              {{
+                staffLoading
+                  ? t('admin.people.loading')
+                  : peopleError || t('admin.people.emptyStaff')
+              }}
             </td>
           </tr>
         </tbody>
@@ -1827,7 +2404,9 @@ function exportReport(): void {
         </tr>
         <tr v-if="!grantRows.length">
           <td colspan="7" class="muted">
-            {{ grantLoading ? t('admin.apply.loading') : applyError || t('admin.apply.emptyGrants') }}
+            {{
+              grantLoading ? t('admin.apply.loading') : applyError || t('admin.apply.emptyGrants')
+            }}
           </td>
         </tr>
       </tbody>
@@ -1836,60 +2415,224 @@ function exportReport(): void {
   </section>
 
   <!-- 弹框 -->
-  <!-- 设置可见范围弹框：多选部门/角色，「全公司」与其它选项互斥 -->
-  <Modal v-if="scopeOpen" @close="scopeOpen = false">
-    <b>{{ t('admin.lib.scopeModalTitle', { name: scopeName }) }}</b>
-    <p class="muted" style="margin: 6px 0 10px">{{ t('admin.lib.scopeModalHint') }}</p>
+  <!-- 已有分类下拉建议：上传与编辑分类输入共用，也可直接输入新分类 -->
+  <datalist id="docCategoryOptions">
+    <option v-for="c in libCategories" :key="c" :value="c" />
+  </datalist>
+  <!-- 编辑资料弹框：改名、改分类（留空清空）、设置可见范围四档单选加名单多选 -->
+  <Modal v-if="docEditOpen && docEditItem" @close="docEditOpen = false">
+    <b>{{ t('admin.lib.editModalTitle', { name: docEditItem.name }) }}</b>
+    <label class="flab">{{ t('admin.lib.editNameLabel') }}</label>
+    <input v-model="docEditName">
+    <label class="flab">{{ t('admin.lib.editCategoryLabel') }}</label>
+    <input
+      v-model="docEditCategory"
+      list="docCategoryOptions"
+      :placeholder="t('admin.lib.categoryPlaceholder')"
+    >
+    <p style="margin: 12px 0 8px">
+      <b>{{ t('admin.lib.colScope') }}</b>
+      <span style="color: #dc2626">{{ t('admin.lib.requiredMark') }}</span>
+    </p>
     <div class="checkRow">
-      <label v-for="o in scopeOpts" :key="o">
-        <input
-          type="checkbox"
-          :checked="scopeSel.includes(o)"
-          @change="scopeToggle(o, ($event.target as HTMLInputElement).checked)"
-        >
-        {{ scopeLabel(o) }}
+      <label v-for="o in ['company', 'roles', 'users', 'admin_only'] as const" :key="o">
+        <input v-model="docEditScopeType" type="radio" :value="o">
+        {{ visibilityTypeLabel(o) }}
       </label>
     </div>
+    <div v-if="docEditScopeType === 'roles'" style="margin-top: 10px">
+      <div v-if="roles.length" class="checkRow">
+        <label v-for="r in roles" :key="r.id">
+          <input
+            type="checkbox"
+            :checked="docEditRoleIds.includes(r.id)"
+            @change="toggleId(docEditRoleIds, r.id, ($event.target as HTMLInputElement).checked)"
+          >
+          {{ r.name }}
+        </label>
+      </div>
+      <p v-else class="muted">{{ t('admin.lib.noRolesYet') }}</p>
+    </div>
+    <div v-if="docEditScopeType === 'users'" style="margin-top: 10px">
+      <input
+        v-model="docEditUserSearch"
+        :placeholder="t('admin.lib.userSearchPlaceholder')"
+        style="width: 100%"
+      >
+      <div class="memberList">
+        <label v-for="u in docEditCandidates" :key="u.id" class="memberRow">
+          <input
+            type="checkbox"
+            :checked="docEditUserIds.includes(u.id)"
+            @change="toggleId(docEditUserIds, u.id, ($event.target as HTMLInputElement).checked)"
+          >
+          <span>{{ u.name }}</span>
+          <span class="muted">{{ u.email }}</span>
+          <span v-if="u.status === 'disabled'" style="color: #dc2626">
+            {{ t('admin.people.memberDisabledTag') }}
+          </span>
+        </label>
+        <p v-if="!docEditCandidates.length" class="muted">{{ t('admin.lib.noUsersYet') }}</p>
+      </div>
+    </div>
     <div class="modalBtns">
-      <button class="primary" @click="saveScope">{{ t('common.save') }}</button>
-      <button @click="scopeOpen = false">{{ t('common.cancel') }}</button>
+      <button class="primary" :disabled="savingDoc" @click="saveEditDoc">
+        {{ t('common.save') }}
+      </button>
+      <button @click="docEditOpen = false">{{ t('common.cancel') }}</button>
     </div>
   </Modal>
-  <!-- 上传资料弹框：选择文件 + 必选可见范围，齐备才可提交 -->
-  <Modal v-if="uploadOpen" @close="uploadOpen = false">
+  <!-- 上传资料弹框：多文件逐个上传 + 必选可见范围四档 + 可填分类，失败逐个提示 -->
+  <Modal v-if="uploadOpen" @close="uploading ? undefined : (uploadOpen = false)">
     <b>{{ t('admin.lib.uploadModalTitle') }}</b>
     <p class="muted" style="margin: 6px 0 12px">{{ t('admin.lib.uploadHint') }}</p>
     <p>
       <label class="uploadPick">{{ t('admin.lib.pickFiles')
-      }}<input type="file" multiple style="display: none" @change="pickFiles"></label>
+      }}<input type="file" multiple :accept="ALLOWED_DOCUMENT_ACCEPT" style="display: none" @change="pickFiles"></label>
       <span class="muted" style="margin-left: 8px">{{
         upFiles.length
           ? t('admin.lib.filesChosen', { count: upFiles.length })
           : t('admin.lib.noFiles')
       }}</span>
     </p>
-    <div style="margin: 8px 0; font-size: 13px">
-      <div v-for="n in upFiles" :key="n">📄 {{ n }}</div>
+    <!-- 所选文件列表（尚未提交时）：文件名与大小 -->
+    <div v-if="!upProgress.length" class="upPickedList">
+      <div v-for="(f, i) in upFiles" :key="f.name + f.size + i" class="upItemLine">
+        <span class="upItemName" :title="f.name">📄 {{ f.name }}</span>
+        <span class="muted upItemSize">({{ formatFileSize(f.size) }})</span>
+        <!-- 叉掉单个已选文件：复用 ghostBtn 收窄内边距，不关弹框 -->
+        <button
+          class="ghostBtn upRemoveBtn"
+          :title="t('admin.lib.removeFile')"
+          :aria-label="t('admin.lib.removeFile')"
+          @click="removePickedFile(i)"
+        >
+          ×
+        </button>
+      </div>
     </div>
+    <!-- 上传进度：只保留逐个文件进度条（单文件一条、多文件每文件一条），
+         不再画总进度条；多文件顶部只用文字报已完成个数。
+         每行文件名省略、大小与状态短文案不折行；失败原因与隔离说明
+         整行展示在进度条下方，不与文件名挤在同一行。成功不回滚 -->
+    <div v-else class="upProgressBox">
+      <div v-if="upProgress.length > 1" class="muted">
+        {{ t('admin.lib.uploadCompletedCount', { done: upDoneCount, total: upProgress.length }) }}
+      </div>
+      <div v-for="(item, i) in upProgress" :key="item.name + i" class="upItem">
+        <div class="upItemLine">
+          <span class="upItemName" :title="item.name">📄 {{ item.name }}</span>
+          <span class="muted upItemSize">({{ formatFileSize(item.size) }})</span>
+          <span
+            class="upItemState"
+            :style="{
+              color:
+                item.status === 'done'
+                  ? item.quarantined
+                    ? '#dc2626'
+                    : '#16a34a'
+                  : item.status === 'failed'
+                    ? '#dc2626'
+                    : undefined,
+            }"
+          >
+            {{
+              item.status === 'waiting'
+                ? t('admin.lib.uploadWaiting')
+                : item.status === 'uploading'
+                  ? `${item.percent}%`
+                  : item.status === 'done'
+                    ? item.quarantined
+                      ? t('admin.lib.uploadOkQuarantined')
+                      : t('admin.lib.uploadOk')
+                    : t('admin.lib.uploadFailedShort')
+            }}
+          </span>
+          <!-- 叉掉单个结果条目（成功/失败）：上传中不显示，避免中断正在传的文件；
+               失败条目叉掉后不再重试，成功条目叉掉只是关掉展示 -->
+          <button
+            v-if="!uploading"
+            class="ghostBtn upRemoveBtn"
+            :title="t('admin.lib.removeFile')"
+            :aria-label="t('admin.lib.removeFile')"
+            @click="removeProgressItem(i)"
+          >
+            ×
+          </button>
+        </div>
+        <el-progress
+          :percentage="item.percent"
+          :status="item.status === 'failed' ? 'exception' : item.status === 'done' ? 'success' : ''"
+          :show-text="false"
+          :stroke-width="6"
+          color="#ea580c"
+        />
+        <!-- 失败原因整行：长文案自然换行，不挤压文件名与大小 -->
+        <div v-if="item.status === 'failed'" class="upItemNote" style="color: #dc2626">
+          {{ t('admin.lib.uploadFailed', { reason: item.message }) }}
+        </div>
+        <!-- 隔离影响整行：上传成功但已隔离时明示，不误以为待解析 -->
+        <div v-else-if="item.status === 'done' && item.quarantined" class="upItemNote muted">
+          {{ t('admin.lib.quarantinedHint') }}
+        </div>
+      </div>
+    </div>
+    <label class="flab">{{ t('admin.lib.colCategory') }}</label>
+    <input
+      v-model="upCategory"
+      list="docCategoryOptions"
+      :placeholder="t('admin.lib.categoryPlaceholder')"
+    >
     <p style="margin: 12px 0 8px">
       <b>{{ t('admin.lib.colScope') }}</b>
       <span style="color: #dc2626">{{ t('admin.lib.requiredMark') }}</span>
     </p>
     <div class="checkRow">
-      <label v-for="o in scopeOpts" :key="o">
-        <input
-          type="checkbox"
-          :checked="upSel.includes(o)"
-          @change="upToggle(o, ($event.target as HTMLInputElement).checked)"
-        >
-        {{ scopeLabel(o) }}
+      <label v-for="o in ['company', 'roles', 'users', 'admin_only'] as const" :key="o">
+        <input v-model="upScopeType" type="radio" :value="o">
+        {{ visibilityTypeLabel(o) }}
       </label>
     </div>
+    <div v-if="upScopeType === 'roles'" style="margin-top: 10px">
+      <div v-if="roles.length" class="checkRow">
+        <label v-for="r in roles" :key="r.id">
+          <input
+            type="checkbox"
+            :checked="upRoleIds.includes(r.id)"
+            @change="toggleId(upRoleIds, r.id, ($event.target as HTMLInputElement).checked)"
+          >
+          {{ r.name }}
+        </label>
+      </div>
+      <p v-else class="muted">{{ t('admin.lib.noRolesYet') }}</p>
+    </div>
+    <div v-if="upScopeType === 'users'" style="margin-top: 10px">
+      <input
+        v-model="upUserSearch"
+        :placeholder="t('admin.lib.userSearchPlaceholder')"
+        style="width: 100%"
+      >
+      <div class="memberList">
+        <label v-for="u in upCandidates" :key="u.id" class="memberRow">
+          <input
+            type="checkbox"
+            :checked="upUserIds.includes(u.id)"
+            @change="toggleId(upUserIds, u.id, ($event.target as HTMLInputElement).checked)"
+          >
+          <span>{{ u.name }}</span>
+          <span class="muted">{{ u.email }}</span>
+          <span v-if="u.status === 'disabled'" style="color: #dc2626">
+            {{ t('admin.people.memberDisabledTag') }}
+          </span>
+        </label>
+        <p v-if="!upCandidates.length" class="muted">{{ t('admin.lib.noUsersYet') }}</p>
+      </div>
+    </div>
     <div class="modalBtns">
-      <button class="primary" :disabled="!(upFiles.length && upSel.length)" @click="submitUpload">
-        {{ t('admin.lib.submitUpload') }}
+      <button class="primary" :disabled="uploading || !upFiles.length" @click="submitUpload">
+        {{ uploading ? t('admin.lib.uploading') : t('admin.lib.submitUpload') }}
       </button>
-      <button @click="uploadOpen = false">{{ t('common.cancel') }}</button>
+      <button :disabled="uploading" @click="uploadOpen = false">{{ t('common.cancel') }}</button>
     </div>
   </Modal>
   <!-- 编辑角色弹框：改名称与说明，成员与资料范围按 ID 引用不受影响 -->
@@ -2068,10 +2811,123 @@ function exportReport(): void {
 </template>
 
 <style scoped lang="scss">
-.libBtns button {
-  padding: 8px 12px;
-  // 折行堆叠时上下留间距
-  margin-bottom: 4px;
+// 资料库表格：最小宽度保证列不塌陷，窄窗口由页面横向滚动
+.libTable {
+  // 状态列加宽容纳隔离说明后，表格最小宽度同步加大，窄窗口横向滚动不塌陷
+  min-width: 1064px;
+}
+// 状态列隔离影响说明：小字整段换行，不撑破定宽列
+.libQuarantineHint {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+// 不折行单元格（更新时间等）：定宽列内完整一行显示
+.nowrapCell {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: keep-all;
+}
+// 操作下拉触发按钮：复用 ghostBtn，收窄内边距落在操作列内
+.libActionBtn {
+  padding: 8px 14px;
+  white-space: nowrap;
+}
+// 下拉菜单删除项：红色危险色，与既有 danger 口径一致
+.libDangerItem {
+  color: var(--sw-danger) !important;
+}
+// 行内传输进度条（下载/更新版本）：名称、进度条、已传输大小横排
+.transferBar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #fff;
+  border: 1px solid #eef0f3;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  .transferName {
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .transferProgress {
+    flex: 1;
+    min-width: 160px;
+  }
+}
+// 无总大小时的转圈动画：只表示传输中，不代表百分比
+.transferSpinner {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid var(--sw-accent-border);
+  border-top-color: var(--sw-accent);
+  animation: transferSpin 0.8s linear infinite;
+}
+@keyframes transferSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+// 上传弹框已选文件列表（未提交）：长文件名省略、大小不折行
+.upPickedList {
+  margin: 8px 0;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+// 上传弹框进度区：多文件顶部完成个数文字 + 逐个文件进度条（无总进度条）
+.upProgressBox {
+  margin: 8px 0;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow: auto;
+}
+.upItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+// 逐文件行：文件名占满剩余宽并省略，大小与状态短文案定宽不折行、不被挤压
+.upItemLine {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  min-width: 0;
+  .upItemName {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .upItemSize,
+  .upItemState {
+    flex: none;
+    white-space: nowrap;
+  }
+}
+// 叉掉单个文件按钮：复用 ghostBtn，收窄内边距贴在行尾不挤压文件名
+.upRemoveBtn {
+  flex: none;
+  padding: 2px 10px;
+  line-height: 1.4;
+}
+// 失败原因/隔离说明整行：长文案自然换行，不与文件名同行挤压
+.upItemNote {
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 .adminHome td button {
   min-width: 128px;

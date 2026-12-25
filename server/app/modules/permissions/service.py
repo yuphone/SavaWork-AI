@@ -38,6 +38,8 @@ from app.modules.permissions.models import (
     Role,
     RoleMember,
 )
+# 知识库域数据层资料模型：批准申请时校验资料未删除，只读模型不调其业务层防循环
+from app.modules.knowledge.models import Document
 # 本域出入参模型
 from app.modules.permissions.schemas import (
     AccessRequestOut,
@@ -1538,6 +1540,18 @@ async def approve_access_request(
     # 已处理不能重复审批
     if request.status != "pending":
         raise ApiError(409, "request_processed", "申请已被处理，不能重复审批")
+    # 申请指向具体资料时，资料已删不能批准：申请记录保留，批准校验拦住，
+    # 避免批出指向不存在资料的授权（知识库域拍板第 8 条）
+    if request.target_type == "document" and request.target_id:
+        # 查未删除资料
+        doc_result = await session.execute(
+            select(Document.id).where(
+                Document.id == request.target_id, Document.deleted_at.is_(None)
+            )
+        )
+        # 资料不存在或已逻辑删除，冲突拒绝批准
+        if doc_result.scalars().first() is None:
+            raise ApiError(409, "document_deleted", "资料已删除，不能批准该申请")
     # 当前时间，批准时刻
     now = _now()
     # 有效天数落库口径：长期存 0
@@ -1845,3 +1859,111 @@ async def revoke_grant(
     )
     # 提交事务
     await session.commit()
+
+
+# ---------------------------------------------------------------------
+# 对外判权函数：供知识库等其他域调用，跨域不直查本域表
+# ---------------------------------------------------------------------
+
+
+async def user_role_ids(
+    # 数据库会话
+    session: AsyncSession,
+    # 用户 ID
+    user_id: str,
+) -> set[str]:
+    """查员工所属未删除部门角色 ID 集合，供资料判权等跨域调用。
+
+    入参：session 会话、user_id 用户 ID。
+    返回值：角色 ID 集合，无角色为空集合。
+    口径：只算未删除成员关系且角色未删除，角色被删后不再匹配。
+    """
+    # 复用批量查询取单个用户
+    grouped = await _user_role_ids(session, [user_id])
+    # 转集合便于交集判断
+    return set(grouped.get(user_id, []))
+
+
+async def validate_role_ids(
+    # 数据库会话
+    session: AsyncSession,
+    # 待校验部门角色 ID 列表
+    role_ids: list[str],
+) -> set[str]:
+    """校验部门角色 ID 全部存在且未删除，供资料可见范围等跨域调用。
+
+    入参：session 会话、role_ids 角色 ID 列表。
+    返回值：去重后的角色 ID 集合。
+    异常：有无效角色整单 400 并在 details 指出问题 ID。
+    """
+    # 复用本域内部校验，口径与成员设置一致
+    return await _validate_role_ids(session, role_ids)
+
+
+async def validate_user_ids(
+    # 数据库会话
+    session: AsyncSession,
+    # 待校验员工 ID 列表
+    user_ids: list[str],
+) -> set[str]:
+    """校验员工 ID 全部存在且未注销，供资料可见范围等跨域调用。
+
+    入参：session 会话、user_ids 员工 ID 列表。
+    返回值：去重后的员工 ID 集合。
+    异常：有不存在或已注销员工整单 400 并在 details 指出问题 ID。
+    说明：停用员工允许进名单，恢复后生效，与成员口径一致。
+    """
+    # 重复 ID 去重
+    target_ids = set(user_ids)
+    # 空列表直接通过
+    if not target_ids:
+        return target_ids
+    # 查未注销员工，含停用账号
+    result = await session.execute(
+        select(User.id).where(User.id.in_(target_ids), User.deleted_at.is_(None))
+    )
+    # 查到的员工 ID 集合
+    found = {row[0] for row in result.all()}
+    # 无效 ID 逐个进 details
+    details = [
+        {"field": "userIds", "message": f"员工不存在或已注销：{user_id}"}
+        for user_id in sorted(target_ids - found)
+    ]
+    # 有无效员工整单拒绝
+    if details:
+        raise ApiError(400, "invalid_argument", "指定人列表包含无效员工", details)
+    # 返回去重集合
+    return target_ids
+
+
+async def has_active_document_grant(
+    # 数据库会话
+    session: AsyncSession,
+    # 用户 ID
+    user_id: str,
+    # 资料 ID
+    document_id: str,
+) -> bool:
+    """查员工对某资料是否有有效个人授权，供资料判权叠加调用。
+
+    入参：session 会话、user_id 用户 ID、document_id 资料 ID。
+    返回值：有未撤销、未到期、target_type=document 且指向本资料
+    的授权返回 True，否则 False。含 admin_only 资料，批准了就能看。
+    """
+    # 判断时刻，授权到期口径与授权列表一致
+    now = _now()
+    # 查有效授权：未撤销、未逻辑删除、未到期
+    result = await session.execute(
+        select(func.count())
+        .select_from(AccessGrant)
+        .where(
+            AccessGrant.user_id == user_id,
+            AccessGrant.target_type == "document",
+            AccessGrant.target_id == document_id,
+            AccessGrant.revoked_at.is_(None),
+            AccessGrant.deleted_at.is_(None),
+            or_(AccessGrant.expires_at.is_(None), AccessGrant.expires_at > now),
+        )
+    )
+    # 有一条有效即放行
+    return (result.scalar() or 0) > 0

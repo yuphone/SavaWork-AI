@@ -82,23 +82,53 @@ export class ApiError extends Error {
 }
 
 /**
- * 统一的 API 请求函数：拼服务端地址与 /api/v1 前缀，默认 JSON 内容类型，
- * 带来源端标记 X-Client-Platform: desktop，已登录时自动带 Bearer 令牌；
- * 调用方传入的 headers 最后合并，可覆盖默认值。
- * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /auth/login、/me）。
- * @param init 原生 fetch 选项（method、body、headers 等），缺省为无参 GET。
- * @returns 响应 JSON 解析后的数据，类型由调用方通过泛型 T 声明（契约类型）；
- *          204 无内容响应返回 undefined（如退出登录）。
- * @throws ApiError：非 2xx 时带状态码与服务端 code/message；网络不可达时 status 为 0。
+ * 文件传输进度（上传/下载共用）：loaded 为已传输字节数；
+ * total 为总字节数，服务端未给 Content-Length 或浏览器无法确定时为 null；
+ * percent 为 0-100 整数百分比，total 未知时为 null，界面此时只显示已传输大小
+ * 与不确定进度动画，不编造百分比。
  */
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+export interface TransferProgress {
+  /** 已传输字节数（上传为已发送、下载为已接收）。 */
+  loaded: number
+  /** 总字节数；未知时为 null。 */
+  total: number | null
+  /** 完成百分比（0-100 整数）；total 未知时为 null。 */
+  percent: number | null
+}
+
+/** 传输进度回调：传输过程中多次调用，参数为当前进度快照。 */
+export type TransferProgressCallback = (progress: TransferProgress) => void
+
+/**
+ * 由已传输/总字节数组装进度快照：total 无效（null/0/负数）时百分比为 null，
+ * 百分比钳制在 0-100，避免 multipart 边界等开销让数值越界。
+ * @param loaded 已传输字节数。
+ * @param total 总字节数，未知传 null。
+ * @returns 进度快照。
+ */
+function makeProgress(loaded: number, total: number | null): TransferProgress {
+  if (!total || total <= 0) return { loaded, total: null, percent: null }
+  return { loaded, total, percent: Math.min(100, Math.max(0, Math.round((loaded / total) * 100))) }
+}
+
+/**
+ * 发出 API 请求并校验状态：拼服务端地址与 /api/v1 前缀，默认 JSON 内容类型，
+ * 带来源端标记 X-Client-Platform: desktop，已登录时自动带 Bearer 令牌；
+ * 调用方传入的 headers 最后合并，可覆盖默认值。JSON 与文件流两种响应共用，
+ * 出错统一按契约 Error 结构解析，口径不分叉。
+ * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /auth/login、/documents/{id}/download）。
+ * @param init 原生 fetch 选项（method、body、headers 等），缺省为无参 GET。
+ * @returns 状态为 2xx 的原始响应，响应体由调用方按 JSON 或 blob 解析。
+ * @throws ApiError：非 2xx 时带状态码与服务端 code/message/details；网络不可达时 status 为 0。
+ */
+async function apiRequest(path: string, init: RequestInit = {}): Promise<Response> {
   // res：本次请求的原始响应，先判状态再解析，避免把错误页当数据返回
   let res: Response
   try {
     res = await fetch(`${serverBase}/api/v1${path}`, {
       ...init,
       headers: {
-        // FormData（头像上传）不手动设 Content-Type，浏览器自动带 multipart 边界
+        // FormData（头像/资料上传）不手动设 Content-Type，浏览器自动带 multipart 边界
         ...(init.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
         // 来源端标记：契约要求每请求带，服务端记入注册来源/登录设备/审计
         'X-Client-Platform': 'desktop',
@@ -132,9 +162,160 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     }
     throw new ApiError(res.status, code, message, details)
   }
+  return res
+}
+
+/**
+ * 统一的 API 请求函数（JSON 响应）：请求与错误口径见 apiRequest。
+ * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /auth/login、/me）。
+ * @param init 原生 fetch 选项（method、body、headers 等），缺省为无参 GET。
+ * @returns 响应 JSON 解析后的数据，类型由调用方通过泛型 T 声明（契约类型）；
+ *          204 无内容响应返回 undefined（如退出登录、删除资料）。
+ * @throws ApiError：同 apiRequest。
+ */
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  // res：已校验 2xx 的原始响应
+  const res = await apiRequest(path, init)
   // 204 无内容（如退出登录）：没有响应体可解析
   if (res.status === 204) return undefined as T
   return (await res.json()) as T
+}
+
+/**
+ * 下载文件流的 API 请求函数：与 apiFetch 同一通道（带令牌与来源端标记），
+ * 响应体按 blob 返回，供资料下载等鉴权后出文件的接口使用；
+ * a 标签直链带不了 Authorization 头，不能替代。
+ * 传 onProgress 时逐块读取响应流并回调真实进度：服务端给了 Content-Length
+ * 显示百分比，没给只报已下载字节（percent 为 null），不假造进度。
+ * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /documents/{id}/download）。
+ * @param init 原生 fetch 选项，缺省为无参 GET。
+ * @param onProgress 可选进度回调，下载开始先回调一次 0 字节，之后每收到一块回调。
+ * @returns 响应文件内容 blob，保存文件名由调用方决定。
+ * @throws ApiError：同 apiRequest（404 无权/不存在时 message 为服务端说明）。
+ */
+export async function apiFetchBlob(
+  path: string,
+  init: RequestInit = {},
+  onProgress?: TransferProgressCallback,
+): Promise<Blob> {
+  // res：已校验 2xx 的原始响应，错误时已在 apiRequest 内抛 ApiError
+  const res = await apiRequest(path, init)
+  if (!onProgress) return res.blob()
+  // total：服务端声明的总字节数（Content-Length），未声明或非法时为 null
+  const lengthHeader = Number(res.headers.get('Content-Length'))
+  const total = Number.isFinite(lengthHeader) && lengthHeader > 0 ? lengthHeader : null
+  onProgress(makeProgress(0, total))
+  // 无可读流（极少数环境）时退回整包读取，完成后报满格/已下载大小
+  if (!res.body) {
+    const blob = await res.blob()
+    onProgress(makeProgress(blob.size, total ?? blob.size))
+    return blob
+  }
+  // reader：响应流读取器，逐块累计已下载字节并回调进度
+  const reader = res.body.getReader()
+  // chunks：已收到的分块，读完拼成完整 blob
+  const chunks: BlobPart[] = []
+  // loaded：已下载字节数累计
+  let loaded = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (value) {
+      chunks.push(value)
+      loaded += value.byteLength
+      onProgress(makeProgress(loaded, total))
+    }
+  }
+  // blob：拼好的完整文件内容，类型沿用服务端 Content-Type
+  const blob = new Blob(chunks, { type: res.headers.get('Content-Type') ?? '' })
+  onProgress(makeProgress(loaded, total ?? loaded))
+  return blob
+}
+
+/**
+ * 上传表单并报告真实进度：fetch 拿不到上传进度，改用 XMLHttpRequest 的
+ * upload progress 事件（已发送字节/总字节均为浏览器实测，不估算）。
+ * 请求头口径与 apiRequest 一致：来源端标记必带、已登录带 Bearer、
+ * Content-Type 不手动设（浏览器自动带 multipart 边界）。
+ * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /documents）。
+ * @param form multipart 表单（文件与业务字段）。
+ * @param method HTTP 方法：新建 POST、更新版本 PUT。
+ * @param onProgress 可选进度回调，发送中多次回调，成功时回调 100%。
+ * @returns 响应 JSON 解析后的数据（类型由泛型 T 声明）；204 返回 undefined。
+ * @throws ApiError：非 2xx 按契约 Error 解析；网络不可达 status 为 0。
+ */
+export function apiUpload<T>(
+  path: string,
+  form: FormData,
+  method: 'POST' | 'PUT' = 'POST',
+  onProgress?: TransferProgressCallback,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    // xhr：本次上传请求，进度事件挂在 xhr.upload 上
+    const xhr = new XMLHttpRequest()
+    xhr.open(method, `${serverBase}/api/v1${path}`)
+    xhr.setRequestHeader('X-Client-Platform', 'desktop')
+    if (accessToken) xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`)
+    if (onProgress) {
+      xhr.upload.onprogress = (event) => {
+        // lengthComputable 为真才有总字节，否则只报已发送大小
+        onProgress(makeProgress(event.loaded, event.lengthComputable ? event.total : null))
+      }
+    }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (onProgress) {
+          // 成功即视为发完：以最后总字节报 100%，无总字节时只报已发送量
+          onProgress({ loaded: formFileSize(form), total: formFileSize(form), percent: 100 })
+        }
+        if (xhr.status === 204 || !xhr.responseText) {
+          resolve(undefined as T)
+          return
+        }
+        try {
+          resolve(JSON.parse(xhr.responseText) as T)
+        } catch {
+          reject(new ApiError(xhr.status, '', `API ${xhr.status}: ${path}`))
+        }
+        return
+      }
+      // 非 2xx：尽量按契约 Error 结构解析，与 apiRequest 同口径
+      let code = ''
+      let message = `API ${xhr.status}: ${path}`
+      let details: { field?: string; message?: string }[] = []
+      try {
+        const body = JSON.parse(xhr.responseText) as {
+          code?: string
+          message?: string
+          details?: { field?: string; message?: string }[]
+        }
+        if (body.code) code = body.code
+        if (body.message) message = body.message
+        if (Array.isArray(body.details)) details = body.details
+      } catch {
+        // 错误响应不是 JSON 时保留状态码与默认消息
+      }
+      reject(new ApiError(xhr.status, code, message, details))
+    }
+    xhr.onerror = () => reject(new ApiError(0, '', 'network error'))
+    xhr.onabort = () => reject(new ApiError(0, '', 'aborted'))
+    xhr.send(form)
+  })
+}
+
+/**
+ * 估算表单中文件字段的总字节数：上传成功回调满格进度时作 loaded/total，
+ * 只用于收尾展示，发送过程中的进度一律以浏览器实测事件为准。
+ * @param form multipart 表单。
+ * @returns 表单内 File 字段大小之和（字节）。
+ */
+function formFileSize(form: FormData): number {
+  // size：文件字段大小累计
+  let size = 0
+  form.forEach((value) => {
+    if (value instanceof File) size += value.size
+  })
+  return size
 }
 
 /**

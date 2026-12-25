@@ -15,6 +15,25 @@ export interface User {
   name: string
   /** 账号角色：admin 为管理员（可见企业资料库与管理入口），employee 为普通员工。 */
   role: 'admin' | 'employee'
+  /** 注册来源端（契约 User.registeredPlatform）：desktop/web/mobile，服务端按请求头记录，可能缺省。 */
+  registeredPlatform?: 'desktop' | 'web' | 'mobile'
+  /** 头像地址（契约 User.avatarUrl）：未设置时为 null 或缺省，界面显示姓名首字默认头像。 */
+  avatarUrl?: string | null
+}
+
+/**
+ * 登录会话（契约 AuthSession）：登录成功后服务端返回的双令牌与用户信息。
+ * accessToken 只存渲染进程内存；refreshToken 交主进程加密保管，渲染层不落盘。
+ */
+export interface AuthSession {
+  /** 短期访问令牌（30 分钟），请求时放 Authorization 头。 */
+  accessToken: string
+  /** 刷新令牌（30 天、每次使用轮换），只交主进程加密保存。 */
+  refreshToken: string
+  /** accessToken 有效期秒数，前端据此提前刷新，避免用到过期令牌。 */
+  expiresIn: number
+  /** 当前登录用户，决定界面可见范围。 */
+  user: User
 }
 
 /** 左侧列表中的一条会话条目：普通对话与自动化任务共用同一列表形态。 */

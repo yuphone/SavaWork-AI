@@ -16,7 +16,7 @@ describe('设置合并与默认值', () => {
     // s：首次启动、无任何已保存设置时的合并结果
     const s = mergeSettings(undefined)
     expect(s.shortcut).toBe('Ctrl+Alt+S')
-    expect(s.serverUrl).toBe('https://ai.company.local')
+    expect(s.serverUrl).toBe('http://118.25.113.146:8000')
     expect(s.updateChannel).toBe('intranet')
     expect(s.autoReport).toBe(false)
   })

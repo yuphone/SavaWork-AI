@@ -15,9 +15,14 @@ import {
 } from 'electron'
 import { writeFileSync } from 'node:fs'
 import { applyAuthMode, LOCAL_CAPABILITIES, type LocalCapability } from '../shared/capabilities'
-import { IpcChannel, type DiagnosticResult, type SettingsSnapshot } from '../shared/ipc'
+import {
+  IpcChannel,
+  type DiagnosticResult,
+  type RefreshedSession,
+  type SettingsSnapshot,
+} from '../shared/ipc'
 import type { AppSettings } from '../shared/settings'
-import { clearRefreshToken, setRefreshToken } from './credentials'
+import { clearRefreshToken, getRefreshToken, setRefreshToken } from './credentials'
 import {
   auditCapability,
   desensitizedLogTail,
@@ -189,6 +194,70 @@ export function registerIpc(getWindow: () => BrowserWindow | null, hooks: IpcHoo
     setRefreshToken(token)
   })
   ipcMain.handle(IpcChannel.credentialClear, () => clearRefreshToken())
+  // 刷新会话：主进程拿保管的 refresh token 调服务端换新双令牌，新 refresh 继续只存主进程，
+  // 只把 access token 与用户信息回渲染层；无令牌/失效/不可达一律返回 null 走重新登录。
+  // 服务端地址取设置 serverUrl（与登录页共用配置），来源端标记 desktop 与契约一致。
+  ipcMain.handle(IpcChannel.credentialRefresh, async (): Promise<RefreshedSession | null> => {
+    // token：主进程保管的 refresh token 明文，只在本函数内短暂存在、不回渲染层
+    const token = getRefreshToken()
+    if (!token) return null
+    try {
+      // res：刷新接口响应，成功返回契约 AuthSession（双令牌+用户）
+      const res = await fetch(
+        `${loadSettings().serverUrl.replace(/\/$/, '')}/api/v1/auth/refresh`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'X-Client-Platform': 'desktop' },
+          body: JSON.stringify({ refreshToken: token }),
+        },
+      )
+      if (!res.ok) {
+        // 令牌失效/过期/已被吊销：清掉本地凭据，避免每次启动重复拿死令牌去试
+        clearRefreshToken()
+        logLine('warn', `refresh session rejected: HTTP ${res.status}`)
+        return null
+      }
+      // session：服务端返回的新会话，refreshToken 为轮换后的新令牌
+      const session = (await res.json()) as {
+        accessToken: string
+        refreshToken: string
+        expiresIn: number
+        user: RefreshedSession['user']
+      }
+      setRefreshToken(session.refreshToken)
+      return { accessToken: session.accessToken, expiresIn: session.expiresIn, user: session.user }
+    } catch (err) {
+      // 服务端不可达时保留本地令牌（可能只是临时断网），本次按未登录处理
+      logLine('warn', `refresh session failed: ${String(err)}`)
+      return null
+    }
+  })
+  // 退出登录：带保管的 refresh token 调服务端吊销当前设备令牌；
+  // 无论服务端是否可达都清除本地凭据，保证本机退出是确定的。
+  ipcMain.handle(IpcChannel.credentialLogout, async (_e, accessToken: unknown) => {
+    // token：要吊销的 refresh token；本地没有时只清凭据、不发请求
+    const token = getRefreshToken()
+    try {
+      if (token) {
+        await fetch(`${loadSettings().serverUrl.replace(/\/$/, '')}/api/v1/auth/logout`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'X-Client-Platform': 'desktop',
+            ...(typeof accessToken === 'string' && accessToken
+              ? { Authorization: `Bearer ${accessToken}` }
+              : {}),
+          },
+          body: JSON.stringify({ refreshToken: token }),
+        })
+      }
+    } catch (err) {
+      // 服务端不可达时吊销没送达，如实记日志；本地凭据照常清除
+      logLine('warn', `logout request failed: ${String(err)}`)
+    } finally {
+      clearRefreshToken()
+    }
+  })
 
   // 设置读取：返回快照（设置 + 版本 + 快捷键状态）
   ipcMain.handle(IpcChannel.settingsGet, (): SettingsSnapshot => snapshot())
@@ -263,7 +332,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, hooks: IpcHoo
           log: desensitizedLogTail(),
         }),
       })
-      if (!res.ok) return { sent: false, reason: mainT('diagnosticHttpError', { status: res.status }) }
+      if (!res.ok)
+        return { sent: false, reason: mainT('diagnosticHttpError', { status: res.status }) }
       logLine('info', 'diagnostic report sent')
       return { sent: true }
     } catch (err) {

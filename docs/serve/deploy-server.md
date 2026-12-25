@@ -71,3 +71,13 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 补装会更新 pyproject.toml 与 uv.lock，记得提交回 Git。
+
+## 客户端联调时开放监听
+
+防火墙放行 8000 后，服务端还要监听全部网卡，客户端才能直连公网地址：
+
+```bash
+cd ~/savawork/server && uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+联调地址 http://服务器公网IP:8000。正式部署走 nginx 加企业证书，不直接暴露明文端口。

@@ -1,9 +1,11 @@
 /**
  * 数据层入口：渲染进程与企业服务端之间的 REST + JSON 通道。
  * 令牌放请求头（Bearer），不用 Cookie 会话，避免桌面端跨源时依赖浏览器 Cookie 策略；
- * 服务端地址可由管理员预置或员工本地填写，故地址与令牌都在模块内集中持有，
- * 页面与业务代码只调用 apiFetch，不各自拼地址、加请求头。
+ * 服务端地址由设置（登录页/通用设置共用同一配置）注入，页面与业务代码只调用
+ * apiFetch，不各自拼地址、加请求头。每请求带 X-Client-Platform: desktop 来源端标记，
+ * 服务端据此记注册来源、登录设备与审计（契约通用约定）。
  */
+import { DEFAULT_SETTINGS } from '@shared/settings'
 
 /**
  * 当前登录的短期访问令牌；未登录或已登出时为 null。
@@ -12,23 +14,22 @@
  */
 let accessToken: string | null = null
 /**
- * 企业服务端根地址（如 https://ai.company.local），不带末尾斜杠，请求时再拼 /api/v1 前缀。
- * 启动时从 localStorage 恢复上次填写的地址，未填过则为空串（请求走相对路径）；
- * 持久化只存地址、不存令牌，地址本身不是凭据。
+ * 企业服务端根地址（如 http://118.25.113.146:8000），不带末尾斜杠，请求时再拼 /api/v1 前缀。
+ * 默认取设置默认值（开发联调地址，唯一配置处在 shared/settings），
+ * 设置加载或登录页保存地址后经 setServerBase 覆盖；持久化在主进程设置文件，不存令牌。
  */
-let serverBase = localStorage.getItem('savawork.server') ?? ''
+let serverBase = DEFAULT_SETTINGS.serverUrl
 
 /**
- * 设置企业服务端根地址并持久化，下次启动自动恢复。
+ * 设置企业服务端根地址（设置快照到达、登录页保存地址时调用）。
  * @param url 用户或管理员填写的地址；末尾斜杠会被去掉，防止拼路径时出现双斜杠。
  */
 export function setServerBase(url: string): void {
-  serverBase = url.replace(/\/$/, '')
-  localStorage.setItem('savawork.server', serverBase)
+  serverBase = url.trim().replace(/\/$/, '')
 }
 /**
- * 读取当前服务端根地址，供登录页回填、设置页展示等场景使用。
- * @returns 已规范化（无末尾斜杠）的地址；从未设置过时为空串。
+ * 读取当前服务端根地址，供登录页回填、错误提示展示等场景使用。
+ * @returns 已规范化（无末尾斜杠）的地址。
  */
 export function getServerBase(): string {
   return serverBase
@@ -40,26 +41,81 @@ export function getServerBase(): string {
 export function setAccessToken(token: string | null): void {
   accessToken = token
 }
+/**
+ * 读取当前访问令牌：退出登录时要带它调服务端吊销 refresh 令牌，其余场景不应取用。
+ * @returns 当前 access token；未登录时为 null。
+ */
+export function getAccessToken(): string | null {
+  return accessToken
+}
+
+/**
+ * 接口错误：服务端出错统一返回 Error 结构（code/message/requestId，校验错误带 details），
+ * 本类把 HTTP 状态码与服务端 code/message 一并带出，上层按状态码给准确提示
+ * （如 401 邮箱或密码不正确、403 账号停用、429 锁定），不笼统报「失败」。
+ * status 为 0 表示网络层失败（服务端不可达、地址写错、端口未开），message 为底层错误说明。
+ */
+export class ApiError extends Error {
+  /** HTTP 状态码；0 表示请求根本没到达服务端（网络不可达）。 */
+  status: number
+  /** 服务端错误码（契约 Error.code）；网络失败或响应非契约结构时为空串。 */
+  code: string
+  /**
+   * @param status HTTP 状态码，网络失败传 0。
+   * @param code 服务端错误码，无则传空串。
+   * @param message 可展示或可记录的错误说明。
+   */
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
 
 /**
  * 统一的 API 请求函数：拼服务端地址与 /api/v1 前缀，默认 JSON 内容类型，
- * 已登录时自动带 Bearer 令牌；调用方传入的 headers 最后合并，可覆盖默认值。
- * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /conversations）。
+ * 带来源端标记 X-Client-Platform: desktop，已登录时自动带 Bearer 令牌；
+ * 调用方传入的 headers 最后合并，可覆盖默认值。
+ * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /auth/login、/me）。
  * @param init 原生 fetch 选项（method、body、headers 等），缺省为无参 GET。
- * @returns 响应 JSON 解析后的数据，类型由调用方通过泛型 T 声明（契约类型）。
- * @throws 响应状态非 2xx 时抛出 Error，消息含状态码与路径，便于上层统一提示与排查。
+ * @returns 响应 JSON 解析后的数据，类型由调用方通过泛型 T 声明（契约类型）；
+ *          204 无内容响应返回 undefined（如退出登录）。
+ * @throws ApiError：非 2xx 时带状态码与服务端 code/message；网络不可达时 status 为 0。
  */
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   // res：本次请求的原始响应，先判状态再解析，避免把错误页当数据返回
-  const res = await fetch(`${serverBase}/api/v1${path}`, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      // 未登录时不带 Authorization 头，登录接口本身也能走同一通道
-      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-      ...init.headers,
-    },
-  })
-  if (!res.ok) throw new Error(`API ${res.status}: ${path}`)
+  let res: Response
+  try {
+    res = await fetch(`${serverBase}/api/v1${path}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        // 来源端标记：契约要求每请求带，服务端记入注册来源/登录设备/审计
+        'X-Client-Platform': 'desktop',
+        // 未登录时不带 Authorization 头，登录接口本身也能走同一通道
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        ...init.headers,
+      },
+    })
+  } catch (err) {
+    // fetch 本身抛错 = 没连上服务端（地址错、端口未开、服务端未监听公网等）
+    throw new ApiError(0, '', err instanceof Error ? err.message : String(err))
+  }
+  if (!res.ok) {
+    // 尽量按契约 Error 结构解析 code/message，解析不出也保留状态码供上层判断
+    let code = ''
+    let message = `API ${res.status}: ${path}`
+    try {
+      // body：服务端错误响应体，预期为 { code, message, requestId, details }
+      const body = (await res.json()) as { code?: string; message?: string }
+      if (body.code) code = body.code
+      if (body.message) message = body.message
+    } catch {
+      // 错误响应不是 JSON（如网关错误页）时用上面的默认消息，不掩盖状态码
+    }
+    throw new ApiError(res.status, code, message)
+  }
+  // 204 无内容（如退出登录）：没有响应体可解析
+  if (res.status === 204) return undefined as T
   return (await res.json()) as T
 }

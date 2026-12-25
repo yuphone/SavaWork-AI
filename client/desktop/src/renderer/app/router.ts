@@ -51,14 +51,20 @@ export const router = createRouter({
 /**
  * 全局前置守卫：每次导航前做权限检查。
  * 参数 to 为目标路由；返回路径字符串表示重定向，返回 true 放行。
- * 规则：未登录访问非登录页一律去登录页；非管理员访问带
- * meta.admin 的页面退回聊天首页。注意这只是前端拦截，
+ * 规则：未登录先尝试用 refresh 令牌恢复登录态，恢复不了访问非登录页
+ * 一律去登录页；非管理员访问带 meta.admin 的页面退回聊天首页。
+ * 注意这只是前端拦截，
  * 真正的权限校验仍在服务端。
  */
-router.beforeEach((to) => {
+router.beforeEach(async (to) => {
   // 登录状态（当前用户、是否管理员）来自 auth store
   const auth = useAuthStore()
+  // 启动恢复：未登录时先用主进程保管的 refresh 令牌静默恢复一次，
+  // 恢复成功直达目标页，失败才送登录页；已尝试过则不再重试
+  if (!auth.user) await auth.restore()
   if (to.path !== '/login' && !auth.user) return '/login'
+  // 已登录再访问登录页直接回首页，避免登录态与界面不一致
+  if (to.path === '/login' && auth.user) return '/'
   if (to.meta.admin && !auth.isAdmin) return '/'
   return true
 })

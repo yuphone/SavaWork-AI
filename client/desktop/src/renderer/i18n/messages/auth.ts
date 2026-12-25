@@ -42,14 +42,13 @@ export default {
       forgot: '忘记密码',
       backToLogin: '返回登录',
       // 表单下方提示句（链接前的引导语，英文版带尾随空格与链接隔开）
-      demoAccount: '演示账号：{employee}（普通员工）/ {admin}（董事长·管理员），密码任意',
+      realAccountHint: '使用管理员分配或已注册的企业账号登录',
       noAccount: '还没有账号？',
       rememberedPassword: '想起密码了？',
       haveAccount: '已有账号？',
       registerHint: '注册后只有最基础权限，更多资料权限需向管理员申请。',
-      // 演示登录拼装的显示名（auth/store.ts 取词，登录时写入登录态）
-      demoAdminName: '李经理',
-      demoEmployeeName: '张伟',
+      // 登录设备名：上报服务端记入登录设备列表
+      deviceName: '桌面客户端',
       // 校验与操作反馈 toast
       pendingTray: '🔔 托盘提示：您有 {count} 条权限申请待审批',
       invalidEmail: '请输入正确的邮箱地址',
@@ -67,6 +66,17 @@ export default {
       codeIncorrect: '验证码不正确',
       newPasswordMin: '新密码至少 8 位',
       passwordResetLoggingIn: '密码已重置，正在登录',
+      // 真实登录反馈：进行中、凭据错误、账号停用、锁定、服务端不可达、会话未持久化
+      loggingIn: '登录中…',
+      invalidCredentials: '邮箱或密码不正确，请检查后重试',
+      accountDisabled: '账号已停用，请联系管理员',
+      loginLocked: '登录失败次数过多，已暂时锁定，请稍后再试',
+      serverUnreachable: '连不上企业服务端（{server}），请检查地址与网络，或确认服务端已启动',
+      loginFailed: '登录失败：{message}',
+      sessionNotPersisted: '已登录，但本机加密存储不可用，重启后需重新登录',
+      // 注册/重置依赖邮箱验证码，邮件服务未接通前明确提示、不假装成功
+      registerUnavailable: '注册暂未开通：邮箱验证码服务未接通，请联系管理员创建账号',
+      resetUnavailable: '忘记密码暂未开通：邮箱验证码服务未接通，请联系管理员重置',
     },
   },
   // 英文：与中文片段键名严格一一对应
@@ -107,16 +117,15 @@ export default {
       forgot: 'Forgot password',
       backToLogin: 'Back to log in',
       // 表单下方提示句（链接前的引导语，带尾随空格与链接隔开）
-      demoAccount:
-        'Demo accounts: {employee} (employee) / {admin} (chairman · admin), any password',
+      realAccountHint:
+        'Log in with your company account assigned by an admin or already registered',
       noAccount: "Don't have an account? ",
       rememberedPassword: 'Remembered your password? ',
       haveAccount: 'Already have an account? ',
       registerHint:
         'New accounts get basic access only; ask an admin for access to more materials.',
-      // 演示登录拼装的显示名
-      demoAdminName: 'Manager Li',
-      demoEmployeeName: 'Zhang Wei',
+      // Login device name reported to the server for the device list
+      deviceName: 'Desktop client',
       // 校验与操作反馈 toast
       pendingTray: '🔔 Tray alert: you have {count} access requests awaiting approval',
       invalidEmail: 'Please enter a valid email address',
@@ -134,6 +143,21 @@ export default {
       codeIncorrect: 'Incorrect code',
       newPasswordMin: 'New password must be at least 8 characters',
       passwordResetLoggingIn: 'Password reset — logging you in',
+      // Real login feedback: in progress, bad credentials, disabled, locked, unreachable, not persisted
+      loggingIn: 'Logging in…',
+      invalidCredentials: 'Incorrect email or password, please check and try again',
+      accountDisabled: 'This account has been disabled, please contact an admin',
+      loginLocked: 'Too many failed attempts — temporarily locked, please try again later',
+      serverUnreachable:
+        'Cannot reach the enterprise server ({server}). Check the address and network, or confirm the server is running',
+      loginFailed: 'Login failed: {message}',
+      sessionNotPersisted:
+        'Logged in, but secure storage is unavailable on this device — you will need to log in again after restart',
+      // Register/reset need email codes; until mail is connected, say so instead of faking success
+      registerUnavailable:
+        'Registration is not available yet: email verification is not connected. Ask an admin to create your account',
+      resetUnavailable:
+        'Password reset is not available yet: email verification is not connected. Ask an admin to reset it',
     },
   },
 }

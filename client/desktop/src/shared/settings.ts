@@ -40,11 +40,12 @@ export interface AppSettings {
 
 /**
  * 设置默认值：首次启动或落盘内容非法时回落到这里。
- * 服务端地址为占位示例、快捷键避开 Ctrl+Shift+S（与另存为冲突）用 Ctrl+Alt+S、
+ * 服务端地址默认为开发联调服务器（登录页与通用设置可改，正式部署由管理员预置企业地址）、
+ * 快捷键避开 Ctrl+Shift+S（与另存为冲突）用 Ctrl+Alt+S、
  * 自动上报默认关（须管理员同意后开启）。
  */
 export const DEFAULT_SETTINGS: AppSettings = {
-  serverUrl: 'https://ai.company.local',
+  serverUrl: 'http://118.25.113.146:8000',
   workDir: '~/SavaWork',
   shortcut: 'Ctrl+Alt+S',
   updateChannel: 'intranet',
@@ -68,7 +69,13 @@ export function mergeSettings(saved: unknown): AppSettings {
   const s: AppSettings = { ...DEFAULT_SETTINGS, capabilities: mergeCapabilities(undefined) }
   if (!saved || typeof saved !== 'object') return s
   const raw = saved as Record<string, unknown>
-  if (typeof raw.serverUrl === 'string' && raw.serverUrl.trim()) s.serverUrl = raw.serverUrl.trim()
+  if (typeof raw.serverUrl === 'string' && raw.serverUrl.trim()) {
+    // 旧版占位示例地址不是真实服务器，视为未配置、回落默认联调地址
+    s.serverUrl =
+      raw.serverUrl.trim() === 'https://ai.company.local'
+        ? DEFAULT_SETTINGS.serverUrl
+        : raw.serverUrl.trim()
+  }
   if (typeof raw.workDir === 'string' && raw.workDir.trim()) s.workDir = raw.workDir.trim()
   if (typeof raw.shortcut === 'string' && raw.shortcut.trim()) s.shortcut = raw.shortcut.trim()
   if (typeof raw.updateChannel === 'string' && CHANNELS.includes(raw.updateChannel)) {

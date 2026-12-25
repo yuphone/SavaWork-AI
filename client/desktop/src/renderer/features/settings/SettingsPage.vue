@@ -311,9 +311,10 @@ function confirmDelete(): void {
   if (window.confirm(t('settings.profile.confirmDelete')))
     demo.toast(t('settings.profile.deleteSubmitted'))
 }
-// 退出登录：清登录态并跳回登录页。无参数；无返回值。
-function logout(): void {
-  auth.logout()
+// 退出登录：调服务端吊销当前设备令牌并清本地凭据与登录态，再跳回登录页。
+// 无参数；返回 Promise，服务端不可达时本地照常退出、不卡界面。
+async function logout(): Promise<void> {
+  await auth.logout()
   void router.push('/login')
 }
 // 打开模型表单：i>=0 为编辑第 i 个模型并回填其值，i=-1 为新增并清空表单。
@@ -405,13 +406,16 @@ function delModel(i: number): void {
               >
             </span>
           </div>
+          <!-- 真实用户信息来自服务端 /me：姓名、邮箱、角色按登录账号展示 -->
           <div class="row">
-            <span>{{ t('settings.profile.loginAccount') }}</span><b>{{
-              auth.user?.email.split('@')[0]
-            }}</b>
+            <span>{{ t('settings.profile.name') }}</span><b>{{ auth.user?.name }}</b>
           </div>
           <div class="row">
             <span>{{ t('settings.profile.email') }}</span><b>{{ auth.user?.email }}</b>
+          </div>
+          <div class="row">
+            <span>{{ t('settings.profile.role') }}</span>
+            <b>{{ t(auth.isAdmin ? 'shell.roleAdmin' : 'shell.roleEmployee') }}</b>
           </div>
           <div class="row">
             <span>{{ t('settings.profile.commonDevice') }}</span><b>{{

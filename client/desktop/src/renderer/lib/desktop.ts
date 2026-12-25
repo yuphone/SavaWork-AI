@@ -110,6 +110,16 @@ const fallback: DesktopApi = {
   setRefreshToken: async () => undefined,
   /** 清除 refresh 令牌：同上，本地本就没存，空操作。 */
   clearRefreshToken: async () => undefined,
+  /**
+   * 刷新会话：浏览器预览不保管 refresh 令牌，无法静默恢复登录态，
+   * 如实返回 null 走重新登录（差距：浏览器预览每次刷新页面都要重新登录）。
+   */
+  refreshSession: async () => null,
+  /**
+   * 退出登录：浏览器预览没保管 refresh 令牌，无法带它调服务端吊销，
+   * 空操作，渲染层清内存令牌与登录态即可（服务端令牌靠过期失效）。
+   */
+  logoutSession: async () => undefined,
   /** 读取设置快照：设置来自 localStorage，版本号占位，快捷键如实报未注册。 */
   getSettings: async () => ({
     settings: webLoad(),

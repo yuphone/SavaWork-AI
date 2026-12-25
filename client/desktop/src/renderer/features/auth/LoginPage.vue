@@ -24,7 +24,7 @@ const { t } = useI18n()
 const router = useRouter()
 /** 登录态 store：写入当前用户并判断是否为管理员。 */
 const auth = useAuthStore()
-/** 演示 store：toast 反馈与待审批申请数（管理员登录提示用）。 */
+/** 演示 store：toast 反馈（待审批数走 auth store 真实接口计数）。 */
 const demo = useDemoStore()
 /** 设置 store：企业服务端地址的读取与保存，与通用设置共用同一配置。 */
 const settingsStore = useSettingsStore()
@@ -106,9 +106,19 @@ const validEmail = (e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)
  * 管理员且有待审批申请时延时弹托盘提示。
  */
 function enter(): void {
+  // 首次强制改密：标记未清先去改密页，守卫也会拦，这里显式跳避免闪一下主界面
+  if (auth.mustChangePassword) {
+    void router.push('/change-password')
+    return
+  }
   void router.push('/')
-  if (auth.isAdmin && demo.pendingCount) {
-    setTimeout(() => demo.toast(t('auth.pendingTray', { count: demo.pendingCount })), 600)
+  if (auth.isAdmin) {
+    // 先拉真实待审批数再提示，拉不到或为 0 不弹
+    void auth.refreshPendingApplyCount().then(() => {
+      if (auth.pendingApplyCount) {
+        setTimeout(() => demo.toast(t('auth.pendingTray', { count: auth.pendingApplyCount })), 600)
+      }
+    })
   }
 }
 /**

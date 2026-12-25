@@ -24,6 +24,9 @@ export default {
       statusApprovedUntil: '已批准 · 至 {date}',
       statusRejected: '已驳回',
       statusRevoked: '已撤销',
+      statusRejectedReason: '已驳回：{reason}',
+      allStatus: '全部状态',
+      loading: '加载中…',
     },
     // 自动化定时任务页：标题、说明、表头、启停状态、新建弹框与 toast
     automation: {
@@ -99,6 +102,9 @@ export default {
       statusApprovedUntil: 'Approved · Until {date}',
       statusRejected: 'Rejected',
       statusRevoked: 'Revoked',
+      statusRejectedReason: 'Rejected: {reason}',
+      allStatus: 'All statuses',
+      loading: 'Loading…',
     },
     // 自动化定时任务页
     automation: {

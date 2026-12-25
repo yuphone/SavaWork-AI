@@ -75,6 +75,13 @@ export default {
       search: '搜索',
       loading: '加载中…',
       logout: '退出登录',
+      // 接口错误按状态码提示：网络/登录失效/无权限/不存在/太频繁/服务端错误
+      errorNetwork: '连不上企业服务端，请检查地址与网络，或确认服务端已启动',
+      errorUnauthorized: '登录已失效，请重新登录',
+      errorForbidden: '没有权限执行此操作',
+      errorNotFound: '要操作的对象不存在，可能已被删除，请刷新后重试',
+      errorTooMany: '操作太频繁，请稍后再试',
+      errorServer: '服务端出错，请稍后重试或联系管理员',
     },
     // 应用品牌：登录页与管理页发送者名等处复用（与 shell.brand 同值）
     app: { name: '随应AI', slogan: '随叫随应，事事有回应' },
@@ -142,6 +149,14 @@ export default {
       search: 'Search',
       loading: 'Loading…',
       logout: 'Log out',
+      // API errors by status code: network / session expired / forbidden / not found / throttled / server
+      errorNetwork:
+        'Cannot reach the enterprise server. Check the address and network, or confirm the server is running',
+      errorUnauthorized: 'Your session has expired, please log in again',
+      errorForbidden: 'You do not have permission to do this',
+      errorNotFound: 'The item no longer exists and may have been deleted. Refresh and try again',
+      errorTooMany: 'Too many requests, please try again later',
+      errorServer: 'Server error, please try again later or contact an admin',
     },
     // App brand: reused by login page and admin sender labels (same as shell.brand)
     app: { name: 'SavaWork', slogan: 'Always there when you call, every request answered' },

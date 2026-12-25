@@ -29,6 +29,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [配置验证码邮件发送](docs/serve/config-email.md) | SMTP 配置、465/25 选择、注册收码测试 |
 | [权限/申请/审批域实现说明](docs/serve/permissions-plan.md) | 角色、员工管理、申请审批、个人授权的接口、规则与联调清单 |
 | [执行权限域增量 SQL](docs/serve/run-permissions-sql.md) | 服务器拉代码、执行 002 增量、验证 target_name 列 |
+| [验证权限域接口](docs/serve/test-permissions.md) | 角色、员工、申请审批、授权 curl 逐条验证与客户端页面清单 |
 
 ## 目录结构
 

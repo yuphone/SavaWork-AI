@@ -101,6 +101,17 @@ export default {
       setupTokenInvalid: '初始化令牌不正确，请核对服务端启动日志',
       setupAlreadyDone: '系统已初始化，请直接登录',
       setupFailed: '创建管理员失败：{message}',
+      // 首次强制改密门禁：管理员建号后首次登录必须改密，改完才进主界面
+      forceTitle: '请先修改初始密码',
+      forceSubtitle: '管理员为您创建了账号，首次登录必须修改初始密码后才能进入工作台',
+      currentPassword: '初始密码',
+      currentPasswordPlaceholder: '请输入管理员给的初始密码',
+      forceSubmit: '修改密码并进入',
+      forceChanging: '修改中…',
+      forceSuccess: '密码已修改，欢迎进入工作台',
+      forceCurrentWrong: '初始密码不正确，请核对后重试',
+      forceSamePassword: '新密码不能与初始密码相同',
+      forceFailed: '修改密码失败：{message}',
     },
   },
   // 英文：与中文片段键名严格一一对应
@@ -206,6 +217,18 @@ export default {
       setupTokenInvalid: 'Incorrect setup token, please check the server startup log',
       setupAlreadyDone: 'The system is already initialized, please log in',
       setupFailed: 'Failed to create admin: {message}',
+      // Forced first-login password change: admin-created accounts must change the initial password first
+      forceTitle: 'Change your initial password first',
+      forceSubtitle:
+        'An admin created this account for you. You must change the initial password before entering the workspace',
+      currentPassword: 'Initial password',
+      currentPasswordPlaceholder: 'Enter the initial password from your admin',
+      forceSubmit: 'Change password and continue',
+      forceChanging: 'Changing…',
+      forceSuccess: 'Password changed — welcome to your workspace',
+      forceCurrentWrong: 'Incorrect initial password, please check and try again',
+      forceSamePassword: 'The new password must differ from the initial password',
+      forceFailed: 'Failed to change password: {message}',
     },
   },
 }

@@ -9,6 +9,7 @@
  * 悬停靠 title 提示名称。设置页用 query.tab 区分页签，
  * 因此用户行与设置行的选中态要连同 tab 一起判断。
  */
+import { onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import AppIcon from '@/components/AppIcon.vue'
@@ -23,8 +24,10 @@ const route = useRoute()
 const router = useRouter()
 // 登录状态：是否管理员、当前用户姓名
 const auth = useAuthStore()
-// 演示数据 store：侧栏收起状态、管理待处理数
+// 演示数据 store：侧栏收起状态
 const demo = useDemoStore()
+// 进主布局时刷新管理员待审批角标（真实接口计数）
+onMounted(() => void auth.refreshPendingApplyCount())
 
 /**
  * 上段常用菜单项：path 为目标路由，icon 为 AppIcon 图标名，
@@ -86,17 +89,27 @@ function isOn(path: string): boolean {
       >
         <AppIcon name="shield" />
         <span v-show="!demo.sidebarMini">{{ t('shell.navAdmin') }}</span>
-        <span v-if="demo.pendingCount" class="navBadge">{{ demo.pendingCount }}</span>
+        <span v-if="auth.pendingApplyCount" class="navBadge">{{ auth.pendingApplyCount }}</span>
       </button>
       <!-- 当前用户行：靠 margin-top:auto 沉底，点击进设置-个人信息页签 -->
       <button
         class="nav userRow"
         :class="{ on: route.path === '/settings' && route.query.tab === 'profile' }"
-        :title="t('shell.userWithRole', { name: auth.user?.name ?? '', role: t(auth.isAdmin ? 'shell.roleAdmin' : 'shell.roleEmployee') })"
+        :title="
+          t('shell.userWithRole', {
+            name: auth.user?.name ?? '',
+            role: t(auth.isAdmin ? 'shell.roleAdmin' : 'shell.roleEmployee'),
+          })
+        "
         @click="router.push({ path: '/settings', query: { tab: 'profile' } })"
       >
         <AppIcon name="user" />
-        <span v-show="!demo.sidebarMini">{{ t('shell.userWithRole', { name: auth.user?.name ?? '', role: t(auth.isAdmin ? 'shell.roleAdmin' : 'shell.roleEmployee') }) }}</span>
+        <span v-show="!demo.sidebarMini">{{
+          t('shell.userWithRole', {
+            name: auth.user?.name ?? '',
+            role: t(auth.isAdmin ? 'shell.roleAdmin' : 'shell.roleEmployee'),
+          })
+        }}</span>
       </button>
       <!-- 设置入口：进设置-通用页签；停留在个人信息页签时不高亮本行 -->
       <button

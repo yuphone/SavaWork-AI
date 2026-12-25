@@ -60,15 +60,24 @@ export class ApiError extends Error {
   status: number
   /** 服务端错误码（契约 Error.code）；网络失败或响应非契约结构时为空串。 */
   code: string
+  /** 字段级校验明细（契约 Error.details，400 时有）：每项含 field 字段名与 message 说明。 */
+  details: { field?: string; message?: string }[]
   /**
    * @param status HTTP 状态码，网络失败传 0。
    * @param code 服务端错误码，无则传空串。
    * @param message 可展示或可记录的错误说明。
+   * @param details 字段级校验明细，无则缺省空数组。
    */
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details: { field?: string; message?: string }[] = [],
+  ) {
     super(message)
     this.status = status
     this.code = code
+    this.details = details
   }
 }
 
@@ -106,15 +115,22 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     // 尽量按契约 Error 结构解析 code/message，解析不出也保留状态码供上层判断
     let code = ''
     let message = `API ${res.status}: ${path}`
+    // details：字段级校验明细，400 时逐条提示给用户
+    let details: { field?: string; message?: string }[] = []
     try {
       // body：服务端错误响应体，预期为 { code, message, requestId, details }
-      const body = (await res.json()) as { code?: string; message?: string }
+      const body = (await res.json()) as {
+        code?: string
+        message?: string
+        details?: { field?: string; message?: string }[]
+      }
       if (body.code) code = body.code
       if (body.message) message = body.message
+      if (Array.isArray(body.details)) details = body.details
     } catch {
       // 错误响应不是 JSON（如网关错误页）时用上面的默认消息，不掩盖状态码
     }
-    throw new ApiError(res.status, code, message)
+    throw new ApiError(res.status, code, message, details)
   }
   // 204 无内容（如退出登录）：没有响应体可解析
   if (res.status === 204) return undefined as T

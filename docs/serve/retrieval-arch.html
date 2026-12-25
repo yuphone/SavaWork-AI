@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>随应AI 内部数据检索架构图</title>
+<style>
+body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f6f7f9;color:#1c2430;margin:0;padding:28px}
+.wrap{max-width:1280px;margin:0 auto}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#667085;font-size:13px;margin-bottom:20px}
+.card{background:#fff;border:1px solid #e3e7ee;border-radius:14px;padding:20px;margin-bottom:18px}
+.card h2{font-size:16px;margin:0 0 14px}
+.layer{border:1.5px dashed #c4ccd8;border-radius:12px;padding:14px;margin-bottom:12px;position:relative}
+.layer>.tag{position:absolute;top:-10px;left:14px;background:#fff;padding:0 8px;font-size:12px;color:#667085;font-weight:600}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}
+.box{flex:1;min-width:150px;border:1.5px solid #d0d7e3;border-radius:10px;padding:10px 12px;background:#fbfcfe}
+.box b{display:block;font-size:14px;margin-bottom:3px}.box span{font-size:12px;color:#667085;line-height:1.5;display:block}
+.box.core{border-color:#f2a65a;background:#fff8f1}.box.db{border-color:#7fb3d5;background:#f4f9fd}
+.box.ai{border-color:#9b8cf2;background:#f7f5ff}.box.ext{border-style:dashed}
+.arrow{text-align:center;color:#98a2b3;font-size:16px;line-height:1;margin:2px 0}
+.num{display:inline-block;background:#f2762e;color:#fff;border-radius:50%;width:18px;height:18px;line-height:18px;text-align:center;font-size:11px;margin-right:6px}
+ol{margin:0;padding-left:4px;list-style:none}ol li{font-size:13.5px;line-height:1.9;color:#344054}
+.legend{display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:#667085}
+.sw{display:inline-block;width:14px;height:14px;border-radius:4px;vertical-align:-2px;margin-right:5px;border:1.5px solid #d0d7e3}
+.note{font-size:12.5px;color:#667085;line-height:1.8}
+</style></head><body><div class="wrap">
+<h1>随应AI SavaWork · 内部数据检索架构</h1>
+<div class="sub">系统上下文与容器视图 · 数据工程与检索工程两条流水线 · 企业私有化部署，数据不出企业</div>
+
+<div class="card"><h2>一、系统分层与容器</h2>
+<div class="layer"><span class="tag">接入层（客户端）</span><div class="row">
+<div class="box"><b>桌面客户端</b><span>Electron · 上传资料 / 提问 / 评分</span></div>
+<div class="box"><b>网页端</b><span>浏览器 · 同一接口契约</span></div>
+<div class="box"><b>手机 App</b><span>同一接口契约 · 来源端标记</span></div>
+</div></div>
+<div class="arrow">↓ HTTPS · REST + SSE · 双令牌 · X-Client-Platform</div>
+<div class="layer"><span class="tag">服务层（模块化单体 · FastAPI）</span><div class="row">
+<div class="box core"><b>知识库模块</b><span>上传接入 · 必选可见范围四档 · 版本管理</span></div>
+<div class="box core"><b>聊天 / 任务模块</b><span>查询理解 · 混合检索 · 上下文组装 · 出处引用</span></div>
+<div class="box core"><b>权限模块</b><span>角色与授权 · 检索前置过滤条件生成</span></div>
+<div class="box core"><b>Agent 编排</b><span>LangChain 优先 · 复杂流程 LangGraph</span></div>
+</div></div>
+<div class="arrow">↓ 异步任务 / 同步调用</div>
+<div class="layer"><span class="tag">处理层（可独立扩容）</span><div class="row">
+<div class="box db"><b>Redis 队列</b><span>解析 / 摘要 / 向量化 / 建图任务，重启不丢，失败重试</span></div>
+<div class="box ai"><b>MinerU 解析服务</b><span>经 MCP 管道调用，只传文件地址与任务号；回调推送结构化结果</span></div>
+<div class="box ai"><b>摘要与嵌入服务</b><span>表格 / 图片摘要生成 · 多语言嵌入 · 重排序</span></div>
+<div class="box ai"><b>大模型</b><span>云端 API 或私有化部署，配置切换</span></div>
+</div></div>
+<div class="arrow">↓ 读写</div>
+<div class="layer"><span class="tag">数据层（MySQL 为唯一事实来源，其余可重建）</span><div class="row">
+<div class="box db"><b>MySQL 8.0</b><span>账号 / 会话 / 权限 / 审计 / 元素与摘要 · 全表逻辑删除</span></div>
+<div class="box db"><b>Milvus</b><span>向量语义索引 · 切片与摘要向量 · 权限元数据</span></div>
+<div class="box db"><b>Neo4j</b><span>实体关系图谱 · 多跳关系扩展</span></div>
+<div class="box db"><b>文件存储</b><span>原文件 / 表格图片原件 / 附件 / 导出</span></div>
+<div class="box db"><b>Redis 缓存</b><span>热门问题（键带权限范围）· 验证码 · 限流</span></div>
+</div></div>
+<div class="legend">
+<span><i class="sw" style="background:#fff8f1;border-color:#f2a65a"></i>核心业务模块</span>
+<span><i class="sw" style="background:#f7f5ff;border-color:#9b8cf2"></i>AI 处理服务</span>
+<span><i class="sw" style="background:#f4f9fd;border-color:#7fb3d5"></i>数据存储</span>
+<span>虚线框 = 系统边界 / 外部依赖</span>
+</div></div>
+
+<div class="card"><h2>二、数据工程流水线（入库）</h2><ol>
+<li><span class="num">1</span>上传：格式不限（TXT / Word / PPT / PDF / Excel / Markdown 等），必选可见范围，落 MySQL + 文件存储，状态「处理中」。</li>
+<li><span class="num">2</span>派发：Redis 队列产生解析任务，服务端经 MCP 调用 MinerU，只传文件地址、任务号、解析档位。</li>
+<li><span class="num">3</span>解析：MinerU 版面分析拆元素（段落 / 标题 / 表格 / 图片 / 公式），表格转 HTML 保行列，图片提取原件，回调推送 Markdown / JSON。</li>
+<li><span class="num">4</span>摘要：表格生成标题列名关键行摘要，图片 OCR + 视觉描述合成摘要；摘要供检索，原件供引用。</li>
+<li><span class="num">5</span>切片：图片表格为原子元素绝不切碎，正文按标题段落切，切片带章节路径与权限元数据。</li>
+<li><span class="num">6</span>索引：切片与摘要向量化进 Milvus，实体关系抽取进 Neo4j，状态回写「就绪」并通知上传者；失败标记原因可重试。</li>
+</ol></div>
+
+<div class="card"><h2>三、检索工程流水线（问答）</h2><ol>
+<li><span class="num">1</span>查询理解：意图分流（内部问答 / 联网 / 闲聊 / 任务），问题改写补指代，提取关键词、实体、时间范围。</li>
+<li><span class="num">2</span>权限范围：按提问人身份生成过滤条件，无权内容不召回、不进上下文、不进缓存。</li>
+<li><span class="num">3</span>三路并行召回：向量语义（Milvus）+ 关键词精确 + 图关系扩展（Neo4j），全部前置权限过滤。</li>
+<li><span class="num">4</span>融合重排序：候选去重精排，低于相关性阈值判定无依据，明确说不知道，可转联网搜索。</li>
+<li><span class="num">5</span>上下文组装：按文档分组原文顺序，表格给整表、图片给原图加描述，带文档名与页码。</li>
+<li><span class="num">6</span>生成与反馈：Agent 编排调用大模型，SSE 流式回答逐句标出处，引用校验；用户 0–10 分评分，低分进复盘闭环。</li>
+</ol></div>
+
+<div class="card"><h2>四、一致性、异常与部署</h2>
+<p class="note">更新版本：新版流水线跑完原子切换，旧版继续供问答无空窗。删除与改可见范围：MySQL、Milvus、Neo4j、Redis 缓存四处同步，失败进重试队列告警；删除为逻辑删除，用户与 AI 不可见不可检索。索引可由主库与原文件全量重建。部署：开发机单机轻量档位验证；企业正式部署服务层、MinerU 解析、向量与图谱、大模型可分机，连接走环境变量，依赖版本全部锁死。效果评估：内部测试集定期跑召回率与引用准确率，改模型或策略先对比再上线。</p>
+</div>
+</div></body></html>

@@ -1,0 +1,396 @@
+# 随应AI（SavaWork）服务端接口契约入口文件。
+# 组织方式：按九个业务域拆文件，本文件只放通用约定与入口引用，
+# 各域接口写在 paths/ 下对应文件中，定完一个域落一个文件。
+# 前端类型由本契约生成，生成前先打包为单文件（见 README.md）。
+openapi: 3.0.3
+info:
+  title: 随应AI SavaWork 服务端接口
+  version: 0.1.0
+  description: |
+    企业私有化部署的服务端接口契约。桌面端、网页端、手机端共用同一份契约。
+    常规业务为 REST + JSON，流式回答与实时通知为 SSE。
+    登录态令牌放请求头携带（Bearer），不用 Cookie 会话。
+    响应格式：成功直接返回数据本身，以 HTTP 状态码表示成败，不再外包一层；
+    出错统一返回 Error 结构（code 错误码、message 提示、requestId 请求编号）。
+    字段用小驼峰命名；ID 一律为字符串，前端不解析格式；
+    时间用 ISO 8601 带时区格式，服务端以 UTC 存储与返回，界面按本地时区显示。
+    每个请求必须带 X-Client-Platform 请求头标记来源端（desktop/web/mobile），
+    服务端记入操作记录供按端统计。所有删除均为逻辑删除，只打标记不物理删除，
+    删除后用户与 AI 不可见、不可检索，对话与审计保留供追溯。
+servers:
+  # 服务端地址由管理员预置或员工本地填写，此处只定路径前缀。
+  - url: /api/v1
+    description: 企业服务端接口前缀
+tags:
+  - name: 账号
+    description: 注册、登录、令牌刷新、个人信息、密码与注销
+  - name: 聊天任务
+    description: 会话、消息、流式回答的发起与控制、评分、导出与分享
+  - name: 知识库资料
+    description: 企业资料上传、入库状态、可见范围与版本
+  - name: 权限申请审批
+    description: 角色与员工、权限申请、审批与授权撤销
+  - name: 管理统计
+    description: 用量统计、低分回答、员工对话查看、操作记录
+  - name: 插件
+    description: MCP 连接器与 Skill 技能的市场、添加与停用
+  - name: 自动化
+    description: 定时任务的配置、启停与执行结果
+  - name: 模型设置
+    description: 模型配置与连通测试、个人记忆
+  - name: 通知流式
+    description: SSE 通知通道、未读角标、语音识别
+paths:
+  # 账号域（paths/auth.yaml）
+  /setup/status:
+    $ref: './paths/auth.yaml#/paths/~1setup~1status'
+  /setup/admin:
+    $ref: './paths/auth.yaml#/paths/~1setup~1admin'
+  /auth/verification-codes:
+    $ref: './paths/auth.yaml#/paths/~1auth~1verification-codes'
+  /auth/register:
+    $ref: './paths/auth.yaml#/paths/~1auth~1register'
+  /auth/login:
+    $ref: './paths/auth.yaml#/paths/~1auth~1login'
+  /auth/refresh:
+    $ref: './paths/auth.yaml#/paths/~1auth~1refresh'
+  /auth/logout:
+    $ref: './paths/auth.yaml#/paths/~1auth~1logout'
+  /auth/reset-password:
+    $ref: './paths/auth.yaml#/paths/~1auth~1reset-password'
+  /me:
+    $ref: './paths/auth.yaml#/paths/~1me'
+  /me/password:
+    $ref: './paths/auth.yaml#/paths/~1me~1password'
+  /me/avatar:
+    $ref: './paths/auth.yaml#/paths/~1me~1avatar'
+  /me/devices:
+    $ref: './paths/auth.yaml#/paths/~1me~1devices'
+  /me/devices/{deviceId}:
+    $ref: './paths/auth.yaml#/paths/~1me~1devices~1{deviceId}'
+  /conversations:
+    $ref: './paths/chat.yaml#/paths/~1conversations'
+  /conversations/{conversationId}:
+    $ref: './paths/chat.yaml#/paths/~1conversations~1{conversationId}'
+  /conversations/{conversationId}/messages:
+    $ref: './paths/chat.yaml#/paths/~1conversations~1{conversationId}~1messages'
+  /messages/{messageId}/stream:
+    $ref: './paths/chat.yaml#/paths/~1messages~1{messageId}~1stream'
+  /messages/{messageId}/stop:
+    $ref: './paths/chat.yaml#/paths/~1messages~1{messageId}~1stop'
+  /messages/{messageId}/regenerate:
+    $ref: './paths/chat.yaml#/paths/~1messages~1{messageId}~1regenerate'
+  /messages/{messageId}/edit:
+    $ref: './paths/chat.yaml#/paths/~1messages~1{messageId}~1edit'
+  /messages/{messageId}/rating:
+    $ref: './paths/chat.yaml#/paths/~1messages~1{messageId}~1rating'
+  /chat/attachments:
+    $ref: './paths/chat.yaml#/paths/~1chat~1attachments'
+  /conversations/{conversationId}/shares:
+    $ref: './paths/chat.yaml#/paths/~1conversations~1{conversationId}~1shares'
+  /shares/{shareId}:
+    $ref: './paths/chat.yaml#/paths/~1shares~1{shareId}'
+  /shares/view/{shareToken}:
+    $ref: './paths/chat.yaml#/paths/~1shares~1view~1{shareToken}'
+  /conversations/{conversationId}/export:
+    $ref: './paths/chat.yaml#/paths/~1conversations~1{conversationId}~1export'
+  /chat/suggested-questions:
+    $ref: './paths/chat.yaml#/paths/~1chat~1suggested-questions'
+  /documents:
+    $ref: './paths/knowledge.yaml#/paths/~1documents'
+  /documents/categories:
+    $ref: './paths/knowledge.yaml#/paths/~1documents~1categories'
+  /documents/{documentId}:
+    $ref: './paths/knowledge.yaml#/paths/~1documents~1{documentId}'
+  /documents/{documentId}/content:
+    $ref: './paths/knowledge.yaml#/paths/~1documents~1{documentId}~1content'
+  /documents/{documentId}/reprocess:
+    $ref: './paths/knowledge.yaml#/paths/~1documents~1{documentId}~1reprocess'
+  /documents/{documentId}/download:
+    $ref: './paths/knowledge.yaml#/paths/~1documents~1{documentId}~1download'
+  /roles:
+    $ref: './paths/permissions.yaml#/paths/~1roles'
+  /roles/{roleId}:
+    $ref: './paths/permissions.yaml#/paths/~1roles~1{roleId}'
+  /roles/{roleId}/members:
+    $ref: './paths/permissions.yaml#/paths/~1roles~1{roleId}~1members'
+  /admin/users:
+    $ref: './paths/permissions.yaml#/paths/~1admin~1users'
+  /admin/users/{userId}:
+    $ref: './paths/permissions.yaml#/paths/~1admin~1users~1{userId}'
+  /admin/users/{userId}/disable:
+    $ref: './paths/permissions.yaml#/paths/~1admin~1users~1{userId}~1disable'
+  /admin/users/{userId}/enable:
+    $ref: './paths/permissions.yaml#/paths/~1admin~1users~1{userId}~1enable'
+  /access-requests:
+    $ref: './paths/permissions.yaml#/paths/~1access-requests'
+  /access-requests/mine:
+    $ref: './paths/permissions.yaml#/paths/~1access-requests~1mine'
+  /admin/access-requests:
+    $ref: './paths/permissions.yaml#/paths/~1admin~1access-requests'
+  /admin/access-requests/{requestId}/approve:
+    $ref: './paths/permissions.yaml#/paths/~1admin~1access-requests~1{requestId}~1approve'
+  /admin/access-requests/{requestId}/reject:
+    $ref: './paths/permissions.yaml#/paths/~1admin~1access-requests~1{requestId}~1reject'
+  /admin/grants:
+    $ref: './paths/permissions.yaml#/paths/~1admin~1grants'
+  /admin/grants/{grantId}:
+    $ref: './paths/permissions.yaml#/paths/~1admin~1grants~1{grantId}'
+  /admin/stats/overview:
+    $ref: './paths/admin.yaml#/paths/~1admin~1stats~1overview'
+  /admin/stats/users:
+    $ref: './paths/admin.yaml#/paths/~1admin~1stats~1users'
+  /admin/stats/export:
+    $ref: './paths/admin.yaml#/paths/~1admin~1stats~1export'
+  /admin/low-score-messages:
+    $ref: './paths/admin.yaml#/paths/~1admin~1low-score-messages'
+  /admin/low-score-messages/{messageId}/handle:
+    $ref: './paths/admin.yaml#/paths/~1admin~1low-score-messages~1{messageId}~1handle'
+  /admin/conversations:
+    $ref: './paths/admin.yaml#/paths/~1admin~1conversations'
+  /admin/conversations/{conversationId}/messages:
+    $ref: './paths/admin.yaml#/paths/~1admin~1conversations~1{conversationId}~1messages'
+  /admin/audit-logs:
+    $ref: './paths/admin.yaml#/paths/~1admin~1audit-logs'
+  /plugins:
+    $ref: './paths/plugins.yaml#/paths/~1plugins'
+  /plugins/mine:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1mine'
+  /plugins/{pluginId}/add:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1{pluginId}~1add'
+  /plugins/{pluginId}:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1{pluginId}'
+  /plugins/{pluginId}/enabled:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1{pluginId}~1enabled'
+  /plugins/personal:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1personal'
+  /plugins/personal/test:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1personal~1test'
+  /plugins/personal/{pluginId}:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1personal~1{pluginId}'
+  /admin/plugins:
+    $ref: './paths/plugins.yaml#/paths/~1admin~1plugins'
+  /admin/plugins/{pluginId}:
+    $ref: './paths/plugins.yaml#/paths/~1admin~1plugins~1{pluginId}'
+  /admin/plugins/personal:
+    $ref: './paths/plugins.yaml#/paths/~1admin~1plugins~1personal'
+  /admin/plugins/personal/{pluginId}/disable:
+    $ref: './paths/plugins.yaml#/paths/~1admin~1plugins~1personal~1{pluginId}~1disable'
+  /automations:
+    $ref: './paths/automation.yaml#/paths/~1automations'
+  /automations/{automationId}:
+    $ref: './paths/automation.yaml#/paths/~1automations~1{automationId}'
+  /automations/{automationId}/enabled:
+    $ref: './paths/automation.yaml#/paths/~1automations~1{automationId}~1enabled'
+  /automations/{automationId}/run:
+    $ref: './paths/automation.yaml#/paths/~1automations~1{automationId}~1run'
+  /automations/{automationId}/runs:
+    $ref: './paths/automation.yaml#/paths/~1automations~1{automationId}~1runs'
+  /models:
+    $ref: './paths/models.yaml#/paths/~1models'
+  /admin/models:
+    $ref: './paths/models.yaml#/paths/~1admin~1models'
+  /admin/models/test:
+    $ref: './paths/models.yaml#/paths/~1admin~1models~1test'
+  /admin/models/{modelId}:
+    $ref: './paths/models.yaml#/paths/~1admin~1models~1{modelId}'
+  /admin/models/{modelId}/default:
+    $ref: './paths/models.yaml#/paths/~1admin~1models~1{modelId}~1default'
+  /me/models:
+    $ref: './paths/models.yaml#/paths/~1me~1models'
+  /me/models/test:
+    $ref: './paths/models.yaml#/paths/~1me~1models~1test'
+  /me/models/{modelId}:
+    $ref: './paths/models.yaml#/paths/~1me~1models~1{modelId}'
+  /me/memory:
+    $ref: './paths/models.yaml#/paths/~1me~1memory'
+  /me/memory/{memoryId}:
+    $ref: './paths/models.yaml#/paths/~1me~1memory~1{memoryId}'
+  /me/settings:
+    $ref: './paths/models.yaml#/paths/~1me~1settings'
+  /admin/settings:
+    $ref: './paths/models.yaml#/paths/~1admin~1settings'
+  /notifications:
+    $ref: './paths/notifications.yaml#/paths/~1notifications'
+  /notifications/unread-count:
+    $ref: './paths/notifications.yaml#/paths/~1notifications~1unread-count'
+  /notifications/{notificationId}/read:
+    $ref: './paths/notifications.yaml#/paths/~1notifications~1{notificationId}~1read'
+  /notifications/read-all:
+    $ref: './paths/notifications.yaml#/paths/~1notifications~1read-all'
+  /notifications/{notificationId}:
+    $ref: './paths/notifications.yaml#/paths/~1notifications~1{notificationId}'
+  /notifications/stream:
+    $ref: './paths/notifications.yaml#/paths/~1notifications~1stream'
+  /voice/transcribe:
+    $ref: './paths/notifications.yaml#/paths/~1voice~1transcribe'
+components:
+  schemas:
+    # 统一错误结构：所有出错响应都用它，前端按 code 分支处理、按 message 提示用户。
+    Error:
+      type: object
+      required: [code, message, requestId]
+      properties:
+        # 机器可读错误码，全大写下划线命名，如 VALIDATION_FAILED、TOKEN_EXPIRED。
+        code:
+          type: string
+          example: VALIDATION_FAILED
+        # 给用户看的提示文案，服务端按请求语言返回。
+        message:
+          type: string
+          example: 请求参数不合法
+        # 本次请求的唯一编号，日志与审计按它串联，排查时报这个编号。
+        requestId:
+          type: string
+          example: req_01JXYZABCDEF
+        # 字段级错误明细，仅参数校验失败时有，逐字段说明错在哪。
+        details:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              # 出错的字段名，与请求字段同名。
+              field:
+                type: string
+                example: email
+              # 该字段的错误说明。
+              message:
+                type: string
+                example: 邮箱格式不正确
+    # 页码分页的页信息：与 items 一起组成列表响应，各域用 allOf 组合自己的 items 类型。
+    PageInfo:
+      type: object
+      required: [total, page, pageSize]
+      properties:
+        # 符合筛选条件的总条数，分页控件显示「共 N 条」用。
+        total:
+          type: integer
+          minimum: 0
+          example: 128
+        # 当前页码，从 1 开始。
+        page:
+          type: integer
+          minimum: 1
+          example: 1
+        # 本页每页条数，与请求 pageSize 一致。
+        pageSize:
+          type: integer
+          enum: [10, 20, 30, 50, 100]
+          example: 10
+    # 游标分页的页信息：聊天消息历史专用，与 items 一起组成响应。
+    CursorInfo:
+      type: object
+      required: [hasMore]
+      properties:
+        # 下一页游标；hasMore 为 false 时省略，前端原样传回取更早消息。
+        nextCursor:
+          type: string
+          example: cur_01JXYZABCDEF
+        # 是否还有更早的消息，false 时前端停止上滚加载。
+        hasMore:
+          type: boolean
+          example: true
+  parameters:
+    # 来源端标记：每个请求必带，服务端记入操作记录（如注册来源、审计日志）供按端统计。
+    ClientPlatform:
+      name: X-Client-Platform
+      in: header
+      required: true
+      description: 来源端，desktop 桌面端、web 网页端、mobile 手机端
+      schema:
+        type: string
+        enum: [desktop, web, mobile]
+    # 页码分页：页码，从 1 开始，缺省第一页。
+    Page:
+      name: page
+      in: query
+      description: 页码，从 1 开始
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    # 页码分页：每页条数，可选 10/20/30/50/100，缺省 10 条。
+    PageSize:
+      name: pageSize
+      in: query
+      description: 每页条数
+      schema:
+        type: integer
+        enum: [10, 20, 30, 50, 100]
+        default: 10
+    # 游标分页：上一页返回的 nextCursor，首次请求不传取最新一页。
+    Cursor:
+      name: cursor
+      in: query
+      description: 游标，首次请求不传，后续原样传回上一页的 nextCursor
+      schema:
+        type: string
+    # 游标分页：每页条数，聊天历史缺省 50 条。
+    Limit:
+      name: limit
+      in: query
+      description: 每页条数
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+  responses:
+    # 400 参数不合法：字段校验失败时 details 逐字段说明。
+    BadRequest:
+      description: 请求参数不合法
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    # 401 未登录或令牌失效：前端尝试刷新令牌，刷新失败回登录页。
+    Unauthorized:
+      description: 未登录或令牌已失效
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    # 403 已登录但无权：如普通员工调用管理接口、无权查看某份资料。
+    Forbidden:
+      description: 没有权限执行此操作
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    # 404 资源不存在：也用于无权知晓其存在的资源，避免泄露存在性。
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    # 409 状态冲突：如邮箱已注册、角色内仍有员工不可删除。
+    Conflict:
+      description: 与当前状态冲突
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    # 429 请求过于频繁：如验证码发送太密，前端按提示稍后再试。
+    TooManyRequests:
+      description: 请求过于频繁
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    # 500 服务端内部错误：message 只给通用提示，细节进服务端日志。
+    ServerError:
+      description: 服务端内部错误
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  securitySchemes:
+    # 短期访问令牌：登录与刷新接口返回，请求时放 Authorization 头。
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+security:
+  - bearerAuth: []

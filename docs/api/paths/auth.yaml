@@ -1,0 +1,632 @@
+# 账号域：注册、登录、令牌刷新、个人信息、密码与注销。
+# 本文件是契约片段，由入口 openapi.yaml 引用；通用错误结构见入口 components。
+paths:
+  /setup/status:
+    get:
+      tags: [账号]
+      summary: 查询系统是否已初始化
+      description: |
+        客户端连上企业服务端后先查此接口：未初始化时引导部署者创建第一个管理员，
+        已初始化时直接进登录页。此接口不需要登录。
+      operationId: getSetupStatus
+      security: []
+      responses:
+        '200':
+          description: 初始化状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [initialized]
+                properties:
+                  # 是否已创建第一个管理员；false 表示系统刚部署、尚无人可用。
+                  initialized:
+                    type: boolean
+                    example: false
+        '500':
+          $ref: '../openapi.yaml#/components/responses/ServerError'
+  /setup/admin:
+    post:
+      tags: [账号]
+      summary: 初始化创建第一个管理员
+      description: |
+        仅在系统未初始化时可用，创建成功后此接口永久关闭。
+        须携带部署时服务端生成的一次性初始化令牌（打印在服务端启动日志中），
+        防止部署后、管理员创建前被他人抢先初始化。
+      operationId: setupAdmin
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [setupToken, email, password, name]
+              properties:
+                # 一次性初始化令牌，部署时由服务端生成并打印在启动日志中。
+                setupToken:
+                  type: string
+                  example: setup_01JXYZABCDEF
+                # 管理员登录邮箱，同时作为账号标识。
+                email:
+                  type: string
+                  format: email
+                  example: admin@company.com
+                # 管理员密码，至少 8 位。
+                password:
+                  type: string
+                  format: password
+                  minLength: 8
+                # 管理员显示姓名。
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 50
+                  example: 李经理
+      responses:
+        '201':
+          description: 管理员创建成功，返回登录会话，可直接进入主界面
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '403':
+          description: 初始化令牌不正确
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '409':
+          description: 系统已初始化，不能重复创建第一个管理员
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '500':
+          $ref: '../openapi.yaml#/components/responses/ServerError'
+  /auth/verification-codes:
+    post:
+      tags: [账号]
+      summary: 发送邮箱验证码
+      description: |
+        注册与忘记密码共用。验证码 6 位、10 分钟有效；同一邮箱 60 秒内只能发一次，
+        超频返回 429。无论邮箱是否已注册都返回成功，避免泄露账号是否存在，
+        注册场景下已注册邮箱收到的是「该邮箱已注册」提示邮件而非验证码。
+      operationId: sendVerificationCode
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, purpose]
+              properties:
+                # 接收验证码的邮箱。
+                email:
+                  type: string
+                  format: email
+                  example: zhangwei@company.com
+                # 验证码用途：register 注册，reset_password 忘记密码重置。
+                purpose:
+                  type: string
+                  enum: [register, reset_password]
+                  example: register
+      responses:
+        '200':
+          description: 验证码已发送
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [expiresIn, resendAfter]
+                properties:
+                  # 验证码有效期秒数。
+                  expiresIn:
+                    type: integer
+                    example: 600
+                  # 距下次可重发的秒数，前端据此做倒计时。
+                  resendAfter:
+                    type: integer
+                    example: 60
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '429':
+          $ref: '../openapi.yaml#/components/responses/TooManyRequests'
+        '500':
+          $ref: '../openapi.yaml#/components/responses/ServerError'
+  /auth/register:
+    post:
+      tags: [账号]
+      summary: 员工自注册
+      description: |
+        邮箱加验证码加密码注册，注册成功只有最基础权限（普通员工角色）。
+        自注册默认开放，管理员可关闭；关闭后此接口返回 403，账号只能由管理员创建。
+      operationId: register
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code, password, name]
+              properties:
+                # 注册邮箱，同时作为登录账号。
+                email:
+                  type: string
+                  format: email
+                  example: zhangwei@company.com
+                # 邮箱收到的 6 位验证码。
+                code:
+                  type: string
+                  minLength: 6
+                  maxLength: 6
+                  example: '123456'
+                # 登录密码，至少 8 位。
+                password:
+                  type: string
+                  format: password
+                  minLength: 8
+                # 显示姓名。
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 50
+                  example: 张伟
+      responses:
+        '201':
+          description: 注册成功，返回登录会话，可直接进入主界面
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+        '400':
+          description: 参数不合法或验证码错误、已过期
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '403':
+          description: 管理员已关闭自注册
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '409':
+          description: 该邮箱已注册
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '500':
+          $ref: '../openapi.yaml#/components/responses/ServerError'
+  /auth/login:
+    post:
+      tags: [账号]
+      summary: 邮箱密码登录
+      description: |
+        登录成功返回双令牌：access token 有效期 30 分钟，refresh token 有效期 30 天
+        且每次刷新轮换并顺延，常用设备基本不用重新输密码。
+        退出登录、修改密码、账号停用（离职）时 refresh token 立即失效。
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                # 登录邮箱。
+                email:
+                  type: string
+                  format: email
+                  example: zhangwei@company.com
+                # 登录密码。
+                password:
+                  type: string
+                  format: password
+                # 设备名称，用于「常用设备」列表展示，如「张伟的 MacBook Pro」。
+                deviceName:
+                  type: string
+                  example: 张伟的 MacBook Pro
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+        '401':
+          description: 邮箱或密码不正确（不区分是哪一个，避免泄露账号是否存在）
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '403':
+          description: 账号已停用（如离职），请联系管理员
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '429':
+          description: 登录失败次数过多，暂时锁定
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '500':
+          $ref: '../openapi.yaml#/components/responses/ServerError'
+  /auth/refresh:
+    post:
+      tags: [账号]
+      summary: 刷新令牌
+      description: |
+        用 refresh token 换新的双令牌，旧 refresh token 立即作废（轮换）。
+        若已作废的旧令牌被再次使用，判定为令牌泄露，服务端吊销该账号全部设备的令牌，
+        要求重新登录。
+      operationId: refreshToken
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                # 当前持有的 refresh token，桌面端由主进程保管、渲染进程不接触明文存储。
+                refreshToken:
+                  type: string
+      responses:
+        '200':
+          description: 刷新成功，返回新的双令牌
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+        '401':
+          description: refresh token 无效或已过期，须重新登录
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '500':
+          $ref: '../openapi.yaml#/components/responses/ServerError'
+  /auth/logout:
+    post:
+      tags: [账号]
+      summary: 退出登录
+      description: 吊销当前设备的 refresh token；客户端同时清除本地凭据与敏感缓存。
+      operationId: logout
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                # 当前设备的 refresh token，退出后立即失效。
+                refreshToken:
+                  type: string
+      responses:
+        '204':
+          description: 已退出登录
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '500':
+          $ref: '../openapi.yaml#/components/responses/ServerError'
+  /auth/reset-password:
+    post:
+      tags: [账号]
+      summary: 忘记密码重置
+      description: |
+        邮箱验证码校验通过后设置新密码。重置成功后该账号全部设备的令牌失效，须重新登录。
+      operationId: resetPassword
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code, newPassword]
+              properties:
+                # 账号邮箱。
+                email:
+                  type: string
+                  format: email
+                  example: zhangwei@company.com
+                # 邮箱收到的 6 位验证码（purpose 为 reset_password）。
+                code:
+                  type: string
+                  minLength: 6
+                  maxLength: 6
+                  example: '123456'
+                # 新密码，至少 8 位。
+                newPassword:
+                  type: string
+                  format: password
+                  minLength: 8
+      responses:
+        '204':
+          description: 密码已重置，请重新登录
+        '400':
+          description: 参数不合法或验证码错误、已过期
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '500':
+          $ref: '../openapi.yaml#/components/responses/ServerError'
+  /me:
+    get:
+      tags: [账号]
+      summary: 获取个人信息
+      operationId: getMe
+      responses:
+        '200':
+          description: 当前登录用户
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+    patch:
+      tags: [账号]
+      summary: 修改个人信息
+      description: 目前可改显示姓名；邮箱是账号标识，不可修改。
+      operationId: updateMe
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                # 新的显示姓名。
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 50
+                  example: 张伟
+      responses:
+        '200':
+          description: 修改后的个人信息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+    delete:
+      tags: [账号]
+      summary: 注销账号
+      description: |
+        逻辑删除：账号立即停用、全部令牌失效、不能再登录；对话记录与操作审计保留，
+        管理员仍可查看追溯。须输入当前密码确认。唯一管理员不可注销自己，
+        须先把管理员交给他人。
+      operationId: deleteMe
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                # 当前密码，确认是本人操作。
+                password:
+                  type: string
+                  format: password
+      responses:
+        '204':
+          description: 账号已注销
+        '401':
+          description: 密码不正确或未登录
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '409':
+          description: 唯一管理员不可注销自己
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+  /me/password:
+    put:
+      tags: [账号]
+      summary: 修改密码
+      description: 校验当前密码后设置新密码；成功后其他设备的令牌失效，当前设备保持登录。
+      operationId: changePassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties:
+                # 当前密码。
+                currentPassword:
+                  type: string
+                  format: password
+                # 新密码，至少 8 位。
+                newPassword:
+                  type: string
+                  format: password
+                  minLength: 8
+      responses:
+        '204':
+          description: 密码已修改
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          description: 当前密码不正确或未登录
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+  /me/avatar:
+    put:
+      tags: [账号]
+      summary: 更换头像
+      description: 上传图片作为头像，服务端裁剪压缩后返回新的个人信息。仅支持图片格式，大小上限 5MB。
+      operationId: updateAvatar
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                # 头像图片文件。
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: 更换后的个人信息（含新头像地址）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          description: 文件不是图片或超过大小上限
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /me/devices:
+    get:
+      tags: [账号]
+      summary: 常用设备列表
+      description: 当前账号在各端的登录设备，按最近活跃倒序；来源端按登录时的请求头记录。
+      operationId: listMyDevices
+      responses:
+        '200':
+          description: 设备列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  # 设备条目列表。
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Device'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /me/devices/{deviceId}:
+    delete:
+      tags: [账号]
+      summary: 移除设备（远程下线）
+      description: 吊销该设备的令牌，该设备下次请求即被要求重新登录；记录逻辑删除保留。
+      operationId: removeMyDevice
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          description: 设备标识，来自常用设备列表
+          schema:
+            type: string
+      responses:
+        '204':
+          description: 设备已移除
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+components:
+  schemas:
+    # 登录用户：决定界面可见范围，管理入口仅管理员可见。
+    User:
+      type: object
+      required: [id, email, name, role]
+      properties:
+        # 用户唯一标识，服务端生成，前端只作引用。
+        id:
+          type: string
+          example: usr_01JXYZABCDEF
+        # 登录邮箱，同时作为账号标识展示。
+        email:
+          type: string
+          format: email
+          example: zhangwei@company.com
+        # 显示姓名，用于界面称呼与消息归属展示。
+        name:
+          type: string
+          example: 张伟
+        # 账号角色：admin 管理员，employee 普通员工。
+        role:
+          type: string
+          enum: [admin, employee]
+          example: employee
+        # 注册来源端：desktop 桌面端、web 网页端、mobile 手机端，注册时按请求头记录。
+        registeredPlatform:
+          type: string
+          enum: [desktop, web, mobile]
+          example: desktop
+        # 头像地址，未设置时省略，界面显示默认头像。
+        avatarUrl:
+          type: string
+          format: uri
+    # 登录会话：登录、注册、初始化成功后返回，双令牌机制。
+    AuthSession:
+      type: object
+      required: [accessToken, refreshToken, expiresIn, user]
+      properties:
+        # 短期访问令牌，请求时放 Authorization 头，只存内存不落盘。
+        accessToken:
+          type: string
+        # 刷新令牌，每次使用轮换、旧令牌作废；桌面端只存主进程经操作系统加密。
+        refreshToken:
+          type: string
+        # accessToken 有效期秒数，前端据此提前刷新。
+        expiresIn:
+          type: integer
+          example: 1800
+        # 当前登录用户。
+        user:
+          $ref: '#/components/schemas/User'
+    # 登录设备：常用设备列表条目，一台设备一条，移除即吊销其令牌。
+    Device:
+      type: object
+      required: [id, platform, lastActiveAt, current]
+      properties:
+        # 设备标识，移除设备时以此定位。
+        id:
+          type: string
+          example: dev_01JXYZABCDEF
+        # 设备名称，登录时客户端上报，未上报时省略。
+        name:
+          type: string
+          example: 张伟的 MacBook Pro
+        # 来源端：desktop 桌面端、web 网页端、mobile 手机端。
+        platform:
+          type: string
+          enum: [desktop, web, mobile]
+          example: desktop
+        # 最近活跃时间，ISO 8601 带时区。
+        lastActiveAt:
+          type: string
+          format: date-time
+          example: '2026-12-25T08:42:16+08:00'
+        # 是否为当前请求所在的设备，界面上标注「当前设备」且不可移除自己。
+        current:
+          type: boolean
+          example: true

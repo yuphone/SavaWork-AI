@@ -14,7 +14,7 @@ const props = defineProps<{
   total: number
   /** 当前页码，从 1 开始 */
   page: number
-  /** 每页条数 */
+  /** 每页条数：全站统一可选 10/20/30/50/100，父级默认传 10 */
   per: number
   /** 条数单位文案，如「条」「个」，由调用方按当前语言传入；不传时用语言包默认单位（shell.pagerUnitDefault） */
   unit?: string
@@ -35,7 +35,7 @@ const pages = computed(() => Math.max(1, Math.ceil(props.total / props.per)))
     <span class="muted">{{ t('shell.pagerTotal', { total, unit: unit ?? t('shell.pagerUnitDefault') }) }}</span>
     <!-- 改每页条数后回到第 1 页，避免停留在已不存在的页码上 -->
     <select :value="per" @change="emit('update:per', Number(($event.target as HTMLSelectElement).value)); emit('update:page', 1)">
-      <option v-for="n in [8, 10, 20, 50]" :key="n" :value="n">{{ t('shell.pagerPerOption', { n }) }}</option>
+      <option v-for="n in [10, 20, 30, 50, 100]" :key="n" :value="n">{{ t('shell.pagerPerOption', { n }) }}</option>
     </select>
     <!-- 当前页 / 总页数与翻页按钮；首尾页时对应按钮禁用 -->
     <span class="muted">{{ t('shell.pagerPageInfo', { page, pages }) }}</span>

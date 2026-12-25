@@ -1,0 +1,347 @@
+# 自动化域：定时任务的创建、启停、立即执行与执行记录。
+# 任务以创建者本人的权限执行，结果只推给本人；创建者账号停用后任务自动暂停。
+# 每次执行生成一条任务会话并推送通知，事事有回应。
+paths:
+  /automations:
+    get:
+      tags: [自动化]
+      summary: 我的定时任务列表
+      description: 当前员工创建的全部定时任务，含启用状态与下次执行时间，页码分页。
+      operationId: listAutomations
+      parameters:
+        - name: enabled
+          in: query
+          description: 按启用状态筛选
+          schema:
+            type: boolean
+        - $ref: '../openapi.yaml#/components/parameters/Page'
+        - $ref: '../openapi.yaml#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 定时任务列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '../openapi.yaml#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      # 本页任务条目。
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Automation'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+    post:
+      tags: [自动化]
+      summary: 新建定时任务
+      description: 设定要 AI 定期做的事与排期；创建后默认启用，到点以本人权限执行并推送结果。
+      operationId: createAutomation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AutomationRequest'
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Automation'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /automations/{automationId}:
+    patch:
+      tags: [自动化]
+      summary: 修改定时任务
+      description: 改名称、指令、排期或模型；改排期后下次执行时间重新计算。
+      operationId: updateAutomation
+      parameters:
+        - $ref: '#/components/parameters/AutomationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                # 任务名称。
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                # 每次执行时发给 AI 的指令。
+                prompt:
+                  type: string
+                  minLength: 1
+                # 排期，结构见 Schedule。
+                schedule:
+                  $ref: '#/components/schemas/Schedule'
+                # 执行用的模型标识，不传沿用原模型。
+                modelId:
+                  type: string
+      responses:
+        '200':
+          description: 修改后的任务
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Automation'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+    delete:
+      tags: [自动化]
+      summary: 删除定时任务
+      description: 逻辑删除，只打标记；历史执行记录保留可查。
+      operationId: deleteAutomation
+      parameters:
+        - $ref: '#/components/parameters/AutomationId'
+      responses:
+        '204':
+          description: 已删除
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /automations/{automationId}/enabled:
+    put:
+      tags: [自动化]
+      summary: 启用或暂停定时任务
+      operationId: setAutomationEnabled
+      parameters:
+        - $ref: '#/components/parameters/AutomationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                # true 启用，false 暂停；暂停期间到点不执行。
+                enabled:
+                  type: boolean
+      responses:
+        '200':
+          description: 更新后的任务
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Automation'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /automations/{automationId}/run:
+    post:
+      tags: [自动化]
+      summary: 立即执行一次
+      description: 不等排期马上跑一次，结果照常生成任务会话并推送；不影响原排期。
+      operationId: runAutomationNow
+      parameters:
+        - $ref: '#/components/parameters/AutomationId'
+      responses:
+        '202':
+          description: 已开始执行
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AutomationRun'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 该任务正在执行中，不能重复触发
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+  /automations/{automationId}/runs:
+    get:
+      tags: [自动化]
+      summary: 执行记录列表
+      description: 该任务历次执行的状态与结果摘要，页码分页，按时间倒序。
+      operationId: listAutomationRuns
+      parameters:
+        - $ref: '#/components/parameters/AutomationId'
+        - $ref: '../openapi.yaml#/components/parameters/Page'
+        - $ref: '../openapi.yaml#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 执行记录列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '../openapi.yaml#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      # 本页执行记录条目。
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/AutomationRun'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+components:
+  parameters:
+    # 定时任务标识路径参数。
+    AutomationId:
+      name: automationId
+      in: path
+      required: true
+      description: 定时任务标识
+      schema:
+        type: string
+  schemas:
+    # 排期：人话方式选频率与时间，不暴露 cron 表达式。
+    Schedule:
+      type: object
+      required: [frequency, time]
+      properties:
+        # 频率：daily 每天、weekdays 工作日、weekly 每周、monthly 每月。
+        frequency:
+          type: string
+          enum: [daily, weekdays, weekly, monthly]
+          example: weekdays
+        # 执行时刻，24 小时制，如 09:00；按企业所在时区。
+        time:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: '09:00'
+        # 每周哪几天，frequency 为 weekly 时必填；1 周一到 7 周日。
+        weekdays:
+          type: array
+          items:
+            type: integer
+            minimum: 1
+            maximum: 7
+          example: [1, 3, 5]
+        # 每月几号，frequency 为 monthly 时必填；无此日期的月份在月末执行。
+        dayOfMonth:
+          type: integer
+          minimum: 1
+          maximum: 31
+          example: 1
+    # 新建定时任务请求。
+    AutomationRequest:
+      type: object
+      required: [name, prompt, schedule, modelId]
+      properties:
+        # 任务名称，如「每日销售简报」。
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: 每日销售简报
+        # 每次执行时发给 AI 的指令，如「汇总昨天的销售数据并指出异常」。
+        prompt:
+          type: string
+          minLength: 1
+        # 排期，结构见 Schedule。
+        schedule:
+          $ref: '#/components/schemas/Schedule'
+        # 执行用的模型标识。
+        modelId:
+          type: string
+        # 是否联网搜索，缺省 false 只搜内部资料。
+        smartSearch:
+          type: boolean
+          default: false
+    # 定时任务条目。
+    Automation:
+      type: object
+      required: [id, name, prompt, schedule, modelId, enabled, createdAt, platform]
+      properties:
+        # 任务唯一标识。
+        id:
+          type: string
+          example: aut_01JXYZABCDEF
+        # 任务名称。
+        name:
+          type: string
+          example: 每日销售简报
+        # 执行指令。
+        prompt:
+          type: string
+        # 排期，结构见 Schedule。
+        schedule:
+          $ref: '#/components/schemas/Schedule'
+        # 执行用的模型标识。
+        modelId:
+          type: string
+        # 是否联网搜索。
+        smartSearch:
+          type: boolean
+        # 是否启用中。
+        enabled:
+          type: boolean
+        # 下次执行时间，暂停时省略。
+        nextRunAt:
+          type: string
+          format: date-time
+        # 上次执行时间，从未执行时省略。
+        lastRunAt:
+          type: string
+          format: date-time
+        # 上次执行状态：success 成功、failed 失败，从未执行时省略。
+        lastStatus:
+          type: string
+          enum: [success, failed]
+        # 创建时间，ISO 8601 带时区。
+        createdAt:
+          type: string
+          format: date-time
+        # 创建来源端：desktop 桌面端、web 网页端、mobile 手机端。
+        platform:
+          type: string
+          enum: [desktop, web, mobile]
+    # 一次执行记录：结果落到任务会话，点开看全文。
+    AutomationRun:
+      type: object
+      required: [id, automationId, status, startedAt]
+      properties:
+        # 执行记录唯一标识。
+        id:
+          type: string
+          example: run_01JXYZABCDEF
+        # 所属定时任务标识。
+        automationId:
+          type: string
+        # 状态：running 执行中、success 成功、failed 失败。
+        status:
+          type: string
+          enum: [running, success, failed]
+        # 结果会话标识，执行开始后生成，点开看完整结果。
+        conversationId:
+          type: string
+        # 结果摘要，列表展示一句话结论。
+        resultSummary:
+          type: string
+        # 失败原因，status 为 failed 时有。
+        errorMessage:
+          type: string
+        # 开始时间，ISO 8601 带时区。
+        startedAt:
+          type: string
+          format: date-time
+        # 结束时间，执行中省略。
+        finishedAt:
+          type: string
+          format: date-time

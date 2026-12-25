@@ -1,0 +1,217 @@
+# 通知/流式域：通知保存与实时推送、语音转文字。
+# 通知服务端保存，离线错过回来也能看；在线时经 SSE 实时推送并更新未读角标。
+# 流式回答的订阅在聊天域（/messages/{messageId}/stream），本域是通知流。
+paths:
+  /notifications:
+    get:
+      tags: [通知流式]
+      summary: 我的通知列表
+      description: 按时间倒序，页码分页；可只看未读。
+      operationId: listNotifications
+      parameters:
+        - name: unreadOnly
+          in: query
+          description: 只看未读，缺省 false 看全部
+          schema:
+            type: boolean
+            default: false
+        - $ref: '../openapi.yaml#/components/parameters/Page'
+        - $ref: '../openapi.yaml#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 通知列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '../openapi.yaml#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      # 本页通知条目。
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Notification'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /notifications/unread-count:
+    get:
+      tags: [通知流式]
+      summary: 未读通知数
+      description: 界面角标数字；实时推送到达时客户端也可自行加一。
+      operationId: getUnreadCount
+      responses:
+        '200':
+          description: 未读数
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count]
+                properties:
+                  # 未读通知条数。
+                  count:
+                    type: integer
+                    minimum: 0
+                    example: 3
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /notifications/{notificationId}/read:
+    post:
+      tags: [通知流式]
+      summary: 标记单条通知已读
+      operationId: markNotificationRead
+      parameters:
+        - name: notificationId
+          in: path
+          required: true
+          description: 通知标识
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 标记后的通知
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notification'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /notifications/read-all:
+    post:
+      tags: [通知流式]
+      summary: 全部标为已读
+      operationId: markAllNotificationsRead
+      responses:
+        '204':
+          description: 已全部标为已读
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /notifications/{notificationId}:
+    delete:
+      tags: [通知流式]
+      summary: 删除通知
+      description: 逻辑删除，只打标记，列表不再出现。
+      operationId: deleteNotification
+      parameters:
+        - name: notificationId
+          in: path
+          required: true
+          description: 通知标识
+          schema:
+            type: string
+      responses:
+        '204':
+          description: 已删除
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /notifications/stream:
+    get:
+      tags: [通知流式]
+      summary: 订阅通知流（SSE）
+      description: |
+        登录后保持一条长连接，新通知实时推送，事件类型 notification，data 为 Notification 的 JSON；
+        另有 heartbeat 心跳事件保活。断线重连带 Last-Event-ID，服务端补推错过的通知。
+        多端同时在线时每端一条连接，各自收到推送，已读状态全端同步。
+      operationId: streamNotifications
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: 断线重连时带上最后收到的事件编号，服务端补推其后通知
+          schema:
+            type: string
+      responses:
+        '200':
+          description: SSE 通知事件流
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/Notification'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+  /voice/transcribe:
+    post:
+      tags: [通知流式]
+      summary: 语音转文字
+      description: |
+        上传录音，服务端识别为文字返回，填入输入框由用户确认再发送。
+        录音识别后立即删除，不留存。
+      operationId: transcribeVoice
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [audio]
+              properties:
+                # 录音文件，支持常见格式如 webm、mp3、wav、m4a。
+                audio:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: 识别结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [text]
+                properties:
+                  # 识别出的文字。
+                  text:
+                    type: string
+                    example: 帮我查一下报销流程
+        '400':
+          description: 录音格式不支持或过长
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+components:
+  schemas:
+    # 通知条目：标题加正文，带跳转目标，点开直达相关页面。
+    Notification:
+      type: object
+      required: [id, type, title, read, createdAt]
+      properties:
+        # 通知唯一标识。
+        id:
+          type: string
+          example: ntf_01JXYZABCDEF
+        # 通知类型：access_request 新权限申请（给管理员）、access_approved 申请已批准、
+        # access_rejected 申请已驳回、grant_expired 授权到期、grant_revoked 授权被撤销、
+        # automation_done 定时任务完成、automation_failed 定时任务失败、
+        # task_done 任务完成、plugin_disabled 插件被管理员停用、system 系统通知。
+        type:
+          type: string
+          enum: [access_request, access_approved, access_rejected, grant_expired, grant_revoked, automation_done, automation_failed, task_done, plugin_disabled, system]
+          example: automation_done
+        # 通知标题，一句话说清发生了什么。
+        title:
+          type: string
+          example: 每日销售简报已生成
+        # 通知正文补充说明，可选。
+        body:
+          type: string
+        # 跳转目标类型，如 conversation 会话、access_request 申请、automation 定时任务。
+        targetType:
+          type: string
+        # 跳转目标标识，点开通知时定位到对应页面。
+        targetId:
+          type: string
+        # 是否已读。
+        read:
+          type: boolean
+        # 通知时间，ISO 8601 带时区。
+        createdAt:
+          type: string
+          format: date-time

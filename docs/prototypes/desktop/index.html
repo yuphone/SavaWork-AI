@@ -654,13 +654,13 @@ addMsg('随应AI','⏰ 定时任务已执行：每日销售数据汇总\n昨日�
 toast('🔔 系统通知：定时任务「每日销售数据汇总」已完成')}
 
 let libData=[['员工手册.pdf','PDF','全公司','✅ 已入库'],['报销制度.docx','Word','全公司','✅ 已入库'],['销售数据.xlsx','Excel','销售部','✅ 已入库'],['财务报表.pdf','PDF','财务部 / 高管','✅ 已入库'],['考勤制度.docx','Word','全公司','✅ 已入库'],['公司简介.pdf','PDF','全公司','✅ 已入库'],['产品手册.pdf','PDF','全公司','✅ 已入库'],['客户名单.xlsx','Excel','销售部','✅ 已入库'],['劳动合同模板.docx','Word','人事部','✅ 已入库'],['Q3经营分析.pptx','PPT','高管','✅ 已入库'],['入职培训.md','Markdown','全公司','✅ 已入库'],['采购流程.docx','Word','普通员工','⏳ 处理中'],['品牌规范.pdf','PDF','销售部','✅ 已入库'],['服务器运维手册.md','Markdown','普通员工','✅ 已入库'],['薪酬制度.pdf','PDF','人事部 / 高管','✅ 已入库'],['会议室使用说明.txt','TXT','全公司','✅ 已入库'],['年度预算.xlsx','Excel','财务部 / 高管','✅ 已入库'],['销售话术.docx','Word','销售部','✅ 已入库'],['数据安全规范.pdf','PDF','全公司','✅ 已入库'],['供应商合同.pdf','PDF','仅管理员','✅ 已入库'],['培训课程表.xlsx','Excel','全公司','✅ 已入库'],['出差标准.docx','Word','全公司','✅ 已入库'],['产品路线图.pptx','PPT','普通员工','⏳ 处理中'],['旧版合同扫描件.pdf','PDF','仅管理员','❌ 处理失败：文件损坏']];
-let libPage=1,libPer=8;
+let libPage=1,libPer=10;
 function renderLib(){let q=document.getElementById('libSearch').value.trim(),ty=document.getElementById('libType').value,sc=document.getElementById('libScope').value;
 let list=libData.filter(x=>x[0].includes(q)&&(ty=='全部类型'||x[1]==ty)&&(sc=='全部可见范围'||x[2].split(' / ').includes(sc)));
 let pages=Math.max(1,Math.ceil(list.length/libPer));if(libPage>pages)libPage=pages;
 let rows=list.slice((libPage-1)*libPer,libPage*libPer);
 document.getElementById('libBody').innerHTML=rows.map(x=>'<tr><td>'+x[0]+'</td><td>'+x[1]+'</td><td><b>'+x[2]+'</b></td><td>'+x[3]+'</td><td style="text-align:right;white-space:nowrap"><button onclick="openLibScope(\''+x[0]+'\')">设置范围</button> <button onclick="updateLib(\''+x[0]+'\')">更新版本</button> '+(x[3].startsWith('❌')?'<button onclick="retryLib(\''+x[0]+'\')">重新处理</button> ':'')+'<button onclick="delLib(\''+x[0]+'\')">删除</button></td></tr>').join('')||'<tr><td colspan="5" class="muted">没有找到资料</td></tr>';
-let h='<span class="muted">共 '+list.length+' 份<span class="muted"> · 每页</span><select onchange="libPer=+this.value;libPage=1;renderLib()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[8,10,20,50].map(n=>'<option value="'+n+'"'+(n==libPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+libPage+' / '+pages+' 页</span>';
+let h='<span class="muted">共 '+list.length+' 份<span class="muted"> · 每页</span><select onchange="libPer=+this.value;libPage=1;renderLib()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[10,20,30,50,100].map(n=>'<option value="'+n+'"'+(n==libPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+libPage+' / '+pages+' 页</span>';
 h+='<button '+(libPage<=1?'disabled':'')+' onclick="libPage--;renderLib()">上一页</button>';
 for(let i=1;i<=pages;i++)h+='<button style="'+(i==libPage?'font-weight:700;border-color:#ea580c;color:#ea580c':'')+'" onclick="libPage='+i+';renderLib()">'+i+'</button>';
 h+='<button '+(libPage>=pages?'disabled':'')+' onclick="libPage++;renderLib()">下一页</button>';
@@ -694,13 +694,13 @@ document.getElementById('empMsgs').innerHTML=rows.map(m=>'<div class="msg'+(m[0]
 showSec('empConvSec')}
 let roles=['销售部','财务部','人事部','高管','普通员工'];
 let staff=[['张伟','zhangwei@company.com','销售部'],['李娜','lina@company.com','人事部'],['王强','wangqiang@company.com','销售部'],['赵敏','zhaomin@company.com','财务部'],['刘洋','liuyang@company.com','普通员工'],['陈静','chenjing@company.com','财务部'],['杨帆','yangfan@company.com','销售部'],['周杰','zhoujie@company.com','普通员工'],['吴磊','wulei@company.com','人事部'],['郑爽','zhengshuang@company.com','普通员工'],['孙鹏','sunpeng@company.com','销售部'],['胡雪','huxue@company.com','普通员工']];
-staff.forEach(x=>x.push('在职'));let staffPage=1,staffPer=8;
+staff.forEach(x=>x.push('在职'));let staffPage=1,staffPer=10;
 function renderStaff(){let q=(document.getElementById('staffSearch')||{}).value||'';q=q.trim();
 let list=staff.map((x,i)=>[x,i]).filter(([x])=>x[0].includes(q));
 let pages=Math.max(1,Math.ceil(list.length/staffPer));if(staffPage>pages)staffPage=pages;
 document.getElementById('staffBody').innerHTML=list.slice((staffPage-1)*staffPer,staffPage*staffPer).map(([x,i])=>{let quit=x[3]=='已离职';
 return '<tr style="'+(quit?'opacity:.5':'')+'"><td>'+x[0]+'</td><td class="muted">'+x[1]+'</td><td><b>'+x[2]+'</b></td><td>'+(quit?'<span style="color:#dc2626">已离职</span>':'<span style="color:#16a34a">在职</span>')+'</td><td style="text-align:right;white-space:nowrap"><select '+(quit?'disabled':'')+' onchange="setStaffRole('+i+',this.value)" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+roles.map(r=>'<option'+(r==x[2]?' selected':'')+'>'+r+'</option>').join('')+'</select> '+(quit?'<button onclick="rehireStaff('+i+')">恢复入职</button>':'<button onclick="quitStaff('+i+')">离职</button>')+'</td></tr>'}).join('')||'<tr><td colspan="5" class="muted">没有找到员工</td></tr>';
-let h='<span class="muted">共 '+list.length+' 人<span class="muted"> · 每页</span><select onchange="staffPer=+this.value;staffPage=1;renderStaff()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[8,10,20,50].map(n=>'<option value="'+n+'"'+(n==staffPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+staffPage+' / '+pages+' 页</span>';
+let h='<span class="muted">共 '+list.length+' 人<span class="muted"> · 每页</span><select onchange="staffPer=+this.value;staffPage=1;renderStaff()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[10,20,30,50,100].map(n=>'<option value="'+n+'"'+(n==staffPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+staffPage+' / '+pages+' 页</span>';
 h+='<button '+(staffPage<=1?'disabled':'')+' onclick="staffPage--;renderStaff()">上一页</button>';
 for(let i=1;i<=pages;i++)h+='<button style="'+(i==staffPage?'font-weight:700;border-color:#ea580c;color:#ea580c':'')+'" onclick="staffPage='+i+';renderStaff()">'+i+'</button>';
 h+='<button '+(staffPage>=pages?'disabled':'')+' onclick="staffPage++;renderStaff()">下一页</button>';
@@ -709,14 +709,14 @@ function setStaffRole(i,r){let old=staff[i][2];staff[i][2]=r;renderRoles();rende
 function addRole(){let v=document.getElementById('newRole').value.trim();if(!v)return toast('请输入角色名称');
 roles.push(v);document.getElementById('newRole').value='';renderRoles();renderStaff();addAudit('新建角色',v);toast('角色「'+v+'」已创建')}
 let dataPerms=[['员工手册.pdf','PDF','全公司'],['报销制度.docx','Word','全公司'],['销售数据.xlsx','Excel','销售部'],['财务报表.pdf','PDF','财务部 / 高管'],['客户名单.xlsx','Excel','销售部'],['薪酬制度.pdf','PDF','人事部 / 高管'],['年度预算.xlsx','Excel','财务部 / 高管'],['公司数据库（只读）','数据库','销售部'],['产品手册.pdf','PDF','全公司'],['供应商合同.pdf','PDF','仅管理员'],['培训课程表.xlsx','Excel','全公司']];
-let dataPage=1,dataPer=8;
+let dataPage=1,dataPer=10;
 let scopes=['全公司','销售部','财务部','人事部','高管','财务部 / 高管','人事部 / 高管','仅管理员'];
 function renderData(){let q=document.getElementById('dataSearch').value.trim(),ty=document.getElementById('dataType').value,sc=document.getElementById('dataScope').value;
 let list=dataPerms.map((x,i)=>[x,i]).filter(([x])=>x[0].includes(q)&&(ty=='全部类型'||x[1]==ty)&&(sc=='全部可见范围'||x[2].split(' / ').includes(sc)));
 document.getElementById('dataCount').textContent='共 '+list.length+' 份';
 let pages=Math.max(1,Math.ceil(list.length/dataPer));if(dataPage>pages)dataPage=pages;
 document.getElementById('dataBody').innerHTML=list.slice((dataPage-1)*dataPer,dataPage*dataPer).map(([x,i])=>'<tr data-name="'+x[0]+'"><td>'+x[0]+'</td><td>'+x[1]+'</td><td><b>'+x[2]+'</b></td><td style="text-align:right"><button onclick="openScope('+i+')">设置范围</button></td></tr>').join('')||'<tr><td colspan="4" class="muted">没有找到资料</td></tr>';
-let h='<span class="muted">共 '+list.length+' 份<span class="muted"> · 每页</span><select onchange="dataPer=+this.value;dataPage=1;renderData()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[8,10,20,50].map(n=>'<option value="'+n+'"'+(n==dataPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+dataPage+' / '+pages+' 页</span>';
+let h='<span class="muted">共 '+list.length+' 份<span class="muted"> · 每页</span><select onchange="dataPer=+this.value;dataPage=1;renderData()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[10,20,30,50,100].map(n=>'<option value="'+n+'"'+(n==dataPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+dataPage+' / '+pages+' 页</span>';
 h+='<button '+(dataPage<=1?'disabled':'')+' onclick="dataPage--;renderData()">上一页</button>';
 for(let i=1;i<=pages;i++)h+='<button style="'+(i==dataPage?'font-weight:700;border-color:#ea580c;color:#ea580c':'')+'" onclick="dataPage='+i+';renderData()">'+i+'</button>';
 h+='<button '+(dataPage>=pages?'disabled':'')+' onclick="dataPage++;renderData()">下一页</button>';
@@ -797,7 +797,7 @@ libData.unshift([n,ext,v,'⏳ 处理中']);dataPerms.unshift([n,ext,v])});
 addAudit('上传资料',upFiles.join('、')+'（可见范围：'+v+'）');
 closeUpload();libPage=1;renderLib();renderData();toast('已提交 '+upFiles.length+' 份资料，可见范围：'+v+'，正在增量入库')}
 let applies=[['张伟','销售部','《财务报表.pdf》','跟进客户回款，需要核对到账情况','2026-12-24 16:02','待审批'],['李娜','人事部','《销售数据.xlsx》','做销售岗位编制分析','2026-12-24 15:18','待审批'],['王强','销售部','《薪酬制度.pdf》','想确认提成计算口径','2026-12-24 14:41','待审批'],['赵敏','财务部','《客户名单.xlsx》','核对客户开票信息','2026-12-23 17:26','已批准 · 长期'],['刘洋','普通员工','《年度预算.xlsx》','好奇看看','2026-12-23 11:09','已驳回'],['陈静','人事部','《供应商合同.pdf》','核对劳务派遣条款','2026-12-22 16:33','已批准 · 至 2027-06-22'],['周杰','普通员工','《Q3经营分析.pptx》','准备部门汇报材料','2026-12-22 10:15','待审批'],['吴婷','销售部','《财务报表.pdf》','查客户欠款','2026-12-21 15:52','已驳回'],['郑凯','普通员工','《薪酬制度.pdf》','确认年终奖规则','2026-12-21 09:47','待审批'],['孙悦','人事部','《客户名单.xlsx》','校招联系人整理','2026-12-20 14:20','已批准 · 至 2027-01-19']];
-let applyPage=1,applyPer=8;
+let applyPage=1,applyPer=10;
 function renderApply(){let q=document.getElementById('applySearch').value.trim(),st=document.getElementById('applyStatus').value;
 let list=applies.map((x,i)=>[x,i]).filter(([x])=>x[0].includes(q)&&(st=='全部状态'||x[5].startsWith(st)));
 let pages=Math.max(1,Math.ceil(list.length/applyPer));if(applyPage>pages)applyPage=pages;
@@ -806,7 +806,7 @@ document.getElementById('applyBody').innerHTML=list.slice((applyPage-1)*applyPer
 let color=x[5]=='待审批'?'#d97706':x[5].startsWith('已批准')?'#16a34a':'#dc2626';
 let act=x[5]=='待审批'?'<button class="primary" onclick="openApprove('+i+')">批准</button> <button onclick="openReject('+i+')">驳回</button>':x[5].startsWith('已批准')?'<button onclick="revokeApply('+i+')">撤销授权</button>':'<span class="muted">已处理</span>';
 return '<tr><td>'+x[0]+'</td><td>'+x[1]+'</td><td>'+x[2]+'</td><td class="muted reasonCell" data-tip="'+x[3]+'">'+(x[3].length>4?x[3].slice(0,4)+'…':x[3])+'</td><td class="muted">'+x[4]+'</td><td style="color:'+color+';font-weight:700;white-space:nowrap">'+x[5]+'</td><td style="text-align:right;white-space:nowrap">'+act+'</td></tr>'}).join('')||'<tr><td colspan="7" class="muted">没有符合条件的申请</td></tr>';
-let h='<span class="muted">共 '+list.length+' 条<span class="muted"> · 每页</span><select onchange="applyPer=+this.value;applyPage=1;renderApply()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[8,10,20,50].map(n=>'<option value="'+n+'"'+(n==applyPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+applyPage+' / '+pages+' 页</span>';
+let h='<span class="muted">共 '+list.length+' 条<span class="muted"> · 每页</span><select onchange="applyPer=+this.value;applyPage=1;renderApply()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[10,20,30,50,100].map(n=>'<option value="'+n+'"'+(n==applyPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+applyPage+' / '+pages+' 页</span>';
 h+='<button '+(applyPage<=1?'disabled':'')+' onclick="applyPage--;renderApply()">上一页</button>';
 for(let i=1;i<=pages;i++)h+='<button style="'+(i==applyPage?'font-weight:700;border-color:#ea580c;color:#ea580c':'')+'" onclick="applyPage='+i+';renderApply()">'+i+'</button>';
 h+='<button '+(applyPage>=pages?'disabled':'')+' onclick="applyPage++;renderApply()">下一页</button>';
@@ -830,13 +830,13 @@ applies[approveIdx][5]=label;closeApprove();renderApply();renderMyApply();
 addAudit('批准权限申请',applies[approveIdx][0]+'（'+applies[approveIdx][1]+'）查看'+applies[approveIdx][2]+'，有效期 '+v);
 updateBadge();toast('已批准 '+applies[approveIdx][0]+' 的申请，有效期 '+v+'，结果已通知该员工')}
 let audits=[['2026-12-24 15:20:11','李经理（管理员）','批准权限申请','李娜 查看《销售数据.xlsx》'],['2026-12-24 14:02:47','李经理（管理员）','上传资料','报销制度.docx（增量入库）'],['2026-12-24 11:36:05','李经理（管理员）','调整员工角色','王强：普通员工 → 销售部'],['2026-12-23 17:41:52','李经理（管理员）','修改资料可见范围','客户名单.xlsx：全公司 → 销售部'],['2026-12-23 16:08:19','李经理（管理员）','驳回权限申请','刘洋 查看《年度预算.xlsx》'],['2026-12-23 10:24:37','李经理（管理员）','新建角色','法务部'],['2026-12-22 15:57:44','李经理（管理员）','员工离职','刘洋（liuyang@company.com）账号停用、权限收回'],['2026-12-22 09:13:26','李经理（管理员）','上传资料','考勤制度.docx、员工手册.pdf（可见范围：全公司）'],['2026-12-21 14:48:03','李经理（管理员）','忽略低分回答','王强：出差住宿标准是多少'],['2026-12-21 10:31:58','李经理（管理员）','批准权限申请','孙悦 查看《客户名单.xlsx》，有效期 1 个月']];
-let auditPage=1,auditPer=8;
+let auditPage=1,auditPer=10;
 function renderAudit(){let who=document.getElementById('auditWho').value.trim(),op=document.getElementById('auditOp').value,obj=document.getElementById('auditObj').value.trim(),f=document.getElementById('auditFrom').value,t=document.getElementById('auditTo').value;
 let list=audits.filter(x=>(!who||x[1].includes(who))&&(op=='全部操作'||x[2]==op)&&(!obj||x[3].includes(obj))&&(!f||x[0].slice(0,10)>=f)&&(!t||x[0].slice(0,10)<=t));
 let pages=Math.max(1,Math.ceil(list.length/auditPer));if(auditPage>pages)auditPage=pages;
 document.getElementById('auditCount').textContent='共 '+list.length+' 条';
 document.getElementById('auditBody').innerHTML=list.slice((auditPage-1)*auditPer,auditPage*auditPer).map(x=>'<tr><td class="muted" style="white-space:nowrap">'+x[0]+'</td><td>'+x[1]+'</td><td><b>'+x[2]+'</b></td><td>'+x[3]+'</td></tr>').join('')||'<tr><td colspan="4" class="muted">没有符合条件的操作记录</td></tr>';
-let h='<span class="muted">共 '+list.length+' 条<span class="muted"> · 每页</span><select onchange="auditPer=+this.value;auditPage=1;renderAudit()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[8,10,20,50].map(n=>'<option value="'+n+'"'+(n==auditPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+auditPage+' / '+pages+' 页</span>';
+let h='<span class="muted">共 '+list.length+' 条<span class="muted"> · 每页</span><select onchange="auditPer=+this.value;auditPage=1;renderAudit()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[10,20,30,50,100].map(n=>'<option value="'+n+'"'+(n==auditPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+auditPage+' / '+pages+' 页</span>';
 h+='<button '+(auditPage<=1?'disabled':'')+' onclick="auditPage--;renderAudit()">上一页</button>';
 for(let i=1;i<=pages;i++)h+='<button style="'+(i==auditPage?'font-weight:700;border-color:#ea580c;color:#ea580c':'')+'" onclick="auditPage='+i+';renderAudit()">'+i+'</button>';
 h+='<button '+(auditPage>=pages?'disabled':'')+' onclick="auditPage++;renderAudit()">下一页</button>';
@@ -876,14 +876,14 @@ if(!resetCodeVal||c!=resetCodeVal)return toast('验证码不正确');
 if(pw.length<8)return toast('新密码至少 8 位');
 document.getElementById('email').value=document.getElementById('resetEmail').value.trim();
 toast('密码已重置，正在登录');doLogin()}
-let myPage=1,myPer=8;
+let myPage=1,myPer=10;
 function renderMyApply(){let mine=applies.filter(x=>x[0]=='张伟');
 let pages=Math.max(1,Math.ceil(mine.length/myPer));if(myPage>pages)myPage=pages;
 let rows=mine.slice((myPage-1)*myPer,myPage*myPer);
 document.getElementById('myApplyBody').innerHTML=rows.map(x=>{
 let color=x[5]=='待审批'?'#d97706':x[5].startsWith('已批准')?'#16a34a':'#dc2626';
 return '<tr><td>'+x[2]+'</td><td class="muted reasonCell" data-tip="'+x[3]+'">'+(x[3].length>4?x[3].slice(0,4)+'…':x[3])+'</td><td class="muted">'+x[4]+'</td><td style="color:'+color+';font-weight:700">'+x[5]+'</td></tr>'}).join('')||'<tr><td colspan="4" class="muted">暂无申请记录</td></tr>';
-let h='<span class="muted">共 '+mine.length+' 条 · 每页</span><select onchange="myPer=+this.value;myPage=1;renderMyApply()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[8,10,20,50].map(n=>'<option value="'+n+'"'+(n==myPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+myPage+' / '+pages+' 页</span>';
+let h='<span class="muted">共 '+mine.length+' 条 · 每页</span><select onchange="myPer=+this.value;myPage=1;renderMyApply()" style="padding:6px;border:1px solid #d1d5db;border-radius:8px">'+[10,20,30,50,100].map(n=>'<option value="'+n+'"'+(n==myPer?' selected':'')+'>'+n+' 条</option>').join('')+'</select><span class="muted">第 '+myPage+' / '+pages+' 页</span>';
 h+='<button '+(myPage<=1?'disabled':'')+' onclick="myPage--;renderMyApply()">上一页</button>';
 for(let i=1;i<=pages;i++)h+='<button style="'+(i==myPage?'font-weight:700;border-color:#ea580c;color:#ea580c':'')+'" onclick="myPage='+i+';renderMyApply()">'+i+'</button>';
 h+='<button '+(myPage>=pages?'disabled':'')+' onclick="myPage++;renderMyApply()">下一页</button>';

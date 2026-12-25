@@ -17,6 +17,8 @@ import hashlib
 import smtplib
 # email.message：构造中文邮件
 from email.message import EmailMessage
+# formatdate/make_msgid：邮件 Date 与 Message-ID 头，缺失会被判垃圾邮件
+from email.utils import formatdate, make_msgid
 # logging：业务日志，验证码发送占位与初始化令牌打印走日志
 import logging
 # re：头像文件名格式校验，防路径穿越
@@ -544,7 +546,7 @@ async def _send_code_email(
     # 用途中文名：注册与重置密码文案区分
     purpose_text = "注册账号" if purpose == "register" else "重置密码"
     # 邮件主题
-    subject = f"【随应AI】{purpose_text}验证码" if code else "【随应AI】账号提示"
+    subject = "随应AI验证码" if code else "随应AI账号提示"
     # 邮件正文：含验证码、有效期与非本人操作提示；code 为空时提示已注册
     body = (
         f"您好，\n\n您正在{purpose_text}，验证码为：{code}\n"
@@ -561,6 +563,10 @@ async def _send_code_email(
     message["Subject"] = subject
     message["From"] = sender
     message["To"] = email
+    # 日期头：缺失会被判垃圾邮件
+    message["Date"] = formatdate(localtime=True)
+    # 邮件编号头：缺失同样加垃圾分，域名取发件人域名
+    message["Message-ID"] = make_msgid(domain=sender.rsplit("@", 1)[-1])
     message.set_content(body)
 
     def _send_sync() -> None:

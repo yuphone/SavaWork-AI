@@ -55,7 +55,9 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 30
     # refresh 令牌有效天数，契约 30 天轮换顺延
     refresh_token_expire_days: int = 30
-    # 密钥加密主密钥，加密模型 Key 与插件密钥
+    # 密钥加密主密钥，Fernet 加密模型 Key 与插件密钥；32 字节
+    # urlsafe base64，生成方法见 .env.example；未配置或格式非法
+    # 时 main 入口启动校验失败拒绝启动，不静默存明文
     encryption_key: str = ""
     # 一次性初始化令牌，部署时配置；为空则进程生成并打印日志，初始化后失效
     setup_token: str = ""

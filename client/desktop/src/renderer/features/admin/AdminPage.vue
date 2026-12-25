@@ -1,13 +1,16 @@
 <script setup lang="ts">
 // 文件职责：管理员「管理」页面（仅管理员可见），单页内按 sec 切换多个子页面：管理首页（用量统计入口）、
-// 企业资料库、低分回答、操作记录（审计）、员工对话、管人（角色与员工）、权限审批。
+// 企业资料库、企业模型、企业设置、低分回答、操作记录（审计）、员工对话、管人（角色与员工）、权限审批。
 // 管人、权限审批已接权限域真实接口（lib/api/permissions），企业资料库已接知识库域
-// 真实接口（lib/api/knowledge），审计由服务端记录；低分、审计、员工对话仍是演示数据。
+// 真实接口（lib/api/knowledge），企业模型与企业设置已接模型/设置域真实接口
+// （lib/api/models），审计由服务端记录；低分、审计、员工对话仍是演示数据。
 // 初始子页面由路由 query.sec 决定，便于从其它入口直达（如直达资料库）。
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import CapSwitch from '@/components/CapSwitch.vue'
 import Modal from '@/components/Modal.vue'
+import ModelFormModal from '@/components/ModelFormModal.vue'
 import Pager from '@/components/Pager.vue'
 import { useDemoStore } from '@/lib/demo/store'
 import { useAuthStore } from '@/features/auth/store'
@@ -55,24 +58,42 @@ import {
   type VisibilityScope,
   type VisibilityType,
 } from '@/lib/api/knowledge'
+import {
+  createAdminModel,
+  deleteAdminModel,
+  getAdminSettings,
+  listAdminModels,
+  setDefaultAdminModel,
+  testAdminModel,
+  updateAdminModel,
+  updateAdminSettings,
+  type ModelEntry,
+  type ModelRequest,
+} from '@/lib/api/models'
+import { useModelsStore } from '@/features/chat/modelStore'
 
 // 演示数据 store：低分回答、审计记录与 toast 等共享状态与动作（资料库/管人/审批已接真实接口）。
 const demo = useDemoStore()
 // 登录态 store：待审批角标数与刷新（侧栏/管理首页共用同一计数）。
 const auth = useAuthStore()
+// 可用模型 store：企业模型增删改/停用/设默认后刷新它，聊天输入框下拉同步。
+const modelsStore = useModelsStore()
 // 国际化取词函数：界面框架文案统一走 admin 语言包（通用词走 common），切语言即时生效。
 const { t, locale } = useI18n()
 // 路由跳转：自己降级/停用或身份已被改掉时离开管理页，不停留在无权空列表
 const router = useRouter()
 // 当前路由：读 query.sec 决定进入管理页时先打开哪个子页面。
 const route = useRoute()
-// 当前子页面标识：home 管理首页 / lib 资料库 / low 低分回答 / audit 操作记录 / emp 员工对话列表 /
-// empConv 员工对话详情 / people 管人 / apply 权限审批（模板 v-else 兜底）；缺省 home。
+// 当前子页面标识：home 管理首页 / lib 资料库 / models 企业模型 / entSettings 企业设置 /
+// low 低分回答 / audit 操作记录 / emp 员工对话列表 / empConv 员工对话详情 /
+// people 管人 / apply 权限审批（模板 v-else 兜底）；缺省 home。
 const sec = ref((route.query.sec as string) || 'home')
 // 切换到指定子页面：资料库/管人/权限审批切入时拉真实接口数据。参数 s：子页面标识（见 sec 说明）。无返回值。
 function show(s: string): void {
   sec.value = s
   if (s === 'lib') void loadLibrary(true)
+  if (s === 'models') void loadAdminModels()
+  if (s === 'entSettings') void loadEntSettings()
   if (s === 'people') void loadPeople()
   if (s === 'apply') {
     void loadApplies()
@@ -83,6 +104,9 @@ function show(s: string): void {
 // 失败会走持久错误条提示，不静默空列表。
 watch(locale, () => {
   if (sec.value === 'lib') void loadLibrary()
+  if (sec.value === 'models') void loadAdminModels()
+  // 企业设置表单有未保存改动时不重拉覆盖（loadEntSettings 内按脏标记判断）
+  if (sec.value === 'entSettings') void loadEntSettings()
   if (sec.value === 'people') void loadPeople()
   if (sec.value === 'apply') {
     void loadApplies()
@@ -93,6 +117,8 @@ watch(locale, () => {
 onMounted(() => {
   void loadPendingCount()
   if (sec.value === 'lib') void loadLibrary(true)
+  if (sec.value === 'models') void loadAdminModels()
+  if (sec.value === 'entSettings') void loadEntSettings()
   if (sec.value === 'people') void loadPeople()
   if (sec.value === 'apply') {
     void loadApplies()
@@ -671,8 +697,8 @@ interface UploadItemProgress {
 const upProgress = ref<UploadItemProgress[]>([])
 // 计算属性：已处理文件数（成功+失败），多文件顶部文字报个数用，不再画总进度条。
 const upDoneCount = computed(
-  () => upProgress.value.filter((item) => item.status === 'done' || item.status === 'failed')
-    .length,
+  () =>
+    upProgress.value.filter((item) => item.status === 'done' || item.status === 'failed').length,
 )
 // 计算属性：上传弹框指定人候选，按搜索词过滤全部员工。
 const upCandidates = computed(() => userCandidates(upUserSearch.value))
@@ -1652,6 +1678,265 @@ async function revokeGrantItem(g: Grant): Promise<void> {
     await reportApplyError(err)
   }
 }
+
+// —— 企业模型子页面（真实接口 lib/api/models）：全量含停用、增删改、停用启用、设默认、测试 ——
+// 企业模型全量列表（含停用项、带 baseUrl，默认排第一）。
+const adminModelRows = ref<ModelEntry[]>([])
+// 企业模型列表加载进行中标记：加载时表格显示占位文案。
+const adminModelsLoading = ref(false)
+// 企业模型子页面常驻错误文案：加载/操作失败显示服务端 message，成功刷新后清除；为空不显示。
+const adminModelsError = ref('')
+// 添加/编辑企业模型弹框是否打开。
+const adminModelOpen = ref(false)
+// 正在编辑的企业模型；为 null 表示新增模式。
+const editingAdminModel = ref<ModelEntry | null>(null)
+// 企业模型保存请求进行中标记：禁用弹框保存按钮防重复提交。
+const adminModelSaving = ref(false)
+// 企业模型保存失败文案：经 saveError 入参常驻显示在弹框内（重名 409 等），
+// 不靠被弹框遮挡的页面错误条；打开弹框与再次提交时清空，为空不显示。
+const adminModelSaveError = ref('')
+// 正在执行行内操作（停用/启用/设默认/删除）的模型标识：禁用该行操作下拉防重复点击；为空表示无。
+const adminModelBusyId = ref('')
+
+/**
+ * 报告企业模型/企业设置错误：持久错误条 + toast 双提示，403 先核对身份是否已变更
+ * （与管人页同口径，已不是管理员则离开管理页）。
+ * @param err 捕获到的错误，文案经 apiErrorMessage（400/403/409 用服务端 message）。
+ * @param target 错误条归属：models 企业模型子页面、entSettings 企业设置子页面。
+ */
+async function reportModelsAdminError(
+  err: unknown,
+  target: 'models' | 'entSettings',
+): Promise<void> {
+  if (await leaveIfNoLongerAdmin(err)) return
+  // message：按状态码组装的可展示错误文案
+  const message = apiErrorMessage(err, t)
+  if (target === 'models') adminModelsError.value = message
+  else entSettingsError.value = message
+  demo.toast(message)
+}
+
+/** 拉企业模型全量列表（含停用）；失败走持久错误条，不假装空列表。 */
+async function loadAdminModels(): Promise<void> {
+  adminModelsLoading.value = true
+  try {
+    adminModelRows.value = await listAdminModels()
+    adminModelsError.value = ''
+  } catch (err) {
+    await reportModelsAdminError(err, 'models')
+  } finally {
+    adminModelsLoading.value = false
+  }
+}
+
+/** 刷新聊天可用模型 store：企业模型变更后下拉同步（停用/删除消失、默认切换）；失败不掩盖已成功的操作。 */
+async function refreshChatModels(): Promise<void> {
+  await modelsStore.load().catch(() => undefined)
+}
+
+/** 打开企业模型表单：model 为待编辑模型，传 null 为新增。无返回值。 */
+function openAdminModelForm(model: ModelEntry | null): void {
+  editingAdminModel.value = model
+  adminModelSaveError.value = ''
+  adminModelOpen.value = true
+}
+
+/**
+ * 保存企业模型表单（弹框 submit 事件）：新增调 POST /admin/models（第一个自动默认），
+ * 编辑调 PATCH /admin/models/{modelId}（Key 留空不传不改、勾选清除传空字符串）。
+ * 成功关弹框、重拉全量列表并刷新聊天下拉；保存失败文案常驻显示在弹框内
+ * （adminModelSaveError），不关弹框、不靠被遮挡的页面错误条。
+ * @param input 弹框组装的模型入参，见 ModelRequest。
+ */
+async function saveAdminModel(input: ModelRequest): Promise<void> {
+  if (adminModelSaving.value) return
+  adminModelSaving.value = true
+  adminModelSaveError.value = ''
+  try {
+    if (editingAdminModel.value) {
+      await updateAdminModel(editingAdminModel.value.id, input)
+      demo.toast(t(input.apiKey ? 'admin.models.updatedWithKey' : 'admin.models.updated'))
+    } else {
+      await createAdminModel(input)
+      demo.toast(t('admin.models.saved'))
+    }
+    adminModelOpen.value = false
+    editingAdminModel.value = null
+    await loadAdminModels()
+    await refreshChatModels()
+  } catch (err) {
+    // 身份已不是管理员则离开管理页（与 reportModelsAdminError 同口径）；否则
+    // 保存失败只进弹框内常驻显示（重名 409 等），不发页面错误条/toast 被弹框遮挡
+    if (!(await leaveIfNoLongerAdmin(err))) {
+      adminModelSaveError.value = apiErrorMessage(err, t)
+    }
+  } finally {
+    adminModelSaving.value = false
+  }
+}
+
+/**
+ * 企业模型行操作下拉分发：编辑/测试连通打开表单弹框（测试在弹框内用表单值测），
+ * 设默认、停用/启用、删除调对应接口后重拉列表并刷新聊天下拉；
+ * 停用与删除先弹应用内确认框，删默认模型等 409 常驻服务端 message。
+ * @param command 操作命令：edit/test/default/disable/enable/delete。
+ * @param model 目标企业模型条目。
+ */
+async function adminModelAction(command: string, model: ModelEntry): Promise<void> {
+  if (command === 'edit' || command === 'test') {
+    openAdminModelForm(model)
+    return
+  }
+  if (adminModelBusyId.value) return
+  if (
+    command === 'disable' &&
+    !(await confirmDialog({
+      message: t('admin.models.confirmDisable', { name: model.name }),
+      danger: true,
+    }))
+  )
+    return
+  if (
+    command === 'delete' &&
+    !(await confirmDialog({
+      message: t('admin.models.confirmDelete', { name: model.name }),
+      danger: true,
+    }))
+  )
+    return
+  adminModelBusyId.value = model.id
+  try {
+    if (command === 'default') {
+      await setDefaultAdminModel(model.id)
+      demo.toast(t('admin.models.defaultSetToast', { name: model.name }))
+    } else if (command === 'disable' || command === 'enable') {
+      await updateAdminModel(model.id, { enabled: command === 'enable' })
+      demo.toast(
+        t(command === 'enable' ? 'admin.models.enabledToast' : 'admin.models.disabledToast', {
+          name: model.name,
+        }),
+      )
+    } else if (command === 'delete') {
+      await deleteAdminModel(model.id)
+      demo.toast(t('admin.models.deleted', { name: model.name }))
+    } else {
+      return
+    }
+    await loadAdminModels()
+    await refreshChatModels()
+  } catch (err) {
+    await reportModelsAdminError(err, 'models')
+  } finally {
+    adminModelBusyId.value = ''
+  }
+}
+
+// —— 企业设置子页面（真实接口）：企业名称、四开关、低分阈值，保存记审计 ——
+// 企业设置常驻错误文案：加载/保存失败显示服务端 message，成功后清除；为空不显示。
+const entSettingsError = ref('')
+// 企业设置加载进行中标记：加载时表单上方显示占位文案。
+const entSettingsLoading = ref(false)
+// 企业设置保存请求进行中标记：禁用保存按钮防重复提交。
+const entSettingsSaving = ref(false)
+// 企业设置表单：企业名称，≤100 字。
+const entCompanyName = ref('')
+// 企业设置表单：是否开放员工自注册（保存后立即生效）。
+const entAllowSelfRegister = ref(true)
+// 企业设置表单：是否允许公开分享链接（随聊天分享功能上线生效）。
+const entAllowPublicShare = ref(true)
+// 企业设置表单：是否允许员工添加个人插件（随插件功能上线生效）。
+const entAllowPersonalPlugins = ref(true)
+// 企业设置表单：是否允许员工添加个人模型（保存后立即生效）。
+const entAllowPersonalModels = ref(true)
+// 企业设置表单：低分阈值，1–10 整数。
+const entLowScoreThreshold = ref(6)
+// 企业设置最近加载/保存的表单快照（JSON）：与当前表单比对判断未保存改动，切语言重拉不覆盖。
+const entSettingsSnapshot = ref('')
+
+/**
+ * 当前企业设置表单的 JSON 快照：字段顺序固定，与 entSettingsSnapshot 比对判脏。
+ * @returns 表单快照字符串。
+ */
+function entSettingsFormSnapshot(): string {
+  return JSON.stringify({
+    companyName: entCompanyName.value,
+    allowSelfRegister: entAllowSelfRegister.value,
+    allowPublicShare: entAllowPublicShare.value,
+    allowPersonalPlugins: entAllowPersonalPlugins.value,
+    allowPersonalModels: entAllowPersonalModels.value,
+    lowScoreThreshold: entLowScoreThreshold.value,
+  })
+}
+
+/**
+ * 加载企业设置回填表单：无记录时服务端返回契约默认值。
+ * 表单有未保存改动时不覆盖（切语言重拉场景），只在干净时回填并更新快照；
+ * 错误条「重新加载」传 force 强制回填，放弃未保存改动。
+ * @param force 是否强制回填（默认 false，脏表单时跳过）。
+ */
+async function loadEntSettings(force = false): Promise<void> {
+  // 表单已改未保存且非强制：保留用户输入，不被重拉冲掉
+  if (
+    !force &&
+    entSettingsSnapshot.value &&
+    entSettingsFormSnapshot() !== entSettingsSnapshot.value
+  )
+    return
+  entSettingsLoading.value = true
+  try {
+    // settings：服务端企业设置，缺省字段按契约默认值兜底
+    const settings = await getAdminSettings()
+    entCompanyName.value = settings.companyName ?? ''
+    entAllowSelfRegister.value = settings.allowSelfRegister ?? true
+    entAllowPublicShare.value = settings.allowPublicShare ?? true
+    entAllowPersonalPlugins.value = settings.allowPersonalPlugins ?? true
+    entAllowPersonalModels.value = settings.allowPersonalModels ?? true
+    entLowScoreThreshold.value = settings.lowScoreThreshold ?? 6
+    entSettingsSnapshot.value = entSettingsFormSnapshot()
+    entSettingsError.value = ''
+  } catch (err) {
+    await reportModelsAdminError(err, 'entSettings')
+  } finally {
+    entSettingsLoading.value = false
+  }
+}
+
+/**
+ * 保存企业设置：整表调 PUT /admin/settings（变更记审计），
+ * 成功以服务端返回回填并更新快照，toast 说明立即生效项；
+ * 个人模型开关变化后刷新聊天下拉（关后个人模型停用下发）。
+ * 失败常驻服务端 message，表单保留用户输入。
+ */
+async function saveEntSettings(): Promise<void> {
+  if (entSettingsSaving.value) return
+  entSettingsSaving.value = true
+  try {
+    // settings：保存后的企业设置，以服务端返回为准回填
+    const settings = await updateAdminSettings({
+      companyName: entCompanyName.value.trim(),
+      allowSelfRegister: entAllowSelfRegister.value,
+      allowPublicShare: entAllowPublicShare.value,
+      allowPersonalPlugins: entAllowPersonalPlugins.value,
+      allowPersonalModels: entAllowPersonalModels.value,
+      lowScoreThreshold: entLowScoreThreshold.value,
+    })
+    entCompanyName.value = settings.companyName ?? ''
+    entAllowSelfRegister.value = settings.allowSelfRegister ?? true
+    entAllowPublicShare.value = settings.allowPublicShare ?? true
+    entAllowPersonalPlugins.value = settings.allowPersonalPlugins ?? true
+    entAllowPersonalModels.value = settings.allowPersonalModels ?? true
+    entLowScoreThreshold.value = settings.lowScoreThreshold ?? 6
+    entSettingsSnapshot.value = entSettingsFormSnapshot()
+    entSettingsError.value = ''
+    demo.toast(t('admin.entSettings.saved'))
+    await refreshChatModels()
+  } catch (err) {
+    await reportModelsAdminError(err, 'entSettings')
+  } finally {
+    entSettingsSaving.value = false
+  }
+}
+
 // 导出用量报表为 CSV 并触发浏览器下载（演示数据），写审计并 toast。无参数；无返回值。
 function exportReport(): void {
   // 报表 CSV 内容：员工提问次数/平均评分与问题类型占比两段。
@@ -1755,6 +2040,30 @@ function exportReport(): void {
           <td class="muted">{{ t('admin.home.libDesc') }}</td>
           <td style="text-align: right">
             <button @click="show('lib')">{{ t('admin.home.libBtn') }}</button>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <!-- 模型与企业设置分组：企业模型、企业设置入口 -->
+    <div class="permTitle">{{ t('admin.home.modelSettingsTitle') }}</div>
+    <table>
+      <tbody>
+        <tr>
+          <td style="width: 170px">
+            <b>{{ t('admin.home.modelsTitle') }}</b>
+          </td>
+          <td class="muted">{{ t('admin.home.modelsDesc') }}</td>
+          <td style="width: 196px; text-align: right">
+            <button @click="show('models')">{{ t('admin.home.modelsBtn') }}</button>
+          </td>
+        </tr>
+        <tr>
+          <td>
+            <b>{{ t('admin.home.entSettingsTitle') }}</b>
+          </td>
+          <td class="muted">{{ t('admin.home.entSettingsDesc') }}</td>
+          <td style="text-align: right">
+            <button @click="show('entSettings')">{{ t('admin.home.entSettingsBtn') }}</button>
           </td>
         </tr>
       </tbody>
@@ -1940,6 +2249,210 @@ function exportReport(): void {
       :total="libTotal"
       :unit="t('admin.lib.unit')"
     />
+  </section>
+
+  <!-- 企业模型（真实接口）：全量含停用、添加/编辑/停用启用/删除/设默认/测试连通 -->
+  <section v-else-if="sec === 'models'" class="page">
+    <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
+    <h2>{{ t('admin.models.title') }}</h2>
+    <!-- 企业模型持久错误条：加载/操作失败常驻提示（服务端 message，如删默认模型 409） -->
+    <div v-if="adminModelsError" class="errorBar" role="alert">
+      <span>{{ adminModelsError }}</span>
+      <button class="ghostBtn" @click="loadAdminModels">{{ t('common.retry') }}</button>
+      <button class="ghostBtn" @click="adminModelsError = ''">{{ t('common.close') }}</button>
+    </div>
+    <div class="libBar">
+      <span class="muted" style="font-size: 13px; line-height: 1.6">{{
+        t('admin.models.hint')
+      }}</span>
+      <button
+        class="primary"
+        style="flex: none; margin-left: 16px"
+        @click="openAdminModelForm(null)"
+      >
+        {{ t('admin.models.add') }}
+      </button>
+    </div>
+    <table class="adminModelTable">
+      <thead>
+        <tr>
+          <th>{{ t('admin.models.colModel') }}</th>
+          <th>{{ t('admin.models.colApiUrl') }}</th>
+          <th>{{ t('admin.models.colState') }}</th>
+          <th>{{ t('admin.models.colDeepThinking') }}</th>
+          <th style="text-align: right">{{ t('admin.colAction') }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="x in adminModelRows" :key="x.id">
+          <td>
+            <b>{{ x.name }}</b>
+            <span v-if="x.isDefault" class="badgeOn" style="margin-left: 6px">
+              {{ t('admin.models.defaultBadge') }}
+            </span>
+            <div class="muted" style="font-size: 12px">{{ x.modelName }}</div>
+          </td>
+          <td class="muted">{{ x.baseUrl || '—' }}</td>
+          <td>
+            <span :class="x.enabled ? 'badgeOn' : 'badgeOff'">
+              {{ x.enabled ? t('admin.models.stateEnabled') : t('admin.models.stateDisabled') }}
+            </span>
+          </td>
+          <td class="muted">
+            {{
+              x.supportsDeepThinking
+                ? t('admin.models.deepSupported')
+                : t('admin.models.deepUnsupported')
+            }}
+          </td>
+          <!-- 操作收进下拉菜单：与资料库同口径，鼠标移上「操作」展开，按钮复用 ghostBtn -->
+          <td style="text-align: right">
+            <el-dropdown
+              trigger="hover"
+              placement="bottom-end"
+              :disabled="adminModelBusyId === x.id"
+              @command="(command: string) => adminModelAction(command, x)"
+            >
+              <button class="ghostBtn libActionBtn" :disabled="adminModelBusyId === x.id">
+                {{ t('admin.models.actions') }} ▾
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="edit">{{
+                    t('admin.models.actionEdit')
+                  }}</el-dropdown-item>
+                  <el-dropdown-item command="test">{{
+                    t('admin.models.actionTest')
+                  }}</el-dropdown-item>
+                  <el-dropdown-item command="default" :disabled="x.isDefault || !x.enabled">
+                    {{ t('admin.models.actionSetDefault') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item v-if="x.enabled" command="disable">
+                    {{ t('admin.models.actionDisable') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item v-else command="enable">
+                    {{ t('admin.models.actionEnable') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item command="delete" divided class="libDangerItem">
+                    {{ t('admin.models.actionDelete') }}
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </td>
+        </tr>
+        <tr v-if="!adminModelRows.length">
+          <td colspan="5" class="muted">
+            {{
+              adminModelsLoading
+                ? t('admin.models.loading')
+                : adminModelsError || t('admin.models.empty')
+            }}
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- 企业设置（真实接口）：企业名称、四开关、低分阈值，保存提示立即生效项 -->
+  <section v-else-if="sec === 'entSettings'" class="page">
+    <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
+    <h2>{{ t('admin.entSettings.title') }}</h2>
+    <!-- 企业设置持久错误条：加载/保存失败常驻提示（服务端 message） -->
+    <div v-if="entSettingsError" class="errorBar" role="alert">
+      <span>{{ entSettingsError }}</span>
+      <button class="ghostBtn" @click="loadEntSettings(true)">{{ t('common.retry') }}</button>
+      <button class="ghostBtn" @click="entSettingsError = ''">{{ t('common.close') }}</button>
+    </div>
+    <p class="muted" style="font-size: 13px; line-height: 1.6">{{ t('admin.entSettings.hint') }}</p>
+    <p v-if="entSettingsLoading" class="muted">{{ t('admin.entSettings.loading') }}</p>
+    <div class="entSettingsForm">
+      <div class="entRow">
+        <span>
+          {{ t('admin.entSettings.companyName') }}
+          <span class="muted entDesc">{{ t('admin.entSettings.companyNameDesc') }}</span>
+        </span>
+        <input
+          v-model="entCompanyName"
+          maxlength="100"
+          :placeholder="t('admin.entSettings.companyNamePlaceholder')"
+          style="width: 300px; max-width: 100%"
+        >
+      </div>
+      <div class="entRow">
+        <span>
+          {{ t('admin.entSettings.allowSelfRegister') }}
+          <span class="badgeOn" style="margin-left: 6px">{{
+            t('admin.entSettings.effectiveNow')
+          }}</span>
+          <span class="muted entDesc">{{ t('admin.entSettings.allowSelfRegisterDesc') }}</span>
+        </span>
+        <CapSwitch
+          :on="entAllowSelfRegister"
+          :label="t('admin.entSettings.allowSelfRegister')"
+          @toggle="entAllowSelfRegister = !entAllowSelfRegister"
+        />
+      </div>
+      <div class="entRow">
+        <span>
+          {{ t('admin.entSettings.allowPersonalModels') }}
+          <span class="badgeOn" style="margin-left: 6px">{{
+            t('admin.entSettings.effectiveNow')
+          }}</span>
+          <span class="muted entDesc">{{ t('admin.entSettings.allowPersonalModelsDesc') }}</span>
+        </span>
+        <CapSwitch
+          :on="entAllowPersonalModels"
+          :label="t('admin.entSettings.allowPersonalModels')"
+          @toggle="entAllowPersonalModels = !entAllowPersonalModels"
+        />
+      </div>
+      <div class="entRow">
+        <span>
+          {{ t('admin.entSettings.allowPublicShare') }}
+          <span class="badgeOff" style="margin-left: 6px">
+            {{ t('admin.entSettings.effectiveLater') }}
+          </span>
+          <span class="muted entDesc">{{ t('admin.entSettings.allowPublicShareDesc') }}</span>
+        </span>
+        <CapSwitch
+          :on="entAllowPublicShare"
+          :label="t('admin.entSettings.allowPublicShare')"
+          @toggle="entAllowPublicShare = !entAllowPublicShare"
+        />
+      </div>
+      <div class="entRow">
+        <span>
+          {{ t('admin.entSettings.allowPersonalPlugins') }}
+          <span class="badgeOff" style="margin-left: 6px">
+            {{ t('admin.entSettings.effectiveLater') }}
+          </span>
+          <span class="muted entDesc">{{ t('admin.entSettings.allowPersonalPluginsDesc') }}</span>
+        </span>
+        <CapSwitch
+          :on="entAllowPersonalPlugins"
+          :label="t('admin.entSettings.allowPersonalPlugins')"
+          @toggle="entAllowPersonalPlugins = !entAllowPersonalPlugins"
+        />
+      </div>
+      <div class="entRow">
+        <span>
+          {{ t('admin.entSettings.lowScoreThreshold') }}
+          <span class="badgeOff" style="margin-left: 6px">
+            {{ t('admin.entSettings.effectiveLater') }}
+          </span>
+          <span class="muted entDesc">{{ t('admin.entSettings.lowScoreThresholdDesc') }}</span>
+        </span>
+        <select v-model.number="entLowScoreThreshold" style="width: 120px">
+          <option v-for="n in 10" :key="n" :value="n">{{ n }}</option>
+        </select>
+      </div>
+      <p style="margin-top: 18px">
+        <button class="primary" :disabled="entSettingsSaving" @click="saveEntSettings">
+          {{ entSettingsSaving ? t('admin.entSettings.saving') : t('admin.entSettings.save') }}
+        </button>
+      </p>
+    </div>
   </section>
 
   <!-- 低分回答 -->
@@ -2488,7 +3001,13 @@ function exportReport(): void {
     <p class="muted" style="margin: 6px 0 12px">{{ t('admin.lib.uploadHint') }}</p>
     <p>
       <label class="uploadPick">{{ t('admin.lib.pickFiles')
-      }}<input type="file" multiple :accept="ALLOWED_DOCUMENT_ACCEPT" style="display: none" @change="pickFiles"></label>
+      }}<input
+        type="file"
+        multiple
+        :accept="ALLOWED_DOCUMENT_ACCEPT"
+        style="display: none"
+        @change="pickFiles"
+      ></label>
       <span class="muted" style="margin-left: 8px">{{
         upFiles.length
           ? t('admin.lib.filesChosen', { count: upFiles.length })
@@ -2808,6 +3327,18 @@ function exportReport(): void {
       <button @click="rejectOpen = false">{{ t('common.cancel') }}</button>
     </div>
   </Modal>
+  <!-- 添加/编辑企业模型弹框：共用 ModelFormModal（无协议选择，Key 留空不改，含真实测试连通） -->
+  <ModelFormModal
+    v-if="adminModelOpen"
+    :title="editingAdminModel ? t('admin.models.edit') : t('admin.models.add')"
+    :initial="editingAdminModel"
+    label-prefix="admin.models"
+    :test-fn="testAdminModel"
+    :saving="adminModelSaving"
+    :save-error="adminModelSaveError"
+    @close="adminModelOpen = false"
+    @submit="saveAdminModel"
+  />
 </template>
 
 <style scoped lang="scss">
@@ -3080,6 +3611,46 @@ function exportReport(): void {
   gap: 10px;
   justify-content: center;
   margin-top: 20px;
+}
+// 企业模型表：状态/深度思考列定宽、操作列定宽，API 地址列自适应断行
+.adminModelTable {
+  th:nth-child(3) {
+    width: 110px;
+  }
+  th:nth-child(4) {
+    width: 100px;
+  }
+  th:nth-child(5) {
+    width: 120px;
+  }
+}
+// 企业设置表单卡：与设置页分区卡同口径（白底圆角边框），行间分隔线
+.entSettingsForm {
+  background: #fff;
+  border: 1px solid #eef0f3;
+  border-radius: 14px;
+  box-shadow: 0 2px 12px #1f29370a;
+  padding: 8px 24px 18px;
+  max-width: 760px;
+  .entRow {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 14px 0;
+    border-bottom: 1px solid #f0f0f0;
+    > span:first-child {
+      flex: 1 1 280px;
+      min-width: 0;
+    }
+  }
+  .entDesc {
+    display: block;
+    font-size: 12px;
+    line-height: 1.5;
+    margin-top: 3px;
+  }
 }
 .msg {
   display: flex;

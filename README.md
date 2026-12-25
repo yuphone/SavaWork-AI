@@ -33,6 +33,10 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [知识库/资料域实现说明](docs/serve/knowledge-plan.md) | 资料上传、可见范围四档、版本、下载的接口、规则与联调清单 |
 | [执行知识库域增量 SQL](docs/serve/run-knowledge-sql.md) | 服务器拉代码、执行 003 增量、验证 status 注释含 pending_parse |
 | [验证知识库/资料域接口](docs/serve/test-knowledge.md) | 上传、四档判权、版本、下载 curl 逐条验证与客户端页面清单 |
+| [模型/设置域实现说明](docs/serve/models-plan.md) | 企业/个人模型、Key 加密、个人记忆、个人/企业设置的接口、规则与联调清单 |
+| [执行模型/设置域增量 SQL](docs/serve/run-models-sql.md) | 服务器拉代码、执行 004 增量、验证 company_name 与 allow_personal_model 列 |
+| [配置加密主密钥](docs/serve/config-encryption-key.md) | ENCRYPTION_KEY 生成、填 .env、备份与丢失后果，先配再重启 |
+| [验证模型/设置域接口](docs/serve/test-models.md) | 企业/个人模型、连通测试、记忆文本框、个人/企业设置 curl 逐条验证与客户端页面清单 |
 
 ## 目录结构
 

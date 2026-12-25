@@ -33,6 +33,8 @@ from app.core.errors import ApiError, build_error_body, new_request_id
 from app.core.logging_config import setup_logging
 # Redis 连通性检查
 from app.core.redis_client import check_redis
+# 加密主密钥启动校验：模型 Key 与插件密钥 Fernet 加密的主密钥
+from app.core.security import validate_encryption_key
 
 # 九域路由器，逐域导入后统一挂载
 from app.modules.admin.router import router as admin_router
@@ -51,6 +53,17 @@ setup_logging()
 logger = logging.getLogger(__name__)
 # 全局配置单例
 settings = get_settings()
+
+# 启动校验加密主密钥：ENCRYPTION_KEY 未配置或格式非法时启动即失败，
+# 日志写清缺什么、怎么生成，部署时当场发现；不带病运行、
+# 不静默存明文、不生成临时密钥凑合（重启即变，已存 Key 全解不开）
+try:
+    validate_encryption_key()
+except RuntimeError as exc:
+    # 错误说明含生成方法与丢失后果，不含任何真实密钥值
+    logger.error("服务端启动失败：%s", exc)
+    # 重新抛出让进程退出，uvicorn 不会把半成品应用对外提供服务
+    raise
 
 # 请求来源端上下文变量：desktop / web / mobile，中间件写入，业务与审计读取
 client_platform_var: contextvars.ContextVar[str] = contextvars.ContextVar(

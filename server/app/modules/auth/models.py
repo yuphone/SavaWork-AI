@@ -156,22 +156,32 @@ class UserDevice(Base):
 
 
 class EnterpriseSettings(Base):
-    """企业设置表模型，对应 enterprise_settings 表：单企业一行，账号域只读自注册开关。"""
+    """企业设置表模型，对应 enterprise_settings 表：单企业一行。
+
+    账号域只读自注册开关，模型设置域读写全部开关与企业名称，
+    两域共用本映射不重复建模。company_name 与 allow_personal_model
+    为增量 SQL 004 新增列，列序与 004 加列位置一致。
+    """
 
     # 数据库表名
     __tablename__ = "enterprise_settings"
 
-    # 主键，不透明字符串 ID
+    # 主键，不透明字符串 ID，est_ 加 32 位十六进制，不出现在出参
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    # 企业名称，展示在登录页与界面标题，未设置为空（004 加列）
+    company_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     # 允许自注册：1 开 0 关，无记录时业务层默认开放
     allow_self_register: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     # 允许公开分享：1 开 0 关，聊天域使用
     allow_public_share: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     # 允许个人插件：1 开 0 关，插件域使用
     allow_personal_plugin: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # 允许个人模型：1 开 0 关，模型设置域使用；关后不能新增且
+    # 已有个人模型停用下发，默认开（004 加列）
+    allow_personal_model: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     # 低分阈值，默认 6 分以下，管理统计域使用
     low_score_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=6)
-    # 其他企业设置 JSON
+    # 其他企业设置 JSON，本期预留，企业名称与开关走专列
     extra: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # 创建时间，UTC
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)

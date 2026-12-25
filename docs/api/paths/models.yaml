@@ -1,12 +1,15 @@
 # 模型/设置域：企业模型配置、个人模型、个人记忆、企业设置与个人设置。
 # 管理员统一配置企业模型并设默认，员工可切换，也可添加个人 Key 的模型。
-# 所有 Key 服务端加密存储，接口永不回显明文。
+# 只支持 OpenAI 兼容协议，不设协议选择。所有 Key 服务端加密存储，
+# 接口永不回显明文；允许无 Key 本地模型。个人记忆为单个文本框。
+# 个人模型不分管理员与员工只许公网 https，内网只许走企业模型。
+# 公开企业设置未登录可读，只暴露企业名称与自注册开关两字段。
 paths:
   /models:
     get:
       tags: [模型设置]
       summary: 我可用的模型列表
-      description: 企业模型加我的个人模型，标明默认模型，供输入框模型选择器使用。
+      description: 启用的企业模型加我的个人模型，标明默认模型排第一，供输入框模型选择器使用。企业模型不下发 baseUrl，个人模型带本人 baseUrl。企业个人模型开关关闭时不下发个人模型。
       operationId: listModels
       responses:
         '200':
@@ -25,10 +28,33 @@ paths:
         '401':
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
   /admin/models:
+    get:
+      tags: [模型设置]
+      summary: 企业模型全量列表（管理员）
+      description: 含停用项，带 baseUrl，供管理页编辑与重新启用；Key 不回显。
+      operationId: listAdminModels
+      responses:
+        '200':
+          description: 企业模型列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  # 企业模型条目列表，含停用项，默认模型排第一。
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Model'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
     post:
       tags: [模型设置]
       summary: 添加企业模型（管理员）
-      description: 配置模型服务地址与 Key；建议先调连通测试再保存。
+      description: 配置 OpenAI 兼容模型服务地址与 Key，Key 可空（无 Key 本地模型）；第一个企业模型自动设为默认；同名返回 409。建议先调连通测试再保存。
       operationId: createAdminModel
       requestBody:
         required: true
@@ -49,11 +75,17 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '403':
           $ref: '../openapi.yaml#/components/responses/Forbidden'
+        '409':
+          description: 企业模型名称已存在
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
   /admin/models/test:
     post:
       tags: [模型设置]
       summary: 测试企业模型连通性（管理员）
-      description: 用提交的地址与 Key 发一次最小请求验证，不落库。
+      description: 用提交的地址与 Key 向 OpenAI 兼容对话接口发最小请求（max_tokens=1）验证地址、Key、模型名，不落库。管理员可测内网地址，云元数据等危险目标仍拦截。
       operationId: testAdminModel
       requestBody:
         required: true
@@ -78,7 +110,7 @@ paths:
     patch:
       tags: [模型设置]
       summary: 修改企业模型（管理员）
-      description: 改名称、地址、Key、启用状态；Key 不传表示不改。停用后员工不能再选，正在生成的回答不受影响。
+      description: 改名称、模型名、地址、Key、深度思考、启用状态；Key 不传不改、传空字符串清除为无 Key。停用后员工不能再选，正在生成的回答不受影响；停用默认模型时自动顺延下一个启用模型为默认。
       operationId: updateAdminModel
       parameters:
         - $ref: '#/components/parameters/ModelId'
@@ -94,15 +126,24 @@ paths:
                   type: string
                   minLength: 1
                   maxLength: 50
-                # 模型服务地址。
+                # 服务商处真实模型名。
+                modelName:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                # 模型服务地址，OpenAI 兼容格式，可内网地址。
                 baseUrl:
                   type: string
                   format: uri
-                # 新 Key，不传不改；服务端加密存储不回显。
+                  maxLength: 1000
+                # 新 Key，不传不改、传空字符串清除；服务端加密存储不回显。
                 apiKey:
                   type: string
                   format: password
-                # 是否启用。
+                # 是否支持深度思考。
+                supportsDeepThinking:
+                  type: boolean
+                # 是否启用；停用默认模型自动顺延新默认。
                 enabled:
                   type: boolean
       responses:
@@ -120,6 +161,12 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Forbidden'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 企业模型名称已存在
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
     delete:
       tags: [模型设置]
       summary: 删除企业模型（管理员）
@@ -146,7 +193,7 @@ paths:
     put:
       tags: [模型设置]
       summary: 设为企业默认模型（管理员）
-      description: 新会话默认使用该模型，员工仍可自行切换。
+      description: 新会话默认使用该模型，员工仍可自行切换；只许启用模型，停用模型设默认返回 409。
       operationId: setDefaultModel
       parameters:
         - $ref: '#/components/parameters/ModelId'
@@ -163,11 +210,17 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Forbidden'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 停用模型不能设为默认，请先启用
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
   /me/models:
     post:
       tags: [模型设置]
       summary: 添加个人模型
-      description: 员工用自己的 Key 添加模型，仅本人可用；Key 服务端加密存储不回显。
+      description: 员工用自己的 Key 添加模型，仅本人可用，只许公网 https 地址（不分管理员与员工，内网、本机、localhost 与内网域名后缀一律拒绝，内网只许走企业模型）；Key 服务端加密存储不回显，可空。企业个人模型开关关闭时返回 403；同名返回 409。
       operationId: createPersonalModel
       requestBody:
         required: true
@@ -186,10 +239,23 @@ paths:
           $ref: '../openapi.yaml#/components/responses/BadRequest'
         '401':
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          description: 企业已关闭个人模型，不能添加
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '409':
+          description: 个人模型名称已存在
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
   /me/models/test:
     post:
       tags: [模型设置]
       summary: 测试个人模型连通性
+      description: 向 OpenAI 兼容对话接口发最小请求（max_tokens=1）验证，不落库；只许公网 https 地址，内网、本机与 http 地址拒绝，与保存同口径校验。
       operationId: testPersonalModel
       requestBody:
         required: true
@@ -209,10 +275,65 @@ paths:
         '401':
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
   /me/models/{modelId}:
+    patch:
+      tags: [模型设置]
+      summary: 修改个人模型
+      description: 改名称、模型名、地址、Key、深度思考；Key 不传不改、传空字符串清除。地址只许公网 https，内网、本机与 http 地址拒绝。非本人或不存在返回 404。
+      operationId: updatePersonalModel
+      parameters:
+        - $ref: '#/components/parameters/ModelId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                # 展示名称。
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 50
+                # 服务商处真实模型名。
+                modelName:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                # 模型服务地址，只许公网 https。
+                baseUrl:
+                  type: string
+                  format: uri
+                  maxLength: 1000
+                # 新 Key，不传不改、传空字符串清除；服务端加密存储不回显。
+                apiKey:
+                  type: string
+                  format: password
+                # 是否支持深度思考。
+                supportsDeepThinking:
+                  type: boolean
+      responses:
+        '200':
+          description: 修改后的模型
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Model'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 个人模型名称已存在
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
     delete:
       tags: [模型设置]
       summary: 删除个人模型
-      description: 逻辑删除，Key 一并作废。
+      description: 逻辑删除，Key 一并作废；非本人或不存在返回 404。企业开关关闭不影响删除。
       operationId: deletePersonalModel
       parameters:
         - $ref: '#/components/parameters/ModelId'
@@ -226,70 +347,23 @@ paths:
   /me/memory:
     get:
       tags: [模型设置]
-      summary: 我的个人记忆列表
-      description: AI 记住的关于我的偏好与事实，本人可查看、修改、删除；删除后 AI 不再使用。
-      operationId: listMyMemory
-      parameters:
-        - $ref: '../openapi.yaml#/components/parameters/Page'
-        - $ref: '../openapi.yaml#/components/parameters/PageSize'
+      summary: 我的个人记忆文本框
+      description: 单个文本框整段内容，本人可查看、编辑、保存、清空；无记录返回空字符串。
+      operationId: getMyMemory
       responses:
         '200':
-          description: 记忆列表
+          description: 个人记忆文本
           content:
             application/json:
               schema:
-                allOf:
-                  - $ref: '../openapi.yaml#/components/schemas/PageInfo'
-                  - type: object
-                    required: [items]
-                    properties:
-                      # 本页记忆条目。
-                      items:
-                        type: array
-                        items:
-                          $ref: '#/components/schemas/MemoryItem'
+                $ref: '#/components/schemas/MemoryText'
         '401':
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
-    post:
+    put:
       tags: [模型设置]
-      summary: 手动添加一条记忆
-      operationId: createMyMemory
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [content]
-              properties:
-                # 记忆内容，如「汇报材料喜欢先给结论再给数据」。
-                content:
-                  type: string
-                  minLength: 1
-                  maxLength: 500
-      responses:
-        '201':
-          description: 已添加
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MemoryItem'
-        '400':
-          $ref: '../openapi.yaml#/components/responses/BadRequest'
-        '401':
-          $ref: '../openapi.yaml#/components/responses/Unauthorized'
-  /me/memory/{memoryId}:
-    patch:
-      tags: [模型设置]
-      summary: 修改一条记忆
+      summary: 保存个人记忆文本框
+      description: 整段保存，可按行写多条；空字符串清空。记忆开关关闭时保存非空内容返回 409，清空仍允许。
       operationId: updateMyMemory
-      parameters:
-        - name: memoryId
-          in: path
-          required: true
-          description: 记忆标识
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -298,43 +372,27 @@ paths:
               type: object
               required: [content]
               properties:
-                # 修改后的记忆内容。
+                # 记忆整段文本，如每行一条偏好；空字符串清空。
                 content:
                   type: string
-                  minLength: 1
-                  maxLength: 500
+                  maxLength: 10000
       responses:
         '200':
-          description: 修改后的记忆
+          description: 保存后的个人记忆文本
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MemoryItem'
+                $ref: '#/components/schemas/MemoryText'
         '400':
           $ref: '../openapi.yaml#/components/responses/BadRequest'
         '401':
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
-        '404':
-          $ref: '../openapi.yaml#/components/responses/NotFound'
-    delete:
-      tags: [模型设置]
-      summary: 删除一条记忆
-      description: 逻辑删除，AI 立即不再使用该记忆。
-      operationId: deleteMyMemory
-      parameters:
-        - name: memoryId
-          in: path
-          required: true
-          description: 记忆标识
-          schema:
-            type: string
-      responses:
-        '204':
-          description: 已删除
-        '401':
-          $ref: '../openapi.yaml#/components/responses/Unauthorized'
-        '404':
-          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 个人记忆已关闭，请先开启再保存
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
   /me/settings:
     get:
       tags: [模型设置]
@@ -411,6 +469,20 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '403':
           $ref: '../openapi.yaml#/components/responses/Forbidden'
+  /public/settings:
+    get:
+      tags: [模型设置]
+      summary: 公开企业设置（未登录可读）
+      description: 只暴露企业名称与是否开放自注册两字段，供登录页展示企业名、决定是否显示注册入口；其余企业设置（公开分享、个人插件、个人模型、低分阈值）不公开。无记录时返回默认值（企业名空字符串、自注册开放）。此接口不需要登录；注册接口拒绝口径不变，本接口只供前端决定入口显隐。
+      operationId: getPublicSettings
+      security: []
+      responses:
+        '200':
+          description: 公开企业设置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicSettings'
 components:
   parameters:
     # 模型标识路径参数。
@@ -425,7 +497,7 @@ components:
     # 添加模型请求：企业模型与个人模型共用。
     ModelRequest:
       type: object
-      required: [name, modelName, baseUrl, apiKey]
+      required: [name, modelName, baseUrl]
       properties:
         # 展示名称，如「通义千问 Max」。
         name:
@@ -435,12 +507,15 @@ components:
         # 服务商处真实模型名，如 qwen-max。
         modelName:
           type: string
+          minLength: 1
+          maxLength: 200
           example: qwen-max
-        # 模型服务地址，兼容 OpenAI 接口格式的地址。
+        # 模型服务地址，只支持 OpenAI 兼容协议；企业模型可内网，个人模型只许公网 https。
         baseUrl:
           type: string
           format: uri
-        # 访问 Key，服务端加密存储，接口不回显。
+          maxLength: 1000
+        # 访问 Key，可选，空字符串或不传为无 Key 本地模型；服务端加密存储，接口不回显。
         apiKey:
           type: string
           format: password
@@ -480,6 +555,10 @@ components:
         modelName:
           type: string
           example: qwen-max
+        # 模型服务地址：管理员看企业模型、本人看个人模型时下发，员工看企业模型时不下发。
+        baseUrl:
+          type: string
+          format: uri
         # 来源：company 企业统一配置、personal 员工个人添加。
         source:
           type: string
@@ -497,34 +576,28 @@ components:
         platform:
           type: string
           enum: [desktop, web, mobile]
-    # 个人记忆条目。
-    MemoryItem:
+    # 个人记忆文本框：整段文本，可按行写多条。
+    MemoryText:
       type: object
-      required: [id, content, createdAt, updatedAt]
+      required: [content]
       properties:
-        # 记忆唯一标识。
-        id:
-          type: string
-          example: mem_01JXYZABCDEF
-        # 记忆内容。
+        # 记忆整段文本，空字符串表示无记忆。
         content:
           type: string
-        # 创建时间，ISO 8601 带时区。
-        createdAt:
-          type: string
-          format: date-time
-        # 最近更新时间。
+          maxLength: 10000
+        # 最近更新时间，无记录时为空。
         updatedAt:
           type: string
           format: date-time
+          nullable: true
     # 个人设置：跨端同步的偏好。
     MySettings:
       type: object
       properties:
-        # 我偏好的默认模型标识，不设则用企业默认。
+        # 我偏好的默认模型标识，不设则用企业默认；传空字符串清除偏好回落企业默认，不传保持不变。
         defaultModelId:
           type: string
-        # 是否启用个人记忆，关闭后 AI 不再读写记忆。
+        # 是否启用个人记忆，关闭后 AI 不再读写记忆，手动保存非空记忆也被拦截。
         memoryEnabled:
           type: boolean
           default: true
@@ -556,9 +629,26 @@ components:
         allowPersonalPlugins:
           type: boolean
           default: true
+        # 是否允许员工添加个人模型，默认允许；关闭后不能新增，已有个人模型停用下发。
+        allowPersonalModels:
+          type: boolean
+          default: true
         # 低分阈值，评分低于此值进复盘清单，默认 6。
         lowScoreThreshold:
           type: integer
           minimum: 1
           maximum: 10
           default: 6
+    # 公开企业设置：未登录可读，只含企业名称与自注册开关两字段。
+    PublicSettings:
+      type: object
+      required: [companyName, allowSelfRegister]
+      properties:
+        # 企业名称，未设置时为空字符串，展示在登录页与界面标题。
+        companyName:
+          type: string
+          maxLength: 100
+        # 是否开放员工自注册，默认开放；关闭时登录页隐藏注册入口，注册接口同样拒绝。
+        allowSelfRegister:
+          type: boolean
+          default: true

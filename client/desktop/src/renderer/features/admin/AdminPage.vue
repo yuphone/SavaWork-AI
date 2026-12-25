@@ -1664,7 +1664,7 @@ function exportReport(): void {
           <tr
             v-for="u in staffRows"
             :key="u.id"
-            :style="{ opacity: u.status === 'disabled' ? 0.55 : 1 }"
+            :style="{ color: u.status === 'disabled' ? 'var(--muted)' : undefined }"
           >
             <td>{{ u.name }}</td>
             <td class="muted">{{ u.email }}</td>

@@ -1,6 +1,100 @@
 """知识库资料域出入参模型（knowledge）。
 
-请求与响应结构按契约 docs/api/paths/knowledge.yaml 定义，
-字段小驼峰、ID 字符串、时间 ISO 8601 带时区。
-骨架阶段占位，实现接口时逐个补模型与字段注释。
+请求与响应结构按契约 docs/api/paths/knowledge.yaml 定义，字段小驼峰、
+ID 字符串、时间 ISO 8601 带时区。库表蛇形字段在业务层映射到本模型，
+不直接暴露数据库字段名。校验长度与枚举与契约一致。
+上传为 multipart：file 文件、visibility JSON 字符串、category 分类，
+在接口层接收后交业务层解析校验，故此处只定义 visibility 结构本身。
 """
+
+# typing.Literal：可见范围与处理状态枚举取值约束
+from typing import Literal
+
+# pydantic 基础模型、配置与字段定义
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class _CamelModel(BaseModel):
+    """小驼峰出入参基类：字段名即契约小驼峰名，按字段名填充。"""
+
+    # 允许按字段名构造，序列化默认用字段名（小驼峰）
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class VisibilityScope(_CamelModel):
+    """可见范围结构，对应契约 VisibilityScope，上传与修改共用。
+
+    四档互斥：company 全公司、roles 指定部门角色、users 指定人、
+    admin_only 仅管理员。roles 时 roleIds 必填非空，users 时
+    userIds 必填非空，名单有效性由业务层校验并在 details 指出问题 ID；
+    company/admin_only 带名单也忽略并清空旧名单。
+    """
+
+    # 范围类型：company / roles / users / admin_only
+    type: Literal["company", "roles", "users", "admin_only"]
+    # 角色标识列表，type 为 roles 时必填且非空
+    roleIds: list[str] | None = None
+    # 员工标识列表，type 为 users 时必填且非空
+    userIds: list[str] | None = None
+
+
+class UploadedByOut(_CamelModel):
+    """上传人出参，对应契约 Document.uploadedBy。"""
+
+    # 上传人标识
+    id: str
+    # 上传人当前姓名，改名后展示新名
+    name: str
+
+
+class DocumentOut(_CamelModel):
+    """企业资料出参，对应契约 Document。"""
+
+    # 资料唯一标识，回答出处以此定位
+    id: str
+    # 资料名称，含扩展名
+    name: str
+    # 当前版本文件大小，字节
+    size: int
+    # 分类，如制度、产品、财务，未分类省略
+    category: str | None = None
+    # 处理状态：pending_parse 待解析 / processing 处理中 / ready 可引用 / failed 失败
+    status: str
+    # 失败原因，status 为 failed 时有
+    failureReason: str | None = None
+    # 切分片段数，解析阶段统计，本期恒为 0
+    chunkCount: int = 0
+    # 版本号，从 1 起，每次更新内容加一
+    version: int
+    # 可见范围，含 roles/users 名单
+    visibility: VisibilityScope
+    # 上传人
+    uploadedBy: UploadedByOut
+    # 上传时间，ISO 8601 带时区字符串
+    uploadedAt: str
+    # 最近更新时间，改信息/更新版本/改范围都刷新
+    updatedAt: str
+    # 上传来源端：desktop / web / mobile
+    platform: str
+
+
+class CategoryListOut(_CamelModel):
+    """资料分类列表出参，对应 GET /documents/categories。"""
+
+    # 已有分类名称列表，去重并按名称排序
+    items: list[str]
+
+
+class UpdateDocumentIn(_CamelModel):
+    """修改资料入参，对应 PATCH /documents/{documentId}，未传字段不改。
+
+    category 传空字符串清空、不传不动，业务层以 model_fields_set
+    区分传没传；visibility 传了整体替换名单并立即生效。
+    """
+
+    # 资料名称，未传不改，传了 1 到 500 字（与库表 title 一致）
+    name: str | None = Field(default=None, min_length=1, max_length=500)
+    # 分类，未传不动，传空字符串清空，最多 100 字（与库表一致）
+    category: str | None = Field(default=None, max_length=100)
+    # 可见范围，未传不动，传了整体替换
+    visibility: VisibilityScope | None = None

@@ -82,23 +82,23 @@ export class ApiError extends Error {
 }
 
 /**
- * 统一的 API 请求函数：拼服务端地址与 /api/v1 前缀，默认 JSON 内容类型，
+ * 发出 API 请求并校验状态：拼服务端地址与 /api/v1 前缀，默认 JSON 内容类型，
  * 带来源端标记 X-Client-Platform: desktop，已登录时自动带 Bearer 令牌；
- * 调用方传入的 headers 最后合并，可覆盖默认值。
- * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /auth/login、/me）。
+ * 调用方传入的 headers 最后合并，可覆盖默认值。JSON 与文件流两种响应共用，
+ * 出错统一按契约 Error 结构解析，口径不分叉。
+ * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /auth/login、/documents/{id}/download）。
  * @param init 原生 fetch 选项（method、body、headers 等），缺省为无参 GET。
- * @returns 响应 JSON 解析后的数据，类型由调用方通过泛型 T 声明（契约类型）；
- *          204 无内容响应返回 undefined（如退出登录）。
- * @throws ApiError：非 2xx 时带状态码与服务端 code/message；网络不可达时 status 为 0。
+ * @returns 状态为 2xx 的原始响应，响应体由调用方按 JSON 或 blob 解析。
+ * @throws ApiError：非 2xx 时带状态码与服务端 code/message/details；网络不可达时 status 为 0。
  */
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function apiRequest(path: string, init: RequestInit = {}): Promise<Response> {
   // res：本次请求的原始响应，先判状态再解析，避免把错误页当数据返回
   let res: Response
   try {
     res = await fetch(`${serverBase}/api/v1${path}`, {
       ...init,
       headers: {
-        // FormData（头像上传）不手动设 Content-Type，浏览器自动带 multipart 边界
+        // FormData（头像/资料上传）不手动设 Content-Type，浏览器自动带 multipart 边界
         ...(init.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
         // 来源端标记：契约要求每请求带，服务端记入注册来源/登录设备/审计
         'X-Client-Platform': 'desktop',
@@ -132,9 +132,38 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     }
     throw new ApiError(res.status, code, message, details)
   }
+  return res
+}
+
+/**
+ * 统一的 API 请求函数（JSON 响应）：请求与错误口径见 apiRequest。
+ * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /auth/login、/me）。
+ * @param init 原生 fetch 选项（method、body、headers 等），缺省为无参 GET。
+ * @returns 响应 JSON 解析后的数据，类型由调用方通过泛型 T 声明（契约类型）；
+ *          204 无内容响应返回 undefined（如退出登录、删除资料）。
+ * @throws ApiError：同 apiRequest。
+ */
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  // res：已校验 2xx 的原始响应
+  const res = await apiRequest(path, init)
   // 204 无内容（如退出登录）：没有响应体可解析
   if (res.status === 204) return undefined as T
   return (await res.json()) as T
+}
+
+/**
+ * 下载文件流的 API 请求函数：与 apiFetch 同一通道（带令牌与来源端标记），
+ * 响应体按 blob 返回，供资料下载等鉴权后出文件的接口使用；
+ * a 标签直链带不了 Authorization 头，不能替代。
+ * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /documents/{id}/download）。
+ * @param init 原生 fetch 选项，缺省为无参 GET。
+ * @returns 响应文件内容 blob，保存文件名由调用方决定。
+ * @throws ApiError：同 apiRequest（404 无权/不存在时 message 为服务端说明）。
+ */
+export async function apiFetchBlob(path: string, init: RequestInit = {}): Promise<Blob> {
+  // res：已校验 2xx 的原始响应，错误时已在 apiRequest 内抛 ApiError
+  const res = await apiRequest(path, init)
+  return res.blob()
 }
 
 /**

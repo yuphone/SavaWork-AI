@@ -72,6 +72,14 @@ class Settings(BaseSettings):
     s3_access_key: str = ""
     # S3 访问密钥，只从环境变量读
     s3_secret_key: str = ""
+    # 资料单文件上传大小上限，单位 MB，契约默认 200MB，正式部署可按磁盘与带宽调
+    document_max_upload_mb: int = 200
+    # 可执行文件扩展名清单，逗号分隔不带点；命中的资料隔离存放不执行不解析，
+    # 格式不限不设允许白名单，本清单只决定隔离；魔数识别在知识库业务层
+    executable_extensions: str = (
+        "exe,dll,com,scr,msi,bat,cmd,sh,bash,zsh,ps1,vbs,wsf,jse,"
+        "jar,war,class,apk,ipa,dmg,pkg,deb,rpm,appimage,bin,run,elf,so,dylib,sys,drv,ocx,cpl"
+    )
 
     # Milvus 向量库主机，后续检索阶段启用
     milvus_host: str = "127.0.0.1"

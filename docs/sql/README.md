@@ -8,6 +8,7 @@
 | --- | --- |
 | sql-arch.md | MySQL 架构：分域表清单、逻辑关系、索引、版本族与权限标签、派生同步 |
 | 001_init.sql | 初始化建库建表，36 张表，每表每字段 COMMENT，可重复执行 |
+| 002_permissions.sql | 权限域增量：申请/授权加 target_name 列、target_type 注释对齐契约枚举、grant_days 注释定 0=长期，可重复执行 |
 
 ## 执行顺序与方法
 

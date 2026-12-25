@@ -16,7 +16,7 @@ paths:
           description: 按处理状态筛选
           schema:
             type: string
-            enum: [processing, ready, failed]
+            enum: [pending_parse, processing, ready, failed]
         - name: category
           in: query
           description: 按分类筛选，如制度、产品、财务
@@ -59,9 +59,12 @@ paths:
       tags: [知识库资料]
       summary: 上传资料（管理员）
       description: |
-        上传必须选择可见范围，不选不予入库。上传后异步处理（解析、切分、向量化），
-        状态为 processing，处理完成变 ready 即可被问答引用；失败为 failed 并给出原因。
-        前后端双重校验类型与大小，服务端查真实内容防改后缀；可执行文件不入库只隔离。
+        上传必须选择可见范围，不选不予入库。格式不限，单文件上限 200MB；
+        可执行文件隔离存放、不执行、不进解析与问答引用。
+        上传后状态为 pending_parse（待解析）并排解析任务，解析流水线处理时转
+        processing，处理完成变 ready 即可被问答引用；失败为 failed 并给出原因。
+        前后端双重校验大小，服务端查真实内容识别可执行文件防改后缀。
+        重复内容允许重复上传，各自独立记录与可见范围。
       operationId: uploadDocument
       requestBody:
         required: true
@@ -71,27 +74,27 @@ paths:
               type: object
               required: [file, visibility]
               properties:
-                # 资料文件，支持 Word、Excel、PPT、PDF、TXT、Markdown 等。
+                # 资料文件，格式不限，单文件上限 200MB。
                 file:
                   type: string
                   format: binary
                 # 可见范围，JSON 字符串，结构见 VisibilityScope；必填。
                 visibility:
                   type: string
-                  example: '{"type":"roles","roleIds":["role_sales"]}'
+                  example: '{"type":"roles","roleIds":["rol_01JXYZABCDEF"]}'
                 # 分类，如制度、产品、财务，可选。
                 category:
                   type: string
                   example: 制度
       responses:
         '201':
-          description: 已接收，处理中
+          description: 已接收，待解析
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Document'
         '400':
-          description: 未选可见范围、文件类型不支持或超过大小上限
+          description: 未选可见范围或超过 200MB 大小上限
           content:
             application/json:
               schema:
@@ -147,7 +150,7 @@ paths:
     patch:
       tags: [知识库资料]
       summary: 修改资料信息（管理员）
-      description: 改名称、分类或可见范围；改范围立即生效，之后问答按新范围过滤。
+      description: 改名称、分类或可见范围；改范围立即生效，之后问答按新范围过滤。分类传空字符串表示清空，不传表示不动。
       operationId: updateDocument
       parameters:
         - $ref: '#/components/parameters/DocumentId'
@@ -162,8 +165,8 @@ paths:
                 name:
                   type: string
                   minLength: 1
-                  maxLength: 200
-                # 分类。
+                  maxLength: 500
+                # 分类，传空字符串清空，不传不动。
                 category:
                   type: string
                 # 可见范围，结构见 VisibilityScope。
@@ -205,8 +208,10 @@ paths:
       tags: [知识库资料]
       summary: 更新资料版本（管理员）
       description: |
-        上传新文件替换内容，版本号加一并重新处理；旧版本逻辑保留可追溯，
-        处理完成前问答继续引用旧版本，不出现空窗。
+        上传新文件替换内容，版本号加一，名称与文件类型都可换、名称随新文件变，
+        状态回 pending_parse 并重新排解析任务；旧版本逻辑保留可追溯，
+        处理完成前问答继续引用旧版本，不出现空窗。格式不限，单文件上限 200MB，
+        可执行文件隔离存放不执行。
       operationId: updateDocumentContent
       parameters:
         - $ref: '#/components/parameters/DocumentId'
@@ -224,7 +229,7 @@ paths:
                   format: binary
       responses:
         '200':
-          description: 已接收，重新处理中
+          description: 已接收，待解析
           content:
             application/json:
               schema:
@@ -241,7 +246,7 @@ paths:
     post:
       tags: [知识库资料]
       summary: 重新处理资料（管理员）
-      description: 处理失败或解析不理想时重新解析切分；状态回到 processing。
+      description: 处理失败或解析不理想时重新排解析任务；状态回到 pending_parse。已在待解析队列或处理中重复触发返回 409。
       operationId: reprocessDocument
       parameters:
         - $ref: '#/components/parameters/DocumentId'
@@ -259,7 +264,7 @@ paths:
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
         '409':
-          description: 资料正在处理中，不能重复触发
+          description: 资料已在待解析队列或正在处理中，不能重复触发
           content:
             application/json:
               schema:
@@ -314,7 +319,7 @@ components:
           type: array
           items:
             type: string
-          example: [role_sales]
+          example: [rol_01JXYZABCDEF]
         # 员工标识列表，type 为 users 时必填且非空。
         userIds:
           type: array
@@ -343,11 +348,11 @@ components:
         category:
           type: string
           example: 制度
-        # 处理状态：processing 处理中、ready 可引用、failed 处理失败。
+        # 处理状态：pending_parse 待解析、processing 处理中、ready 可引用、failed 处理失败。
         status:
           type: string
-          enum: [processing, ready, failed]
-          example: ready
+          enum: [pending_parse, processing, ready, failed]
+          example: pending_parse
         # 失败原因，status 为 failed 时有，给管理员看并可重新处理。
         failureReason:
           type: string

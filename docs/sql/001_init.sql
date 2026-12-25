@@ -9,10 +9,10 @@
 -- 可重复执行：CREATE TABLE IF NOT EXISTS，不删已有数据
 -- =====================================================================
 
+-- savawork 主库，唯一事实来源（MySQL 建库语句不支持 COMMENT，说明写注释）
 CREATE DATABASE IF NOT EXISTS savawork
   CHARACTER SET utf8mb4
-  COLLATE utf8mb4_unicode_ci
-  COMMENT '随应AI SavaWork 主库，唯一事实来源';
+  COLLATE utf8mb4_unicode_ci;
 
 USE savawork;
 

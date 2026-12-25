@@ -26,6 +26,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [建表 SQL](docs/sql/001_init.sql) | 建库建表，每表每字段带 COMMENT |
 | [SQL 目录说明](docs/sql/README.md) | 执行顺序与增量变更规则 |
 | [验证账号域接口](docs/serve/test-auth.md) | 初始化管理员、登录、个人信息验证 |
+| [配置验证码邮件发送](docs/serve/config-email.md) | SMTP 配置、465/25 选择、注册收码测试 |
 
 ## 目录结构
 

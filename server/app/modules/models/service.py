@@ -1,6 +1,6 @@
 """模型设置域业务层（models）。
 
-承载契约 docs/api/paths/models.yaml 全部 17 个接口的业务规则，
+承载契约 docs/api/paths/models.yaml 全部 18 个接口的业务规则，
 依据 docs/serve/models-plan.md 第三节与第十节八条拍板：
 只支持 OpenAI 兼容协议；企业模型管理员维护、首个自动默认、
 停用默认顺延最早启用、删默认与停用设默认 409、同范围重名 409；
@@ -9,11 +9,14 @@
 永不带明文密文掩码、无 Key 允许存空、修改不传不改空串清除；
 连通测试 httpx 最小对话 max_tokens=1 不落库、超时连接 5 秒
 总 15 秒、失败归类人话不透传原始响应、限流防探活刷接口；
-SSRF 护栏管理员可内网但拦云元数据等危险目标、员工个人只公网
-https，保存与测试同校验且含 DNS 解析后 IP 检查防域名绕过；
+SSRF 护栏管理员可内网但拦云元数据等危险目标、个人模型不分
+管理员员工只公网 https（名字层拦 localhost、内网后缀、单
+标签与非标准 IP 写法，IP 层显式分类不只靠 is_global），
+保存与测试同校验且含 DNS 解析后 IP 检查防域名绕过；
 个人记忆单文本框上限 10000 字、开关关时保存非空 409 清空允许；
 个人设置三开关存 preferences JSON、defaultModelId 校验本人
-可用模型；企业设置无行建行默认值、变更记审计。
+可用模型；企业设置无行建行默认值、变更记审计，公开接口
+只暴露企业名称与自注册开关供登录页未登录读取。
 全部逻辑删除、来源端标记、审计与业务同一事务，出错抛 ApiError
 走统一 Error。接口层只做参数与响应转换；EnterpriseSettings、
 User、AuditLog 复用账号域模型不重复映射。聊天域后期经本层
@@ -65,6 +68,7 @@ from app.modules.models.schemas import (
     MemoryTextOut,
     MySettingsIn,
     MySettingsOut,
+    PublicSettingsOut,
     UpdateAdminModelIn,
     UpdatePersonalModelIn,
 )
@@ -99,6 +103,52 @@ BLOCKED_METADATA_IPS = {
 }
 # 云元数据危险主机名：解析结果再查一遍 IP，这里先按名字拦
 BLOCKED_METADATA_HOSTNAMES = {"metadata.google.internal", "metadata.goog"}
+# 个人模型禁用的内网域名后缀：这些后缀只在内网或 mDNS 里解析，
+# 公网模型服务不会用；不依赖 DNS 解析结果先按名字拦，防解析
+# 环境差异（搜索域、mDNS、尾随点变体）让内网名蒙混过关。
+# 个人口径不分管理员与员工：管理员添加个人模型同样只许公网
+# https，内网地址只许走企业模型（管理员维护）
+BLOCKED_PERSONAL_HOST_SUFFIXES = (
+    # 本机名后缀，如 foo.localhost 指向本机
+    ".localhost",
+    # mDNS 局域网名，如 nas.local
+    ".local",
+    # 常见内网搜索域后缀
+    ".localdomain",
+    # 常见内网后缀，含云厂商内网服务名
+    ".internal",
+    # 常见局域网后缀
+    ".lan",
+    # 常见家庭与局域网后缀
+    ".home",
+    # 家庭网络专用后缀
+    ".home.arpa",
+    # 常见企业内网后缀
+    ".corp",
+    # 企业内网后缀
+    ".intranet",
+)
+# 个人模型显式拦截的非公网 IPv4 网段：IP 分类不只靠 is_global，
+# 各 Python 版本特殊网段口径有差异（如共享地址段 is_private
+# 为假），逐段写死兜底，任一命中即拒绝
+BLOCKED_PERSONAL_IPV4_NETWORKS = (
+    # 本网段：未指定与软件范围地址
+    ipaddress.ip_network("0.0.0.0/8"),
+    # 运营商级 NAT 共享地址段，不算公网
+    ipaddress.ip_network("100.64.0.0/10"),
+    # IETF 特殊用途网段
+    ipaddress.ip_network("192.0.0.0/24"),
+    # TEST-NET-1 文档示例网段
+    ipaddress.ip_network("192.0.2.0/24"),
+    # 基准测试网段
+    ipaddress.ip_network("198.18.0.0/15"),
+    # TEST-NET-2 文档示例网段
+    ipaddress.ip_network("198.51.100.0/24"),
+    # TEST-NET-3 文档示例网段
+    ipaddress.ip_network("203.0.113.0/24"),
+    # 保留网段，含广播地址
+    ipaddress.ip_network("240.0.0.0/4"),
+)
 # 连通测试限流状态：用户 ID 到窗口内请求时间戳队列
 _test_request_times: dict[str, deque[float]] = {}
 
@@ -286,6 +336,120 @@ def _unwrap_ip(
     return ip
 
 
+def _normalize_hostname(
+    # urlparse 解析出的主机名，可带大小写、尾随点、IPv6 作用域
+    hostname: str,
+) -> str:
+    """归一化主机名供名字层校验，防写法变体绕过拦截。
+
+    入参：hostname 原始主机名。
+    返回值：小写、剥掉 IPv6 作用域后缀与全部尾随点的主机名；
+    localhost. 与 localhost 归一为同一名字同等拦截。
+    """
+    # 统一小写去空格，urlparse 已小写这里再兜底一次
+    value = hostname.strip().lower()
+    # IPv6 作用域后缀 %eth0（URL 里写作 %25eth0）不参与分类，先剥掉
+    value = value.split("%")[0]
+    # 尾随点是同一主机的合法写法，剥掉后按同一名字校验
+    return value.rstrip(".")
+
+
+def _parse_ip_literal(
+    # 待判断的主机名，可带尾随点或 IPv6 作用域
+    hostname: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """判断主机名是否为标准 IP 字面量。
+
+    入参：hostname 主机名。
+    返回值：标准 IPv4/IPv6 字面量（含尾随点写法）返回 IP 对象，
+    域名与非标准 IP 写法返回 None 交名字层与 DNS 层处理。
+    """
+    try:
+        # 归一化后按标准 IP 解析，192.168.1.1. 与 192.168.1.1 同判
+        return ipaddress.ip_address(_normalize_hostname(hostname))
+    except ValueError:
+        # 不是标准 IP 字面量
+        return None
+
+
+def _is_numeric_label(
+    # 主机名按点拆出的一段标签
+    label: str,
+) -> bool:
+    """判断域名标签是否为纯数字或十六进制写法。
+
+    入参：label 单段标签。
+    返回值：十进制数字或 0x 开头十六进制返回 True。
+    说明：全标签皆数字的主机名是非标准 IP 写法（整数、八进制、
+    少段等），ipaddress 不认但系统解析可能认，须单独拦截。
+    """
+    # 十进制数字标签，如 192、0300、3232235777
+    if label.isdigit():
+        return True
+    # 十六进制标签，如 0xc0；至少一位十六进制数字才算
+    if label.startswith("0x") and len(label) > 2:
+        return all(char in "0123456789abcdef" for char in label[2:])
+    # 普通域名标签
+    return False
+
+
+def _check_personal_hostname(
+    # urlparse 解析出的主机名
+    hostname: str,
+) -> None:
+    """个人模型主机名名字层校验，DNS 解析之前先拦内网名。
+
+    入参：hostname 主机名。
+    出参：无，放行时静默返回；IP 字面量不在此拦，交 IP 分类。
+    异常：本机名、内网后缀、单标签主机名、非标准 IP 写法抛 400。
+    说明：不分管理员与员工，个人模型一律只许公网 https；
+    名字层与解析后 IP 层双拦，不依赖部署环境 DNS 是否解析内网名。
+    """
+    # 归一化后校验，大小写与尾随点变体同等拦截
+    normalized = _normalize_hostname(hostname)
+    # 标准 IP 字面量交 IP 分类逐项判断，名字层不拦
+    if _parse_ip_literal(normalized) is not None:
+        return
+    # 个人口径统一拒绝提示，不透传拦截细节
+    message = "个人模型只许填写公网 https 地址，本机与内网地址不能使用"
+    # localhost 本机名一律拒绝，含尾随点变体（归一化后同名）
+    if normalized == "localhost":
+        raise _bad_base_url(message)
+    # 内网域名后缀拒绝，如 foo.local、db.internal、nas.lan
+    if normalized.endswith(BLOCKED_PERSONAL_HOST_SUFFIXES):
+        raise _bad_base_url(message)
+    # 按点拆标签，查单标签与空标签
+    labels = normalized.split(".")
+    # 单标签主机名（无点）只可能靠内网搜索域或 mDNS 解析，
+    # 公网域名必带点，一律拒绝，如 intranet、ollama
+    if len(labels) == 1:
+        raise _bad_base_url(message)
+    # 空标签（前导点、连续点）不是合法公网域名，拒绝
+    if any(not label for label in labels):
+        raise _bad_base_url(message)
+    # 全标签皆数字或十六进制是非标准 IP 写法（整数、八进制、
+    # 少段、十六进制），系统解析可能还原成内网 IP，一律拒绝
+    if all(_is_numeric_label(label) for label in labels):
+        raise _bad_base_url(message)
+
+
+def _in_blocked_personal_networks(
+    # 已剥封装形态的真实目标 IP
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """判断 IPv4 是否落在显式拦截的非公网网段内。
+
+    入参：ip 目标 IP。
+    返回值：命中共享地址、文档示例等写死网段返回 True；
+    IPv6 不查本表，靠分类属性与 is_global 兜底。
+    """
+    # 显式网段表只含 IPv4，IPv6 直接放行本项
+    if not isinstance(ip, ipaddress.IPv4Address):
+        return False
+    # 任一网段命中即非公网
+    return any(ip in network for network in BLOCKED_PERSONAL_IPV4_NETWORKS)
+
+
 def _ip_block_message(
     # 解析出的目标 IP 对象
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
@@ -305,9 +469,27 @@ def _ip_block_message(
     # 云元数据地址一律拦截，含临时凭据风险
     if str(real_ip) in BLOCKED_METADATA_IPS:
         return "该地址是云服务器元数据地址，出于安全不能使用"
-    # 个人模型只许公网：内网、回环、链路本地、保留等非公网全拦
+    # 个人模型只许公网：显式分类逐项拦，不只靠 is_global
+    # （共享地址段等特殊网段各版本口径不一，写死网段表兜底）
     if personal:
-        if not real_ip.is_global:
+        if (
+            # 私有网段，如 10/8、172.16/12、192.168/16、fc00::/7
+            real_ip.is_private
+            # 回环地址，如 127.0.0.0/8、::1
+            or real_ip.is_loopback
+            # 链路本地，如 169.254/16、fe80::/10
+            or real_ip.is_link_local
+            # 组播地址
+            or real_ip.is_multicast
+            # 保留地址
+            or real_ip.is_reserved
+            # 未指定地址 0.0.0.0、::
+            or real_ip.is_unspecified
+            # 共享地址 100.64/10 等显式写死的非公网网段
+            or _in_blocked_personal_networks(real_ip)
+            # 其余非全局可达地址兜底
+            or not real_ip.is_global
+        ):
             return "个人模型只许填写公网 https 地址，内网与本机地址不能使用"
         # 公网地址放行
         return None
@@ -334,12 +516,11 @@ async def _resolve_host_ips(
     任一记录落入拦截范围即整体拒绝，防域名多记录绕过。
     异常：解析失败或无记录抛 400，保存与测试同口径。
     """
-    try:
-        # IP 字面量直接分类，不走 DNS
-        return [ipaddress.ip_address(hostname)]
-    except ValueError:
-        # 不是 IP 字面量，按域名解析
-        pass
+    # 标准 IP 字面量直接分类，不走 DNS；尾随点写法同判，
+    # 防 192.168.1.1. 这类变体绕过字面量检查
+    literal_ip = _parse_ip_literal(hostname)
+    if literal_ip is not None:
+        return [literal_ip]
     try:
         # getaddrinfo 是阻塞调用，放线程池不堵事件循环
         infos = await asyncio.to_thread(
@@ -407,9 +588,14 @@ async def _validate_base_url(
         port = parsed.port
     except ValueError:
         raise _bad_base_url("模型服务地址端口不正确") from None
-    # 云元数据主机名按名字先拦，不等解析
-    if hostname.lower() in BLOCKED_METADATA_HOSTNAMES:
+    # 云元数据主机名按名字先拦，不等解析；归一化后比对，
+    # 尾随点变体 metadata.google.internal. 同等拦截
+    if _normalize_hostname(hostname) in BLOCKED_METADATA_HOSTNAMES:
         raise _bad_base_url("该地址是云服务器元数据地址，出于安全不能使用")
+    # 个人模型名字层先拦本机名、内网后缀、单标签与非标准 IP
+    # 写法，不分管理员员工；企业口径不变，管理员可填内网
+    if personal:
+        _check_personal_hostname(hostname)
     # 解析全部目标 IP 逐个分类，任一被拦整体拒绝
     effective_port = port or (443 if parsed.scheme == "https" else 80)
     for ip in await _resolve_host_ips(hostname, effective_port):
@@ -1602,6 +1788,32 @@ async def get_admin_settings(
     """
     # 查行转出参，无行默认值
     return _to_admin_settings_out(await _get_enterprise_settings_row(session))
+
+
+async def get_public_settings(
+    # 数据库会话
+    session: AsyncSession,
+) -> PublicSettingsOut:
+    """公开企业设置（未登录可读），只暴露企业名称与自注册开关。
+
+    入参：session 会话。
+    返回值：PublicSettingsOut，仅 companyName 与 allowSelfRegister
+    两字段，供登录页展示企业名、决定是否显示注册入口；其余
+    企业设置（公开分享、个人插件、个人模型、低分阈值）不公开。
+    无记录返回默认值：企业名空字符串、自注册开放，与账号域
+    注册校验和管理员企业设置默认值同口径；注册接口拒绝口径
+    不变，本接口只供前端决定入口显隐，不代替服务端校验。
+    """
+    # 查企业设置行，单企业一行
+    row = await _get_enterprise_settings_row(session)
+    # 无记录返回契约默认值，不建行
+    if row is None:
+        return PublicSettingsOut(companyName="", allowSelfRegister=True)
+    # 只取两公开字段，其余列不进出参
+    return PublicSettingsOut(
+        companyName=row.company_name or "",
+        allowSelfRegister=bool(row.allow_self_register),
+    )
 
 
 async def update_admin_settings(

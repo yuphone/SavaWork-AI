@@ -4,7 +4,7 @@
 
 依据文件：
 
-- 接口契约：`docs/api/paths/models.yaml`（11 个路径、17 个接口）
+- 接口契约：`docs/api/paths/models.yaml`（12 个路径、18 个接口）
 - 建表 SQL：`docs/sql/001_init.sql` 第 614 行 `models`、第 638 行 `personal_memories`、第 654 行 `user_settings`、第 670 行 `enterprise_settings`
 - PRD：`docs/PRD/SavaWork-PRD.md` 设置菜单「添加模型」「个人记忆数据管理」、设置与模型闭环、模型选择下拉框
 - 服务端现状：`server/app/modules/models/` 四文件为空占位，路由已挂 `/api/v1`；`server/app/core/security.py` 的 `encrypt_secret`/`decrypt_secret` 为占位抛错，注释写明本域接入 Fernet；`server/app/core/config.py` 已有 `encryption_key` 配置项；账号域已只读 `enterprise_settings.allow_self_register` 判断自注册开关，无记录默认开放
@@ -57,6 +57,7 @@
 | PUT | /me/settings | 本人 | 修改个人设置，只传要改的字段 | 200 MySettings |
 | GET | /admin/settings | 管理员 | 企业设置 | 200 AdminSettings |
 | PUT | /admin/settings | 管理员 | 修改企业设置，只传要改的字段，记审计 | 200 AdminSettings |
+| GET | /public/settings | 未登录 | 公开企业设置：只暴露 companyName 与 allowSelfRegister 两字段，供登录页展示企业名、决定是否显示注册入口；其余企业设置不公开 | 200 PublicSettings |
 
 鉴权口径：未登录或令牌无效 401；非管理员调管理员接口 403；个人模型与个人记忆非本人一律 404，与不存在同响应，不暴露他人数据存在。复用账号域 `get_current_user` 与权限域管理员校验依赖（以数据库当前 role/status 判权，不信令牌旧值）。
 
@@ -68,6 +69,7 @@
 - MemoryText：content（整段文本，≤10000 字，空字符串表示无记忆）、updatedAt（无记录时为空）。
 - MySettings：defaultModelId（传空字符串清除偏好回落企业默认）、memoryEnabled（默认 true）、notifyTaskDone（默认 true）、notifyApproval（默认 true），全部可选、只传要改的。
 - AdminSettings：companyName（≤100）、allowSelfRegister（默认 true）、allowPublicShare（默认 true）、allowPersonalPlugins（默认 true）、allowPersonalModels（默认 true）、lowScoreThreshold（1–10，默认 6），全部可选、只传要改的。
+- PublicSettings：companyName、allowSelfRegister 两字段，未登录可读，只供登录页展示企业名与决定注册入口显隐，不暴露其余企业设置。
 
 ## 三、业务规则逐条
 
@@ -94,7 +96,7 @@
 
 11. 测试不落库：用请求里提交的 baseUrl、modelName、apiKey 向 OpenAI 兼容对话接口发最小请求（max_tokens=1），无 Key 时不带鉴权头；返回 ok、latencyMs、message；失败原因分档提示（地址不可达、超时、Key 无效、模型名不存在、服务返回异常），不把服务商原始响应整段透传给前端（可能含敏感信息），只给归类后的人话。
 12. 超时上限写死服务端（如连接 5 秒、总 15 秒），不让请求无限挂；测试接口限流（同一用户每分钟次数上限），防被当探活工具刷。
-13. SSRF 护栏（第十节第 4 条）：baseUrl 只允许 http/https；管理员企业模型可填内网地址（私有化部署需要），但云元数据地址等明显危险目标仍拦截；员工个人模型只许公网 https 地址，内网、回环、链路本地地址一律拒绝，保存与测试同口径校验。
+13. SSRF 护栏（第十节第 4 条）：baseUrl 只允许 http/https；管理员企业模型可填内网地址（私有化部署需要），但云元数据地址等明显危险目标仍拦截；个人模型不分管理员与员工只许公网 https 地址（管理员添加个人模型同样受限，内网只许走企业模型），保存（新建与修改）与连通测试同口径校验。个人口径双层拦截：名字层先拦 localhost 与 *.localhost、单标签主机名、.local/.internal/.lan/.home/.corp/.intranet 等内网后缀、尾随点变体与非标准 IP 写法（整数、八进制、十六进制、少段），不依赖部署环境 DNS 是否解析内网名；IP 层对字面量与域名解析出的全部 IP 显式分类，private/loopback/link_local/multicast/reserved/unspecified 与共享地址 100.64/10 等非公网网段逐项拦截，不只靠 is_global。
 14. `models.last_test_status`、`last_test_at` 两列本期用不用：测试接口不带 modelId、无从落库，本期留空；后期若加「测试已保存模型」再启用。界面不展示上次测试状态，避免显示过期结论。
 
 ### 个人记忆
@@ -111,7 +113,7 @@
 
 ### 企业设置
 
-22. 单企业一行 `enterprise_settings`，无记录时 GET 返回契约默认值，PUT 时无记录先建行。账号域读自注册开关的现有口径（无记录默认开放）保持不变，本域写入后立即生效：关自注册后注册接口拒绝、管理员建号不受影响。
+22. 单企业一行 `enterprise_settings`，无记录时 GET 返回契约默认值，PUT 时无记录先建行。账号域读自注册开关的现有口径（无记录默认开放）保持不变，本域写入后立即生效：关自注册后注册接口拒绝、管理员建号不受影响。登录页未登录读取走 GET /public/settings，只暴露 companyName 与 allowSelfRegister 两字段（无记录时企业名空字符串、自注册开放），其余企业设置不公开；前端据 allowSelfRegister 决定是否显示注册入口，注册接口拒绝口径不变，本接口不代替服务端校验。
 23. allowPersonalModels 本期立即生效（关后不能新增、已有个人模型停用下发）；allowPublicShare、allowPersonalPlugins 本期只存开关，分别随聊天分享、插件域接入后执行；lowScoreThreshold 随管理统计域低分复盘执行。界面文案须说清哪些开关立即生效、哪些随对应功能上线生效，不假装已生效。
 24. 企业设置变更记审计：动作名 `models.settings_update`，detail 记变更字段的新旧值（开关与阈值非敏感，可记全），含来源端与 IP。企业模型增删改、设默认、个人模型添加删除同样记审计（动作名前缀 `models.`），detail 只记模型 id 与名称，绝不记 Key 与完整 baseUrl 中的凭据部分。
 
@@ -130,7 +132,7 @@
 4. 个人模型已补修改接口 PATCH /me/models/{modelId}（第十节第 7 条），与企业模型同口径。
 5. 已补管理员企业模型全量列表 GET /admin/models 含停用项（第十节第 7 条）；员工 GET /models 只见启用企业模型。
 6. supportsDeepThinking 无对应列：存 `models.params` JSON（如 `{"supportsDeepThinking": true}`），出参从 params 读、缺省 false，不新增列，004 对齐 params 注释。params 其余键本期不开放。
-7. companyName 已拍板加列（第十节第 8 条）：004 给 `enterprise_settings` 加 `company_name varchar(100)` 带 COMMENT。企业名称要在登录页展示（未登录可见），公开读取口径后期再定，本期先存。
+7. companyName 已拍板加列（第十节第 8 条）：004 给 `enterprise_settings` 加 `company_name varchar(100)` 带 COMMENT。企业名称要在登录页展示（未登录可见），公开读取口径已定：GET /public/settings 未登录可读，只暴露 companyName 与 allowSelfRegister 两字段（见第二节接口清单、第三节第 22 条），其余企业设置不公开。
 8. MySettings 三个开关无对应列：memoryEnabled、notifyTaskDone、notifyApproval 存 `user_settings.preferences` JSON，缺省按契约默认值读，004 对齐 preferences 注释；default_model_id 有专列。`language` 列契约无字段，本期留空不读不写。
 9. 长度口径：契约 name ≤50，库表 varchar(200) 按契约校验；modelName ≤200、baseUrl ≤1000 契约已补 maxLength 与库表一致，避免超长入库报错变 500。
 10. 允许无 Key（第十节第 8 条）：契约 apiKey 改可选，base_url、api_key_encrypted 库表可空与之对齐；无 Key 时 api_key_encrypted 存空。
@@ -158,9 +160,9 @@
 ## 七、服务端文件规划
 
 - `app/modules/models/models.py`：ModelConfig（models 表）、PersonalMemory、UserSettings 三个 ORM 模型；EnterpriseSettings 已在账号域 models.py 定义，本域复用导入，不重复映射同一表（与通知域复用 Notification 的口径一致），后期若迁移归属再统一搬。
-- `app/modules/models/schemas.py`：ModelRequest、ModelOut、ModelTestResult、MemoryText、MySettings、AdminSettings 出入参，字段小驼峰、详细中文注释。
+- `app/modules/models/schemas.py`：ModelRequest、ModelOut、ModelTestResult、MemoryText、MySettings、AdminSettings、PublicSettings 出入参，字段小驼峰、详细中文注释。
 - `app/modules/models/service.py`：企业/个人模型增删改与设默认（首个自动默认、停用默认顺延、重名 409、个人模型开关与公网 https 校验）、连通测试（httpx 最小对话请求 max_tokens=1、超时与 SSRF 护栏、失败归类）、记忆文本框读写（开关关闭拦非空保存）、个人/企业设置读写（无行建行、JSON 字段合并）、审计写入、对外函数供聊天域后期取可用模型与解密 Key（如 `get_usable_model`、`decrypt_model_key`，只在业务层内部用）。
-- `app/modules/models/router.py`：17 个接口（含管理员全量列表与个人模型修改），复用权限域 CurrentAdmin 与账号域 get_current_user；测试接口限流。
+- `app/modules/models/router.py`：18 个接口（含管理员全量列表、个人模型修改与未登录可读的公开企业设置），复用权限域 CurrentAdmin 与账号域 get_current_user，公开接口不挂登录依赖；测试接口限流。
 - `app/core/security.py`：encrypt_secret/decrypt_secret 接 Fernet，版本前缀与多密钥解密口径。
 - `app/core/config.py` 与 `.env.example`：ENCRYPTION_KEY 占位与注释补生成方法说明（只写方法不写真实值）；连通测试超时、限流次数如需可配在此加。
 - 部署文档：新增 `docs/serve/config-encryption-key.md` 写主密钥生成、填 .env、备份与丢失后果，命令供复制；根 README 导航同步加一行。
@@ -174,6 +176,7 @@
 5. 设置页个人记忆分区单文本框整段编辑保存与预览（第十节第 2 条），可按行写多条；memoryEnabled 开关一并放此分区，关闭时保存非空内容提示先开启。
 6. 个人设置入口：默认模型选择、通知开关放设置页合适分区（通用设置或个人信息下），改动即调 PUT /me/settings 并提示已保存。
 7. 中英文文案同步，错误常驻提示显示服务端 message，403 核对身份离开管理页口径与管人页一致；切语言重拉列表不空。
+8. 登录页未登录调 GET /public/settings：展示 companyName，allowSelfRegister 为 false 时隐藏注册入口（注册接口服务端拒绝口径不变）。
 
 ## 九、联调测试清单
 
@@ -183,11 +186,12 @@ curl 逐条（占位符 ADMIN/USER_A 等须换真实令牌与 ID，测试文档�
 - [ ] 设默认后旧默认自动取消，GET /models 默认排第一；停用默认自动顺延下一个启用模型；停用模型设默认 409；删默认模型 409，先设新默认再删成功 204
 - [ ] 修改企业模型 Key 不传不改、传新 Key 更换、传空清除；无 Key 模型可添加；出参不出现 Key 明文与密文，员工列表企业模型不带 baseUrl、管理员列表带 baseUrl
 - [ ] 停用企业模型后员工下拉消失，管理员列表仍可见可重新启用
-- [ ] 个人模型添加后只有本人列表可见，他人列表没有、改删他人的 404；填内网或 http 地址拒绝，公网 https 通过；企业开关关闭后新增 403 且已有个人模型不再下发
+- [ ] 个人模型添加后只有本人列表可见，他人列表没有、改删他人的 404；填内网、localhost、.local 等内网名或 http 地址拒绝（管理员添加个人模型同样拒绝），公网 https 通过；企业开关关闭后新增 403 且已有个人模型不再下发
 - [ ] 连通测试最小对话 max_tokens=1：正确地址与 Key 返回 ok 与耗时；错 Key、错地址、错模型名、超时分别返回归类失败原因，不落库、不回显 Key；管理员测内网地址可通，员工测内网地址被拒
 - [ ] 记忆文本框 GET 无记录空字符串、PUT 整段保存后读回一致、空字符串清空；memoryEnabled 关闭时保存非空 409、清空允许
 - [ ] 个人设置默认值、只传一字段其余不变、defaultModelId 传他人模型 400、传空清除回落企业默认
 - [ ] 企业设置默认值、改自注册开关后注册接口立即按新开关拒绝或放行、审计有记录
+- [ ] 未登录 GET /public/settings 只返回 companyName 与 allowSelfRegister 两字段，关自注册后 allowSelfRegister 为 false、登录页隐藏注册入口，注册接口仍拒绝
 - [ ] ENCRYPTION_KEY 未配置或格式非法时服务端启动失败且日志写清；配置后添加成功，查库 api_key_encrypted 为密文、无 Key 模型为空
 - [ ] 审计查库：模型增删改、设默认、企业设置变更各一条，含来源端与 IP，detail 无 Key
 

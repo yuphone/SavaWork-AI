@@ -697,8 +697,8 @@ interface UploadItemProgress {
 const upProgress = ref<UploadItemProgress[]>([])
 // 计算属性：已处理文件数（成功+失败），多文件顶部文字报个数用，不再画总进度条。
 const upDoneCount = computed(
-  () => upProgress.value.filter((item) => item.status === 'done' || item.status === 'failed')
-    .length,
+  () =>
+    upProgress.value.filter((item) => item.status === 'done' || item.status === 'failed').length,
 )
 // 计算属性：上传弹框指定人候选，按搜索词过滤全部员工。
 const upCandidates = computed(() => userCandidates(upUserSearch.value))
@@ -1692,6 +1692,9 @@ const adminModelOpen = ref(false)
 const editingAdminModel = ref<ModelEntry | null>(null)
 // 企业模型保存请求进行中标记：禁用弹框保存按钮防重复提交。
 const adminModelSaving = ref(false)
+// 企业模型保存失败文案：经 saveError 入参常驻显示在弹框内（重名 409 等），
+// 不靠被弹框遮挡的页面错误条；打开弹框与再次提交时清空，为空不显示。
+const adminModelSaveError = ref('')
 // 正在执行行内操作（停用/启用/设默认/删除）的模型标识：禁用该行操作下拉防重复点击；为空表示无。
 const adminModelBusyId = ref('')
 
@@ -1734,18 +1737,21 @@ async function refreshChatModels(): Promise<void> {
 /** 打开企业模型表单：model 为待编辑模型，传 null 为新增。无返回值。 */
 function openAdminModelForm(model: ModelEntry | null): void {
   editingAdminModel.value = model
+  adminModelSaveError.value = ''
   adminModelOpen.value = true
 }
 
 /**
  * 保存企业模型表单（弹框 submit 事件）：新增调 POST /admin/models（第一个自动默认），
  * 编辑调 PATCH /admin/models/{modelId}（Key 留空不传不改、勾选清除传空字符串）。
- * 成功关弹框、重拉全量列表并刷新聊天下拉；失败常驻服务端 message 且不关弹框。
+ * 成功关弹框、重拉全量列表并刷新聊天下拉；保存失败文案常驻显示在弹框内
+ * （adminModelSaveError），不关弹框、不靠被遮挡的页面错误条。
  * @param input 弹框组装的模型入参，见 ModelRequest。
  */
 async function saveAdminModel(input: ModelRequest): Promise<void> {
   if (adminModelSaving.value) return
   adminModelSaving.value = true
+  adminModelSaveError.value = ''
   try {
     if (editingAdminModel.value) {
       await updateAdminModel(editingAdminModel.value.id, input)
@@ -1759,7 +1765,11 @@ async function saveAdminModel(input: ModelRequest): Promise<void> {
     await loadAdminModels()
     await refreshChatModels()
   } catch (err) {
-    await reportModelsAdminError(err, 'models')
+    // 身份已不是管理员则离开管理页（与 reportModelsAdminError 同口径）；否则
+    // 保存失败只进弹框内常驻显示（重名 409 等），不发页面错误条/toast 被弹框遮挡
+    if (!(await leaveIfNoLongerAdmin(err))) {
+      adminModelSaveError.value = apiErrorMessage(err, t)
+    }
   } finally {
     adminModelSaving.value = false
   }
@@ -1866,7 +1876,11 @@ function entSettingsFormSnapshot(): string {
  */
 async function loadEntSettings(force = false): Promise<void> {
   // 表单已改未保存且非强制：保留用户输入，不被重拉冲掉
-  if (!force && entSettingsSnapshot.value && entSettingsFormSnapshot() !== entSettingsSnapshot.value)
+  if (
+    !force &&
+    entSettingsSnapshot.value &&
+    entSettingsFormSnapshot() !== entSettingsSnapshot.value
+  )
     return
   entSettingsLoading.value = true
   try {
@@ -2248,8 +2262,14 @@ function exportReport(): void {
       <button class="ghostBtn" @click="adminModelsError = ''">{{ t('common.close') }}</button>
     </div>
     <div class="libBar">
-      <span class="muted" style="font-size: 13px; line-height: 1.6">{{ t('admin.models.hint') }}</span>
-      <button class="primary" style="flex: none; margin-left: 16px" @click="openAdminModelForm(null)">
+      <span class="muted" style="font-size: 13px; line-height: 1.6">{{
+        t('admin.models.hint')
+      }}</span>
+      <button
+        class="primary"
+        style="flex: none; margin-left: 16px"
+        @click="openAdminModelForm(null)"
+      >
         {{ t('admin.models.add') }}
       </button>
     </div>
@@ -2298,8 +2318,12 @@ function exportReport(): void {
               </button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item command="edit">{{ t('admin.models.actionEdit') }}</el-dropdown-item>
-                  <el-dropdown-item command="test">{{ t('admin.models.actionTest') }}</el-dropdown-item>
+                  <el-dropdown-item command="edit">{{
+                    t('admin.models.actionEdit')
+                  }}</el-dropdown-item>
+                  <el-dropdown-item command="test">{{
+                    t('admin.models.actionTest')
+                  }}</el-dropdown-item>
                   <el-dropdown-item command="default" :disabled="x.isDefault || !x.enabled">
                     {{ t('admin.models.actionSetDefault') }}
                   </el-dropdown-item>
@@ -2358,7 +2382,9 @@ function exportReport(): void {
       <div class="entRow">
         <span>
           {{ t('admin.entSettings.allowSelfRegister') }}
-          <span class="badgeOn" style="margin-left: 6px">{{ t('admin.entSettings.effectiveNow') }}</span>
+          <span class="badgeOn" style="margin-left: 6px">{{
+            t('admin.entSettings.effectiveNow')
+          }}</span>
           <span class="muted entDesc">{{ t('admin.entSettings.allowSelfRegisterDesc') }}</span>
         </span>
         <CapSwitch
@@ -2370,7 +2396,9 @@ function exportReport(): void {
       <div class="entRow">
         <span>
           {{ t('admin.entSettings.allowPersonalModels') }}
-          <span class="badgeOn" style="margin-left: 6px">{{ t('admin.entSettings.effectiveNow') }}</span>
+          <span class="badgeOn" style="margin-left: 6px">{{
+            t('admin.entSettings.effectiveNow')
+          }}</span>
           <span class="muted entDesc">{{ t('admin.entSettings.allowPersonalModelsDesc') }}</span>
         </span>
         <CapSwitch
@@ -2973,7 +3001,13 @@ function exportReport(): void {
     <p class="muted" style="margin: 6px 0 12px">{{ t('admin.lib.uploadHint') }}</p>
     <p>
       <label class="uploadPick">{{ t('admin.lib.pickFiles')
-      }}<input type="file" multiple :accept="ALLOWED_DOCUMENT_ACCEPT" style="display: none" @change="pickFiles"></label>
+      }}<input
+        type="file"
+        multiple
+        :accept="ALLOWED_DOCUMENT_ACCEPT"
+        style="display: none"
+        @change="pickFiles"
+      ></label>
       <span class="muted" style="margin-left: 8px">{{
         upFiles.length
           ? t('admin.lib.filesChosen', { count: upFiles.length })
@@ -3301,6 +3335,7 @@ function exportReport(): void {
     label-prefix="admin.models"
     :test-fn="testAdminModel"
     :saving="adminModelSaving"
+    :save-error="adminModelSaveError"
     @close="adminModelOpen = false"
     @submit="saveAdminModel"
   />

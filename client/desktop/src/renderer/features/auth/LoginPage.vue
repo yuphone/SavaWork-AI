@@ -4,6 +4,9 @@
  *
  * 表单区多态切换：登录、注册、忘记密码、初始化管理员都走真实接口（带来源端标记）；
  * 进页面先查 GET /setup/status，未初始化时引导创建首个管理员，已初始化不显示；
+ * 同时拉 GET /public/settings（登录前可读，只含企业名称与是否开放自注册）：
+ * 关自注册时隐藏「前往注册」入口并提示联系管理员，已在注册表单则切回登录，
+ * 企业名称有值时展示在副标题处；拉取失败按开放自注册处理，不误藏入口；
  * 验证码邮件未接通时服务端发码返回成功但用户收不到，界面如实提示收不到联系管理员；
  * 企业服务端地址与通用设置共用同一配置，登录时保存、进页面时回填。
  * 登录成功后跳回首页；管理员登录且有待审批申请时，延时弹托盘提示。
@@ -16,6 +19,7 @@ import { useAuthStore } from './store'
 import { useSettingsStore } from '@/features/settings/store'
 import { useDemoStore } from '@/lib/demo/store'
 import { ApiError } from '@/lib/api/client'
+import { getPublicSettings } from '@/lib/api/models'
 import { DEFAULT_SETTINGS } from '@shared/settings'
 
 /** 国际化取词函数：模板与脚本里的界面文案、校验与 toast 提示都经它按当前语言取词。 */
@@ -32,10 +36,12 @@ const settingsStore = useSettingsStore()
 const serverAddr = ref(DEFAULT_SETTINGS.serverUrl)
 // 进页面先加载已保存设置，把服务端地址回填到输入框，避免每次登录都要重填；
 // 未保存过时设置默认值为开发联调地址（shared/settings 唯一配置处）。
+// 地址回填后（API 层已指向该服务端）再查初始化状态与公开设置，
+// 避免打到默认地址误判；两项互不依赖，并行拉取。
 onMounted(async () => {
   await settingsStore.load()
   if (settingsStore.settings) serverAddr.value = settingsStore.settings.serverUrl
-  await checkSetup()
+  await Promise.all([checkSetup(), loadPublicSettings()])
 })
 /** 组件卸载时清掉验证码重发倒计时定时器，避免离开页面后还跑。 */
 onUnmounted(() => {
@@ -52,8 +58,34 @@ async function checkSetup(): Promise<void> {
     // 查不到状态按已初始化处理，不显示初始化入口
   }
 }
-/** 右侧表单当前形态：login 登录、reg 注册、reset 忘记密码重置，三者互斥切换。 */
+/**
+ * 拉公开企业设置（GET /public/settings，登录前可读）：企业名称展示在副标题处；
+ * allowSelfRegister 为 false 时隐藏注册入口，若用户已点进注册表单则切回登录表单，
+ * 避免对着已关闭的注册表单填半天才被服务端 403 拒绝。
+ * 拉取失败（服务端不可达、旧服务端无此接口等）按开放自注册处理，不误藏入口，
+ * 注册提交时服务端仍会做最终校验。
+ */
+async function loadPublicSettings(): Promise<void> {
+  try {
+    // publicSettings：只含 companyName 与 allowSelfRegister 两项
+    const publicSettings = await getPublicSettings()
+    companyName.value = publicSettings.companyName?.trim() ?? ''
+    // 只有明确为 false 才关入口；缺省/为 true 都按开放处理
+    allowSelfRegister.value = publicSettings.allowSelfRegister !== false
+    if (!allowSelfRegister.value && tab.value === 'reg') tab.value = 'login'
+  } catch {
+    // 拉不到公开设置保持默认开放，不误藏注册入口、不打扰用户
+  }
+}
+/** 右侧表单当前形态：login 登录、reg 注册、reset 忘记密码重置、setup 初始化，互斥切换。 */
 const tab = ref<'login' | 'reg' | 'reset' | 'setup'>('login')
+/**
+ * 企业是否开放自注册（公开设置 allowSelfRegister）：默认 true，
+ * 拉到明确 false 才隐藏注册入口并显示已关闭提示；拉取失败保持 true 不误藏。
+ */
+const allowSelfRegister = ref(true)
+/** 企业名称（公开设置 companyName）：有值时展示在表单副标题处，为空不展示。 */
+const companyName = ref('')
 /** 登录邮箱输入值，不预填演示账号，须用真实企业账号登录。 */
 const email = ref('')
 /** 登录密码输入值，提交时发给企业服务端校验，不落盘。 */
@@ -341,7 +373,17 @@ async function doSetup(): Promise<void> {
     <!-- 右侧表单区：登录/重置/注册三态切换 -->
     <div class="card">
       <div class="logo">{{ tab === 'setup' ? t('auth.setupTitle') : t('auth.welcome') }}</div>
-      <div class="sub">{{ tab === 'setup' ? t('auth.setupSubtitle') : t('auth.subtitle') }}</div>
+      <!-- 副标题：初始化时为初始化说明；公开设置带企业名称时带上企业名，
+           未配置企业名称则用通用副标题，不留空位、不破坏布局 -->
+      <div class="sub">
+        {{
+          tab === 'setup'
+            ? t('auth.setupSubtitle')
+            : companyName
+              ? t('auth.subtitleWithCompany', { company: companyName })
+              : t('auth.subtitle')
+        }}
+      </div>
       <!-- 初始化表单：仅未初始化时显示，填一次性令牌创建首个管理员 -->
       <form v-if="tab === 'setup'" @submit.prevent="doSetup">
         <label>{{ t('auth.server') }}</label><input v-model="serverAddr">
@@ -372,8 +414,13 @@ async function doSetup(): Promise<void> {
         </button>
         <p class="hint">
           {{ t('auth.realAccountHint') }}<br>
-          {{ t('auth.noAccount')
-          }}<a href="#" @click.prevent="tab = 'reg'">{{ t('auth.toRegister') }}</a>
+          <!-- 开放自注册才显示「前往注册」入口；已关闭则换成联系管理员提示，
+               不留点了才被服务端拒绝的入口。忘记密码入口两种情况都保留 -->
+          <template v-if="allowSelfRegister">
+            {{ t('auth.noAccount')
+            }}<a href="#" @click.prevent="tab = 'reg'">{{ t('auth.toRegister') }}</a>
+          </template>
+          <template v-else>{{ t('auth.selfRegisterClosedHint') }}</template>
           ·
           <a href="#" @click.prevent="tab = 'reset'">{{ t('auth.forgot') }}</a>
         </p>
@@ -558,6 +605,9 @@ async function doSetup(): Promise<void> {
   .sub {
     color: var(--sw-muted);
     margin: 8px 0 24px;
+    // 企业名称可能较长：允许任意位置断行，不撑破表单卡片
+    line-height: 1.5;
+    overflow-wrap: anywhere;
   }
   label {
     display: block;

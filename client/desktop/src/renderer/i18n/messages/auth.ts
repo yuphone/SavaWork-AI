@@ -16,6 +16,8 @@ export default {
       // 右侧表单区标题
       welcome: '欢迎回来',
       subtitle: '登录您的企业工作台',
+      // 公开设置带企业名称时的副标题（{company} 为企业名称）
+      subtitleWithCompany: '登录 {company} 的企业工作台',
       // 表单字段标签
       email: '邮箱',
       password: '密码',
@@ -44,6 +46,8 @@ export default {
       // 表单下方提示句（链接前的引导语，英文版带尾随空格与链接隔开）
       realAccountHint: '使用管理员分配或已注册的企业账号登录',
       noAccount: '还没有账号？',
+      // 管理员关闭自注册时替代「前往注册」入口的提示
+      selfRegisterClosedHint: '自注册已关闭，请联系管理员创建账号',
       rememberedPassword: '想起密码了？',
       haveAccount: '已有账号？',
       registerHint: '注册后只有最基础权限，更多资料权限需向管理员申请。',
@@ -125,6 +129,8 @@ export default {
       // 右侧表单区标题
       welcome: 'Welcome back',
       subtitle: 'Log in to your company workspace',
+      // Subtitle when public settings carry a company name ({company} is the name)
+      subtitleWithCompany: 'Log in to the {company} workspace',
       // 表单字段标签
       email: 'Email',
       password: 'Password',
@@ -155,6 +161,8 @@ export default {
       realAccountHint:
         'Log in with your company account assigned by an admin or already registered',
       noAccount: "Don't have an account? ",
+      // Shown instead of the register link when self-registration is closed
+      selfRegisterClosedHint: 'Self-registration is closed — ask an admin to create your account',
       rememberedPassword: 'Remembered your password? ',
       haveAccount: 'Already have an account? ',
       registerHint:

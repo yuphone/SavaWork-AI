@@ -65,7 +65,7 @@ function switchModel(): void {
   // next：切换后的模型条目，无其他可用模型时为 null
   const next = modelsStore.switchToAnother()
   demo.toast(
-    next ? t('chat.switchedModelToast', { model: next.name }) : t('chat.noOtherModelToast'),
+    next ? t('chat.switchedModelToast', { model: next.modelName }) : t('chat.noOtherModelToast'),
   )
 }
 /**

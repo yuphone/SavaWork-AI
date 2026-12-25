@@ -266,3 +266,18 @@ class AdminSettingsOut(_CamelModel):
     allowPersonalModels: bool
     # 低分阈值，评分低于此值进复盘清单，默认 6
     lowScoreThreshold: int
+
+
+class PublicSettingsOut(_CamelModel):
+    """公开企业设置出参，对应契约 PublicSettings，未登录可读。
+
+    只暴露企业名称与是否开放自注册两字段，供登录页展示企业名、
+    决定是否显示注册入口；其余企业设置（公开分享、个人插件、
+    个人模型、低分阈值）不公开，无记录时返回契约默认值。
+    """
+
+    # 企业名称，未设置时为空字符串，展示在登录页与界面标题
+    companyName: str
+    # 是否开放员工自注册，默认 true；关闭时登录页隐藏注册入口，
+    # 注册接口同样拒绝，管理员建号不受影响
+    allowSelfRegister: bool

@@ -97,3 +97,44 @@ curl -X PUT http://127.0.0.1:8000/api/v1/admin/settings -H "Authorization: Beare
 - [ ] 个人记忆文本框编辑保存、清空、memoryEnabled 开关保存后刷新仍在，关闭时保存非空被提示
 - [ ] 个人设置默认模型与通知开关保存后刷新仍在
 - [ ] 中英文切换后模型、记忆、设置文案无塌陷，按钮样式与既有页面一致，切语言列表不空
+
+## 复测清单（个人模型加固、公开设置、偏好同步）
+
+### 个人模型内网与 http 拒绝（不分管理员与员工）
+
+管理员与员工甲各测一遍：用各自令牌调个人模型接口，下面地址逐个填，都应返回 400 且模型列表无新增；企业模型管理员填内网仍可保存（口径不变）。
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/me/models -H "Authorization: Bearer USER_A" -H "X-Client-Platform: desktop" -H "Content-Type: application/json" -d '{"name":"复测","modelName":"你的模型名","baseUrl":"http://192.168.1.1/v1"}'
+curl -X POST http://127.0.0.1:8000/api/v1/me/models -H "Authorization: Bearer USER_A" -H "X-Client-Platform: desktop" -H "Content-Type: application/json" -d '{"name":"复测","modelName":"你的模型名","baseUrl":"https://192.168.1.1/v1"}'
+curl -X POST http://127.0.0.1:8000/api/v1/me/models -H "Authorization: Bearer USER_A" -H "X-Client-Platform: desktop" -H "Content-Type: application/json" -d '{"name":"复测","modelName":"你的模型名","baseUrl":"https://localhost/v1"}'
+curl -X POST http://127.0.0.1:8000/api/v1/me/models -H "Authorization: Bearer USER_A" -H "X-Client-Platform: desktop" -H "Content-Type: application/json" -d '{"name":"复测","modelName":"你的模型名","baseUrl":"https://foo.local/v1"}'
+curl -X POST http://127.0.0.1:8000/api/v1/me/models -H "Authorization: Bearer USER_A" -H "X-Client-Platform: desktop" -H "Content-Type: application/json" -d '{"name":"复测","modelName":"你的模型名","baseUrl":"https://10.0.0.1/v1"}'
+```
+
+- [ ] 上面五种地址新建个人模型均 400，提示个人模型只许公网 https；管理员令牌调 /me/models 同样被拒
+- [ ] 修改已有个人模型地址为内网或 http（PATCH /me/models/PERSONAL_MODEL_ID）同样 400，原地址不变
+- [ ] 个人模型连通测试（POST /me/models/test）填内网或 http 同样 400，不发请求
+- [ ] 公网 https 个人模型仍可正常添加；管理员企业模型填内网地址仍可保存与测试
+
+### 关自注册后登录页隐藏注册入口
+
+```bash
+curl http://127.0.0.1:8000/api/v1/public/settings -H "X-Client-Platform: desktop"
+curl -X PUT http://127.0.0.1:8000/api/v1/admin/settings -H "Authorization: Bearer ADMIN" -H "X-Client-Platform: desktop" -H "Content-Type: application/json" -d '{"allowSelfRegister":false}'
+curl http://127.0.0.1:8000/api/v1/public/settings -H "X-Client-Platform: desktop"
+```
+
+- [ ] 不带令牌 GET /public/settings 成功，只返回 companyName 与 allowSelfRegister 两字段，无其他企业设置
+- [ ] 关自注册后 allowSelfRegister 为 false，登录页隐藏注册入口、企业名称正常展示；注册接口仍拒绝，管理员建号不受影响
+- [ ] 改回 allowSelfRegister=true 后登录页注册入口恢复
+
+### 个人偏好默认模型同步聊天
+
+- [ ] 个人设置里选定默认模型保存后，新开聊天会话输入框模型下拉默认选中该模型
+- [ ] 改选另一个默认模型或清除偏好（传空字符串）后，聊天下拉随之切换或回落企业默认
+- [ ] 刷新页面或重启客户端后偏好仍在，聊天下拉选中与个人设置一致
+
+### 待测标注
+
+- [ ] 【待测·暂无环境】企业私有部署模型只读徽标：设置页企业模型只读展示与来源徽标（不可编辑、不可删除）暂无私有部署环境无法测，后续有环境再测，本轮不算通过也不算失败

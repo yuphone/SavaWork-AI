@@ -1,7 +1,8 @@
 /**
  * 模型/设置域 API 封装：企业模型、个人模型、个人记忆、个人设置与企业设置。
  *
- * 接口与字段按契约 docs/api/paths/models.yaml（11 个路径、17 个接口），
+ * 接口与字段按契约 docs/api/paths/models.yaml（模型/设置域接口，
+ * 另含登录前可读的 GET /public/settings 公开设置），
  * 统一经 apiFetch 发出（自动带 access 令牌与 X-Client-Platform 来源端标记）。
  * 只支持 OpenAI 兼容协议，不设协议选择；所有 Key 服务端加密存储，
  * 接口永不回显明文，允许无 Key 本地模型。页面只调这里的函数，
@@ -123,6 +124,17 @@ export interface AdminSettings {
   allowPersonalModels?: boolean
   /** 低分阈值，1–10 整数，默认 6；评分低于此值进复盘清单，随管理统计功能生效。 */
   lowScoreThreshold?: number
+}
+
+/**
+ * 公开企业设置（契约 PublicSettings）：登录前可读，只下发企业名称与
+ * 是否开放自注册两项，不含其余企业设置，登录页据此决定是否显示注册入口。
+ */
+export interface PublicSettings {
+  /** 企业名称，≤100 字；未配置时缺省或为空串，登录页副标题据此展示。 */
+  companyName?: string
+  /** 是否开放员工自注册；false 时登录页隐藏注册入口，缺省按开放处理。 */
+  allowSelfRegister?: boolean
 }
 
 /**
@@ -348,4 +360,16 @@ export async function updateAdminSettings(patch: AdminSettings): Promise<AdminSe
     method: 'PUT',
     body: JSON.stringify(patch),
   })
+}
+
+/**
+ * 公开企业设置（GET /public/settings，未登录可读）：只返回企业名称与
+ * 是否开放自注册，登录页挂载时拉取，关自注册时隐藏注册入口、
+ * 企业名称展示在副标题处。调用前须先把服务端地址回填/注入 API 层，
+ * 否则会打到默认地址；拉取失败由调用方按开放自注册处理，不误藏入口。
+ * @returns 公开设置，见 PublicSettings。
+ * @throws ApiError：status 0 服务端不可达等，登录页捕获后降级不提示。
+ */
+export async function getPublicSettings(): Promise<PublicSettings> {
+  return apiFetch<PublicSettings>('/public/settings')
 }

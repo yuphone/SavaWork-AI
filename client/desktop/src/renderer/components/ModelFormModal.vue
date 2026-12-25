@@ -6,7 +6,12 @@
  * 勾选「清除已保存的 Key」才传空字符串清除；新增时留空为无 Key 模型。
  * 组件只收集表单并经 submit 事件交回父级调接口（个人/企业接口不同），
  * 测试连通经父级传入的 testFn 调对应测试接口，结果常驻显示在弹框内，
- * 失败不关弹框，用户改完可再测。按钮复用既有 ghostBtn/primary 样式。
+ * 失败不关弹框，用户改完可再测。保存失败（重名 409 等）由父级经 saveError
+ * 入参回传，同样常驻显示在弹框内，不靠被弹框遮挡的页面错误条。
+ * 个人口径（labelPrefix=settings.model）保存与测试前先做地址前端预校验
+ * （只许公网 https，见 lib/personalModelUrl），不合规常驻弹框内拦下不发请求；
+ * 企业口径可填内网不预校验。服务端仍是最终校验。
+ * 按钮复用既有 ghostBtn/primary 样式。
  * 文案按 labelPrefix 取词（settings.model 与 admin.models 键名一致）。
  */
 import { ref } from 'vue'
@@ -14,6 +19,7 @@ import { useI18n } from 'vue-i18n'
 import CapSwitch from '@/components/CapSwitch.vue'
 import Modal from '@/components/Modal.vue'
 import { apiErrorMessage } from '@/lib/api/permissions'
+import { validatePersonalModelUrl } from '@/lib/personalModelUrl'
 import type { ModelEntry, ModelRequest, ModelTestResult } from '@/lib/api/models'
 
 /** 组件入参：标题、编辑对象、文案前缀、测试函数与保存中标记。 */
@@ -28,6 +34,9 @@ const props = defineProps<{
   testFn: (input: ModelRequest) => Promise<ModelTestResult>
   /** 保存请求进行中标记：父级调保存接口期间为 true，禁用保存按钮防重复提交。 */
   saving: boolean
+  /** 保存失败文案：父级调保存接口失败（重名 409 等服务端 message）时传入，
+   * 常驻显示在弹框内；为空不显示。打开弹框与再次提交时由父级清空。 */
+  saveError?: string
 }>()
 /** 组件事件：close 关闭弹框；submit 提交表单（父级调保存接口，成功后自行关闭）。 */
 const emit = defineEmits<{
@@ -39,7 +48,7 @@ const emit = defineEmits<{
 /** 国际化取词函数：表单文案按 labelPrefix 前缀取词，切语言即时生效。 */
 const { t } = useI18n()
 
-/** 表单：服务名称，必填 1–50 字，保存后出现在聊天模型下拉框。 */
+/** 表单：服务名称，必填 1–50 字，聊天模型下拉里作模型名的辅助标注。 */
 const name = ref(props.initial?.name ?? '')
 /** 表单：服务商处真实模型名，必填 1–200 字。 */
 const modelName = ref(props.initial?.modelName ?? '')
@@ -61,8 +70,11 @@ const testOk = ref(false)
 const formError = ref('')
 
 /**
- * 组装当前表单为模型入参并做本地必填校验（名称/模型名/地址），
- * 校验失败把文案写进 formError 常驻提示并返回 null。
+ * 组装当前表单为模型入参并做本地校验：必填（名称/模型名/地址），
+ * 个人口径再做 API 地址预校验（只许公网 https，非 https、localhost、
+ * 单标签主机名、内网后缀、非公网字面 IP 先拦下），企业口径不拦（可填内网）。
+ * 保存与测试连通共用本函数，两条路径口径一致；校验失败把文案写进
+ * formError 常驻提示并返回 null，不发请求。服务端仍是最终校验。
  * Key 语义：勾选清除传空字符串；填写了传填写值；编辑留空不传（不修改）；
  * 新增留空不传（无 Key 模型）。
  * @returns 组装好的 ModelRequest；校验未通过时为 null。
@@ -85,6 +97,16 @@ function buildInput(): ModelRequest | null {
     formError.value = t(`${props.labelPrefix}.enterApiUrl`)
     return null
   }
+  // 个人模型地址预校验：仅个人口径执行，按失败分类取 settings.model 下文案；
+  // 企业口径（admin.models）可填内网地址，直接放行交服务端校验
+  if (props.labelPrefix === 'settings.model') {
+    // urlError：预校验失败分类，通过为 null
+    const urlError = validatePersonalModelUrl(trimmedBaseUrl)
+    if (urlError) {
+      formError.value = t(`settings.model.apiUrlError.${urlError}`)
+      return null
+    }
+  }
   return {
     name: trimmedName,
     modelName: trimmedModelName,
@@ -101,11 +123,14 @@ function buildInput(): ModelRequest | null {
  * 编辑时 Key 留空按无 Key 测试，弹框内有文案提醒重新填写已保存 Key。
  */
 async function runTest(): Promise<void> {
+  if (testing.value) return
+  // 先清上次测试结果：本次若被本地校验（含个人地址预校验）拦下，
+  // 弹框里只留常驻校验错误，不残留上次的成功/失败文案误导
+  testResult.value = ''
   // input：当前表单组装的测试入参，校验未通过为 null 不发请求
   const input = buildInput()
-  if (!input || testing.value) return
+  if (!input) return
   testing.value = true
-  testResult.value = ''
   try {
     // result：服务端连通测试结果（ok/耗时/失败原因）
     const result = await props.testFn(input)
@@ -176,6 +201,9 @@ function submit(): void {
     <p v-if="initial" class="muted formHint">{{ t(`${labelPrefix}.testEditKeyHint`) }}</p>
     <!-- 本地校验错误常驻提示 -->
     <p v-if="formError" class="formError" role="alert">{{ formError }}</p>
+    <!-- 保存失败常驻提示：浅红底错误条（与页面 errorBar 同口径），在弹框内看得见，
+         不靠被弹框遮挡的背景页面提示条；改完再保存由父级清空 -->
+    <div v-if="saveError" class="saveErrorBar" role="alert">{{ saveError }}</div>
     <!-- 测试结果常驻提示：成功绿、失败红，改完可再测 -->
     <p v-if="testResult" class="testResult" :class="{ ok: testOk }" role="status">
       {{ testResult }}
@@ -229,6 +257,17 @@ function submit(): void {
   font-size: 13px;
   line-height: 1.5;
   margin: 12px 0 0;
+}
+// 保存失败错误条：浅红底红字，与设置页/管理页 errorBar 同口径，常驻到再次提交或关弹框
+.saveErrorBar {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-top: 12px;
+  font-size: 13px;
+  line-height: 1.5;
 }
 // 测试结果：失败红色、成功绿色，常驻到下次测试或关弹框
 .testResult {

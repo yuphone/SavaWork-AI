@@ -1,12 +1,13 @@
 """模型设置域接口层（models）。
 
-对应契约 docs/api/paths/models.yaml 全部 17 个接口，路径挂在
+对应契约 docs/api/paths/models.yaml 全部 18 个接口，路径挂在
 /api/v1 下：我可用的模型、企业模型全量/添加/测试/修改/删除/
 设默认、个人模型添加/测试/修改/删除、个人记忆文本框、个人
-设置、企业设置。接口层只做参数与响应转换，业务规则在 service，
+设置、企业设置、公开企业设置。接口层只做参数与响应转换，业务规则在 service，
 成功直接返回数据，出错抛 ApiError 走统一 Error。管理员接口
 复用权限域 CurrentAdmin（以数据库当前 role 判权 403），员工
-接口复用账号域 get_current_user（401），个人数据非本人 404。
+接口复用账号域 get_current_user（401），个人数据非本人 404；
+公开企业设置不挂登录依赖，只暴露企业名称与自注册开关。
 每请求来源端读 X-Client-Platform 头传入业务层记录。
 模型出参 exclude_none：员工看企业模型时 baseUrl 字段省略
 不下发，连通测试失败时 latencyMs 省略。
@@ -40,6 +41,7 @@ from app.modules.models.schemas import (
     ModelTestResultOut,
     MySettingsIn,
     MySettingsOut,
+    PublicSettingsOut,
     UpdateAdminModelIn,
     UpdatePersonalModelIn,
 )
@@ -500,3 +502,18 @@ async def update_admin_settings(
     return await service.update_admin_settings(
         session, admin, body, platform, _client_ip(request)
     )
+
+
+@router.get("/public/settings", response_model=PublicSettingsOut)
+async def get_public_settings(
+    # 数据库会话
+    session: DbSession,
+) -> PublicSettingsOut:
+    """公开企业设置（未登录可读），只暴露企业名称与自注册开关。
+
+    入参：session 会话；不挂登录依赖，登录页未登录即可调用。
+    返回值：PublicSettingsOut，仅 companyName 与 allowSelfRegister
+    两字段，其余企业设置不公开；无记录返回契约默认值。
+    """
+    # 业务层只取两公开字段组装出参
+    return await service.get_public_settings(session)

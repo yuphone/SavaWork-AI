@@ -259,14 +259,21 @@ function voiceIn(): void {
     />
     <!-- 工具行：任务模式的工作区/权限、深度思考、模型选择、上传、智能搜索、语音、停止生成与发送 -->
     <div class="tools">
-      <!-- 工作区/权限选项的 value 保持中文数据值不变，仅展示文案随语言取词 -->
-      <select v-if="chat.mode === '任务'" v-model="workspace" :title="t('chat.workspace')">
+      <!-- 工作区/权限选项的 value 保持中文数据值不变，仅展示文案随语言取词；
+           三个下拉共用 toolSelect 胶囊样式，模型下拉另加 modelSelect 放宽上限 -->
+      <select
+        v-if="chat.mode === '任务'"
+        v-model="workspace"
+        class="toolSelect"
+        :title="t('chat.workspace')"
+      >
         <option value="默认工作区">{{ t('chat.workspaceDefault') }}</option>
         <option value="选择本地文件夹…">{{ t('chat.workspacePick') }}</option>
       </select>
       <select
         v-if="chat.mode === '任务'"
         v-model="permission"
+        class="toolSelect"
         :title="t('chat.permission')"
         @change="
           demo.toast(t('chat.permissionSwitchedToast', { permission: permLabel(permission) }))
@@ -285,9 +292,11 @@ function voiceIn(): void {
       >
         {{ t('chat.deepThink') }}
       </button>
-      <!-- 模型下拉：选项只来自 GET /models，个人模型标注来源；无可用模型时禁用占位 -->
+      <!-- 模型下拉：选项只来自 GET /models，以模型名（modelName）为主、
+           服务名称辅助标注，个人模型再标来源；无可用模型时禁用占位 -->
       <select
         v-model="modelsStore.selectedId"
+        class="toolSelect modelSelect"
         :title="t('chat.modelLabel')"
         :disabled="!modelsStore.items.length"
       >
@@ -295,8 +304,9 @@ function voiceIn(): void {
           {{ modelsStore.loading ? t('chat.modelLoading') : t('chat.modelNone') }}
         </option>
         <option v-for="md in modelsStore.items" :key="md.id" :value="md.id">
-          {{ md.name
-          }}<template v-if="md.source === 'personal'">（{{ t('chat.modelSourcePersonal') }}）</template>
+          {{ md.modelName }}（{{ md.name
+          }}<template v-if="md.source === 'personal'">
+            · {{ t('chat.modelSourcePersonal') }}</template>）
         </option>
       </select>
       <button class="tbtn" @click="pickFiles">
@@ -388,7 +398,6 @@ function voiceIn(): void {
     white-space: nowrap;
     margin-top: 6px;
   }
-  .tools select,
   .tools .tbtn {
     height: 32px;
     padding: 0 10px;
@@ -403,15 +412,72 @@ function voiceIn(): void {
     align-items: center;
     gap: 4px;
   }
-  .tools select {
-    padding-right: 24px;
-    background-position: right 7px center;
-    max-width: 150px;
-  }
-  .tools select:hover,
   .tools .tbtn:hover {
     background: #f3f1ed;
     color: var(--sw-text-strong);
+  }
+  // 工具行下拉（模型/工作区/权限同口径）：胶囊形、透明边框占位（聚焦时换色不跳动）、
+  // 透明底融入输入框，hover 浅底，focus 柔和橙色软环（既有 accent token），
+  // 自绘 chevron 与全局 select 同图（background 只写 background-color 切换，
+  // 不用简写冲掉 chevron 图）；文字过长省略号截断，不撑破工具行
+  .tools select.toolSelect {
+    appearance: none;
+    -webkit-appearance: none;
+    height: 32px;
+    padding: 0 26px 0 12px;
+    font-size: 12.5px;
+    line-height: 32px;
+    color: var(--sw-muted);
+    background-color: transparent;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2.5'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 9px center;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    max-width: 150px;
+    // 窗口收窄时允许收缩并省略文字，而不是把工具行撑溢出
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 0.15s,
+      border-color 0.15s,
+      box-shadow 0.15s,
+      color 0.15s;
+    &:hover {
+      background-color: #f3f1ed;
+      color: var(--sw-text-strong);
+    }
+    // 聚焦（含键盘 focus-visible）：浅橙底 + 橙边 + 软环，去掉全局灰环
+    &:focus,
+    &:focus-visible {
+      outline: none;
+      background-color: var(--sw-accent-soft);
+      border-color: var(--sw-accent-border);
+      box-shadow: 0 0 0 3px var(--sw-accent-soft);
+      color: var(--sw-text-strong);
+    }
+    // 按下/展开下拉的激活态：同聚焦的浅橙底，不闪深色
+    &:active {
+      background-color: var(--sw-accent-soft);
+      color: var(--sw-text-strong);
+    }
+    // 无可用模型禁用态：淡显且 hover 不再变底色
+    &:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      &:hover {
+        background-color: transparent;
+        color: var(--sw-muted);
+      }
+    }
+  }
+  // 模型名通常较长（模型名+服务名称），上限比工作区/权限放宽，超出仍省略
+  .tools select.modelSelect {
+    max-width: 190px;
   }
   .tbtn:disabled {
     opacity: 0.45;

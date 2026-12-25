@@ -2,6 +2,8 @@
 # 管理员统一配置企业模型并设默认，员工可切换，也可添加个人 Key 的模型。
 # 只支持 OpenAI 兼容协议，不设协议选择。所有 Key 服务端加密存储，
 # 接口永不回显明文；允许无 Key 本地模型。个人记忆为单个文本框。
+# 个人模型不分管理员与员工只许公网 https，内网只许走企业模型。
+# 公开企业设置未登录可读，只暴露企业名称与自注册开关两字段。
 paths:
   /models:
     get:
@@ -218,7 +220,7 @@ paths:
     post:
       tags: [模型设置]
       summary: 添加个人模型
-      description: 员工用自己的 Key 添加模型，仅本人可用，只许公网 https 地址；Key 服务端加密存储不回显，可空。企业个人模型开关关闭时返回 403；同名返回 409。
+      description: 员工用自己的 Key 添加模型，仅本人可用，只许公网 https 地址（不分管理员与员工，内网、本机、localhost 与内网域名后缀一律拒绝，内网只许走企业模型）；Key 服务端加密存储不回显，可空。企业个人模型开关关闭时返回 403；同名返回 409。
       operationId: createPersonalModel
       requestBody:
         required: true
@@ -253,7 +255,7 @@ paths:
     post:
       tags: [模型设置]
       summary: 测试个人模型连通性
-      description: 向 OpenAI 兼容对话接口发最小请求（max_tokens=1）验证，不落库；只许公网 https 地址，内网地址拒绝。
+      description: 向 OpenAI 兼容对话接口发最小请求（max_tokens=1）验证，不落库；只许公网 https 地址，内网、本机与 http 地址拒绝，与保存同口径校验。
       operationId: testPersonalModel
       requestBody:
         required: true
@@ -276,7 +278,7 @@ paths:
     patch:
       tags: [模型设置]
       summary: 修改个人模型
-      description: 改名称、模型名、地址、Key、深度思考；Key 不传不改、传空字符串清除。地址只许公网 https。非本人或不存在返回 404。
+      description: 改名称、模型名、地址、Key、深度思考；Key 不传不改、传空字符串清除。地址只许公网 https，内网、本机与 http 地址拒绝。非本人或不存在返回 404。
       operationId: updatePersonalModel
       parameters:
         - $ref: '#/components/parameters/ModelId'
@@ -467,6 +469,20 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '403':
           $ref: '../openapi.yaml#/components/responses/Forbidden'
+  /public/settings:
+    get:
+      tags: [模型设置]
+      summary: 公开企业设置（未登录可读）
+      description: 只暴露企业名称与是否开放自注册两字段，供登录页展示企业名、决定是否显示注册入口；其余企业设置（公开分享、个人插件、个人模型、低分阈值）不公开。无记录时返回默认值（企业名空字符串、自注册开放）。此接口不需要登录；注册接口拒绝口径不变，本接口只供前端决定入口显隐。
+      operationId: getPublicSettings
+      security: []
+      responses:
+        '200':
+          description: 公开企业设置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicSettings'
 components:
   parameters:
     # 模型标识路径参数。
@@ -623,3 +639,16 @@ components:
           minimum: 1
           maximum: 10
           default: 6
+    # 公开企业设置：未登录可读，只含企业名称与自注册开关两字段。
+    PublicSettings:
+      type: object
+      required: [companyName, allowSelfRegister]
+      properties:
+        # 企业名称，未设置时为空字符串，展示在登录页与界面标题。
+        companyName:
+          type: string
+          maxLength: 100
+        # 是否开放员工自注册，默认开放；关闭时登录页隐藏注册入口，注册接口同样拒绝。
+        allowSelfRegister:
+          type: boolean
+          default: true

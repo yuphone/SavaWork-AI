@@ -210,6 +210,8 @@ paths:
     $ref: './paths/models.yaml#/paths/~1me~1settings'
   /admin/settings:
     $ref: './paths/models.yaml#/paths/~1admin~1settings'
+  /public/settings:
+    $ref: './paths/models.yaml#/paths/~1public~1settings'
   /notifications:
     $ref: './paths/notifications.yaml#/paths/~1notifications'
   /notifications/unread-count:

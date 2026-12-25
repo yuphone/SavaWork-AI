@@ -160,7 +160,8 @@ function formatActiveAt(iso: string): string {
  * 成功重新加载列表；当前设备界面不给移除入口。参数 device：待移除设备条目。
  */
 async function removeDevice(device: Device): Promise<void> {
-  if (!(await confirmDialog({ message: t('settings.profile.deviceConfirmRemove'), danger: true }))) return
+  if (!(await confirmDialog({ message: t('settings.profile.deviceConfirmRemove'), danger: true })))
+    return
   try {
     await auth.removeDevice(device.id)
     demo.toast(t('settings.profile.deviceRemoved'))
@@ -217,6 +218,9 @@ const modelOpen = ref(false)
 const editingModel = ref<ModelEntry | null>(null)
 // 个人模型保存请求进行中标记：禁用弹框保存按钮防重复提交。
 const modelSaving = ref(false)
+// 个人模型保存失败文案：经 saveError 入参常驻显示在弹框内（重名 409 等），
+// 不靠被弹框遮挡的页面错误条；打开弹框与再次提交时清空，为空不显示。
+const modelSaveError = ref('')
 // 个人设置（GET /me/settings）：默认模型偏好与三个开关；未加载时为 null，开关按契约默认值渲染。
 const mySettings = ref<MySettings | null>(null)
 // 个人记忆文本框当前内容：进入记忆分区时整段回填，编辑后点保存整段提交。
@@ -305,7 +309,12 @@ const capModeTip = computed(() => {
 async function toggleCap(meta: CapabilityMeta): Promise<void> {
   // 该能力当前是否开启；快照未就绪时按关闭处理，切换即为开启。
   const on = caps.value?.[meta.id] ?? false
-  if (!on && meta.hasRisk && !(await confirmDialog({ message: t(`settings.caps.${meta.id}.risk`) }))) return
+  if (
+    !on &&
+    meta.hasRisk &&
+    !(await confirmDialog({ message: t(`settings.caps.${meta.id}.risk`) }))
+  )
+    return
   await store.setCapability(meta.id, !on)
   demo.toast(
     t(on ? 'settings.capability.capOff' : 'settings.capability.capOn', {
@@ -569,6 +578,7 @@ async function loadModelsAndSettings(): Promise<void> {
 /** 打开个人模型表单：model 为待编辑的个人模型，传 null 为新增。无返回值。 */
 function openModelForm(model: ModelEntry | null): void {
   editingModel.value = model
+  modelSaveError.value = ''
   modelOpen.value = true
 }
 
@@ -576,18 +586,18 @@ function openModelForm(model: ModelEntry | null): void {
  * 保存个人模型表单（弹框 submit 事件）：新增调 POST /me/models，
  * 编辑调 PATCH /me/models/{modelId}（Key 留空不传不改、勾选清除传空字符串）。
  * 成功关弹框、重拉列表并刷新聊天模型 store 同步下拉；
- * 403（企业已关闭个人模型）时隐藏添加入口并常驻说明，其余失败常驻服务端 message 且不关弹框。
+ * 403（企业已关闭个人模型）时隐藏添加入口并说明；保存失败文案常驻显示在
+ * 弹框内（modelSaveError），不关弹框、不靠被遮挡的页面错误条。
  * @param input 弹框组装的模型入参，见 ModelRequest。
  */
 async function saveModel(input: ModelRequest): Promise<void> {
   if (modelSaving.value) return
   modelSaving.value = true
+  modelSaveError.value = ''
   try {
     if (editingModel.value) {
       await updatePersonalModel(editingModel.value.id, input)
-      demo.toast(
-        t(input.apiKey ? 'settings.model.updatedWithKey' : 'settings.model.updated'),
-      )
+      demo.toast(t(input.apiKey ? 'settings.model.updatedWithKey' : 'settings.model.updated'))
     } else {
       await createPersonalModel(input)
       demo.toast(t('settings.model.saved'))
@@ -598,9 +608,10 @@ async function saveModel(input: ModelRequest): Promise<void> {
     // 刷新聊天模型下拉同一份数据，新增/改名后下拉同步
     await modelsStore.load().catch(() => undefined)
   } catch (err) {
-    // 企业开关已关闭：隐藏添加入口并说明，错误条同时显示服务端 message
+    // 企业开关已关闭：隐藏添加入口，关弹框后分区内有说明文案
     if (err instanceof ApiError && err.status === 403) personalModelsAllowed.value = false
-    reportModelsError(err)
+    // 保存失败只进弹框内常驻显示（重名 409 等服务端 message），不发页面错误条/toast 被弹框遮挡
+    modelSaveError.value = apiErrorMessage(err, t)
   } finally {
     modelSaving.value = false
   }
@@ -733,17 +744,21 @@ async function toggleMemoryEnabled(): Promise<void> {
 
 /**
  * 修改我的默认模型（通用设置个人偏好下拉）：选企业默认传空字符串清除偏好，
- * 选具体模型传其 id；成功后同步聊天模型 store 选中态。
+ * 选具体模型传其 id；保存成功后触发聊天模型 store 重拉同步选中态，
+ * 保存与清除两条路径口径一致（store 内比对偏好变化后按
+ * 「个人偏好→企业默认→第一项」重选）。
+ * 不用 modelsStore.select 直接切：聊天模型列表可能还没加载，
+ * select 会因目标不在列表里被忽略，同步就丢了；load 会先拉列表再按偏好选。
  * @param e 下拉 change 事件，value 为模型 id 或空串（企业默认）。
  */
 async function changeDefaultModel(e: Event): Promise<void> {
   // modelId：所选模型标识，空串表示跟随企业默认
   const modelId = (e.target as HTMLSelectElement).value
   await saveMySettings({ defaultModelId: modelId }, 'settings.personal.defaultModelSaved')
-  // 保存成功（本地设置已更新为所选值）才同步聊天下拉选中，避免失败时误切
+  // 保存成功（本地设置已更新为所选值）才同步聊天下拉选中，避免失败时误切；
+  // 同步拉取失败不回滚已保存的偏好，下次聊天重拉时 store 仍会按偏好变化重选
   if ((mySettings.value?.defaultModelId ?? '') === modelId) {
-    if (modelId) modelsStore.select(modelId)
-    else await modelsStore.load().catch(() => undefined)
+    await modelsStore.load().catch(() => undefined)
   }
 }
 
@@ -872,7 +887,9 @@ async function toggleNotify(field: 'notifyTaskDone' | 'notifyApproval'): Promise
               {{ t('settings.model.add') }}
             </button>
           </div>
-          <p class="muted" style="font-size: 13px; line-height: 1.6">{{ t('settings.model.hint') }}</p>
+          <p class="muted" style="font-size: 13px; line-height: 1.6">
+            {{ t('settings.model.hint') }}
+          </p>
           <!-- 模型/设置域持久错误条：加载/操作失败常驻提示（服务端 message），不靠几秒 toast -->
           <div v-if="modelsError" class="errorBar" role="alert">
             <span>{{ modelsError }}</span>
@@ -901,12 +918,12 @@ async function toggleNotify(field: 'notifyTaskDone' | 'notifyApproval'): Promise
                   </span>
                   <div class="muted" style="font-size: 12px">{{ md.modelName }}</div>
                 </td>
+                <!-- 来源列：企业模型灰色徽标明示「企业模型 · 只读」，个人模型普通文案可编辑 -->
                 <td class="muted">
-                  {{
-                    md.source === 'company'
-                      ? t('settings.model.sourceCompany')
-                      : t('settings.model.sourcePersonal')
-                  }}
+                  <span v-if="md.source === 'company'" class="badgeOff">
+                    {{ t('settings.model.sourceCompanyReadOnly') }}
+                  </span>
+                  <template v-else>{{ t('settings.model.sourcePersonal') }}</template>
                 </td>
                 <!-- 企业模型地址不下发员工端，显示占位；个人模型显示本人地址 -->
                 <td class="muted">{{ md.baseUrl || '—' }}</td>
@@ -955,7 +972,9 @@ async function toggleNotify(field: 'notifyTaskDone' | 'notifyApproval'): Promise
           <div class="row">
             <span>
               {{ t('settings.memory.enabled') }}<br>
-              <span class="muted" style="font-size: 12px">{{ t('settings.memory.enabledDesc') }}</span>
+              <span class="muted" style="font-size: 12px">{{
+                t('settings.memory.enabledDesc')
+              }}</span>
             </span>
             <CapSwitch
               :on="mySettings?.memoryEnabled ?? true"
@@ -977,7 +996,9 @@ async function toggleNotify(field: 'notifyTaskDone' | 'notifyApproval'): Promise
             </button>
             <button
               class="ghostBtn"
-              @click="demo.toast(t('settings.memory.previewToast', { text: memoryText.slice(0, 40) }))"
+              @click="
+                demo.toast(t('settings.memory.previewToast', { text: memoryText.slice(0, 40) }))
+              "
             >
               {{ t('settings.memory.preview') }}
             </button>
@@ -1051,10 +1072,11 @@ async function toggleNotify(field: 'notifyTaskDone' | 'notifyApproval'): Promise
               >
                 {{ t('settings.personal.defaultModelStale') }}
               </option>
+              <!-- 选项以模型名为主、服务名称辅助标注，与聊天输入框下拉同口径 -->
               <option v-for="md in modelRows" :key="md.id" :value="md.id">
-                {{ md.name
+                {{ md.modelName }}（{{ md.name
                 }}<template v-if="md.source === 'personal'">
-                  （{{ t('settings.model.sourcePersonal') }}）</template>
+                  · {{ t('settings.model.sourcePersonal') }}</template>）
               </option>
             </select>
           </div>
@@ -1271,6 +1293,7 @@ async function toggleNotify(field: 'notifyTaskDone' | 'notifyApproval'): Promise
       label-prefix="settings.model"
       :test-fn="testPersonalModel"
       :saving="modelSaving"
+      :save-error="modelSaveError"
       @close="modelOpen = false"
       @submit="saveModel"
     />

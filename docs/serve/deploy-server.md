@@ -60,3 +60,14 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 补装会更新 pyproject.toml 与 uv.lock，记得提交回 Git。
+
+## 启动报 bcrypt 缺失时
+
+passlib 密码哈希需要 bcrypt 后端，补装后重启：
+
+```bash
+cd ~/savawork/server && uv add --index-url https://pypi.tuna.tsinghua.edu.cn/simple bcrypt
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+补装会更新 pyproject.toml 与 uv.lock，记得提交回 Git。

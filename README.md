@@ -25,6 +25,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [SQL 架构文档](docs/sql/sql-arch.md) | 九域 36 表逻辑关系、索引与派生同步 |
 | [建表 SQL](docs/sql/001_init.sql) | 建库建表，每表每字段带 COMMENT |
 | [SQL 目录说明](docs/sql/README.md) | 执行顺序与增量变更规则 |
+| [验证账号域接口](docs/serve/test-auth.md) | 初始化管理员、登录、个人信息验证 |
 
 ## 目录结构
 

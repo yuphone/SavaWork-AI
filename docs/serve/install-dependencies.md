@@ -14,7 +14,7 @@ uv init --python 3.12 --name savawork-server
 ## 第二步：第一批依赖（接口层与主库缓存）
 
 ```bash
-uv add --index-url https://pypi.tuna.tsinghua.edu.cn/simple fastapi uvicorn pydantic pydantic-settings sqlalchemy aiomysql alembic redis httpx python-multipart pyjwt passlib cryptography apscheduler
+uv add --index-url https://pypi.tuna.tsinghua.edu.cn/simple fastapi uvicorn pydantic pydantic-settings sqlalchemy greenlet aiomysql alembic redis httpx python-multipart pyjwt passlib bcrypt cryptography apscheduler
 ```
 
 说明：fastapi/uvicorn 接口层，sqlalchemy/aiomysql/alembic 连 MySQL 8.0，redis 缓存队列，pyjwt 双令牌，passlib/cryptography 密码与密钥加密，apscheduler 自动化调度。

@@ -21,6 +21,11 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [检索架构图](docs/serve/retrieval-arch.html) | 分层架构图，浏览器打开 |
 | [安装 Redis 并确认 MySQL](docs/serve/install-redis-mysql.md) | 先检查后安装，含 MySQL 8.0 未装步骤 |
 | [服务器拉代码并启动](docs/serve/deploy-server.md) | git pull、同步依赖、配置、启动与健康检查 |
+| [建库建账号并填配置](docs/serve/init-database.md) | 建 savawork 库与专用账号、填 .env、验证健康检查 |
+| [SQL 架构文档](docs/sql/sql-arch.md) | 九域 36 表逻辑关系、索引与派生同步 |
+| [建表 SQL](docs/sql/001_init.sql) | 建库建表，每表每字段带 COMMENT |
+| [SQL 目录说明](docs/sql/README.md) | 执行顺序与增量变更规则 |
+| [验证账号域接口](docs/serve/test-auth.md) | 初始化管理员、登录、个人信息验证 |
 
 ## 目录结构
 
@@ -30,6 +35,7 @@ SavaWork-AI/
 │   ├── PRD/            # 产品需求文档
 │   ├── api/            # 接口契约（OpenAPI，九个业务域）
 │   ├── serve/          # 服务端架构与安装文档
+│   ├── sql/            # SQL 架构文档与建表文件
 │   └── prototypes/     # 界面原型
 ├── client/             # 前端代码
 │   ├── desktop/        # 桌面客户端（Windows / macOS / Linux）

@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = 30
     # 密钥加密主密钥，加密模型 Key 与插件密钥
     encryption_key: str = ""
+    # 一次性初始化令牌，部署时配置；为空则进程生成并打印日志，初始化后失效
+    setup_token: str = ""
 
     # 文件存储类型：local 本地目录 / s3 对象存储，配置切换
     file_storage_type: str = "local"

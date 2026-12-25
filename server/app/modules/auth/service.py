@@ -9,8 +9,14 @@
 全部逻辑删除；出错抛 ApiError 走统一 Error。
 """
 
+# asyncio：邮件发送丢线程池，不阻塞接口
+import asyncio
 # hashlib：验证码与刷新令牌的哈希存储
 import hashlib
+# smtplib：标准库 SMTP 发送验证码邮件
+import smtplib
+# email.message：构造中文邮件
+from email.message import EmailMessage
 # logging：业务日志，验证码发送占位与初始化令牌打印走日志
 import logging
 # re：头像文件名格式校验，防路径穿越
@@ -518,16 +524,69 @@ async def _send_code_email(
     # 验证码明文，仅发送环节使用不落库不回响应；已注册提示场景为空
     code: str | None,
 ) -> None:
-    """发送验证码邮件占位接口。
+    """发送验证码邮件。
 
     入参：email 邮箱、purpose 用途、code 验证码明文或 None。
-    出参：无。邮件服务未接入前只打日志占位，接入 SMTP/邮件服务时在此实现，
-    注意日志不打印验证码明文，开发调试从数据库哈希无法反推，
-    需联调时在本地临时打开下面注释行。
+    出参：无。SMTP 已配置则真发，发送在线程池执行不阻塞接口；
+    未配置保持占位日志并提醒；发送失败只记日志不抛给用户，
+    防邮箱枚举（无论成败接口返回一致）。日志不记验证码明文。
+    code 为空是已注册邮箱注册场景，发提示邮件不带验证码。
     """
-    # 占位日志：只记邮箱与用途，不记验证码明文
-    logger.info("验证码邮件待发送 email=%s purpose=%s hasCode=%s", email, purpose, bool(code))
-    # TODO: 接入企业邮件服务后在此真正发送，code 为空时发送「该邮箱已注册」提示
+    # 全局配置：SMTP 服务器、账号、发件人
+    settings = get_settings()
+    # 未配置 SMTP：占位行为，日志提醒去填 .env
+    if not settings.smtp_host or not settings.smtp_username:
+        logger.warning(
+            "SMTP 未配置，验证码邮件未发送 email=%s purpose=%s hasCode=%s，请在 .env 填 SMTP_HOST/SMTP_USERNAME/SMTP_PASSWORD",
+            email, purpose, bool(code),
+        )
+        return
+    # 用途中文名：注册与重置密码文案区分
+    purpose_text = "注册账号" if purpose == "register" else "重置密码"
+    # 邮件主题
+    subject = f"【随应AI】{purpose_text}验证码" if code else "【随应AI】账号提示"
+    # 邮件正文：含验证码、有效期与非本人操作提示；code 为空时提示已注册
+    body = (
+        f"您好，\n\n您正在{purpose_text}，验证码为：{code}\n"
+        "验证码 10 分钟内有效，请勿转发他人。\n"
+        "如非本人操作，请忽略本邮件。\n\n随应AI SavaWork"
+        if code
+        else "您好，\n\n该邮箱已注册随应AI账号，可直接登录；如忘记密码，请使用找回密码。\n"
+        "如非本人操作，请忽略本邮件。\n\n随应AI SavaWork"
+    )
+    # 发件人：配置优先，为空用登录账号
+    sender = settings.smtp_from or settings.smtp_username
+    # 构造邮件：主题、正文、发件人与收件人，中文自动编码
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = sender
+    message["To"] = email
+    message.set_content(body)
+
+    def _send_sync() -> None:
+        """同步发送邮件，在线程池执行。
+
+        无入参（闭包读配置与邮件对象），无出参；失败抛异常由外层捕获记日志。
+        465 端口或配置开 SSL 时走 SMTP_SSL，其余走普通 SMTP。
+        """
+        # 是否 SSL：配置开启或端口 465 自动 SSL
+        use_ssl = settings.smtp_use_ssl or settings.smtp_port == 465
+        # 连接类：SSL 与普通二选一，超时 15 秒防挂死
+        smtp_cls = smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
+        with smtp_cls(settings.smtp_host, settings.smtp_port, timeout=15) as smtp:
+            # 登录 SMTP 账号
+            smtp.login(settings.smtp_username, settings.smtp_password)
+            # 发送邮件
+            smtp.send_message(message)
+
+    try:
+        # 丢线程池发送，不阻塞事件循环与接口响应
+        await asyncio.to_thread(_send_sync)
+        # 成功日志：只记邮箱与用途，不记验证码明文
+        logger.info("验证码邮件已发送 email=%s purpose=%s", email, purpose)
+    except Exception:
+        # 失败只记日志不抛给用户，防邮箱枚举；不记验证码明文
+        logger.exception("验证码邮件发送失败 email=%s purpose=%s", email, purpose)
 
 
 async def send_verification_code(

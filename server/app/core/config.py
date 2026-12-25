@@ -84,6 +84,19 @@ class Settings(BaseSettings):
     # Neo4j 密码，只从环境变量读
     neo4j_password: str = ""
 
+    # SMTP 服务器地址，验证码邮件发送；为空表示未配置邮件，发送走占位日志
+    smtp_host: str = ""
+    # SMTP 端口：465 带 SSL、25 不带 SSL
+    smtp_port: int = 465
+    # SMTP 登录账号，一般为完整邮箱地址
+    smtp_username: str = ""
+    # SMTP 登录密码或授权码，只从环境变量读，不入库
+    smtp_password: str = ""
+    # 发件人地址，为空时用 SMTP 登录账号
+    smtp_from: str = ""
+    # 是否使用 SSL：true 走 SMTP_SSL；端口 465 时即使未开也自动 SSL
+    smtp_use_ssl: bool = False
+
     @property
     def mysql_async_url(self) -> str:
         """拼 SQLAlchemy 异步 MySQL 连接串。

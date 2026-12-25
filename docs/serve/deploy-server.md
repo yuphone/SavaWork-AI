@@ -49,3 +49,14 @@ curl http://127.0.0.1:8000/health
 ```
 
 返回 status ok 且 MySQL、Redis 均正常即成功；degraded 时把返回发回来排查。验证完在第五步终端按 Ctrl+C 停掉，后续用 systemd 守护常驻。
+
+## 启动报 greenlet 缺失时
+
+SQLAlchemy 异步模块需要 greenlet，补装后重新启动：
+
+```bash
+cd ~/savawork/server && uv add --index-url https://pypi.tuna.tsinghua.edu.cn/simple greenlet
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+补装会更新 pyproject.toml 与 uv.lock，记得提交回 Git。

@@ -10,7 +10,7 @@
  * 聊天发送本期仍是演示，只换模型数据来源。
  * 上传文件、语音录入属本地能力，调用前先查设置里的授权开关，未授权只提示不执行。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppIcon from '@/components/AppIcon.vue'
 import { useSettingsStore } from '@/features/settings/store'
@@ -95,6 +95,149 @@ function permLabel(v: string): string {
   return t('chat.permDefault')
 }
 
+/** 自绘下拉菜单标识：模型/工作区/权限三处共用一套弹出列表，不用原生 select 列表。 */
+type MenuKind = 'model' | 'workspace' | 'permission'
+/** 当前展开的自绘下拉；为 null 时全部收起，同一时刻最多展开一个。 */
+const openMenu = ref<MenuKind | null>(null)
+/** 键盘高亮的选项下标（上下键移动、Enter 选中）；鼠标悬停时同步到悬停项。 */
+const highlighted = ref(0)
+/** 工具行 DOM 引用：点工具行之外关闭下拉时靠它判断点击位置。 */
+const toolsRef = ref<HTMLElement | null>(null)
+/** 下拉选项的统一形态：value 为数据值，label 为主文案，sub 为辅助文案（模型服务名称等）。 */
+interface MenuOption {
+  /** 选项数据值：模型标识或工作区/权限的中文枚举值。 */
+  value: string
+  /** 选项主文案：模型名或工作区/权限展示名。 */
+  label: string
+  /** 选项辅助文案：模型服务名称与个人标记；无辅助时为空串。 */
+  sub: string
+}
+/** 工作区下拉选项：数据值保持中文枚举，展示文案随语言取词。 */
+const workspaceOptions = computed<MenuOption[]>(() => [
+  { value: '默认工作区', label: t('chat.workspaceDefault'), sub: '' },
+  { value: '选择本地文件夹…', label: t('chat.workspacePick'), sub: '' },
+])
+/** 权限下拉选项：数据值保持中文枚举，展示文案随语言取词。 */
+const permissionOptions = computed<MenuOption[]>(() => [
+  { value: '默认权限', label: t('chat.permDefault'), sub: '' },
+  { value: '完全访问', label: t('chat.permFull'), sub: '' },
+  { value: '只读权限', label: t('chat.permReadonly'), sub: '' },
+])
+/** 模型下拉选项：模型名为主，服务名称辅助，个人模型再标来源。 */
+const modelOptions = computed<MenuOption[]>(() =>
+  modelsStore.items.map((md) => ({
+    value: md.id,
+    label: md.modelName,
+    sub: md.source === 'personal' ? `${md.name} · ${t('chat.modelSourcePersonal')}` : md.name,
+  })),
+)
+/**
+ * 取某下拉的选项列表。
+ * @param kind 下拉标识。
+ * @returns 该下拉当前选项列表。
+ */
+function optionsOf(kind: MenuKind): MenuOption[] {
+  if (kind === 'model') return modelOptions.value
+  if (kind === 'workspace') return workspaceOptions.value
+  return permissionOptions.value
+}
+/**
+ * 取某下拉当前选中值。
+ * @param kind 下拉标识。
+ * @returns 当前选中数据值；模型无可用时为空串。
+ */
+function selectedOf(kind: MenuKind): string {
+  if (kind === 'model') return modelsStore.selectedId
+  if (kind === 'workspace') return workspace.value
+  return permission.value
+}
+/**
+ * 下拉按钮展示文案：模型显模型名（无可用模型显加载/暂无），工作区/权限显当前档位名。
+ * @param kind 下拉标识。
+ * @returns 按钮上显示的文案。
+ */
+function triggerLabel(kind: MenuKind): string {
+  if (kind === 'model') {
+    if (!modelsStore.items.length)
+      return modelsStore.loading ? t('chat.modelLoading') : t('chat.modelNone')
+    return modelsStore.selected?.modelName ?? t('chat.modelNone')
+  }
+  return optionsOf(kind).find((o) => o.value === selectedOf(kind))?.label ?? ''
+}
+/**
+ * 展开或收起某下拉：展开时键盘高亮落在当前选中项；模型无可用选项时不展开。
+ * @param kind 下拉标识。
+ */
+function toggleMenu(kind: MenuKind): void {
+  if (openMenu.value === kind) {
+    openMenu.value = null
+    return
+  }
+  if (!optionsOf(kind).length) return
+  openMenu.value = kind
+  highlighted.value = Math.max(
+    0,
+    optionsOf(kind).findIndex((o) => o.value === selectedOf(kind)),
+  )
+}
+/**
+ * 选中某下拉的一项并收起：权限档位变化时 toast 提示（与原原生 select 的 change 口径一致）。
+ * @param kind 下拉标识。
+ * @param value 选中的数据值。
+ */
+function pickOption(kind: MenuKind, value: string): void {
+  openMenu.value = null
+  if (kind === 'model') {
+    modelsStore.selectedId = value
+  } else if (kind === 'workspace') {
+    workspace.value = value
+  } else if (permission.value !== value) {
+    permission.value = value
+    demo.toast(t('chat.permissionSwitchedToast', { permission: permLabel(value) }))
+  }
+}
+/**
+ * 下拉按钮键盘操作：上下键展开并移动高亮，Enter/空格在展开时选中高亮项，Esc 收起。
+ * @param kind 下拉标识。
+ * @param e 键盘事件。
+ */
+function onMenuKey(kind: MenuKind, e: KeyboardEvent): void {
+  /** 该下拉选项总数，键盘移动时取模循环。 */
+  const total = optionsOf(kind).length
+  if (!total) return
+  if (e.key === 'Escape') {
+    openMenu.value = null
+    return
+  }
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault()
+    if (openMenu.value !== kind) {
+      toggleMenu(kind)
+    } else {
+      highlighted.value = (highlighted.value + (e.key === 'ArrowDown' ? 1 : -1) + total) % total
+    }
+    return
+  }
+  if ((e.key === 'Enter' || e.key === ' ') && openMenu.value === kind) {
+    e.preventDefault()
+    /** 高亮项数据值，存在才选中。 */
+    const value = optionsOf(kind)[highlighted.value]?.value
+    if (value) pickOption(kind, value)
+  }
+}
+/**
+ * 文档级点击监听：点工具行之外收起下拉（点按钮与选项本身在工具行内，不误关）。
+ * @param e 文档点击事件。
+ */
+function onDocClick(e: MouseEvent): void {
+  if (openMenu.value && toolsRef.value && !toolsRef.value.contains(e.target as Node)) {
+    openMenu.value = null
+  }
+}
+// 挂载注册点外关闭监听，卸载移除，避免监听泄漏
+onMounted(() => document.addEventListener('click', onDocClick))
+onBeforeUnmount(() => document.removeEventListener('click', onDocClick))
+
 /** 文本框高度自适应：先复位再按内容高度撑开，上限 160px，超出后框内滚动。 */
 function autogrow(): void {
   /** 文本框 DOM 元素，未挂载时直接返回。 */
@@ -136,6 +279,11 @@ function onFiles(e: Event): void {
   inp.value = ''
   if (attachments.value.length)
     demo.toast(t('chat.filesAddedToast', { count: attachments.value.length }))
+}
+/** 停止生成：停掉当前生成并 toast 提示，供工具行停止按钮调用。 */
+function stopGenerating(): void {
+  chat.stopGen()
+  demo.toast(t('chat.stoppedToast'))
 }
 /** 确认发送：校验可发送后把文本与选项经 send 事件上报父组件，随后清空文本与附件并复位高度。 */
 function submit(): void {
@@ -258,31 +406,85 @@ function voiceIn(): void {
       @keydown.enter.exact.prevent="submit"
     />
     <!-- 工具行：任务模式的工作区/权限、深度思考、模型选择、上传、智能搜索、语音、停止生成与发送 -->
-    <div class="tools">
-      <!-- 工作区/权限选项的 value 保持中文数据值不变，仅展示文案随语言取词；
-           三个下拉共用 toolSelect 胶囊样式，模型下拉另加 modelSelect 放宽上限 -->
-      <select
-        v-if="chat.mode === '任务'"
-        v-model="workspace"
-        class="toolSelect"
-        :title="t('chat.workspace')"
-      >
-        <option value="默认工作区">{{ t('chat.workspaceDefault') }}</option>
-        <option value="选择本地文件夹…">{{ t('chat.workspacePick') }}</option>
-      </select>
-      <select
-        v-if="chat.mode === '任务'"
-        v-model="permission"
-        class="toolSelect"
-        :title="t('chat.permission')"
-        @change="
-          demo.toast(t('chat.permissionSwitchedToast', { permission: permLabel(permission) }))
-        "
-      >
-        <option value="默认权限">{{ t('chat.permDefault') }}</option>
-        <option value="完全访问">{{ t('chat.permFull') }}</option>
-        <option value="只读权限">{{ t('chat.permReadonly') }}</option>
-      </select>
+    <div ref="toolsRef" class="tools">
+      <!-- 工作区/权限/模型三处自绘下拉（按钮+向上弹出列表），不用原生 select 列表；
+           数据值保持中文枚举/模型标识不变，展示文案随语言取词，选中项橙色勾选 -->
+      <div v-if="chat.mode === '任务'" class="menuWrap">
+        <button
+          class="tbtn menuBtn"
+          :class="{ open: openMenu === 'workspace' }"
+          :title="t('chat.workspace')"
+          aria-haspopup="listbox"
+          :aria-expanded="openMenu === 'workspace'"
+          @click="toggleMenu('workspace')"
+          @keydown="onMenuKey('workspace', $event)"
+        >
+          <span class="menuBtnLabel">{{ triggerLabel('workspace') }}</span>
+          <svg
+            class="chev"
+            :class="{ up: openMenu === 'workspace' }"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+          >
+            <path d="M6 9l6 6 6-6" />
+          </svg>
+        </button>
+        <div v-if="openMenu === 'workspace'" class="menuList" role="listbox">
+          <button
+            v-for="(o, i) in workspaceOptions"
+            :key="o.value"
+            class="menuItem"
+            :class="{ selected: o.value === workspace, highlighted: i === highlighted }"
+            role="option"
+            :aria-selected="o.value === workspace"
+            @mouseenter="highlighted = i"
+            @click="pickOption('workspace', o.value)"
+          >
+            <span class="menuCheck">{{ o.value === workspace ? '✓' : '' }}</span>
+            <span class="menuItemMain">{{ o.label }}</span>
+          </button>
+        </div>
+      </div>
+      <div v-if="chat.mode === '任务'" class="menuWrap">
+        <button
+          class="tbtn menuBtn"
+          :class="{ open: openMenu === 'permission' }"
+          :title="t('chat.permission')"
+          aria-haspopup="listbox"
+          :aria-expanded="openMenu === 'permission'"
+          @click="toggleMenu('permission')"
+          @keydown="onMenuKey('permission', $event)"
+        >
+          <span class="menuBtnLabel">{{ triggerLabel('permission') }}</span>
+          <svg
+            class="chev"
+            :class="{ up: openMenu === 'permission' }"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+          >
+            <path d="M6 9l6 6 6-6" />
+          </svg>
+        </button>
+        <div v-if="openMenu === 'permission'" class="menuList" role="listbox">
+          <button
+            v-for="(o, i) in permissionOptions"
+            :key="o.value"
+            class="menuItem"
+            :class="{ selected: o.value === permission, highlighted: i === highlighted }"
+            role="option"
+            :aria-selected="o.value === permission"
+            @mouseenter="highlighted = i"
+            @click="pickOption('permission', o.value)"
+          >
+            <span class="menuCheck">{{ o.value === permission ? '✓' : '' }}</span>
+            <span class="menuItemMain">{{ o.label }}</span>
+          </button>
+        </div>
+      </div>
       <button
         class="tbtn"
         :class="{ on: deep }"
@@ -292,23 +494,51 @@ function voiceIn(): void {
       >
         {{ t('chat.deepThink') }}
       </button>
-      <!-- 模型下拉：选项只来自 GET /models，以模型名（modelName）为主、
-           服务名称辅助标注，个人模型再标来源；无可用模型时禁用占位 -->
-      <select
-        v-model="modelsStore.selectedId"
-        class="toolSelect modelSelect"
-        :title="t('chat.modelLabel')"
-        :disabled="!modelsStore.items.length"
-      >
-        <option v-if="!modelsStore.items.length" value="">
-          {{ modelsStore.loading ? t('chat.modelLoading') : t('chat.modelNone') }}
-        </option>
-        <option v-for="md in modelsStore.items" :key="md.id" :value="md.id">
-          {{ md.modelName }}（{{ md.name
-          }}<template v-if="md.source === 'personal'">
-            · {{ t('chat.modelSourcePersonal') }}</template>）
-        </option>
-      </select>
+      <!-- 模型下拉：自绘列表，选项只来自 GET /models，模型名为主、服务名称辅助、
+           个人模型标来源；无可用模型时按钮禁用显占位 -->
+      <div class="menuWrap">
+        <button
+          class="tbtn menuBtn modelBtn"
+          :class="{ open: openMenu === 'model' }"
+          :title="t('chat.modelLabel')"
+          :disabled="!modelsStore.items.length"
+          aria-haspopup="listbox"
+          :aria-expanded="openMenu === 'model'"
+          @click="toggleMenu('model')"
+          @keydown="onMenuKey('model', $event)"
+        >
+          <span class="menuBtnLabel">{{ triggerLabel('model') }}</span>
+          <svg
+            class="chev"
+            :class="{ up: openMenu === 'model' }"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+          >
+            <path d="M6 9l6 6 6-6" />
+          </svg>
+        </button>
+        <div v-if="openMenu === 'model'" class="menuList modelList" role="listbox">
+          <button
+            v-for="(o, i) in modelOptions"
+            :key="o.value"
+            class="menuItem"
+            :class="{
+              selected: o.value === modelsStore.selectedId,
+              highlighted: i === highlighted,
+            }"
+            role="option"
+            :aria-selected="o.value === modelsStore.selectedId"
+            @mouseenter="highlighted = i"
+            @click="pickOption('model', o.value)"
+          >
+            <span class="menuCheck">{{ o.value === modelsStore.selectedId ? '✓' : '' }}</span>
+            <span class="menuItemMain">{{ o.label }}</span>
+            <span class="menuItemSub">{{ o.sub }}</span>
+          </button>
+        </div>
+      </div>
       <button class="tbtn" @click="pickFiles">
         <AppIcon name="clip" /> {{ t('chat.upload') }}
       </button>
@@ -331,7 +561,7 @@ function voiceIn(): void {
       <button
         v-if="chat.generating"
         class="tbtn"
-        @click="chat.stopGen(); demo.toast(t('chat.stoppedToast'))"
+        @click="stopGenerating"
       >
         <AppIcon name="stop" /> {{ t('chat.stopGen') }}
       </button>
@@ -416,68 +646,103 @@ function voiceIn(): void {
     background: #f3f1ed;
     color: var(--sw-text-strong);
   }
-  // 工具行下拉（模型/工作区/权限同口径）：胶囊形、透明边框占位（聚焦时换色不跳动）、
-  // 透明底融入输入框，hover 浅底，focus 柔和橙色软环（既有 accent token），
-  // 自绘 chevron 与全局 select 同图（background 只写 background-color 切换，
-  // 不用简写冲掉 chevron 图）；文字过长省略号截断，不撑破工具行
-  .tools select.toolSelect {
-    appearance: none;
-    -webkit-appearance: none;
-    height: 32px;
-    padding: 0 26px 0 12px;
-    font-size: 12.5px;
-    line-height: 32px;
-    color: var(--sw-muted);
-    background-color: transparent;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2.5'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 9px center;
-    border: 1px solid transparent;
-    border-radius: 999px;
-    max-width: 150px;
-    // 窗口收窄时允许收缩并省略文字，而不是把工具行撑溢出
+  // 自绘下拉（模型/工作区/权限同口径）：按钮复用 tbtn 工具按钮样式，
+  // 弹出列表向上展开（输入框在窗口底部，向下会溢出），白底圆角阴影与既有卡片同口径；
+  // 选中项浅橙底+橙色勾选，悬停/键盘高亮浅底，不用原生 select 的蓝色高亮列表
+  .menuWrap {
+    position: relative;
     flex: 0 1 auto;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    cursor: pointer;
-    transition:
-      background-color 0.15s,
-      border-color 0.15s,
-      box-shadow 0.15s,
-      color 0.15s;
-    &:hover {
-      background-color: #f3f1ed;
-      color: var(--sw-text-strong);
+  }
+  .tools .menuBtn {
+    max-width: 150px;
+    .menuBtnLabel {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
-    // 聚焦（含键盘 focus-visible）：浅橙底 + 橙边 + 软环，去掉全局灰环
-    &:focus,
-    &:focus-visible {
-      outline: none;
-      background-color: var(--sw-accent-soft);
-      border-color: var(--sw-accent-border);
-      box-shadow: 0 0 0 3px var(--sw-accent-soft);
-      color: var(--sw-text-strong);
-    }
-    // 按下/展开下拉的激活态：同聚焦的浅橙底，不闪深色
-    &:active {
-      background-color: var(--sw-accent-soft);
-      color: var(--sw-text-strong);
-    }
-    // 无可用模型禁用态：淡显且 hover 不再变底色
-    &:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-      &:hover {
-        background-color: transparent;
-        color: var(--sw-muted);
+    .chev {
+      width: 12px;
+      height: 12px;
+      flex: none;
+      transition: transform 0.15s;
+      &.up {
+        transform: rotate(180deg);
       }
     }
+    // 展开态：浅底加深字色，与 tbtn 选中态同口径
+    &.open {
+      background: var(--sw-sidebar-hover);
+      color: var(--sw-text-strong);
+    }
   }
-  // 模型名通常较长（模型名+服务名称），上限比工作区/权限放宽，超出仍省略
-  .tools select.modelSelect {
+  // 模型名通常较长，按钮上限比工作区/权限放宽，超出仍省略
+  .tools .modelBtn {
     max-width: 190px;
+  }
+  .menuList {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 0;
+    z-index: 50;
+    min-width: 200px;
+    max-width: 300px;
+    max-height: 280px;
+    overflow-y: auto;
+    background: #fff;
+    border: 1px solid var(--sw-border);
+    border-radius: 12px;
+    box-shadow: 0 12px 36px #1f293714;
+    padding: 6px;
+  }
+  .tools .menuItem {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    height: auto;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--sw-text);
+    text-align: left;
+    justify-content: flex-start;
+    white-space: nowrap;
+    // 悬停/键盘高亮：浅底，与工具按钮 hover 同口径
+    &:hover,
+    &.highlighted {
+      background: #f3f1ed;
+    }
+    // 选中项：浅橙底，勾选与主文案橙色系
+    &.selected {
+      background: var(--sw-accent-soft);
+      .menuCheck {
+        color: var(--sw-accent);
+      }
+      .menuItemMain {
+        color: var(--sw-accent-hover);
+        font-weight: 600;
+      }
+    }
+    .menuCheck {
+      width: 14px;
+      flex: none;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .menuItemMain {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .menuItemSub {
+      color: var(--sw-faint);
+      font-size: 12px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
   }
   .tbtn:disabled {
     opacity: 0.45;

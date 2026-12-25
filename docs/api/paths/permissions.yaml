@@ -311,7 +311,7 @@ paths:
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
         '409':
-          description: 不能降级或停用唯一管理员
+          description: 唯一管理员不能降级自己，须先把别人设为管理员（本接口 role 传 admin）
           content:
             application/json:
               schema:
@@ -343,7 +343,7 @@ paths:
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
         '409':
-          description: 不能停用唯一管理员
+          description: 唯一管理员不能停用自己，须先把别人设为管理员（PATCH /admin/users/{userId} role 传 admin）；多管理员时可停用自己
           content:
             application/json:
               schema:
@@ -632,6 +632,12 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Forbidden'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 授权已撤销或已过期，不能重复撤销
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
 components:
   parameters:
     # 角色标识路径参数。

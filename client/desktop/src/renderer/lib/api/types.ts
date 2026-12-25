@@ -19,6 +19,11 @@ export interface User {
   registeredPlatform?: 'desktop' | 'web' | 'mobile'
   /** 头像地址（契约 User.avatarUrl）：未设置时为 null 或缺省，界面显示姓名首字默认头像。 */
   avatarUrl?: string | null
+  /**
+   * 是否必须先改密码（契约 User.mustChangePassword）：管理员建号首次登录为 true，
+   * 前端门禁强制改密后才进主界面；旧服务端未返回时缺省按 false 处理。
+   */
+  mustChangePassword?: boolean
 }
 
 /**

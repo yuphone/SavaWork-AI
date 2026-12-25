@@ -1,29 +1,84 @@
 <script setup lang="ts">
 // 文件职责：管理员「管理」页面（仅管理员可见），单页内按 sec 切换多个子页面：管理首页（用量统计入口）、
 // 企业资料库、低分回答、操作记录（审计）、员工对话、管人（角色与员工）、权限审批。
-// 数据全部来自演示 store（demo），所有管理动作都通过 demo.addAudit 留痕；正式版应改为服务端接口且审计不可删。
+// 管人与权限审批已接权限域真实接口（lib/api/permissions），审计由服务端记录；
+// 资料库、低分、审计、员工对话仍是演示数据，等各自域接入时再换。
 // 初始子页面由路由 query.sec 决定，便于从其它入口直达（如直达资料库）。
-import { computed, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import Modal from '@/components/Modal.vue'
 import Pager from '@/components/Pager.vue'
-import { useDemoStore, type ApplyItem } from '@/lib/demo/store'
+import { useDemoStore } from '@/lib/demo/store'
+import { useAuthStore } from '@/features/auth/store'
 import { confirmDialog } from '@/components/confirm'
+import { formatDateOnly, formatDateTime } from '@/lib/format'
+import { ApiError } from '@/lib/api/client'
+import {
+  apiErrorMessage,
+  approveAccessRequest,
+  createAdminUser,
+  createRole,
+  deleteRole,
+  disableAdminUser,
+  enableAdminUser,
+  listAdminAccessRequests,
+  listAdminUsers,
+  listAllAdminUsers,
+  listGrants,
+  listRoles,
+  rejectAccessRequest,
+  revokeGrant,
+  setRoleMembers,
+  updateAdminUser,
+  updateRole,
+  type AccessRequest,
+  type AccessTargetType,
+  type AdminUser,
+  type DeptRole,
+  type Grant,
+} from '@/lib/api/permissions'
 
-// 演示数据 store：资料库、角色、员工、申请、低分回答、审计记录与 toast/addAudit 等共享状态与动作。
+// 演示数据 store：资料库、低分回答、审计记录与 toast/addAudit 等共享状态与动作（管人/审批已接真实接口）。
 const demo = useDemoStore()
+// 登录态 store：待审批角标数与刷新（侧栏/管理首页共用同一计数）。
+const auth = useAuthStore()
 // 国际化取词函数：界面框架文案统一走 admin 语言包（通用词走 common），切语言即时生效。
-const { t } = useI18n()
+const { t, locale } = useI18n()
+// 路由跳转：自己降级/停用或身份已被改掉时离开管理页，不停留在无权空列表
+const router = useRouter()
 // 当前路由：读 query.sec 决定进入管理页时先打开哪个子页面。
 const route = useRoute()
 // 当前子页面标识：home 管理首页 / lib 资料库 / low 低分回答 / audit 操作记录 / emp 员工对话列表 /
 // empConv 员工对话详情 / people 管人 / apply 权限审批（模板 v-else 兜底）；缺省 home。
 const sec = ref((route.query.sec as string) || 'home')
-// 切换到指定子页面。参数 s：子页面标识（见 sec 说明）。无返回值。
+// 切换到指定子页面：管人/权限审批切入时拉真实接口数据。参数 s：子页面标识（见 sec 说明）。无返回值。
 function show(s: string): void {
   sec.value = s
+  if (s === 'people') void loadPeople()
+  if (s === 'apply') {
+    void loadApplies()
+    void loadGrants()
+  }
 }
+// 语言切换后重拉当前子页面数据：避免旧语言错误文案残留或列表停在空状态，
+// 失败会走持久错误条提示，不静默空列表。
+watch(locale, () => {
+  if (sec.value === 'people') void loadPeople()
+  if (sec.value === 'apply') {
+    void loadApplies()
+    void loadGrants()
+  }
+})
+// 进入管理页时：拉待审批数供首页角标，直达管人/审批子页面时一并拉数据。
+onMounted(() => {
+  void loadPendingCount()
+  if (sec.value === 'people') void loadPeople()
+  if (sec.value === 'apply') {
+    void loadApplies()
+    void loadGrants()
+  }
+})
 
 // 以下为枚举展示映射：状态/类型/角色等数据值被筛选与逻辑比较依赖，保持中文原值不变，
 // 仅在展示层按值取当前语言文案；未收录的值（演示部门名、未知状态等）原样返回。
@@ -90,24 +145,30 @@ function auditOpLabel(op: string): string {
   const key = map[op]
   return key ? t(key) : op
 }
-// 员工在职状态的展示名：「已离职」与默认「在职」取词。
-// 参数 status：员工状态数据值；返回值：展示文案。
-function staffStatusLabel(status: string): string {
-  return status === '已离职' ? t('admin.people.statusLeft') : t('admin.people.statusActive')
+// 员工账号状态的展示名：active 在职、disabled 已停用。
+// 参数 status：契约状态枚举；返回值：展示文案。
+function staffStatusLabel(status: AdminUser['status']): string {
+  return status === 'disabled' ? t('admin.people.statusDisabled') : t('admin.people.statusActive')
 }
-// 权限申请状态的展示名：解析带后缀的状态（已批准·长期/至日期、已驳回：理由）后组装，
-// 理由等演示内容原样保留；未知状态原样展示。参数 status：申请状态数据值；返回值：展示文案。
-function applyStatusLabel(status: string): string {
-  if (status === '待审批') return t('admin.apply.statusPending')
-  if (status === '已批准 · 长期') return t('admin.apply.statusApprovedLong')
-  if (status.startsWith('已批准 · 至 '))
-    return t('admin.apply.statusApprovedUntil', { date: status.slice('已批准 · 至 '.length) })
-  if (status === '已批准') return t('admin.apply.statusApproved')
-  if (status.startsWith('已驳回：'))
-    return t('admin.apply.statusRejectedReason', { reason: status.slice('已驳回：'.length) })
-  if (status === '已驳回') return t('admin.apply.statusRejected')
-  if (status === '已撤销') return t('admin.apply.statusRevoked')
-  return status
+// 权限申请状态的展示名：用结构化字段组装（已批准带到期日/长期、已驳回带理由）。
+// 参数 a：申请条目；返回值：展示文案。
+function applyStatusLabel(a: AccessRequest): string {
+  if (a.status === 'pending') return t('admin.apply.statusPending')
+  if (a.status === 'approved') {
+    return a.expiresAt
+      ? t('admin.apply.statusApprovedUntil', { date: formatDateOnly(a.expiresAt) })
+      : t('admin.apply.statusApprovedLong')
+  }
+  return a.rejectReason
+    ? t('admin.apply.statusRejectedReason', { reason: a.rejectReason })
+    : t('admin.apply.statusRejected')
+}
+// 申请/授权对象类型的展示名：资料/数据库/其他。
+// 参数 type：契约 targetType 枚举；返回值：展示文案。
+function targetTypeLabel(type: AccessTargetType): string {
+  if (type === 'document') return t('admin.apply.targetDocument')
+  if (type === 'database') return t('admin.apply.targetDatabase')
+  return t('admin.apply.targetOther')
 }
 // 员工对话类型的展示名：「聊天/任务」取词，其余原样展示。
 // 参数 kind：对话类型数据值；返回值：展示文案。
@@ -116,18 +177,14 @@ function convKindLabel(kind: string): string {
   if (kind === '任务') return t('admin.emp.kindTask')
   return kind
 }
-// 授权有效期的展示名：已知档位取词，未知档位原样展示。
-// 参数 v：有效期数据值；返回值：展示文案。
+// 授权有效期的展示名：契约四档 7 天/30 天/90 天/长期。
+// 参数 v：有效期档位（'7'/'30'/'90'/'long'）；返回值：展示文案。
 function validityLabel(v: string): string {
   const map: Record<string, string> = {
-    '1 天': 'admin.apply.validity1d',
-    '3 天': 'admin.apply.validity3d',
-    '7 天': 'admin.apply.validity7d',
-    '1 个月': 'admin.apply.validity1m',
-    '3 个月': 'admin.apply.validity3m',
-    半年: 'admin.apply.validity6m',
-    '1 年': 'admin.apply.validity1y',
-    长期: 'admin.apply.validityLong',
+    '7': 'admin.apply.validity7d',
+    '30': 'admin.apply.validity30d',
+    '90': 'admin.apply.validity90d',
+    long: 'admin.apply.validityLong',
   }
   const key = map[v]
   return key ? t(key) : v
@@ -462,182 +519,666 @@ function openEmpConv(who: string, title: string): void {
   show('empConv')
 }
 
-// 以下为管人子页面：先建部门/角色再把员工放进角色，授权按角色走；含角色增删改名与员工调岗、离职、恢复入职。
+// 以下为管人子页面（真实接口）：部门角色增删改与成员整体替换、员工建号/编辑/停用恢复。
+// 把别人设为管理员在编辑员工的系统身份处改；唯一管理员停用/降级服务端 409，文案以服务端为准。
 /* ---------- 管人 ---------- */
-// 管人页当前页签：role 角色管理 / staff 员工角色调整。
+// 管人页当前页签：role 角色管理 / staff 员工管理。
 const peopleTab = ref<'role' | 'staff'>('role')
-// 新建角色的名称输入框值。
+// 部门角色列表（GET /roles 全量），成员人数含停用员工。
+const roles = ref<DeptRole[]>([])
+// 全部员工名单（逐页拉完）：角色成员展示与设置成员多选要用，含停用分类展示。
+const allUsers = ref<AdminUser[]>([])
+// 管人数据加载中标记，表格空状态区分加载中与真无数据。
+const peopleLoading = ref(false)
+// 管人页持久错误文案：加载/操作失败时常驻页面顶部错误条（toast 只有几秒易错过），
+// 成功刷新后清除；空列表时表格内也显示它，不静默装作无数据。
+const peopleError = ref('')
+// 新建角色的名称与说明输入值；creatingRole 为提交中标记防重复提交。
 const newRole = ref('')
-// 员工列表状态：staffSearch 姓名搜索关键词；staffPage 当前页码（从 1 起）；staffPer 每页条数，默认 10（可选 10/20/30/50/100）。
+const newRoleDesc = ref('')
+const creatingRole = ref(false)
+// 员工列表筛选：staffSearch 姓名/邮箱关键词；staffStatus 状态筛选（空为全部）；
+// staffRoleId 部门角色筛选（空为全部）。
 const staffSearch = ref('')
+const staffStatus = ref<'' | AdminUser['status']>('')
+const staffRoleId = ref('')
+// 员工列表分页：staffPage 当前页码（从 1 起）；staffPer 每页条数默认 10；
+// staffRows 本页员工；staffTotal 符合筛选的总人数；staffLoading 加载中标记。
 const staffPage = ref(1)
 const staffPer = ref(10)
-// 取某角色的在职成员姓名列表（已离职不计入），供角色表展示成员与人数、删除角色前判空。
-// 参数 r：角色名；返回值：成员姓名数组。
-const roleMembers = (r: string) =>
-  demo.staff.filter((x) => x.role === r && x.status !== '已离职').map((x) => x.name)
-// 计算属性：按姓名关键词过滤后的员工全集，表格总数与分页以它为准。
-const staffList = computed(() =>
-  demo.staff.filter((x) => x.name.includes(staffSearch.value.trim())),
-)
-// 计算属性：当前页要渲染的员工行，即 staffList 按 staffPage/staffPer 切片的结果。
-const staffRows = computed(() =>
-  staffList.value.slice((staffPage.value - 1) * staffPer.value, staffPage.value * staffPer.value),
-)
-// 正在改名的角色名；为 null 表示没有行处于改名编辑态。点击角色名进入编辑，失焦/回车保存，Esc 取消。
-const editingRole = ref<string | null>(null)
-// 角色改名输入框的编辑值，进入编辑时以原角色名初始化。
-const roleEditText = ref('')
-// 新建角色：名称为空时 toast 拦截；否则追加角色、清空输入、写审计并 toast。无参数（读 newRole）；无返回值。
-function addRole(): void {
-  // 去首尾空格后的新角色名，作为实际创建与审计的值。
-  const v = newRole.value.trim()
-  if (!v) return demo.toast(t('admin.people.enterRoleToast'))
-  demo.roles.push(v)
-  newRole.value = ''
-  demo.addAudit('新建角色', v)
-  demo.toast(t('admin.people.roleCreatedToast', { role: v }))
+const staffRows = ref<AdminUser[]>([])
+const staffTotal = ref(0)
+const staffLoading = ref(false)
+// 计算属性：角色标识到角色名的映射，员工部门角色列与筛选回显共用。
+const roleNameById = computed(() => new Map(roles.value.map((r) => [r.id, r.name])))
+// 取某角色的成员员工（含停用），供角色表成员列分类展示。
+// 参数 roleId：角色标识；返回值：成员员工数组。
+const membersOf = (roleId: string) => allUsers.value.filter((u) => u.roleIds.includes(roleId))
+// 角色成员展示文案：正常成员直接列名，停用成员名后标「已停用」分类展示，无成员给空提示。
+// 参数 role：角色条目；返回值：成员列文案。
+function memberText(role: DeptRole): string {
+  // mem：该角色全部成员（含停用）
+  const mem = membersOf(role.id)
+  if (!mem.length) return t('admin.people.noMembers')
+  return mem
+    .map((u) =>
+      u.status === 'disabled' ? `${u.name}（${t('admin.people.memberDisabledTag')}）` : u.name,
+    )
+    .join(t('admin.people.memberSeparator'))
 }
-// 保存角色改名：空名/未改动直接放弃，重名 toast 拦截；改名需同步三处——角色清单、员工所属角色、资料可见范围，
-// 保证授权关系不因改名断裂，最后写审计。参数 old：原角色名。无返回值。
-function saveRoleRename(old: string): void {
-  if (editingRole.value !== old) return
-  // 去首尾空格后的新角色名。
-  const n = roleEditText.value.trim()
-  editingRole.value = null
-  if (!n || n === old) return
-  if (demo.roles.includes(n)) return demo.toast(t('admin.people.roleExistsToast'))
-  demo.roles = demo.roles.map((x) => (x === old ? n : x))
-  demo.staff.forEach((x) => {
-    if (x.role === old) x.role = n
-  })
-  demo.library.forEach((x) => {
-    x.scope = x.scope
-      .split(' / ')
-      .map((y) => (y === old ? n : y))
-      .join(' / ')
-  })
-  demo.addAudit('角色改名', `${old} → ${n}`)
-  demo.toast(t('admin.people.roleRenamedToast', { role: n }))
+// 员工所属部门角色展示文案：角色名以分隔符拼接，无角色显示「无」。
+// 参数 u：员工条目；返回值：部门角色列文案。
+function deptRoleNames(u: AdminUser): string {
+  // names：员工角色标识映射出的角色名（已删角色查不到名则跳过）
+  const names = u.roleIds.map((id) => roleNameById.value.get(id)).filter(Boolean)
+  return names.length
+    ? names.join(t('admin.people.memberSeparator'))
+    : t('admin.people.noDeptRoles')
 }
-// 删除角色：仍有在职成员时 toast 拦截（先把人挪走）；系统角色在模板层已禁用删除。应用内确认后移除、写审计并 toast。
-// 参数 r：角色名。返回 Promise，确认框等待期间挂起。
-async function delRole(r: string): Promise<void> {
-  // 该角色的在职成员，用于判空与提示人数。
-  const mem = roleMembers(r)
-  if (mem.length)
-    return demo.toast(t('admin.people.roleNotEmptyToast', { role: r, count: mem.length }))
-  if (!(await confirmDialog({ message: t('admin.people.delRoleConfirm', { role: r }), danger: true }))) return
-  demo.roles = demo.roles.filter((x) => x !== r)
-  demo.addAudit('删除角色', r)
-  demo.toast(t('admin.people.roleDeletedToast', { role: r }))
-}
-// 调整员工角色（调岗）：权限随角色变化，写审计并 toast。参数 name：员工姓名；role：目标角色。无返回值。
-function setStaffRole(name: string, role: string): void {
-  // 目标员工对象（姓名来自表格行，必然存在）。
-  const s = demo.staff.find((x) => x.name === name)!
-  // 调整前的角色，写入审计以便追溯。
-  const old = s.role
-  s.role = role
-  demo.addAudit('调整员工角色', `${name}：${old} → ${role}`)
-  demo.toast(t('admin.people.staffRoleToast', { name, role: roleLabel(role) }))
-}
-// 办理员工离职：应用内确认后账号停用、权限全部收回（状态置已离职），对话记录保留供审计；写审计并 toast。
-// 参数 name：员工姓名。返回 Promise，确认框等待期间挂起。
-async function quitStaff(name: string): Promise<void> {
-  // 目标员工对象（姓名来自表格行，必然存在）。
-  const s = demo.staff.find((x) => x.name === name)!
-  if (!(await confirmDialog({ message: t('admin.people.quitConfirm', { name }), danger: true }))) return
-  s.status = '已离职'
-  demo.addAudit('员工离职', `${name}（${s.email}）账号停用、权限收回`)
-  demo.toast(t('admin.people.quitToast', { name }))
-}
-// 恢复员工入职：应用内确认后账号重新启用，角色先恢复为普通员工（最基础权限），需要其它权限再重新分配；写审计并 toast。
-// 参数 name：员工姓名。返回 Promise，确认框等待期间挂起。
-async function rehireStaff(name: string): Promise<void> {
-  // 目标员工对象（姓名来自表格行，必然存在）。
-  const s = demo.staff.find((x) => x.name === name)!
-  if (!(await confirmDialog({ message: t('admin.people.rehireConfirm', { name }) }))) return
-  s.status = '在职'
-  s.role = '普通员工'
-  demo.addAudit('员工恢复入职', `${name}（${s.email}）账号重新启用，角色为普通员工`)
-  demo.toast(t('admin.people.rehireToast', { name }))
+// 系统身份展示文案：admin 管理员、employee 员工。
+// 参数 role：契约系统身份枚举；返回值：展示文案。
+function identityLabel(role: AdminUser['role']): string {
+  return role === 'admin' ? t('admin.people.identityAdmin') : t('admin.people.identityEmployee')
 }
 
-// 以下为权限审批子页面：批准（选有效期）/驳回（填理由）/撤销员工的资料查看申请，全部留审计。
+/**
+ * 403 后核对自己当前身份：身份可能刚被自己或他人改掉，本地缓存 role 已过期。
+ * 拉 /me 以服务端为准；已不是管理员则提示并离开管理页，避免停留在无权空列表。
+ * @param err 捕获到的错误。
+ * @returns true 表示已确认不再是管理员并已跳转，调用方不用再报普通错误。
+ */
+async function leaveIfNoLongerAdmin(err: unknown): Promise<boolean> {
+  if (!(err instanceof ApiError) || err.status !== 403) return false
+  // me：服务端当前个人信息，role 以此为准不信本地缓存
+  const me = await auth.refreshMe()
+  if (!me || me.role === 'admin') return false
+  demo.toast(t('admin.people.noLongerAdminToast'))
+  await router.push('/')
+  return true
+}
+/**
+ * 报告管人页错误：持久错误条 + toast 双提示，403 先核对身份是否已变更。
+ * @param err 捕获到的错误，文案经 apiErrorMessage（403/409 用服务端 message）。
+ */
+async function reportPeopleError(err: unknown): Promise<void> {
+  if (await leaveIfNoLongerAdmin(err)) return
+  peopleError.value = apiErrorMessage(err, t)
+  demo.toast(peopleError.value)
+}
+/** 拉角色列表与全部员工名单（成员展示/多选用）；失败走持久错误条，不抛给操作流程。 */
+async function loadRolesAndUsers(): Promise<void> {
+  try {
+    // [roleList, userList]：角色全量与员工全量并行拉取
+    const [roleList, userList] = await Promise.all([listRoles(), listAllAdminUsers()])
+    roles.value = roleList
+    allUsers.value = userList
+    peopleError.value = ''
+  } catch (err) {
+    // 刷新失败只报刷新错误，不抛回操作流程把已成功的操作误报成失败
+    await reportPeopleError(err)
+  }
+}
+/** 拉员工列表本页：带筛选与分页参数调真实接口；失败按状态码 toast。 */
+async function loadStaff(): Promise<void> {
+  staffLoading.value = true
+  try {
+    // result：本页员工与总数
+    const result = await listAdminUsers({
+      ...(staffStatus.value ? { status: staffStatus.value } : {}),
+      ...(staffRoleId.value ? { roleId: staffRoleId.value } : {}),
+      ...(staffSearch.value.trim() ? { keyword: staffSearch.value.trim() } : {}),
+      page: staffPage.value,
+      pageSize: staffPer.value,
+    })
+    staffRows.value = result.items
+    staffTotal.value = result.total
+    peopleError.value = ''
+  } catch (err) {
+    await reportPeopleError(err)
+  } finally {
+    staffLoading.value = false
+  }
+}
+/** 进入管人页拉全部数据：角色、全部员工、员工本页；任一失败 toast 准确提示。 */
+async function loadPeople(): Promise<void> {
+  peopleLoading.value = true
+  try {
+    await loadRolesAndUsers()
+  } finally {
+    peopleLoading.value = false
+  }
+  // 已确认不再是管理员并跳转时不再拉员工列表，避免二次 403 覆盖提示
+  if (auth.isAdmin) await loadStaff()
+}
+// 员工分页变化重新拉本页（仅在管人子页面时，避免其他子页面误触发）。
+watch([staffPage, staffPer], () => {
+  if (sec.value === 'people') void loadStaff()
+})
+/** 员工筛选变化：回第一页并拉取（已在第一页时直接拉）。 */
+function staffFilterChanged(): void {
+  if (staffPage.value !== 1) staffPage.value = 1
+  else void loadStaff()
+}
+
+/** 新建角色：名称为空先拦截；成功清空输入并刷新角色与成员名单，409 重名提示服务端文案。 */
+async function addRole(): Promise<void> {
+  // v：去首尾空格后的新角色名
+  const v = newRole.value.trim()
+  if (!v) return demo.toast(t('admin.people.enterRoleToast'))
+  if (creatingRole.value) return
+  creatingRole.value = true
+  try {
+    await createRole(v, newRoleDesc.value)
+    newRole.value = ''
+    newRoleDesc.value = ''
+    demo.toast(t('admin.people.roleCreatedToast', { role: v }))
+    await loadRolesAndUsers()
+  } catch (err) {
+    await reportPeopleError(err)
+  } finally {
+    creatingRole.value = false
+  }
+}
+// 编辑角色弹框状态：roleEditOpen 是否打开；roleEditItem 正在编辑的角色；
+// roleEditName/roleEditDesc 名称与说明编辑值；savingRole 提交中标记。
+const roleEditOpen = ref(false)
+const roleEditItem = ref<DeptRole | null>(null)
+const roleEditName = ref('')
+const roleEditDesc = ref('')
+const savingRole = ref(false)
+/**
+ * 打开编辑角色弹框并回填名称与说明。
+ * @param role 要编辑的角色条目。
+ */
+function openEditRole(role: DeptRole): void {
+  roleEditItem.value = role
+  roleEditName.value = role.name
+  roleEditDesc.value = role.description ?? ''
+  roleEditOpen.value = true
+}
+/** 保存角色改名/说明：只改角色本身，成员与资料范围按 ID 引用不受影响；重名 409 提示服务端文案。 */
+async function saveEditRole(): Promise<void> {
+  // item：正在编辑的角色（打开弹框时已赋值）
+  const item = roleEditItem.value
+  if (!item) return
+  // name：去首尾空格后的新名称，空名拦截
+  const name = roleEditName.value.trim()
+  if (!name) return demo.toast(t('admin.people.enterRoleToast'))
+  if (savingRole.value) return
+  savingRole.value = true
+  try {
+    await updateRole(item.id, { name, description: roleEditDesc.value.trim() })
+    roleEditOpen.value = false
+    demo.toast(t('admin.people.roleSavedToast', { role: name }))
+    await loadRolesAndUsers()
+    await loadStaff()
+  } catch (err) {
+    await reportPeopleError(err)
+  } finally {
+    savingRole.value = false
+  }
+}
+/**
+ * 删除角色：有成员也允许删，确认框提示成员人数（含停用）与权限影响；
+ * 逻辑删除，成员失去该角色的资料可见权限。
+ * @param role 要删除的角色条目。
+ */
+async function delRole(role: DeptRole): Promise<void> {
+  if (
+    !(await confirmDialog({
+      message: t('admin.people.delRoleConfirmCount', { role: role.name, count: role.memberCount }),
+      danger: true,
+    }))
+  )
+    return
+  try {
+    await deleteRole(role.id)
+    demo.toast(t('admin.people.roleDeletedToast', { role: role.name }))
+    await loadRolesAndUsers()
+    await loadStaff()
+  } catch (err) {
+    await reportPeopleError(err)
+  }
+}
+// 设置成员弹框状态：membersOpen 是否打开；membersRole 目标角色；membersSel 勾选的员工标识；
+// membersSearch 成员搜索关键词；savingMembers 提交中标记。
+const membersOpen = ref(false)
+const membersRole = ref<DeptRole | null>(null)
+const membersSel = ref<string[]>([])
+const membersSearch = ref('')
+const savingMembers = ref(false)
+// 计算属性：成员多选候选名单，按姓名/邮箱关键词过滤全部员工（含停用，标注状态）。
+const memberCandidates = computed(() => {
+  // kw：去首尾空格的小写关键词，姓名与邮箱都可搜
+  const kw = membersSearch.value.trim().toLowerCase()
+  if (!kw) return allUsers.value
+  return allUsers.value.filter(
+    (u) => u.name.toLowerCase().includes(kw) || u.email.toLowerCase().includes(kw),
+  )
+})
+/**
+ * 打开设置成员弹框：以当前成员（含停用）预勾选，保存时整体替换。
+ * @param role 目标角色条目。
+ */
+function openMembers(role: DeptRole): void {
+  membersRole.value = role
+  membersSel.value = membersOf(role.id).map((u) => u.id)
+  membersSearch.value = ''
+  membersOpen.value = true
+}
+/**
+ * 勾选/取消一个成员。
+ * @param userId 员工标识。
+ * @param checked 勾选后状态。
+ */
+function toggleMember(userId: string, checked: boolean): void {
+  membersSel.value = checked
+    ? [...membersSel.value, userId]
+    : membersSel.value.filter((id) => id !== userId)
+}
+/** 保存角色成员：整体替换提交，成功刷新角色人数、成员名单与员工本页。 */
+async function saveMembers(): Promise<void> {
+  // role：目标角色（打开弹框时已赋值）
+  const role = membersRole.value
+  if (!role || savingMembers.value) return
+  savingMembers.value = true
+  try {
+    await setRoleMembers(role.id, membersSel.value)
+    membersOpen.value = false
+    demo.toast(
+      t('admin.people.membersSavedToast', { role: role.name, count: membersSel.value.length }),
+    )
+    await loadRolesAndUsers()
+    await loadStaff()
+  } catch (err) {
+    await reportPeopleError(err)
+  } finally {
+    savingMembers.value = false
+  }
+}
+
+// 创建员工弹框状态：staffCreateOpen 是否打开；createName/createEmail/createPassword
+// 姓名/邮箱/初始密码；createIdentity 系统身份；createRoleIds 部门角色多选；creatingStaff 提交中标记。
+const staffCreateOpen = ref(false)
+const createName = ref('')
+const createEmail = ref('')
+const createPassword = ref('')
+const createIdentity = ref<AdminUser['role']>('employee')
+const createRoleIds = ref<string[]>([])
+const creatingStaff = ref(false)
+/** 打开创建员工弹框并清空表单，避免残留误提交。 */
+function openCreateStaff(): void {
+  createName.value = ''
+  createEmail.value = ''
+  createPassword.value = ''
+  createIdentity.value = 'employee'
+  createRoleIds.value = []
+  staffCreateOpen.value = true
+}
+/**
+ * 勾选/取消创建表单的一个部门角色。
+ * @param roleId 角色标识。
+ * @param checked 勾选后状态。
+ */
+function toggleCreateRole(roleId: string, checked: boolean): void {
+  createRoleIds.value = checked
+    ? [...createRoleIds.value, roleId]
+    : createRoleIds.value.filter((id) => id !== roleId)
+}
+/**
+ * 提交创建员工：本地校验姓名、邮箱、初始密码长度后调真实接口；
+ * 成功员工首次登录强制改密，409 邮箱已注册提示服务端文案。
+ */
+async function submitCreateStaff(): Promise<void> {
+  if (!createName.value.trim()) return demo.toast(t('admin.people.enterStaffName'))
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(createEmail.value.trim()))
+    return demo.toast(t('admin.people.enterStaffEmail'))
+  if (createPassword.value.length < 8) return demo.toast(t('auth.passwordMin'))
+  if (creatingStaff.value) return
+  creatingStaff.value = true
+  try {
+    await createAdminUser({
+      email: createEmail.value.trim(),
+      name: createName.value.trim(),
+      password: createPassword.value,
+      role: createIdentity.value,
+      roleIds: createRoleIds.value,
+    })
+    staffCreateOpen.value = false
+    demo.toast(t('admin.people.staffCreatedToast', { name: createName.value.trim() }))
+    await loadRolesAndUsers()
+    await loadStaff()
+  } catch (err) {
+    await reportPeopleError(err)
+  } finally {
+    creatingStaff.value = false
+  }
+}
+
+// 编辑员工弹框状态：staffEditOpen 是否打开；staffEditItem 正在编辑的员工；
+// editName 姓名；editIdentity 系统身份（把别人设为管理员改这里）；
+// editRoleIds 部门角色多选；savingStaff 提交中标记。
+const staffEditOpen = ref(false)
+const staffEditItem = ref<AdminUser | null>(null)
+const editName = ref('')
+const editIdentity = ref<AdminUser['role']>('employee')
+const editRoleIds = ref<string[]>([])
+const savingStaff = ref(false)
+/**
+ * 打开编辑员工弹框并回填姓名、系统身份与部门角色。
+ * @param u 要编辑的员工条目。
+ */
+function openEditStaff(u: AdminUser): void {
+  staffEditItem.value = u
+  editName.value = u.name
+  editIdentity.value = u.role
+  editRoleIds.value = [...u.roleIds]
+  staffEditOpen.value = true
+}
+/**
+ * 勾选/取消编辑表单的一个部门角色。
+ * @param roleId 角色标识。
+ * @param checked 勾选后状态。
+ */
+function toggleEditRole(roleId: string, checked: boolean): void {
+  editRoleIds.value = checked
+    ? [...editRoleIds.value, roleId]
+    : editRoleIds.value.filter((id) => id !== roleId)
+}
+/**
+ * 保存员工修改：姓名、系统身份、部门角色整体提交；
+ * 唯一管理员降级自己服务端 409，文案以服务端为准准确提示。
+ */
+async function submitEditStaff(): Promise<void> {
+  // item：正在编辑的员工（打开弹框时已赋值）
+  const item = staffEditItem.value
+  if (!item) return
+  if (!editName.value.trim()) return demo.toast(t('admin.people.enterStaffName'))
+  if (savingStaff.value) return
+  savingStaff.value = true
+  try {
+    // updated：服务端返回的修改后员工，自己身份以此与 /me 为准
+    const updated = await updateAdminUser(item.id, {
+      name: editName.value.trim(),
+      role: editIdentity.value,
+      roleIds: editRoleIds.value,
+    })
+    staffEditOpen.value = false
+    // 编辑的是自己：先同步本地登录态再决定去留，多管理员时降级自己是成功操作，
+    // 不能再拉管理员列表把随后的 403 误报成降级失败
+    if (auth.user && item.id === auth.user.id) {
+      // me：服务端当前个人信息；拉不到用接口返回的身份兜底
+      const me = await auth.refreshMe()
+      if (!me) auth.applySelfIdentity(updated.name, updated.role)
+      if (!auth.isAdmin) {
+        demo.toast(t('admin.people.selfDemotedToast'))
+        await router.push('/')
+        return
+      }
+    }
+    demo.toast(t('admin.people.staffSavedToast', { name: editName.value.trim() }))
+    await loadRolesAndUsers()
+    await loadStaff()
+  } catch (err) {
+    await reportPeopleError(err)
+  } finally {
+    savingStaff.value = false
+  }
+}
+/**
+ * 停用员工：确认后调真实接口，立即不能登录、全部设备下线；
+ * 唯一管理员停用自己服务端 409，文案以服务端为准。
+ * @param u 要停用的员工条目。
+ */
+async function disableStaff(u: AdminUser): Promise<void> {
+  if (
+    !(await confirmDialog({
+      message: t('admin.people.disableConfirm', { name: u.name }),
+      danger: true,
+    }))
+  )
+    return
+  try {
+    await disableAdminUser(u.id)
+    // 停用的是自己（多管理员时允许）：服务端已吊销全部令牌，
+    // 直接清本地登录态回登录页，不再拉管理员列表误报失败
+    if (auth.user && u.id === auth.user.id) {
+      demo.toast(t('admin.people.selfDisabledToast'))
+      await auth.logout()
+      await router.push('/login')
+      return
+    }
+    demo.toast(t('admin.people.disableToast', { name: u.name }))
+    await loadRolesAndUsers()
+    await loadStaff()
+  } catch (err) {
+    await reportPeopleError(err)
+  }
+}
+/**
+ * 恢复员工：确认后调真实接口，部门角色与个人授权原样保留。
+ * @param u 要恢复的员工条目。
+ */
+async function enableStaff(u: AdminUser): Promise<void> {
+  if (!(await confirmDialog({ message: t('admin.people.enableConfirm', { name: u.name }) }))) return
+  try {
+    await enableAdminUser(u.id)
+    demo.toast(t('admin.people.enableToast', { name: u.name }))
+    await loadRolesAndUsers()
+    await loadStaff()
+  } catch (err) {
+    await reportPeopleError(err)
+  }
+}
+
+// 以下为权限审批子页面（真实接口）：申请列表批准（选有效期）/驳回（填理由），
+// 个人授权列表与撤销；全部留服务端审计，重复审批/重复撤销 409 文案以服务端为准。
 /* ---------- 权限审批 ---------- */
-// 审批列表筛选条件：applySearch 员工姓名关键词；applyStatus 状态筛选（全部状态/待审批/已批准/已驳回/已撤销，
-// 按状态文案前缀匹配，兼容「已批准 · 至 日期」「已驳回：理由」等带后缀的状态）。
-const applySearch = ref('')
-const applyStatus = ref('全部状态')
-// 审批列表分页：applyPage 当前页码（从 1 起）；applyPer 每页条数，默认 10（可选 10/20/30/50/100）。
+// 审批列表状态筛选：契约缺省 pending，页面显式传所选状态，默认看待审批。
+const applyStatus = ref<AccessRequest['status']>('pending')
+// 审批列表分页：applyPage 当前页码（从 1 起）；applyPer 每页条数默认 10；
+// applyRows 本页申请；applyTotal 符合筛选总数；applyLoading 加载中标记。
 const applyPage = ref(1)
 const applyPer = ref(10)
-// 计算属性：按员工与状态过滤后的申请全集，表格总数与分页以它为准。
-const applyList = computed(() =>
-  demo.applies.filter(
-    (a) =>
-      a.who.includes(applySearch.value.trim()) &&
-      (applyStatus.value === '全部状态' || a.status.startsWith(applyStatus.value)),
-  ),
-)
-// 计算属性：当前页要渲染的申请行，即 applyList 按 applyPage/applyPer 切片的结果。
-const applyRows = computed(() =>
-  applyList.value.slice((applyPage.value - 1) * applyPer.value, applyPage.value * applyPer.value),
-)
-// 按申请状态返回文字颜色：待审批橙色、已批准绿色、其余（已驳回/已撤销）红色。
-// 参数 s：状态文案；返回值：十六进制颜色字符串。
-const statusColor = (s: string) =>
-  s === '待审批' ? '#d97706' : s.startsWith('已批准') ? '#16a34a' : '#dc2626'
-// 批准弹框状态：approveOpen 是否打开；approveItem 正在批准的申请；validity 所选授权有效期（默认 7 天）。
-const approveOpen = ref(false)
-const approveItem = ref<ApplyItem | null>(null)
-const validity = ref('7 天')
-// 驳回弹框状态：rejectOpen 是否打开；rejectItem 正在驳回的申请；rejectReason 驳回理由（必填，将通知员工）。
-const rejectOpen = ref(false)
-const rejectItem = ref<ApplyItem | null>(null)
-const rejectReason = ref('')
-// 确认批准：按所选有效期算出到期日写入申请状态（长期则记长期），关弹框、写审计并 toast；
-// 个人授权只针对这一份资料、不改变员工部门，到期自动收回。无参数（读 approveItem/validity）；无返回值。
-function confirmApprove(): void {
-  // 正在批准的申请对象（打开弹框时已赋值，必然存在）。
-  const a = approveItem.value!
-  // 有效期选项到天数的换算表，用于计算到期日期；「长期」不在表内，单独处理。
-  const days: Record<string, number> = {
-    '1 天': 1,
-    '3 天': 3,
-    '7 天': 7,
-    '1 个月': 30,
-    '3 个月': 90,
-    半年: 182,
-    '1 年': 365,
+const applyRows = ref<AccessRequest[]>([])
+const applyTotal = ref(0)
+const applyLoading = ref(false)
+// 审批页持久错误文案：同管人页，加载/操作失败常驻错误条，成功刷新后清除。
+const applyError = ref('')
+/**
+ * 报告审批页错误：持久错误条 + toast 双提示，403 先核对身份是否已变更。
+ * @param err 捕获到的错误，文案经 apiErrorMessage（403/409 用服务端 message）。
+ */
+async function reportApplyError(err: unknown): Promise<void> {
+  if (await leaveIfNoLongerAdmin(err)) return
+  applyError.value = apiErrorMessage(err, t)
+  demo.toast(applyError.value)
+}
+/** 拉待审批总数供首页角标：走 auth store 与侧栏共用同一计数。 */
+async function loadPendingCount(): Promise<void> {
+  await auth.refreshPendingApplyCount()
+}
+/** 拉申请列表本页：按状态筛选与分页调真实接口；失败按状态码 toast。 */
+async function loadApplies(): Promise<void> {
+  applyLoading.value = true
+  try {
+    // result：本页申请与总数
+    const result = await listAdminAccessRequests({
+      status: applyStatus.value,
+      page: applyPage.value,
+      pageSize: applyPer.value,
+    })
+    applyRows.value = result.items
+    applyTotal.value = result.total
+    applyError.value = ''
+  } catch (err) {
+    await reportApplyError(err)
+  } finally {
+    applyLoading.value = false
   }
-  a.status =
-    validity.value === '长期'
-      ? '已批准 · 长期'
-      : `已批准 · 至 ${new Date(Date.now() + (days[validity.value] ?? 7) * 864e5).toISOString().slice(0, 10)}`
-  approveOpen.value = false
-  demo.addAudit('批准权限申请', `${a.who}（${a.dept}）查看${a.target}，有效期 ${validity.value}`)
-  demo.toast(t('admin.apply.approveToast', { who: a.who, validity: validityLabel(validity.value) }))
 }
-// 确认驳回：把理由拼进申请状态（员工在「我的申请」可见），关弹框、写审计并 toast。无参数（读 rejectItem/rejectReason）；无返回值。
-function confirmReject(): void {
-  // 正在驳回的申请对象（打开弹框时已赋值，必然存在）。
-  const a = rejectItem.value!
-  // 去首尾空格后的驳回理由，写入状态与审计。
-  const r = rejectReason.value.trim()
-  a.status = `已驳回：${r}`
-  rejectOpen.value = false
-  demo.addAudit('驳回权限申请', `${a.who} 查看${a.target}，理由：${r}`)
-  demo.toast(t('admin.apply.rejectToast', { who: a.who }))
+// 申请分页变化重新拉本页（仅在审批子页面时）。
+watch([applyPage, applyPer], () => {
+  if (sec.value === 'apply') void loadApplies()
+})
+/** 申请状态筛选变化：回第一页并拉取（已在第一页时直接拉）。 */
+function applyFilterChanged(): void {
+  if (applyPage.value !== 1) applyPage.value = 1
+  else void loadApplies()
 }
-// 撤销已批准的个人授权：应用内确认后立即失效，写审计并 toast。
-// 参数 a：要撤销的申请对象。返回 Promise，确认框等待期间挂起。
-async function revokeApply(a: ApplyItem): Promise<void> {
-  if (!(await confirmDialog({ message: t('admin.apply.revokeConfirm', { who: a.who, target: a.target }), danger: true }))) return
-  a.status = '已撤销'
-  demo.addAudit('撤销个人授权', `${a.who} 查看${a.target}`)
-  demo.toast(t('admin.apply.revokeToast', { who: a.who }))
+// 按申请状态返回文字颜色：待审批橙色、已批准绿色、已驳回红色。
+// 参数 s：契约状态枚举；返回值：十六进制颜色字符串。
+const statusColor = (s: AccessRequest['status']) =>
+  s === 'pending' ? '#d97706' : s === 'approved' ? '#16a34a' : '#dc2626'
+// 批准弹框状态：approveOpen 是否打开；approveItem 正在批准的申请；
+// validity 所选授权有效期档位（'7'/'30'/'90'/'long'，默认 7 天）；approving 提交中标记。
+const approveOpen = ref(false)
+const approveItem = ref<AccessRequest | null>(null)
+const validity = ref<'7' | '30' | '90' | 'long'>('7')
+const approving = ref(false)
+// 驳回弹框状态：rejectOpen 是否打开；rejectItem 正在驳回的申请；
+// rejectReason 驳回理由（必填，将通知员工）；rejecting 提交中标记。
+const rejectOpen = ref(false)
+const rejectItem = ref<AccessRequest | null>(null)
+const rejectReason = ref('')
+const rejecting = ref(false)
+/**
+ * 打开批准弹框并把有效期重置为默认 7 天。
+ * @param a 要批准的申请条目。
+ */
+function openApprove(a: AccessRequest): void {
+  approveItem.value = a
+  validity.value = '7'
+  approveOpen.value = true
+}
+/**
+ * 确认批准：按所选有效期调真实接口（长期不传 validDays），
+ * 成功关弹框、刷新申请列表/授权列表/待审批角标；重复审批 409 提示服务端文案。
+ */
+async function confirmApprove(): Promise<void> {
+  // a：正在批准的申请（打开弹框时已赋值）
+  const a = approveItem.value
+  if (!a || approving.value) return
+  approving.value = true
+  try {
+    await approveAccessRequest(
+      a.id,
+      validity.value === 'long' ? undefined : (Number(validity.value) as 7 | 30 | 90),
+    )
+    approveOpen.value = false
+    demo.toast(
+      t('admin.apply.approveToast', {
+        who: a.applicant.name,
+        validity: validityLabel(validity.value),
+      }),
+    )
+    await loadApplies()
+    await loadGrants()
+    await loadPendingCount()
+  } catch (err) {
+    await reportApplyError(err)
+  } finally {
+    approving.value = false
+  }
+}
+/**
+ * 打开驳回弹框并清空理由。
+ * @param a 要驳回的申请条目。
+ */
+function openReject(a: AccessRequest): void {
+  rejectItem.value = a
+  rejectReason.value = ''
+  rejectOpen.value = true
+}
+/**
+ * 确认驳回：理由必填调真实接口，成功关弹框并刷新列表与角标；
+ * 重复审批 409 提示服务端文案。
+ */
+async function confirmReject(): Promise<void> {
+  // a：正在驳回的申请（打开弹框时已赋值）
+  const a = rejectItem.value
+  if (!a || rejecting.value) return
+  rejecting.value = true
+  try {
+    await rejectAccessRequest(a.id, rejectReason.value.trim())
+    rejectOpen.value = false
+    demo.toast(t('admin.apply.rejectToast', { who: a.applicant.name }))
+    await loadApplies()
+    await loadPendingCount()
+  } catch (err) {
+    await reportApplyError(err)
+  } finally {
+    rejecting.value = false
+  }
+}
+
+// 个人授权列表状态：grantStatus 状态筛选（空为全部）；grantPage/grantPer 分页；
+// grantRows 本页授权；grantTotal 符合筛选总数；grantLoading 加载中标记。
+const grantStatus = ref<'' | Grant['status']>('')
+const grantPage = ref(1)
+const grantPer = ref(10)
+const grantRows = ref<Grant[]>([])
+const grantTotal = ref(0)
+const grantLoading = ref(false)
+/** 拉个人授权列表本页：按状态筛选与分页调真实接口；失败按状态码 toast。 */
+async function loadGrants(): Promise<void> {
+  grantLoading.value = true
+  try {
+    // result：本页授权与总数
+    const result = await listGrants({
+      ...(grantStatus.value ? { status: grantStatus.value } : {}),
+      page: grantPage.value,
+      pageSize: grantPer.value,
+    })
+    grantRows.value = result.items
+    grantTotal.value = result.total
+    applyError.value = ''
+  } catch (err) {
+    await reportApplyError(err)
+  } finally {
+    grantLoading.value = false
+  }
+}
+// 授权分页变化重新拉本页（仅在审批子页面时）。
+watch([grantPage, grantPer], () => {
+  if (sec.value === 'apply') void loadGrants()
+})
+/** 授权状态筛选变化：回第一页并拉取（已在第一页时直接拉）。 */
+function grantFilterChanged(): void {
+  if (grantPage.value !== 1) grantPage.value = 1
+  else void loadGrants()
+}
+// 授权状态展示文案：有效/已过期/已撤销。
+// 参数 s：契约授权状态枚举；返回值：展示文案。
+function grantStatusLabel(s: Grant['status']): string {
+  if (s === 'active') return t('admin.apply.grantActive')
+  if (s === 'expired') return t('admin.apply.grantExpired')
+  return t('admin.apply.grantRevoked')
+}
+// 授权状态文字颜色：有效绿色、已过期橙色、已撤销红色。
+// 参数 s：契约授权状态枚举；返回值：十六进制颜色字符串。
+const grantStatusColor = (s: Grant['status']) =>
+  s === 'active' ? '#16a34a' : s === 'expired' ? '#d97706' : '#dc2626'
+/**
+ * 撤销个人授权：应用内确认后调真实接口立即失效，成功刷新授权列表；
+ * 已撤销/已过期再撤销服务端 409，文案以服务端为准（界面只对有效授权给按钮）。
+ * @param g 要撤销的授权条目。
+ */
+async function revokeGrantItem(g: Grant): Promise<void> {
+  if (
+    !(await confirmDialog({
+      message: t('admin.apply.revokeConfirm', { who: g.user.name, target: g.targetName }),
+      danger: true,
+    }))
+  )
+    return
+  try {
+    await revokeGrant(g.id)
+    demo.toast(t('admin.apply.revokeToast', { who: g.user.name }))
+    await loadGrants()
+  } catch (err) {
+    await reportApplyError(err)
+  }
 }
 // 导出用量报表为 CSV 并触发浏览器下载（演示数据），写审计并 toast。无参数；无返回值。
 function exportReport(): void {
@@ -712,7 +1253,9 @@ function exportReport(): void {
           <td style="text-align: right">
             <span class="badgeWrap">
               <button @click="show('apply')">{{ t('admin.home.viewApplies') }}</button>
-              <span v-if="demo.pendingCount" class="cornerBadge">{{ demo.pendingCount }}</span>
+              <span v-if="auth.pendingApplyCount" class="cornerBadge">{{
+                auth.pendingApplyCount
+              }}</span>
             </span>
           </td>
         </tr>
@@ -1006,12 +1549,18 @@ function exportReport(): void {
     </div>
   </section>
 
-  <!-- 管人 -->
+  <!-- 管人（真实接口）：角色管理与员工管理 -->
   <section v-else-if="sec === 'people'" class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.people.title') }}</h2>
     <p class="muted">{{ t('admin.people.intro') }}</p>
-    <!-- 管人页签：角色 / 员工角色调整 -->
+    <!-- 管人持久错误条：加载/操作失败常驻提示（如角色已存在、唯一管理员），不靠几秒 toast -->
+    <div v-if="peopleError" class="errorBar" role="alert">
+      <span>{{ peopleError }}</span>
+      <button @click="loadPeople">{{ t('common.retry') }}</button>
+      <button @click="peopleError = ''">{{ t('common.close') }}</button>
+    </div>
+    <!-- 管人页签：角色 / 员工管理 -->
     <div class="peopleTabs">
       <button :class="{ on: peopleTab === 'role' }" @click="peopleTab = 'role'">
         {{ t('admin.people.tabRole') }}
@@ -1020,173 +1569,180 @@ function exportReport(): void {
         {{ t('admin.people.tabStaff') }}
       </button>
     </div>
-    <!-- 角色页签：新建角色输入 + 角色表（点击角色名改名、系统角色不可删） -->
+    <!-- 角色页签：新建角色（名称+说明）+ 角色表（说明、成员分类展示、人数含停用、编辑/设置成员/删除） -->
     <div v-if="peopleTab === 'role'">
-      <div style="display: flex; gap: 10px; margin-bottom: 14px">
+      <div style="display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap">
         <input
           v-model="newRole"
           :placeholder="t('admin.people.newRolePlaceholder')"
           style="width: 240px"
+          @keydown.enter="addRole"
         >
-        <button class="primary" @click="addRole">{{ t('admin.people.createRoleBtn') }}</button>
+        <input
+          v-model="newRoleDesc"
+          :placeholder="t('admin.people.newRoleDescPlaceholder')"
+          style="width: 280px"
+          @keydown.enter="addRole"
+        >
+        <button class="primary" :disabled="creatingRole" @click="addRole">
+          {{ t('admin.people.createRoleBtn') }}
+        </button>
       </div>
       <table>
         <thead>
           <tr>
-            <th>{{ t('admin.people.colRole') }}</th>
+            <th style="width: 16%">{{ t('admin.people.colRole') }}</th>
+            <th style="width: 20%">{{ t('admin.people.colDescription') }}</th>
             <th>{{ t('admin.people.colMembers') }}</th>
-            <th>{{ t('admin.people.colCount') }}</th>
+            <th style="width: 70px">{{ t('admin.people.colCount') }}</th>
             <th style="text-align: right">{{ t('admin.colAction') }}</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="r in demo.roles" :key="r">
+          <tr v-for="r in roles" :key="r.id">
             <td>
-              <input
-                v-if="editingRole === r"
-                v-model="roleEditText"
-                class="roleRename"
-                @blur="saveRoleRename(r)"
-                @keydown.enter="($event.target as HTMLInputElement).blur()"
-                @keydown.escape="editingRole = null"
-              >
-              <b
-                v-else
-                :title="t('admin.people.clickRename')"
-                style="cursor: text"
-                @click="editingRole = r; roleEditText = r"
-              >{{ roleLabel(r) }}</b>
-              <!-- 系统角色小字与角色名之间留间距，英文下不粘连成一个词 -->
-              <span
-                v-if="r === '普通员工' || r === '高管'"
-                class="muted"
-                style="font-size: 11px; margin-left: 6px"
-              >
-                {{ t('admin.people.systemRole') }}</span>
+              <b>{{ r.name }}</b>
             </td>
-            <td class="muted">
-              {{
-                roleMembers(r).join(t('admin.people.memberSeparator')) ||
-                  (r === '普通员工' ? t('admin.people.defaultMembers') : t('admin.people.noMembers'))
-              }}
-            </td>
-            <td>{{ roleMembers(r).length }}</td>
+            <td class="muted">{{ r.description || '—' }}</td>
+            <!-- 成员分类展示：停用成员名后标已停用，人数含停用 -->
+            <td class="muted">{{ memberText(r) }}</td>
+            <td>{{ r.memberCount }}</td>
             <td style="text-align: right; white-space: nowrap">
-              <button
-                :disabled="r === '普通员工' || r === '高管'"
-                :title="
-                  r === '普通员工' || r === '高管' ? t('admin.people.systemRoleNoDelete') : ''
-                "
-                @click="delRole(r)"
-              >
+              <button @click="openEditRole(r)">{{ t('common.edit') }}</button>
+              <button style="margin-left: 6px" @click="openMembers(r)">
+                {{ t('admin.people.setMembersBtn') }}
+              </button>
+              <button style="margin-left: 6px" @click="delRole(r)">
                 {{ t('common.delete') }}
               </button>
+            </td>
+          </tr>
+          <tr v-if="!roles.length">
+            <td colspan="5" class="muted">
+              {{ peopleLoading ? t('admin.people.loading') : peopleError || t('admin.people.noMembers') }}
             </td>
           </tr>
         </tbody>
       </table>
     </div>
-    <!-- 员工页签：姓名搜索 + 员工表（角色下拉调整、离职/恢复入职）与分页 -->
+    <!-- 员工页签：搜索/状态/部门角色筛选 + 创建员工 + 员工表（身份、部门角色多选展示、停用/恢复）与分页 -->
     <div v-else>
-      <div style="margin-bottom: 12px">
+      <div class="filterRow">
         <input
           v-model="staffSearch"
-          :placeholder="t('admin.searchEmployeePlaceholder')"
+          :placeholder="t('admin.people.searchStaffPlaceholder')"
           style="width: 240px"
-          @input="staffPage = 1"
+          @keydown.enter="staffFilterChanged"
         >
+        <button @click="staffFilterChanged">{{ t('common.search') }}</button>
+        <select v-model="staffStatus" @change="staffFilterChanged">
+          <option value="">{{ t('admin.people.allStatus') }}</option>
+          <option value="active">{{ t('admin.people.statusActive') }}</option>
+          <option value="disabled">{{ t('admin.people.statusDisabled') }}</option>
+        </select>
+        <select v-model="staffRoleId" @change="staffFilterChanged">
+          <option value="">{{ t('admin.people.allRoles') }}</option>
+          <option v-for="r in roles" :key="r.id" :value="r.id">{{ r.name }}</option>
+        </select>
+        <span class="muted">{{ t('admin.totalItems', { count: staffTotal }) }}</span>
+        <button class="primary" style="margin-left: auto" @click="openCreateStaff">
+          {{ t('admin.people.createStaffBtn') }}
+        </button>
       </div>
-      <!-- 列宽按内容定死：操作列含角色下拉+按钮，英文较宽，等分会溢出表格右边缘 -->
       <table class="staffTable">
         <thead>
           <tr>
-            <th style="width: 90px">{{ t('admin.colEmployee') }}</th>
-            <th style="width: 220px">{{ t('admin.people.colEmail') }}</th>
-            <th style="width: 150px">{{ t('admin.people.colCurrentRole') }}</th>
+            <th style="width: 100px">{{ t('admin.colEmployee') }}</th>
+            <th style="width: 210px">{{ t('admin.people.colEmail') }}</th>
+            <th style="width: 100px">{{ t('admin.people.colIdentity') }}</th>
+            <th>{{ t('admin.people.colDeptRoles') }}</th>
             <th style="width: 90px">{{ t('admin.colStatus') }}</th>
             <th style="text-align: right">{{ t('admin.colAction') }}</th>
           </tr>
         </thead>
         <tbody>
           <tr
-            v-for="s in staffRows"
-            :key="s.email"
-            :style="{ opacity: s.status === '已离职' ? 0.5 : 1 }"
+            v-for="u in staffRows"
+            :key="u.id"
+            :style="{ color: u.status === 'disabled' ? 'var(--muted)' : undefined }"
           >
-            <td>{{ s.name }}</td>
-            <td class="muted">{{ s.email }}</td>
+            <td>{{ u.name }}</td>
+            <td class="muted">{{ u.email }}</td>
             <td>
-              <b>{{ roleLabel(s.role) }}</b>
+              <b>{{ identityLabel(u.role) }}</b>
             </td>
+            <td>{{ deptRoleNames(u) }}</td>
             <td>
-              <span :style="{ color: s.status === '已离职' ? '#dc2626' : '#16a34a' }">{{
-                staffStatusLabel(s.status)
+              <span :style="{ color: u.status === 'disabled' ? '#dc2626' : '#16a34a' }">{{
+                staffStatusLabel(u.status)
               }}</span>
             </td>
-            <!-- 角色下拉与按钮允许折行：窄窗口下堆叠，不溢出 -->
-            <td style="text-align: right">
-              <select
-                :value="s.role"
-                :disabled="s.status === '已离职'"
-                @change="setStaffRole(s.name, ($event.target as HTMLSelectElement).value)"
-              >
-                <option v-for="r in demo.roles" :key="r" :value="r">{{ roleLabel(r) }}</option>
-              </select>
+            <td style="text-align: right; white-space: nowrap">
+              <button @click="openEditStaff(u)">{{ t('common.edit') }}</button>
               <button
-                v-if="s.status === '已离职'"
-                style="margin-left: 8px"
-                @click="rehireStaff(s.name)"
+                v-if="u.status === 'disabled'"
+                style="margin-left: 6px"
+                @click="enableStaff(u)"
               >
-                {{ t('admin.people.rehireBtn') }}
+                {{ t('admin.people.enableBtn') }}
               </button>
-              <button v-else style="margin-left: 8px" @click="quitStaff(s.name)">
-                {{ t('admin.people.quitBtn') }}
+              <button v-else style="margin-left: 6px" @click="disableStaff(u)">
+                {{ t('admin.people.disableBtn') }}
               </button>
             </td>
           </tr>
           <tr v-if="!staffRows.length">
-            <td colspan="5" class="muted">{{ t('admin.people.emptyStaff') }}</td>
+            <td colspan="6" class="muted">
+              {{ staffLoading ? t('admin.people.loading') : peopleError || t('admin.people.emptyStaff') }}
+            </td>
           </tr>
         </tbody>
       </table>
       <Pager
         v-model:page="staffPage"
         v-model:per="staffPer"
-        :total="staffList.length"
+        :total="staffTotal"
         :unit="t('admin.people.unit')"
       />
     </div>
   </section>
 
-  <!-- 权限审批 -->
+  <!-- 权限审批（真实接口）：申请列表 + 个人授权列表 -->
   <section v-else class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.apply.title') }}</h2>
     <p class="muted">{{ t('admin.apply.intro') }}</p>
-    <!-- 权限审批筛选行：员工、状态下拉与条数统计 -->
-    <div class="filterRow">
-      <input
-        v-model="applySearch"
-        :placeholder="t('admin.searchEmployeePlaceholder')"
-        style="width: 220px"
-        @input="applyPage = 1"
+    <!-- 审批持久错误条：加载/操作失败常驻提示，成功刷新后清除 -->
+    <div v-if="applyError" class="errorBar" role="alert">
+      <span>{{ applyError }}</span>
+      <button
+        @click="
+          () => {
+            void loadApplies()
+            void loadGrants()
+          }
+        "
       >
-      <select v-model="applyStatus" @change="applyPage = 1">
-        <option value="全部状态">{{ t('admin.apply.allStatus') }}</option>
-        <option value="待审批">{{ t('admin.apply.statusPending') }}</option>
-        <option value="已批准">{{ t('admin.apply.statusApproved') }}</option>
-        <option value="已驳回">{{ t('admin.apply.statusRejected') }}</option>
-        <option value="已撤销">{{ t('admin.apply.statusRevoked') }}</option>
-      </select>
-      <span class="muted">{{ t('admin.totalItems', { count: applyList.length }) }}</span>
+        {{ t('common.retry') }}
+      </button>
+      <button @click="applyError = ''">{{ t('common.close') }}</button>
     </div>
-    <!-- 权限申请表格：员工、部门、申请查看、理由、时间、状态与审批操作（批准/驳回/撤销授权） -->
+    <!-- 权限审批筛选行：状态下拉（待审批/已批准/已驳回）与条数统计 -->
+    <div class="filterRow">
+      <select v-model="applyStatus" @change="applyFilterChanged">
+        <option value="pending">{{ t('admin.apply.statusPending') }}</option>
+        <option value="approved">{{ t('admin.apply.statusApproved') }}</option>
+        <option value="rejected">{{ t('admin.apply.statusRejected') }}</option>
+      </select>
+      <span class="muted">{{ t('admin.totalItems', { count: applyTotal }) }}</span>
+    </div>
+    <!-- 权限申请表格：员工、申请查看、类型、理由、时间、状态与审批操作（批准/驳回） -->
     <table class="applyTable">
       <thead>
         <tr>
           <th>{{ t('admin.colEmployee') }}</th>
-          <th>{{ t('admin.apply.colDept') }}</th>
           <th>{{ t('admin.apply.colTarget') }}</th>
+          <th>{{ t('admin.apply.colTargetType') }}</th>
           <th>{{ t('admin.apply.colReason') }}</th>
           <th>{{ t('admin.apply.colApplyTime') }}</th>
           <th>{{ t('admin.colStatus') }}</th>
@@ -1194,45 +1750,89 @@ function exportReport(): void {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="a in applyRows" :key="a.who + a.target + a.time">
-          <td>{{ a.who }}</td>
-          <td>{{ roleLabel(a.dept) }}</td>
-          <td>{{ a.target }}</td>
+        <tr v-for="a in applyRows" :key="a.id">
+          <td>{{ a.applicant.name }}</td>
+          <td>{{ a.targetName }}</td>
+          <td>{{ targetTypeLabel(a.targetType) }}</td>
           <td class="muted reasonCell" :title="a.reason">
             {{ a.reason.length > 4 ? a.reason.slice(0, 4) + '…' : a.reason }}
           </td>
-          <td class="muted">{{ a.time }}</td>
+          <td class="muted">{{ formatDateTime(a.createdAt) }}</td>
           <td :style="{ color: statusColor(a.status), fontWeight: 700, whiteSpace: 'normal' }">
-            {{ applyStatusLabel(a.status) }}
+            {{ applyStatusLabel(a) }}
           </td>
-          <!-- 审批按钮允许折行：窄窗口下堆叠显示，不溢出表格 -->
           <td style="text-align: right">
-            <template v-if="a.status === '待审批'">
-              <button
-                class="primary"
-                @click="approveItem = a; approveOpen = true"
-              >
+            <template v-if="a.status === 'pending'">
+              <button class="primary" @click="openApprove(a)">
                 {{ t('admin.apply.approveBtn') }}
               </button>
-              <button
-                style="margin-left: 6px"
-                @click="rejectItem = a; rejectReason = ''; rejectOpen = true"
-              >
+              <button style="margin-left: 6px" @click="openReject(a)">
                 {{ t('admin.apply.rejectBtn') }}
               </button>
             </template>
-            <button v-else-if="a.status.startsWith('已批准')" @click="revokeApply(a)">
+            <span v-else class="muted">{{ t('admin.apply.handled') }}</span>
+          </td>
+        </tr>
+        <tr v-if="!applyRows.length">
+          <td colspan="7" class="muted">
+            {{ applyLoading ? t('admin.apply.loading') : applyError || t('admin.apply.empty') }}
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <Pager v-model:page="applyPage" v-model:per="applyPer" :total="applyTotal" />
+
+    <!-- 个人授权：批准产生的授权列表，有效的可撤销，已过期/已撤销只展示状态 -->
+    <div class="permTitle" style="padding-left: 0">{{ t('admin.apply.grantsTitle') }}</div>
+    <p class="muted">{{ t('admin.apply.grantsIntro') }}</p>
+    <div class="filterRow">
+      <select v-model="grantStatus" @change="grantFilterChanged">
+        <option value="">{{ t('admin.apply.grantAllStatus') }}</option>
+        <option value="active">{{ t('admin.apply.grantActive') }}</option>
+        <option value="expired">{{ t('admin.apply.grantExpired') }}</option>
+        <option value="revoked">{{ t('admin.apply.grantRevoked') }}</option>
+      </select>
+      <span class="muted">{{ t('admin.totalItems', { count: grantTotal }) }}</span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>{{ t('admin.colEmployee') }}</th>
+          <th>{{ t('admin.apply.colTarget') }}</th>
+          <th>{{ t('admin.apply.colTargetType') }}</th>
+          <th>{{ t('admin.apply.colGrantedAt') }}</th>
+          <th>{{ t('admin.apply.colExpiresAt') }}</th>
+          <th>{{ t('admin.colStatus') }}</th>
+          <th style="text-align: right">{{ t('admin.colAction') }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="g in grantRows" :key="g.id">
+          <td>{{ g.user.name }}</td>
+          <td>{{ g.targetName }}</td>
+          <td>{{ targetTypeLabel(g.targetType) }}</td>
+          <td class="muted">{{ formatDateTime(g.grantedAt) }}</td>
+          <td class="muted">
+            {{ g.expiresAt ? formatDateOnly(g.expiresAt) : t('admin.apply.longTerm') }}
+          </td>
+          <td :style="{ color: grantStatusColor(g.status), fontWeight: 700 }">
+            {{ grantStatusLabel(g.status) }}
+          </td>
+          <td style="text-align: right">
+            <button v-if="g.status === 'active'" @click="revokeGrantItem(g)">
               {{ t('admin.apply.revokeBtn') }}
             </button>
             <span v-else class="muted">{{ t('admin.apply.handled') }}</span>
           </td>
         </tr>
-        <tr v-if="!applyRows.length">
-          <td colspan="7" class="muted">{{ t('admin.apply.empty') }}</td>
+        <tr v-if="!grantRows.length">
+          <td colspan="7" class="muted">
+            {{ grantLoading ? t('admin.apply.loading') : applyError || t('admin.apply.emptyGrants') }}
+          </td>
         </tr>
       </tbody>
     </table>
-    <Pager v-model:page="applyPage" v-model:per="applyPer" :total="applyList.length" />
+    <Pager v-model:page="grantPage" v-model:per="grantPer" :total="grantTotal" />
   </section>
 
   <!-- 弹框 -->
@@ -1292,15 +1892,136 @@ function exportReport(): void {
       <button @click="uploadOpen = false">{{ t('common.cancel') }}</button>
     </div>
   </Modal>
-  <!-- 批准申请弹框：确认申请信息并选择授权有效期 -->
+  <!-- 编辑角色弹框：改名称与说明，成员与资料范围按 ID 引用不受影响 -->
+  <Modal v-if="roleEditOpen" @close="roleEditOpen = false">
+    <b>{{ t('admin.people.editRoleTitle') }}</b>
+    <label class="flab">{{ t('admin.people.roleNameLabel') }}</label>
+    <input v-model="roleEditName">
+    <label class="flab">{{ t('admin.people.roleDescLabel') }}</label>
+    <input v-model="roleEditDesc" :placeholder="t('admin.people.roleDescPlaceholder')">
+    <div class="modalBtns">
+      <button class="primary" :disabled="savingRole" @click="saveEditRole">
+        {{ t('common.save') }}
+      </button>
+      <button @click="roleEditOpen = false">{{ t('common.cancel') }}</button>
+    </div>
+  </Modal>
+  <!-- 设置成员弹框：员工多选整体替换，停用员工单独标注 -->
+  <Modal v-if="membersOpen && membersRole" @close="membersOpen = false">
+    <b>{{ t('admin.people.membersModalTitle', { role: membersRole.name }) }}</b>
+    <p class="muted" style="margin: 6px 0 10px">{{ t('admin.people.membersHint') }}</p>
+    <input
+      v-model="membersSearch"
+      :placeholder="t('admin.people.searchStaffPlaceholder')"
+      style="width: 100%"
+    >
+    <div class="memberList">
+      <label v-for="u in memberCandidates" :key="u.id" class="memberRow">
+        <input
+          type="checkbox"
+          :checked="membersSel.includes(u.id)"
+          @change="toggleMember(u.id, ($event.target as HTMLInputElement).checked)"
+        >
+        <span>{{ u.name }}</span>
+        <span class="muted">{{ u.email }}</span>
+        <span v-if="u.status === 'disabled'" style="color: #dc2626">
+          {{ t('admin.people.memberDisabledTag') }}
+        </span>
+      </label>
+      <p v-if="!memberCandidates.length" class="muted">{{ t('admin.people.emptyStaff') }}</p>
+    </div>
+    <div class="modalBtns">
+      <button class="primary" :disabled="savingMembers" @click="saveMembers">
+        {{ t('common.save') }}
+      </button>
+      <button @click="membersOpen = false">{{ t('common.cancel') }}</button>
+    </div>
+  </Modal>
+  <!-- 创建员工弹框：姓名、邮箱、初始密码、系统身份、部门角色多选 -->
+  <Modal v-if="staffCreateOpen" @close="staffCreateOpen = false">
+    <b>{{ t('admin.people.createStaffTitle') }}</b>
+    <label class="flab">{{ t('admin.people.staffNameLabel') }}</label>
+    <input v-model="createName" :placeholder="t('auth.namePlaceholder')">
+    <label class="flab">{{ t('admin.people.staffEmailLabel') }}</label>
+    <input
+      v-model="createEmail"
+      type="email"
+      :placeholder="t('admin.people.staffEmailPlaceholder')"
+    >
+    <label class="flab">{{ t('admin.people.initialPasswordLabel') }}</label>
+    <input
+      v-model="createPassword"
+      type="password"
+      :placeholder="t('admin.people.initialPasswordHint')"
+    >
+    <label class="flab">{{ t('admin.people.identityLabel') }}</label>
+    <select v-model="createIdentity">
+      <option value="employee">{{ t('admin.people.identityEmployee') }}</option>
+      <option value="admin">{{ t('admin.people.identityAdmin') }}</option>
+    </select>
+    <p class="muted" style="margin: 6px 0 0; font-size: 12px">
+      {{ t('admin.people.identityHint') }}
+    </p>
+    <label class="flab">{{ t('admin.people.deptRolesLabel') }}</label>
+    <div v-if="roles.length" class="checkRow">
+      <label v-for="r in roles" :key="r.id">
+        <input
+          type="checkbox"
+          :checked="createRoleIds.includes(r.id)"
+          @change="toggleCreateRole(r.id, ($event.target as HTMLInputElement).checked)"
+        >
+        {{ r.name }}
+      </label>
+    </div>
+    <p v-else class="muted">{{ t('admin.people.noRolesYet') }}</p>
+    <div class="modalBtns">
+      <button class="primary" :disabled="creatingStaff" @click="submitCreateStaff">
+        {{ t('admin.people.createStaffBtn') }}
+      </button>
+      <button @click="staffCreateOpen = false">{{ t('common.cancel') }}</button>
+    </div>
+  </Modal>
+  <!-- 编辑员工弹框：姓名、系统身份（设管理员处）、部门角色多选；邮箱不可改只展示 -->
+  <Modal v-if="staffEditOpen && staffEditItem" @close="staffEditOpen = false">
+    <b>{{ t('admin.people.editStaffTitle') }}</b>
+    <p class="muted" style="margin: 6px 0 0">{{ staffEditItem.email }}</p>
+    <label class="flab">{{ t('admin.people.staffNameLabel') }}</label>
+    <input v-model="editName">
+    <label class="flab">{{ t('admin.people.identityLabel') }}</label>
+    <select v-model="editIdentity">
+      <option value="employee">{{ t('admin.people.identityEmployee') }}</option>
+      <option value="admin">{{ t('admin.people.identityAdmin') }}</option>
+    </select>
+    <p class="muted" style="margin: 6px 0 0; font-size: 12px">
+      {{ t('admin.people.identityHint') }}
+    </p>
+    <label class="flab">{{ t('admin.people.deptRolesLabel') }}</label>
+    <div v-if="roles.length" class="checkRow">
+      <label v-for="r in roles" :key="r.id">
+        <input
+          type="checkbox"
+          :checked="editRoleIds.includes(r.id)"
+          @change="toggleEditRole(r.id, ($event.target as HTMLInputElement).checked)"
+        >
+        {{ r.name }}
+      </label>
+    </div>
+    <p v-else class="muted">{{ t('admin.people.noRolesYet') }}</p>
+    <div class="modalBtns">
+      <button class="primary" :disabled="savingStaff" @click="submitEditStaff">
+        {{ t('common.save') }}
+      </button>
+      <button @click="staffEditOpen = false">{{ t('common.cancel') }}</button>
+    </div>
+  </Modal>
+  <!-- 批准申请弹框：确认申请信息并选择授权有效期（契约 7/30/90 天/长期） -->
   <Modal v-if="approveOpen && approveItem" @close="approveOpen = false">
     <b>{{ t('admin.apply.approveModalTitle') }}</b>
     <p style="margin: 10px 0">
       {{
-        t('admin.apply.applyLine', {
-          who: approveItem.who,
-          dept: roleLabel(approveItem.dept),
-          target: approveItem.target,
+        t('admin.apply.applyLineSimple', {
+          who: approveItem.applicant.name,
+          target: approveItem.targetName,
         })
       }}
     </p>
@@ -1309,16 +2030,15 @@ function exportReport(): void {
       <b>{{ t('admin.apply.validityLabel') }}</b>
     </p>
     <div class="checkRow">
-      <label
-        v-for="o in ['1 天', '3 天', '7 天', '1 个月', '3 个月', '半年', '1 年', '长期']"
-        :key="o"
-      >
+      <label v-for="o in ['7', '30', '90', 'long'] as const" :key="o">
         <input v-model="validity" type="radio" :value="o"> {{ validityLabel(o) }}
       </label>
     </div>
     <p class="muted" style="margin-top: 10px">{{ t('admin.apply.approveHint') }}</p>
     <div class="modalBtns">
-      <button class="primary" @click="confirmApprove">{{ t('admin.apply.confirmApprove') }}</button>
+      <button class="primary" :disabled="approving" @click="confirmApprove">
+        {{ t('admin.apply.confirmApprove') }}
+      </button>
       <button @click="approveOpen = false">{{ t('common.cancel') }}</button>
     </div>
   </Modal>
@@ -1327,10 +2047,9 @@ function exportReport(): void {
     <b>{{ t('admin.apply.rejectModalTitle') }}</b>
     <p style="margin: 10px 0">
       {{
-        t('admin.apply.applyLine', {
-          who: rejectItem.who,
-          dept: roleLabel(rejectItem.dept),
-          target: rejectItem.target,
+        t('admin.apply.applyLineSimple', {
+          who: rejectItem.applicant.name,
+          target: rejectItem.targetName,
         })
       }}
     </p>
@@ -1340,7 +2059,7 @@ function exportReport(): void {
     </p>
     <textarea v-model="rejectReason" rows="3" :placeholder="t('admin.apply.rejectPlaceholder')" />
     <div class="modalBtns">
-      <button class="primary" :disabled="!rejectReason.trim()" @click="confirmReject">
+      <button class="primary" :disabled="!rejectReason.trim() || rejecting" @click="confirmReject">
         {{ t('admin.apply.confirmReject') }}
       </button>
       <button @click="rejectOpen = false">{{ t('common.cancel') }}</button>
@@ -1398,6 +2117,22 @@ function exportReport(): void {
   justify-content: space-between;
   align-items: center;
   margin-bottom: 10px;
+}
+// 持久错误条：浅红底红字，按钮复用全局既有按钮样式，靠右排列
+.errorBar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  font-size: 13px;
+  span {
+    flex: 1;
+  }
 }
 .peopleTabs {
   display: flex;
@@ -1457,6 +2192,22 @@ function exportReport(): void {
   label {
     cursor: pointer;
   }
+}
+// 设置成员多选列表：限高滚动，每行勾选框+姓名+邮箱+停用标注
+.memberList {
+  max-height: 300px;
+  overflow: auto;
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.memberRow {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  cursor: pointer;
+  font-size: 13px;
 }
 .uploadPick {
   display: inline-flex;

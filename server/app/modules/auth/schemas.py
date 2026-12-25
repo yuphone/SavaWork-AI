@@ -225,6 +225,9 @@ class UserOut(_CamelModel):
     registeredPlatform: str | None = None
     # 头像地址，未设置时省略，界面显示默认头像
     avatarUrl: str | None = None
+    # 是否须强制改密：管理员建号后首次登录为 true，客户端弹出强制改密页，
+    # 改完才进主界面；自注册与已改密用户为 false。登录、刷新、个人信息都带
+    mustChangePassword: bool = False
 
 
 class AuthSessionOut(_CamelModel):

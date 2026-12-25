@@ -280,7 +280,8 @@ async def to_user_out(
     """把用户数据层对象映射为契约 User 出参（蛇形转小驼峰）。
 
     入参：session 会话、user 用户对象。
-    返回值：UserOut，含 id/email/name/role/registeredPlatform/avatarUrl。
+    返回值：UserOut，含 id/email/name/role/registeredPlatform/avatarUrl/
+    mustChangePassword（管理员建号首次登录为 true，改密后清标记）。
     """
     # 组装出参，display_name 映射 name，头像单独查地址
     return UserOut(
@@ -290,6 +291,8 @@ async def to_user_out(
         role=user.role,
         registeredPlatform=user.registered_platform,
         avatarUrl=await _avatar_url(session, user),
+        # 库表标记 1 转 true，客户端据此弹强制改密页
+        mustChangePassword=bool(user.must_change_password),
     )
 
 
@@ -415,6 +418,32 @@ async def _revoke_refresh_tokens(
         stmt = stmt.where(RefreshToken.device_id != keep_device_id)
     # 执行批量撤销
     await session.execute(stmt)
+
+
+async def revoke_user_sessions(
+    # 数据库会话
+    session: AsyncSession,
+    # 被停用用户 ID
+    user_id: str,
+    # 操作来源端，记入设备更新标记
+    platform: str,
+) -> None:
+    """吊销用户全部会话供跨域调用，只更新不提交，由调用方事务统一提交。
+
+    入参：session 会话、user_id 用户、platform 来源端。
+    出参：无。权限域停用员工时调用：全部 refresh 令牌撤销、全部设备
+    下线逻辑删除，正在用的 access 令牌下一次请求因 status 校验即 401。
+    """
+    # 当前时间，令牌与设备失效标记共用
+    now = _now()
+    # 全部刷新令牌立即失效
+    await _revoke_refresh_tokens(session, user_id)
+    # 全部设备下线逻辑删除，保留记录供审计
+    await session.execute(
+        update(UserDevice)
+        .where(UserDevice.user_id == user_id, UserDevice.deleted_at.is_(None))
+        .values(revoked_at=now, deleted_at=now, updated_at=now, updated_platform=platform)
+    )
 
 
 def _setup_token() -> str:
@@ -1435,7 +1464,8 @@ async def authenticate(
     # 类型必须是 access，refresh 不能直接调业务接口
     if payload.get("type") != "access":
         raise ApiError(401, "unauthorized", "未登录或登录已过期")
-    # 按主体查用户
+    # 按主体查用户：身份以数据库当前 role/status 为准，
+    # 令牌里的 role 是签发时声明，降级后不作判权依据
     user = await _get_user_by_id(session, str(payload.get("sub") or ""))
     # 用户不存在、已注销或停用拒绝，停用立即失效
     if user is None or user.status != "active":

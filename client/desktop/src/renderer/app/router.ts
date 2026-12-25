@@ -20,6 +20,11 @@ export const router = createRouter({
   routes: [
     // 登录页：未登录时的落点，不显示主布局的侧栏
     { path: '/login', component: () => import('@/features/auth/LoginPage.vue') },
+    // 首次强制改密页：管理员建号首次登录的门禁页，不套主布局，改完才进主界面
+    {
+      path: '/change-password',
+      component: () => import('@/features/auth/ForceChangePasswordPage.vue'),
+    },
     {
       path: '/',
       component: MainLayout,
@@ -52,7 +57,8 @@ export const router = createRouter({
  * 全局前置守卫：每次导航前做权限检查。
  * 参数 to 为目标路由；返回路径字符串表示重定向，返回 true 放行。
  * 规则：未登录先尝试用 refresh 令牌恢复登录态，恢复不了访问非登录页
- * 一律去登录页；非管理员访问带 meta.admin 的页面退回聊天首页。
+ * 一律去登录页；mustChangePassword 为真时一律拦到强制改密页（登录/恢复都算）；
+ * 非管理员访问带 meta.admin 的页面退回聊天首页。
  * 注意这只是前端拦截，
  * 真正的权限校验仍在服务端。
  */
@@ -63,6 +69,10 @@ router.beforeEach(async (to) => {
   // 恢复成功直达目标页，失败才送登录页；已尝试过则不再重试
   if (!auth.user) await auth.restore()
   if (to.path !== '/login' && !auth.user) return '/login'
+  // 首次强制改密门禁：标记未清时除改密页外一律拦回改密页，改完才进主界面
+  if (auth.mustChangePassword && to.path !== '/change-password') return '/change-password'
+  // 不需要改密时访问改密页直接回首页，避免停在无意义的门禁页
+  if (to.path === '/change-password' && auth.user && !auth.mustChangePassword) return '/'
   // 已登录再访问登录页直接回首页，避免登录态与界面不一致
   if (to.path === '/login' && auth.user) return '/'
   if (to.meta.admin && !auth.isAdmin) return '/'

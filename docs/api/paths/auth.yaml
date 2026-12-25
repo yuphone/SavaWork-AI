@@ -564,7 +564,7 @@ components:
     # 登录用户：决定界面可见范围，管理入口仅管理员可见。
     User:
       type: object
-      required: [id, email, name, role]
+      required: [id, email, name, role, mustChangePassword]
       properties:
         # 用户唯一标识，服务端生成，前端只作引用。
         id:
@@ -593,6 +593,11 @@ components:
         avatarUrl:
           type: string
           format: uri
+        # 是否须强制改密：管理员建号后首次登录为 true，客户端弹出强制改密页，
+        # 改完才进主界面；自注册与已改密用户为 false。登录、刷新、个人信息都带。
+        mustChangePassword:
+          type: boolean
+          example: false
     # 登录会话：登录、注册、初始化成功后返回，双令牌机制。
     AuthSession:
       type: object

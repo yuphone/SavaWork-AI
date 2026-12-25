@@ -22,6 +22,7 @@ import type {
   VerificationCodeResult,
 } from '@/lib/api/types'
 import { desktop } from '@/lib/desktop'
+import { listAdminAccessRequests } from '@/lib/api/permissions'
 
 /** 登录态：真实用户来自服务端，界面不放身份切换控件，评审靠真实账号登录。 */
 export const useAuthStore = defineStore('auth', () => {
@@ -29,6 +30,13 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
   /** 当前用户是否为管理员；企业资料库、管理入口等管理员专属界面据此显隐，未登录时为 false。 */
   const isAdmin = computed(() => user.value?.role === 'admin')
+  /**
+   * 是否必须先改密码：管理员建号首次登录为 true，路由守卫据此把人拦在
+   * 强制改密页，改完（服务端清标记）才放行进主界面；未登录为 false。
+   */
+  const mustChangePassword = computed(() => user.value?.mustChangePassword === true)
+  /** 待审批权限申请数（管理员角标）：真实接口拉取，非管理员或未登录为 0。 */
+  const pendingApplyCount = ref(0)
   /** access 临期刷新定时器句柄；登录/刷新成功后重设定时，退出时清除，避免登出后还去刷新。 */
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   /** 进行中的启动恢复 Promise，用于去重：路由守卫多次触发只恢复一次，避免并发刷新轮换令牌互相作废。 */
@@ -72,6 +80,25 @@ export const useAuthStore = defineStore('auth', () => {
     refreshTimer = null
     setAccessToken(null)
     user.value = null
+    pendingApplyCount.value = 0
+  }
+
+  /**
+   * 刷新待审批申请数（管理员侧栏/首页角标）：非管理员直接清零不发请求；
+   * 拉取失败保留旧值不报错，进审批页时列表接口会准确提示。
+   */
+  async function refreshPendingApplyCount(): Promise<void> {
+    if (!isAdmin.value) {
+      pendingApplyCount.value = 0
+      return
+    }
+    try {
+      // result：只取待审批总数，条目本身不用
+      const result = await listAdminAccessRequests({ status: 'pending', page: 1, pageSize: 10 })
+      pendingApplyCount.value = result.total
+    } catch {
+      // 角标拉不到不打扰，保留旧值
+    }
   }
 
   /**
@@ -241,6 +268,34 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   /**
+   * 重新拉个人信息（GET /me）覆盖本地登录态：系统身份可能被其他管理员
+   * 或自己刚改掉（降级/停用），界面显隐必须以服务端当前 role 为准，
+   * 不能信登录时缓存的旧 role。拉取失败保留本地值并返回 null，调用方兜底。
+   * @returns 服务端最新用户；失败为 null。
+   */
+  async function refreshMe(): Promise<User | null> {
+    try {
+      // me：服务端最新个人信息，含当前系统身份
+      const me = await apiFetch<User>('/me')
+      user.value = me
+      return me
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 本地同步自己的姓名与系统身份：编辑自己成功但 /me 拉取失败时兜底，
+   * 避免界面仍按旧管理员身份显示管理入口。未登录时什么都不做。
+   * @param name 服务端返回的最新姓名。
+   * @param role 服务端返回的最新系统身份。
+   */
+  function applySelfIdentity(name: string, role: User['role']): void {
+    if (user.value) user.value = { ...user.value, name, role }
+    if (role !== 'admin') pendingApplyCount.value = 0
+  }
+
+  /**
    * 修改显示姓名（PATCH /me）：邮箱是账号标识不可改。成功后以服务端返回的
    * 个人信息覆盖本地登录态，界面称呼随即更新。
    * @param name 新的显示姓名，1-50 字。
@@ -255,7 +310,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   /**
    * 修改密码（PUT /me/password）：校验当前密码后设置新密码，
-   * 成功后其他设备令牌失效，当前设备保持登录。
+   * 成功后其他设备令牌失效，当前设备保持登录，首次改密标记一并清除。
    * @param currentPassword 当前密码。
    * @param newPassword 新密码，至少 8 位。
    * @throws ApiError：401 当前密码不正确、400 新密码不合法。
@@ -265,6 +320,13 @@ export const useAuthStore = defineStore('auth', () => {
       method: 'PUT',
       body: JSON.stringify({ currentPassword, newPassword }),
     })
+    // 改密成功服务端已清首次改密标记：先本地清门禁，再拉 /me 以服务端最新信息为准
+    if (user.value) user.value = { ...user.value, mustChangePassword: false }
+    try {
+      user.value = await apiFetch<User>('/me')
+    } catch {
+      // /me 拉取失败不推翻已成功的改密，本地已清标记，个人信息下次恢复时刷新
+    }
   }
 
   /**
@@ -357,6 +419,11 @@ export const useAuthStore = defineStore('auth', () => {
   return {
     user,
     isAdmin,
+    mustChangePassword,
+    pendingApplyCount,
+    refreshPendingApplyCount,
+    refreshMe,
+    applySelfIdentity,
     login,
     restore,
     logout,

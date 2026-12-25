@@ -40,3 +40,27 @@ export function nowStamp(): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
+
+/**
+ * 格式化 ISO 8601 时间为本地年月日时分展示（服务端 UTC 存储、界面本地时区显示）；
+ * 解析失败原样返回，不吞数据。
+ * @param iso 服务端 ISO 8601 带时区时间。
+ * @returns 形如「2026-12-25 14:32」的本地时间文本。
+ */
+export function formatDateTime(iso: string): string {
+  // d：解析后的本地时刻
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  // pad：一位数补零，保证列内等宽对齐
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/**
+ * 格式化 ISO 8601 时间为本地日期展示（授权到期日等）；解析失败原样返回。
+ * @param iso 服务端 ISO 8601 带时区时间。
+ * @returns 形如「2027-01-19」的本地日期文本。
+ */
+export function formatDateOnly(iso: string): string {
+  return formatDateTime(iso).slice(0, 10)
+}

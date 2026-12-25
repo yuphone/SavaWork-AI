@@ -246,7 +246,7 @@ paths:
     post:
       tags: [知识库资料]
       summary: 重新处理资料（管理员）
-      description: 处理失败或解析不理想时重新排解析任务；状态回到 pending_parse。已在待解析队列或处理中重复触发返回 409。
+      description: 处理失败或解析不理想时重新排解析任务；状态回到 pending_parse。已在待解析队列、处理中或资料已隔离（quarantined 为 true）时返回 409。
       operationId: reprocessDocument
       parameters:
         - $ref: '#/components/parameters/DocumentId'
@@ -264,7 +264,7 @@ paths:
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
         '409':
-          description: 资料已在待解析队列或正在处理中，不能重复触发
+          description: 资料已在待解析队列、正在处理中或已隔离，不能重复触发
           content:
             application/json:
               schema:
@@ -273,7 +273,7 @@ paths:
     get:
       tags: [知识库资料]
       summary: 下载资料原文件
-      description: 管理员或对该资料有可见权限的员工可下载；下载记入审计（含来源端）。
+      description: 管理员或对该资料有可见权限的员工可下载；隔离资料（quarantined 为 true）仅管理员可查看与下载，非管理员按不存在返回 404。下载记入审计（含来源端）。
       operationId: downloadDocument
       parameters:
         - $ref: '#/components/parameters/DocumentId'
@@ -329,7 +329,7 @@ components:
     # 企业资料条目：文件信息、处理状态与可见范围。
     Document:
       type: object
-      required: [id, name, size, status, version, visibility, uploadedBy, uploadedAt, updatedAt, platform]
+      required: [id, name, size, status, quarantined, version, visibility, uploadedBy, uploadedAt, updatedAt, platform]
       properties:
         # 资料唯一标识，回答出处以此定位。
         id:
@@ -356,6 +356,11 @@ components:
         # 失败原因，status 为 failed 时有，给管理员看并可重新处理。
         failureReason:
           type: string
+        # 是否隔离：true 为可执行等文件隔离存放，不解析、不进 AI 上下文，
+        # 仅管理员可查看详情与下载，重新处理返回 409；false 为正常资料。
+        quarantined:
+          type: boolean
+          example: false
         # 切分片段数，处理完成后有，反映资料被拆成多少可检索片段。
         chunkCount:
           type: integer

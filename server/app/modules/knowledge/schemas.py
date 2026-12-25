@@ -62,6 +62,9 @@ class DocumentOut(_CamelModel):
     status: str
     # 失败原因，status 为 failed 时有
     failureReason: str | None = None
+    # 是否隔离：True 可执行等文件隔离存放，不解析、不进 AI 上下文，
+    # 仅管理员可查看详情与下载，重新处理 409；False 正常资料
+    quarantined: bool = False
     # 切分片段数，解析阶段统计，本期恒为 0
     chunkCount: int = 0
     # 版本号，从 1 起，每次更新内容加一

@@ -2,16 +2,17 @@
  * 知识库/资料域 API 封装：企业资料上传、可见范围、版本、重新处理与下载。
  *
  * 接口与字段按契约 docs/api/paths/knowledge.yaml，统一经 apiFetch 发出
- * （自动带 access 令牌与 X-Client-Platform 来源端标记）；下载走 apiFetchBlob
+ * （自动带 access 令牌与 X-Client-Platform 来源端标记）；上传走 apiUpload 报真实进度，下载走 apiFetchBlob
  * 带令牌取文件流（a 标签直链带不了 Authorization 头）。
  * 页面只调这里的函数，不各自拼路径；出错抛 ApiError，页面常驻错误条提示，
  * 400/403/404/409 文案以服务端 message/details 为准（见 permissions 的 apiErrorMessage）。
  */
-import { apiFetch, apiFetchBlob } from './client'
+import { apiFetch, apiFetchBlob, apiUpload, type TransferProgressCallback } from './client'
 import type { PageResult } from './permissions'
 
-/** 单文件大小上限（字节）：契约 200MB，前后端双重校验，超限前端先拦逐个提示。 */
-export const MAX_DOCUMENT_SIZE = 200 * 1024 * 1024
+/** 单文件大小上限（字节）：临时测试值 100MB，供用户用手头文件验证超限拦截；
+ * 契约与服务端仍为 200MB 不变，测完改回 200 * 1024 * 1024。超限前端先拦逐个提示。 */
+export const MAX_DOCUMENT_SIZE = 100 * 1024 * 1024
 
 /** 可见范围类型（契约 VisibilityScope.type）：四档互斥，一份资料同一时刻只有一档。 */
 export type VisibilityType = 'company' | 'roles' | 'users' | 'admin_only'
@@ -43,6 +44,9 @@ export interface KnowledgeDocument {
   status: DocumentStatus
   /** 失败原因，status 为 failed 时有，给管理员看并可重新处理。 */
   failureReason?: string | null
+  /** 是否隔离（契约 Document.quarantined）：true 为可执行等文件隔离存放，
+   * 不解析、不进 AI 上下文，仅管理员可查看与下载，重新处理不可用。 */
+  quarantined: boolean
   /** 切分片段数，解析完成后有；本期未接解析恒为 0。 */
   chunkCount?: number | null
   /** 版本号，从 1 起，每次更新版本加一。 */
@@ -109,25 +113,29 @@ export async function listDocuments(params: DocumentQuery): Promise<PageResult<K
 
 /**
  * 上传资料（POST /documents，管理员）：单文件接口，多文件由页面逐个依次调用，
- * 成功保留、失败逐个提示不整批回滚。格式不限，单文件上限 200MB（页面先校验大小），
- * 可执行文件服务端隔离存放不执行。上传后状态为 pending_parse 待解析并排解析任务。
+ * 成功保留、失败逐个提示不整批回滚。格式不限，单文件上限临时测试值 100MB（页面先校验大小，测完改回契约 200MB），
+ * 可执行文件服务端隔离存放不执行（返回 quarantined 为 true、不排解析任务）；
+ * 正常文件上传后状态为 pending_parse 待解析并排解析任务。
  * @param file 要上传的原文件。
  * @param visibility 可见范围（必填）：roles/users 档名单必须非空，页面先校验、服务端再校验。
  * @param category 分类，可选；空串按未分类处理不传，填写即建新分类。
- * @returns 已创建的资料，version 为 1、status 为 pending_parse。
+ * @param onProgress 可选上传进度回调（浏览器实测已发送字节），页面逐文件显示进度条。
+ * @returns 已创建的资料，version 为 1、status 为 pending_parse；
+ *          隔离文件 quarantined 为 true，页面须明示隔离影响。
  * @throws ApiError：400 未选范围/名单不合法/超大小（details 指出问题）、403 非管理员。
  */
 export async function uploadDocument(
   file: File,
   visibility: VisibilityScope,
   category?: string,
+  onProgress?: TransferProgressCallback,
 ): Promise<KnowledgeDocument> {
   // form：multipart 表单；visibility 按契约是 JSON 字符串，category 可选
   const form = new FormData()
   form.append('file', file)
   form.append('visibility', JSON.stringify(visibility))
   if (category?.trim()) form.append('category', category.trim())
-  return apiFetch<KnowledgeDocument>('/documents', { method: 'POST', body: form })
+  return apiUpload<KnowledgeDocument>('/documents', form, 'POST', onProgress)
 }
 
 /**
@@ -193,28 +201,32 @@ export async function deleteDocument(documentId: string): Promise<void> {
 /**
  * 更新资料版本（PUT /documents/{documentId}/content，管理员）：上传新文件替换内容，
  * 版本号加一，名称与文件类型都可换、名称随新文件变，状态回待解析并重新排解析任务；
- * 旧版本逻辑保留可追溯。格式不限，单文件上限 200MB（页面先校验大小）。
+ * 旧版本逻辑保留可追溯。格式不限，单文件上限临时测试值 100MB（页面先校验大小，测完改回契约 200MB）。
  * @param documentId 资料标识。
  * @param file 新版本原文件。
+ * @param onProgress 可选上传进度回调，页面在资料库上方显示进度条。
  * @returns 更新后的资料（新版本号、待解析状态）。
  * @throws ApiError：400 超大小、404 资料不存在、403 非管理员。
  */
 export async function updateDocumentContent(
   documentId: string,
   file: File,
+  onProgress?: TransferProgressCallback,
 ): Promise<KnowledgeDocument> {
   // form：multipart 表单，只带新版本文件，字段名 file 与契约一致
   const form = new FormData()
   form.append('file', file)
-  return apiFetch<KnowledgeDocument>(`/documents/${encodeURIComponent(documentId)}/content`, {
-    method: 'PUT',
-    body: form,
-  })
+  return apiUpload<KnowledgeDocument>(
+    `/documents/${encodeURIComponent(documentId)}/content`,
+    form,
+    'PUT',
+    onProgress,
+  )
 }
 
 /**
  * 重新处理资料（POST /documents/{documentId}/reprocess，管理员）：
- * 重新排解析任务、状态回待解析；已在待解析队列或处理中重复触发返回 409，
+ * 重新排解析任务、状态回待解析；已在待解析队列、处理中或已隔离返回 409，
  * 文案以服务端 message 为准。解析服务接入前只是排队，不假装处理完成。
  * @param documentId 资料标识。
  * @returns 重新排队后的资料。
@@ -228,12 +240,18 @@ export async function reprocessDocument(documentId: string): Promise<KnowledgeDo
 
 /**
  * 下载资料原文件（GET /documents/{documentId}/download）：
- * 管理员或有可见权限的员工可下载，服务端记审计（含来源端）；
+ * 管理员或有可见权限的员工可下载，隔离资料仅管理员可下载（非管理员 404），
+ * 服务端记审计（含来源端）；
  * 带 Authorization 头取 blob，页面再触发保存（直链带不了令牌）。
  * @param documentId 资料标识。
+ * @param onProgress 可选下载进度回调；服务端无 Content-Length 时 percent 为 null，
+ *                   页面只显示已下载大小与不确定进度动画。
  * @returns 当前版本原文件内容 blob，保存文件名由页面用资料名。
  * @throws ApiError：404 不存在或无权查看、401 登录失效、500 存储文件不可读。
  */
-export async function downloadDocument(documentId: string): Promise<Blob> {
-  return apiFetchBlob(`/documents/${encodeURIComponent(documentId)}/download`)
+export async function downloadDocument(
+  documentId: string,
+  onProgress?: TransferProgressCallback,
+): Promise<Blob> {
+  return apiFetchBlob(`/documents/${encodeURIComponent(documentId)}/download`, {}, onProgress)
 }

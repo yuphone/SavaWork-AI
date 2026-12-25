@@ -13,7 +13,7 @@ import { useDemoStore } from '@/lib/demo/store'
 import { useAuthStore } from '@/features/auth/store'
 import { confirmDialog } from '@/components/confirm'
 import { formatDateOnly, formatDateTime } from '@/lib/format'
-import { ApiError } from '@/lib/api/client'
+import { ApiError, type TransferProgress } from '@/lib/api/client'
 import {
   apiErrorMessage,
   approveAccessRequest,
@@ -206,6 +206,32 @@ const libCategories = ref<string[]>([])
 const libError = ref('')
 // 正在执行行内操作（更新版本/重新处理/下载/删除）的资料标识，防重复点击；空串表示无。
 const libBusyId = ref('')
+// 资料库行内传输进度（下载/更新版本上传）：kind 区分文案，name 为资料名，
+// loaded/total/percent 为接口层实测进度；total/percent 为 null 表示服务端未给
+// 总大小，界面只显示已传输大小与转圈动画，不编造百分比。无传输时为 null 不占位。
+const libTransfer = ref<{
+  /** 传输类型：download 下载、update 更新版本上传。 */
+  kind: 'download' | 'update'
+  /** 正在传输的资料名称，进度条文案用。 */
+  name: string
+  /** 已传输字节数。 */
+  loaded: number
+  /** 总字节数，未知为 null。 */
+  total: number | null
+  /** 完成百分比 0-100，未知为 null。 */
+  percent: number | null
+} | null>(null)
+/**
+ * 生成行内传输进度回调：把接口层进度快照写入 libTransfer 供进度条渲染。
+ * @param kind 传输类型（download/update），决定进度条文案。
+ * @param name 资料名称。
+ * @returns 传给 downloadDocument/updateDocumentContent 的进度回调。
+ */
+function libTransferCallback(kind: 'download' | 'update', name: string) {
+  return (progress: TransferProgress): void => {
+    libTransfer.value = { kind, name, ...progress }
+  }
+}
 /**
  * 报告资料库错误：持久错误条 + toast 双提示，403 先核对身份是否已变更。
  * 404 也优先展示服务端 message（如资料不存在或无权），不被本地笼统文案盖掉。
@@ -264,11 +290,28 @@ async function loadLibrary(refreshMeta = false): Promise<void> {
 watch([libPage, libPer], () => {
   if (sec.value === 'lib') void loadLibrary()
 })
+// 搜索输入防抖定时器：停止输入 300 毫秒后才查，避免逐字发请求；
+// 手动点搜索/回车/改筛选时清掉待触发的这次，避免重复拉取。
+let libSearchTimer: ReturnType<typeof setTimeout> | null = null
 /** 资料筛选变化：回第一页并拉取（已在第一页时直接拉）。 */
 function libFilterChanged(): void {
+  if (libSearchTimer) {
+    clearTimeout(libSearchTimer)
+    libSearchTimer = null
+  }
   if (libPage.value !== 1) libPage.value = 1
   else void loadLibrary()
 }
+// 搜索词变化自动查（防抖）：输入即查，删空也查——清空后回第一页恢复完整列表，
+// 不必再点搜索按钮；仅资料库子页面时触发，避免其他子页面误拉。
+watch(libSearch, () => {
+  if (sec.value !== 'lib') return
+  if (libSearchTimer) clearTimeout(libSearchTimer)
+  libSearchTimer = setTimeout(() => {
+    libSearchTimer = null
+    libFilterChanged()
+  }, 300)
+})
 // 资料处理状态展示文案：待解析/处理中/已入库可引用/处理失败。
 // 参数 status：契约状态枚举；返回值：展示文案。
 function libStatusLabel(status: DocumentStatus): string {
@@ -406,7 +449,7 @@ async function delLib(doc: KnowledgeDocument): Promise<void> {
   }
 }
 /**
- * 更新资料版本：打开文件选择选一个新文件，校验 200MB 上限后调 PUT content；
+ * 更新资料版本：打开文件选择选一个新文件，校验临时测试 100MB 上限后调 PUT content；
  * 名称与类型都可换、名称随新文件，成功后版本加一、状态变待解析并刷新列表。
  * @param doc 要更新版本的资料条目。
  */
@@ -434,15 +477,27 @@ async function submitUpdateLib(doc: KnowledgeDocument, file: File): Promise<void
     return
   }
   libBusyId.value = doc.id
+  // 先亮出进度条（0 字节），接口层随后逐次回调真实发送进度
+  libTransfer.value = { kind: 'update', name: file.name, loaded: 0, total: file.size, percent: 0 }
   try {
     // updated：更新后的资料，版本号与新名称以服务端为准
-    const updated = await updateDocumentContent(doc.id, file)
-    demo.toast(t('admin.lib.updateToast', { name: updated.name, version: updated.version }))
+    const updated = await updateDocumentContent(
+      doc.id,
+      file,
+      libTransferCallback('update', file.name),
+    )
+    // 新版本文件被隔离时 toast 明示隔离影响，不误报待解析
+    demo.toast(
+      updated.quarantined
+        ? t('admin.lib.updateQuarantinedToast', { name: updated.name, version: updated.version })
+        : t('admin.lib.updateToast', { name: updated.name, version: updated.version }),
+    )
     await loadLibrary()
   } catch (err) {
     await reportLibError(err)
   } finally {
     libBusyId.value = ''
+    libTransfer.value = null
   }
 }
 /**
@@ -469,9 +524,11 @@ async function retryLib(doc: KnowledgeDocument): Promise<void> {
  */
 async function downloadLib(doc: KnowledgeDocument): Promise<void> {
   libBusyId.value = doc.id
+  // 先亮出进度条：总大小未知（等响应头 Content-Length），先转圈显示已下载大小
+  libTransfer.value = { kind: 'download', name: doc.name, loaded: 0, total: null, percent: null }
   try {
     // blob：当前版本原文件内容；url：临时对象地址，触发保存后立即释放
-    const blob = await downloadDocument(doc.id)
+    const blob = await downloadDocument(doc.id, libTransferCallback('download', doc.name))
     const url = URL.createObjectURL(blob)
     // a：临时下载链接，download 属性定保存文件名
     const a = document.createElement('a')
@@ -484,7 +541,21 @@ async function downloadLib(doc: KnowledgeDocument): Promise<void> {
     await reportLibError(err)
   } finally {
     libBusyId.value = ''
+    libTransfer.value = null
   }
+}
+/**
+ * 资料库行内下拉菜单命令分发：鼠标移上「操作」展开菜单，点选后按命令执行
+ * 编辑/设置范围（同一弹框）、更新版本、重新处理、下载或删除。
+ * @param command 菜单项命令标识（edit/scope/update/retry/download/delete）。
+ * @param doc 该行资料条目。
+ */
+function libAction(command: string, doc: KnowledgeDocument): void {
+  if (command === 'edit' || command === 'scope') openEditDoc(doc)
+  else if (command === 'update') updateLib(doc)
+  else if (command === 'retry') void retryLib(doc)
+  else if (command === 'download') void downloadLib(doc)
+  else if (command === 'delete') void delLib(doc)
 }
 // 以下为「编辑资料」弹框（改名、改分类、设置可见范围同一弹框）：
 // 四档单选，选 roles 出角色多选、选 users 出员工多选，打开时按现有范围回填。
@@ -567,8 +638,32 @@ const upUserIds = ref<string[]>([])
 const upUserSearch = ref('')
 // 上传中标记，防重复提交，提交期间禁用按钮与关闭。
 const uploading = ref(false)
-// 逐个文件上传结果：文件名、是否成功、失败原因（成功为空），弹框内逐个展示。
-const upResults = ref<{ name: string; ok: boolean; message: string }[]>([])
+// 逐个文件上传进度与结果：提交时按所选文件逐个建条目，上传中实时更新
+// 已发送字节与百分比，结束标成功/失败（失败带原因保留展示，不整批回滚）。
+interface UploadItemProgress {
+  /** 对应 File 对象：叉掉失败条目时按引用同步移出待重试列表。 */
+  file: File
+  /** 文件名。 */
+  name: string
+  /** 文件大小（字节），逐文件行内展示用。 */
+  size: number
+  /** 已发送字节数（接口层实测，钳制不超过文件大小）。 */
+  loaded: number
+  /** 完成百分比 0-100。 */
+  percent: number
+  /** 状态：waiting 等待、uploading 上传中、done 成功、failed 失败。 */
+  status: 'waiting' | 'uploading' | 'done' | 'failed'
+  /** 失败原因（服务端 message 为准），非失败为空串。 */
+  message: string
+  /** 是否被服务端隔离（可执行等文件）：成功但隔离时明示隔离影响。 */
+  quarantined: boolean
+}
+const upProgress = ref<UploadItemProgress[]>([])
+// 计算属性：已处理文件数（成功+失败），多文件顶部文字报个数用，不再画总进度条。
+const upDoneCount = computed(
+  () => upProgress.value.filter((item) => item.status === 'done' || item.status === 'failed')
+    .length,
+)
 // 计算属性：上传弹框指定人候选，按搜索词过滤全部员工。
 const upCandidates = computed(() => userCandidates(upUserSearch.value))
 // 打开上传弹框并清空上次的文件、分类、范围与结果，避免残留误提交。无参数；无返回值。
@@ -579,18 +674,38 @@ function openUpload(): void {
   upRoleIds.value = []
   upUserIds.value = []
   upUserSearch.value = ''
-  upResults.value = []
+  upProgress.value = []
   uploadOpen.value = true
 }
 // 记录用户所选文件（多选）。参数 e：隐藏 file input 的 change 事件。无返回值。
 function pickFiles(e: Event): void {
   upFiles.value = [...((e.target as HTMLInputElement).files ?? [])]
-  upResults.value = []
+  upProgress.value = []
+}
+// 叉掉已选列表中单个文件（未提交时）：只移出选择列表，不关弹框。
+// 参数 index：已选列表下标。无返回值。
+function removePickedFile(index: number): void {
+  upFiles.value = upFiles.value.filter((_, i) => i !== index)
+}
+// 叉掉进度列表中单个条目（上传结束后的成功/失败条目）：不关弹框；
+// 失败条目同时按 File 引用移出待重试列表，重新提交不再重试它；
+// 成功条目只是关掉结果展示，已上传资料不回滚不删除。
+// 上传中不显示叉按钮（接口层无取消通道），避免中断正在传的文件与下标错位。
+// 参数 index：进度列表下标。无返回值。
+function removeProgressItem(index: number): void {
+  // item：要移除的进度条目，取不到直接返回
+  const item = upProgress.value[index]
+  if (!item || uploading.value) return
+  if (item.status === 'failed') {
+    upFiles.value = upFiles.value.filter((file) => file !== item.file)
+  }
+  upProgress.value = upProgress.value.filter((_, i) => i !== index)
 }
 /**
  * 提交上传：校验必选可见范围与分类长度后，逐个文件依次上传（同一范围与分类）；
- * 超 200MB 的文件前端先拦记为失败，其余照常上传；全部成功关弹框回第一页，
- * 部分失败保留弹框逐个显示结果，成功文件不回滚、失败文件留在选择列表可重试。
+ * 超临时测试 100MB 的文件前端先拦记为失败，其余照常上传；全部成功且无隔离
+ * 关弹框回第一页，有隔离或部分失败保留弹框逐个显示结果与隔离说明，
+ * 成功文件不回滚、失败文件留在选择列表可重试。
  */
 async function submitUpload(): Promise<void> {
   if (!upFiles.value.length) return demo.toast(t('admin.lib.noFiles'))
@@ -599,33 +714,71 @@ async function submitUpload(): Promise<void> {
   const visibility = buildVisibility(upScopeType.value, upRoleIds.value, upUserIds.value)
   if (!visibility) return
   uploading.value = true
-  upResults.value = []
+  // 逐个文件建进度条目（等待状态），随后依次上传实时更新
+  upProgress.value = upFiles.value.map((file) => ({
+    file,
+    name: file.name,
+    size: file.size,
+    loaded: 0,
+    percent: 0,
+    status: 'waiting' as const,
+    message: '',
+    quarantined: false,
+  }))
   // failedFiles：上传失败的文件，保留在选择列表供改范围/分类后重试
   const failedFiles: File[] = []
   // okCount：成功份数，汇总 toast 用
   let okCount = 0
+  // quarantinedCount：成功但被隔离份数，有隔离时保留弹框明示影响
+  let quarantinedCount = 0
   try {
-    for (const file of upFiles.value) {
+    for (const [index, file] of upFiles.value.entries()) {
+      // item：该文件的进度条目，上传过程与结果都写回它
+      const item = upProgress.value[index]
+      // 进度条目与文件同序建好，取不到属异常情况，跳过该文件不中断其余
+      if (!item) continue
       if (file.size > MAX_DOCUMENT_SIZE) {
-        upResults.value.push({ name: file.name, ok: false, message: t('admin.lib.fileTooLarge') })
+        item.status = 'failed'
+        item.message = t('admin.lib.fileTooLarge')
         failedFiles.push(file)
         continue
       }
+      item.status = 'uploading'
       try {
-        await uploadDocument(file, visibility, upCategory.value)
-        upResults.value.push({ name: file.name, ok: true, message: '' })
+        // created：已创建资料，quarantined 为 true 表示文件被隔离存放
+        const created = await uploadDocument(file, visibility, upCategory.value, (progress) => {
+          // 已发送字节钳制到文件大小内（multipart 边界开销不算进文件进度）
+          item.loaded = Math.min(progress.loaded, file.size)
+          item.percent =
+            progress.percent ?? (file.size ? Math.round((item.loaded / file.size) * 100) : 0)
+        })
+        item.loaded = file.size
+        item.percent = 100
+        item.status = 'done'
+        // 隔离标记写回条目，行内明示已隔离与影响，不误报待解析
+        item.quarantined = created.quarantined
+        if (created.quarantined) quarantinedCount += 1
         okCount += 1
       } catch (err) {
         // 单个文件失败不中断其余文件，原因逐个记录展示（服务端 message 为准）
-        if (await leaveIfNoLongerAdmin(err)) return
-        upResults.value.push({ name: file.name, ok: false, message: apiErrorMessage(err, t) })
+        item.status = 'failed'
+        item.message = apiErrorMessage(err, t)
         failedFiles.push(file)
+        if (await leaveIfNoLongerAdmin(err)) return
       }
     }
-    if (!failedFiles.length) {
+    if (!failedFiles.length && !quarantinedCount) {
       uploadOpen.value = false
       libPage.value = 1
       demo.toast(t('admin.lib.uploadToast', { count: okCount }))
+    } else if (!failedFiles.length) {
+      // 全部成功但有隔离文件：保留弹框展示隔离说明，清空选择防重复提交，
+      // 用户看完点取消关闭，列表里也有已隔离标记
+      upFiles.value = []
+      libPage.value = 1
+      demo.toast(
+        t('admin.lib.uploadQuarantinedToast', { count: okCount, quarantined: quarantinedCount }),
+      )
     } else {
       upFiles.value = failedFiles
       demo.toast(t('admin.lib.uploadPartialToast', { ok: okCount, fail: failedFiles.length }))
@@ -1636,18 +1789,59 @@ function exportReport(): void {
       </select>
       <span class="muted">{{ t('admin.lib.scopeHint') }}</span>
     </div>
-    <!-- 资料列表表格：资料、分类、可见范围、状态、版本、大小、上传人、更新时间与行内操作 -->
-    <table>
+    <!-- 行内传输进度条：下载/更新版本时显示；有总大小显示百分比，
+         无总大小转圈并只报已传输大小，不假造进度 -->
+    <div v-if="libTransfer" class="transferBar" role="status">
+      <span class="transferName">
+        {{
+          libTransfer.kind === 'download'
+            ? t('admin.lib.downloading', { name: libTransfer.name })
+            : t('admin.lib.updatingVersion', { name: libTransfer.name })
+        }}
+      </span>
+      <span v-if="libTransfer.percent === null" class="transferSpinner" aria-hidden="true" />
+      <el-progress
+        class="transferProgress"
+        :percentage="libTransfer.percent ?? 100"
+        :indeterminate="libTransfer.percent === null"
+        :duration="2"
+        color="#ea580c"
+      />
+      <span class="muted">
+        {{
+          libTransfer.total
+            ? t('admin.lib.transferredOf', {
+              loaded: formatFileSize(libTransfer.loaded),
+              total: formatFileSize(libTransfer.total),
+            })
+            : t('admin.lib.transferredOnly', { loaded: formatFileSize(libTransfer.loaded) })
+        }}
+      </span>
+    </div>
+    <!-- 资料列表表格：资料、分类、可见范围、状态、版本、大小、上传人、更新时间与行内操作；
+         更新时间列定宽不折行，表格设最小宽度窄窗口横向滚动不塌陷 -->
+    <table class="libTable">
+      <colgroup>
+        <col>
+        <col style="width: 92px">
+        <col style="width: 150px">
+        <col style="width: 156px">
+        <col style="width: 58px">
+        <col style="width: 80px">
+        <col style="width: 92px">
+        <col style="width: 152px">
+        <col style="width: 104px">
+      </colgroup>
       <thead>
         <tr>
-          <th style="width: 20%">{{ t('admin.lib.colDoc') }}</th>
-          <th style="width: 8%">{{ t('admin.lib.colCategory') }}</th>
-          <th style="width: 13%">{{ t('admin.lib.colScope') }}</th>
-          <th style="width: 11%">{{ t('admin.lib.colState') }}</th>
-          <th style="width: 6%">{{ t('admin.lib.colVersion') }}</th>
-          <th style="width: 8%">{{ t('admin.lib.colSize') }}</th>
-          <th style="width: 8%">{{ t('admin.lib.colUploader') }}</th>
-          <th style="width: 11%">{{ t('admin.lib.colUpdated') }}</th>
+          <th>{{ t('admin.lib.colDoc') }}</th>
+          <th>{{ t('admin.lib.colCategory') }}</th>
+          <th>{{ t('admin.lib.colScope') }}</th>
+          <th>{{ t('admin.lib.colState') }}</th>
+          <th>{{ t('admin.lib.colVersion') }}</th>
+          <th>{{ t('admin.lib.colSize') }}</th>
+          <th>{{ t('admin.lib.colUploader') }}</th>
+          <th class="nowrapCell">{{ t('admin.lib.colUpdated') }}</th>
           <th style="text-align: right">{{ t('admin.colAction') }}</th>
         </tr>
       </thead>
@@ -1662,40 +1856,58 @@ function exportReport(): void {
             <b>{{ visibilityText(x) }}</b>
           </td>
           <td>
-            {{ libStatusLabel(x.status) }}
-            <div v-if="x.status === 'failed' && x.failureReason" class="muted">
-              {{ x.failureReason }}
-            </div>
+            <!-- 隔离资料状态列明示：已隔离标记 + 影响说明，不冒充待解析 -->
+            <template v-if="x.quarantined">
+              <el-tag type="danger" size="small">{{ t('admin.lib.quarantinedTag') }}</el-tag>
+              <div class="muted libQuarantineHint">{{ t('admin.lib.quarantinedHint') }}</div>
+            </template>
+            <template v-else>
+              {{ libStatusLabel(x.status) }}
+              <div v-if="x.status === 'failed' && x.failureReason" class="muted">
+                {{ x.failureReason }}
+              </div>
+            </template>
           </td>
           <td>v{{ x.version }}</td>
           <td>{{ formatFileSize(x.size) }}</td>
           <td>{{ x.uploadedBy.name }}</td>
-          <td>{{ formatDateTime(x.updatedAt) }}</td>
-          <!-- 操作按钮允许折行：窄窗口下堆叠显示，不溢出表格；操作中禁用防重复点击 -->
-          <td class="libBtns" style="text-align: right">
-            <button :disabled="libBusyId === x.id" @click="openEditDoc(x)">
-              {{ t('common.edit') }}
-            </button>
-            <button style="margin-left: 6px" :disabled="libBusyId === x.id" @click="openEditDoc(x)">
-              {{ t('admin.lib.setScope') }}
-            </button>
-            <button style="margin-left: 6px" :disabled="libBusyId === x.id" @click="updateLib(x)">
-              {{ t('admin.lib.updateVersion') }}
-            </button>
-            <button
-              v-if="x.status !== 'ready'"
-              style="margin-left: 6px"
-              :disabled="libBusyId === x.id || x.status === 'processing'"
-              @click="retryLib(x)"
+          <td class="nowrapCell">{{ formatDateTime(x.updatedAt) }}</td>
+          <!-- 操作收进下拉菜单：鼠标移上「操作」展开，按钮复用既有 ghostBtn 样式 -->
+          <td style="text-align: right">
+            <el-dropdown
+              trigger="hover"
+              placement="bottom-end"
+              :disabled="libBusyId === x.id"
+              @command="(command: string) => libAction(command, x)"
             >
-              {{ t('admin.lib.retry') }}
-            </button>
-            <button style="margin-left: 6px" :disabled="libBusyId === x.id" @click="downloadLib(x)">
-              {{ t('admin.lib.download') }}
-            </button>
-            <button style="margin-left: 6px" :disabled="libBusyId === x.id" @click="delLib(x)">
-              {{ t('common.delete') }}
-            </button>
+              <button class="ghostBtn libActionBtn" :disabled="libBusyId === x.id">
+                {{ t('admin.lib.actions') }} ▾
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="edit">{{ t('common.edit') }}</el-dropdown-item>
+                  <el-dropdown-item command="scope">
+                    {{ t('admin.lib.setScope') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item command="update">
+                    {{ t('admin.lib.updateVersion') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item
+                    v-if="x.status !== 'ready'"
+                    command="retry"
+                    :disabled="x.status === 'processing' || x.quarantined"
+                  >
+                    {{ t('admin.lib.retry') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item command="download">
+                    {{ t('admin.lib.download') }}
+                  </el-dropdown-item>
+                  <el-dropdown-item command="delete" divided class="libDangerItem">
+                    {{ t('common.delete') }}
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </td>
         </tr>
         <tr v-if="!libRows.length">
@@ -1732,8 +1944,7 @@ function exportReport(): void {
         <option value="4">{{ t('admin.low.scoreValue', { score: 4 }) }}</option>
       </select>
       <label class="muted">{{ t('admin.dateRange') }}</label>
-      <input v-model="lowFrom" type="date"><span class="muted">{{ t('admin.dateTo') }}</span
-      ><input v-model="lowTo" type="date">
+      <input v-model="lowFrom" type="date"><span class="muted">{{ t('admin.dateTo') }}</span><input v-model="lowTo" type="date">
       <span class="muted">{{ t('admin.totalItems', { count: lowList.length }) }}</span>
     </div>
     <!-- 低分回答表格：员工、问题、回答摘要、评分、时间与处理动作（补资料/核对/忽略） -->
@@ -1848,8 +2059,7 @@ function exportReport(): void {
         style="width: 200px"
       >
       <label class="muted">{{ t('admin.dateRange') }}</label>
-      <input v-model="empFrom" type="date"><span class="muted">{{ t('admin.dateTo') }}</span
-      ><input v-model="empTo" type="date">
+      <input v-model="empFrom" type="date"><span class="muted">{{ t('admin.dateTo') }}</span><input v-model="empTo" type="date">
       <span class="muted">{{ t('admin.totalItems', { count: empList.length }) }}</span>
     </div>
     <!-- 员工对话列表表格：员工、对话标题、类型、最后消息时间与查看入口 -->
@@ -2190,7 +2400,7 @@ function exportReport(): void {
   <!-- 弹框 -->
   <!-- 已有分类下拉建议：上传与编辑分类输入共用，也可直接输入新分类 -->
   <datalist id="docCategoryOptions">
-    <option v-for="c in libCategories" :key="c" :value="c"></option>
+    <option v-for="c in libCategories" :key="c" :value="c" />
   </datalist>
   <!-- 编辑资料弹框：改名、改分类（留空清空）、设置可见范围四档单选加名单多选 -->
   <Modal v-if="docEditOpen && docEditItem" @close="docEditOpen = false">
@@ -2261,31 +2471,94 @@ function exportReport(): void {
     <b>{{ t('admin.lib.uploadModalTitle') }}</b>
     <p class="muted" style="margin: 6px 0 12px">{{ t('admin.lib.uploadHint') }}</p>
     <p>
-      <label class="uploadPick"
-        >{{ t('admin.lib.pickFiles')
-        }}<input type="file" multiple style="display: none" @change="pickFiles"
-      ></label>
+      <label class="uploadPick">{{ t('admin.lib.pickFiles')
+      }}<input type="file" multiple style="display: none" @change="pickFiles"></label>
       <span class="muted" style="margin-left: 8px">{{
         upFiles.length
           ? t('admin.lib.filesChosen', { count: upFiles.length })
           : t('admin.lib.noFiles')
       }}</span>
     </p>
-    <div style="margin: 8px 0; font-size: 13px">
-      <div v-for="f in upFiles" :key="f.name + f.size">
-        📄 {{ f.name }} <span class="muted">({{ formatFileSize(f.size) }})</span>
+    <!-- 所选文件列表（尚未提交时）：文件名与大小 -->
+    <div v-if="!upProgress.length" class="upPickedList">
+      <div v-for="(f, i) in upFiles" :key="f.name + f.size + i" class="upItemLine">
+        <span class="upItemName" :title="f.name">📄 {{ f.name }}</span>
+        <span class="muted upItemSize">({{ formatFileSize(f.size) }})</span>
+        <!-- 叉掉单个已选文件：复用 ghostBtn 收窄内边距，不关弹框 -->
+        <button
+          class="ghostBtn upRemoveBtn"
+          :title="t('admin.lib.removeFile')"
+          :aria-label="t('admin.lib.removeFile')"
+          @click="removePickedFile(i)"
+        >
+          ×
+        </button>
       </div>
     </div>
-    <!-- 逐个上传结果：成功保留、失败逐个显示原因，部分失败不回滚 -->
-    <div v-if="upResults.length" style="margin: 8px 0; font-size: 13px">
-      <div
-        v-for="(r, i) in upResults"
-        :key="r.name + i"
-        :style="{ color: r.ok ? '#16a34a' : '#dc2626' }"
-      >
-        {{ r.name }}：{{
-          r.ok ? t('admin.lib.uploadOk') : t('admin.lib.uploadFailed', { reason: r.message })
-        }}
+    <!-- 上传进度：只保留逐个文件进度条（单文件一条、多文件每文件一条），
+         不再画总进度条；多文件顶部只用文字报已完成个数。
+         每行文件名省略、大小与状态短文案不折行；失败原因与隔离说明
+         整行展示在进度条下方，不与文件名挤在同一行。成功不回滚 -->
+    <div v-else class="upProgressBox">
+      <div v-if="upProgress.length > 1" class="muted">
+        {{ t('admin.lib.uploadCompletedCount', { done: upDoneCount, total: upProgress.length }) }}
+      </div>
+      <div v-for="(item, i) in upProgress" :key="item.name + i" class="upItem">
+        <div class="upItemLine">
+          <span class="upItemName" :title="item.name">📄 {{ item.name }}</span>
+          <span class="muted upItemSize">({{ formatFileSize(item.size) }})</span>
+          <span
+            class="upItemState"
+            :style="{
+              color:
+                item.status === 'done'
+                  ? item.quarantined
+                    ? '#dc2626'
+                    : '#16a34a'
+                  : item.status === 'failed'
+                    ? '#dc2626'
+                    : undefined,
+            }"
+          >
+            {{
+              item.status === 'waiting'
+                ? t('admin.lib.uploadWaiting')
+                : item.status === 'uploading'
+                  ? `${item.percent}%`
+                  : item.status === 'done'
+                    ? item.quarantined
+                      ? t('admin.lib.uploadOkQuarantined')
+                      : t('admin.lib.uploadOk')
+                    : t('admin.lib.uploadFailedShort')
+            }}
+          </span>
+          <!-- 叉掉单个结果条目（成功/失败）：上传中不显示，避免中断正在传的文件；
+               失败条目叉掉后不再重试，成功条目叉掉只是关掉展示 -->
+          <button
+            v-if="!uploading"
+            class="ghostBtn upRemoveBtn"
+            :title="t('admin.lib.removeFile')"
+            :aria-label="t('admin.lib.removeFile')"
+            @click="removeProgressItem(i)"
+          >
+            ×
+          </button>
+        </div>
+        <el-progress
+          :percentage="item.percent"
+          :status="item.status === 'failed' ? 'exception' : item.status === 'done' ? 'success' : ''"
+          :show-text="false"
+          :stroke-width="6"
+          color="#ea580c"
+        />
+        <!-- 失败原因整行：长文案自然换行，不挤压文件名与大小 -->
+        <div v-if="item.status === 'failed'" class="upItemNote" style="color: #dc2626">
+          {{ t('admin.lib.uploadFailed', { reason: item.message }) }}
+        </div>
+        <!-- 隔离影响整行：上传成功但已隔离时明示，不误以为待解析 -->
+        <div v-else-if="item.status === 'done' && item.quarantined" class="upItemNote muted">
+          {{ t('admin.lib.quarantinedHint') }}
+        </div>
       </div>
     </div>
     <label class="flab">{{ t('admin.lib.colCategory') }}</label>
@@ -2523,10 +2796,123 @@ function exportReport(): void {
 </template>
 
 <style scoped lang="scss">
-.libBtns button {
-  padding: 8px 12px;
-  // 折行堆叠时上下留间距
-  margin-bottom: 4px;
+// 资料库表格：最小宽度保证列不塌陷，窄窗口由页面横向滚动
+.libTable {
+  // 状态列加宽容纳隔离说明后，表格最小宽度同步加大，窄窗口横向滚动不塌陷
+  min-width: 1064px;
+}
+// 状态列隔离影响说明：小字整段换行，不撑破定宽列
+.libQuarantineHint {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+// 不折行单元格（更新时间等）：定宽列内完整一行显示
+.nowrapCell {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: keep-all;
+}
+// 操作下拉触发按钮：复用 ghostBtn，收窄内边距落在操作列内
+.libActionBtn {
+  padding: 8px 14px;
+  white-space: nowrap;
+}
+// 下拉菜单删除项：红色危险色，与既有 danger 口径一致
+.libDangerItem {
+  color: var(--sw-danger) !important;
+}
+// 行内传输进度条（下载/更新版本）：名称、进度条、已传输大小横排
+.transferBar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #fff;
+  border: 1px solid #eef0f3;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  .transferName {
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .transferProgress {
+    flex: 1;
+    min-width: 160px;
+  }
+}
+// 无总大小时的转圈动画：只表示传输中，不代表百分比
+.transferSpinner {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid var(--sw-accent-border);
+  border-top-color: var(--sw-accent);
+  animation: transferSpin 0.8s linear infinite;
+}
+@keyframes transferSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+// 上传弹框已选文件列表（未提交）：长文件名省略、大小不折行
+.upPickedList {
+  margin: 8px 0;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+// 上传弹框进度区：多文件顶部完成个数文字 + 逐个文件进度条（无总进度条）
+.upProgressBox {
+  margin: 8px 0;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow: auto;
+}
+.upItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+// 逐文件行：文件名占满剩余宽并省略，大小与状态短文案定宽不折行、不被挤压
+.upItemLine {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  min-width: 0;
+  .upItemName {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .upItemSize,
+  .upItemState {
+    flex: none;
+    white-space: nowrap;
+  }
+}
+// 叉掉单个文件按钮：复用 ghostBtn，收窄内边距贴在行尾不挤压文件名
+.upRemoveBtn {
+  flex: none;
+  padding: 2px 10px;
+  line-height: 1.4;
+}
+// 失败原因/隔离说明整行：长文案自然换行，不与文件名同行挤压
+.upItemNote {
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 .adminHome td button {
   min-width: 128px;

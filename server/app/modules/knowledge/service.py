@@ -537,7 +537,8 @@ async def _documents_out(
     入参：session 会话、documents 资料列表。
     返回值：DocumentOut 列表，顺序与入参一致。size/version 取
     当前版本文件，category 查分类名，uploadedBy 取上传人当前姓名，
-    chunkCount 本期恒为 0（解析切片后期统计）。
+    quarantined 取当前版本文件隔离标记，chunkCount 本期恒为 0
+    （解析切片后期统计）。
     """
     # 空列表直接返回
     if not documents:
@@ -575,15 +576,19 @@ async def _documents_out(
     file_ids = {version.file_id for version in versions.values()}
     # 文件 ID 到大小映射
     file_sizes: dict[str, int] = {}
+    # 文件 ID 到隔离标记映射，当前版本文件决定资料是否隔离
+    file_quarantined: dict[str, bool] = {}
     if file_ids:
-        # 批量查文件大小
+        # 批量查文件大小与隔离标记
         result = await session.execute(
-            select(FileRecord.id, FileRecord.size_bytes).where(
-                FileRecord.id.in_(file_ids)
-            )
+            select(
+                FileRecord.id, FileRecord.size_bytes, FileRecord.quarantined
+            ).where(FileRecord.id.in_(file_ids))
         )
         # 组装映射
-        file_sizes = {row[0]: row[1] for row in result.all()}
+        for row in result.all():
+            file_sizes[row[0]] = row[1]
+            file_quarantined[row[0]] = bool(row[2])
     # 上传人 ID 集合
     uploader_ids = {doc.uploader_user_id for doc in documents}
     # 上传人 ID 到当前姓名映射，含已注销上传人保展示
@@ -615,6 +620,11 @@ async def _documents_out(
                 category=category_names.get(doc.category_id or ""),
                 status=doc.status,
                 failureReason=doc.process_error,
+                quarantined=(
+                    file_quarantined.get(version.file_id, False)
+                    if version
+                    else False
+                ),
                 chunkCount=0,
                 version=version.version_no if version else 1,
                 visibility=scope,
@@ -1034,9 +1044,11 @@ async def _get_visible_document(
     入参：session 会话、user 当前用户、document_id 资料 ID。
     返回值：可见的 Document 对象。
     异常：不存在、已删除或无权一律 404 同响应，不暴露资料存在。
-    判权顺序：管理员全可见；有效个人授权叠加可见含 admin_only；
-    company 全体在职员工；roles 任一所属未删除角色在名单内；
-    users 本人在名单内；admin_only 员工不可见。
+    判权顺序：管理员全可见；隔离资料非管理员一律不可见（不解析、
+    不进 AI 上下文、仅管理员下载查看，个人授权也不放行）；
+    有效个人授权叠加可见含 admin_only；company 全体在职员工；
+    roles 任一所属未删除角色在名单内；users 本人在名单内；
+    admin_only 员工不可见。
     """
     # 查未删除资料
     result = await session.execute(
@@ -1052,6 +1064,22 @@ async def _get_visible_document(
     # 管理员全可见
     if user.role == "admin":
         return document
+    # 隔离资料仅管理员可见：查当前版本文件隔离标记，非管理员按不存在 404，
+    # 个人授权与可见范围都不放行，详情与下载共用此口径
+    if document.current_version_id:
+        # 查当前版本文件隔离标记
+        result = await session.execute(
+            select(FileRecord.quarantined)
+            .join(
+                DocumentVersion,
+                DocumentVersion.file_id == FileRecord.id,
+            )
+            .where(DocumentVersion.id == document.current_version_id)
+        )
+        # 隔离标记，版本或文件缺失时按未隔离走后续判权
+        quarantined = result.scalars().first()
+        if quarantined:
+            raise ApiError(404, "not_found", "资料不存在")
     # 个人授权叠加：批准了就能看，含仅管理员资料
     if await permissions_service.has_active_document_grant(
         session, user.id, document.id

@@ -14,7 +14,13 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { apiFetch, getAccessToken, setAccessToken } from '@/lib/api/client'
-import type { AuthSession, User } from '@/lib/api/types'
+import type {
+  AuthSession,
+  Device,
+  SetupStatus,
+  User,
+  VerificationCodeResult,
+} from '@/lib/api/types'
 import { desktop } from '@/lib/desktop'
 
 /** 登录态：真实用户来自服务端，界面不放身份切换控件，评审靠真实账号登录。 */
@@ -84,6 +90,16 @@ export const useAuthStore = defineStore('auth', () => {
       method: 'POST',
       body: JSON.stringify({ email, password, deviceName }),
     })
+    return applySession(session)
+  }
+
+  /**
+   * 落地一份新会话（登录、注册、初始化管理员共用）：access 令牌进内存、
+   * 用户信息写入登录态、安排临期刷新、refresh 令牌交主进程加密保管。
+   * @param session 服务端返回的双令牌与用户信息（契约 AuthSession）。
+   * @returns refresh 令牌是否已交主进程保管成功；false 时本次会话可用但重启需重新登录。
+   */
+  async function applySession(session: AuthSession): Promise<boolean> {
     setAccessToken(session.accessToken)
     user.value = session.user
     scheduleRefresh(session.expiresIn)
@@ -95,6 +111,176 @@ export const useAuthStore = defineStore('auth', () => {
       // 系统加密存储不可用时主进程拒绝明文保存：本次会话照常可用，重启需重新登录
       return false
     }
+  }
+
+  /**
+   * 查询系统是否已初始化（GET /setup/status，无需登录）：
+   * 未初始化时登录页引导部署者创建首个管理员，已初始化直接进登录表单。
+   * @returns true 已初始化；false 尚未创建首个管理员。
+   * @throws ApiError：status 0 服务端不可达，调用方按已初始化处理不误导创建。
+   */
+  async function setupStatus(): Promise<boolean> {
+    // status：服务端初始化状态，initialized 为 false 时才显示创建管理员表单
+    const status = await apiFetch<SetupStatus>('/setup/status')
+    return status.initialized
+  }
+
+  /**
+   * 初始化创建首个管理员（POST /setup/admin）：须带服务端启动日志打印的一次性初始化令牌，
+   * 成功返回登录会话直接进入主界面；创建后此接口永久关闭。
+   * @param setupToken 一次性初始化令牌。
+   * @param email 管理员登录邮箱。
+   * @param password 管理员密码，至少 8 位。
+   * @param name 管理员显示姓名。
+   * @returns refresh 令牌是否已交主进程保管成功，同 login。
+   * @throws ApiError：403 初始化令牌不正确、409 系统已初始化、400 参数不合法。
+   */
+  async function setupAdmin(
+    setupToken: string,
+    email: string,
+    password: string,
+    name: string,
+  ): Promise<boolean> {
+    // session：创建成功返回的登录会话，与登录走同一落地路径
+    const session = await apiFetch<AuthSession>('/setup/admin', {
+      method: 'POST',
+      body: JSON.stringify({ setupToken, email, password, name }),
+    })
+    return applySession(session)
+  }
+
+  /**
+   * 发送邮箱验证码（POST /auth/verification-codes）：注册与忘记密码共用，
+   * 6 位、10 分钟有效、同邮箱 60 秒内只能发一次。无论邮箱是否已注册服务端都返回成功，
+   * 邮件服务未接通时用户实际收不到码，调用方须如实提示收不到联系管理员。
+   * @param email 接收验证码的邮箱。
+   * @param purpose 用途：register 注册，reset_password 忘记密码重置。
+   * @returns 有效期与重发间隔秒数，前端据此做倒计时。
+   * @throws ApiError：429 发送太频繁、400 邮箱格式不合法、status 0 服务端不可达。
+   */
+  async function sendVerificationCode(
+    email: string,
+    purpose: 'register' | 'reset_password',
+  ): Promise<VerificationCodeResult> {
+    return apiFetch<VerificationCodeResult>('/auth/verification-codes', {
+      method: 'POST',
+      body: JSON.stringify({ email, purpose }),
+    })
+  }
+
+  /**
+   * 员工自注册（POST /auth/register）：邮箱加验证码加密码，成功返回登录会话直接进入主界面，
+   * 只有最基础权限。管理员关闭自注册时服务端返回 403。
+   * @param email 注册邮箱，同时作为登录账号。
+   * @param code 邮箱收到的 6 位验证码。
+   * @param password 登录密码，至少 8 位。
+   * @param name 显示姓名。
+   * @returns refresh 令牌是否已交主进程保管成功，同 login。
+   * @throws ApiError：400 验证码错误或已过期、403 自注册已关闭、409 邮箱已注册。
+   */
+  async function register(
+    email: string,
+    code: string,
+    password: string,
+    name: string,
+  ): Promise<boolean> {
+    // session：注册成功返回的登录会话，与登录走同一落地路径
+    const session = await apiFetch<AuthSession>('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ email, code, password, name }),
+    })
+    return applySession(session)
+  }
+
+  /**
+   * 忘记密码重置（POST /auth/reset-password）：验证码校验通过后设置新密码，
+   * 成功后全部设备令牌失效，须回登录页用新密码重新登录，本函数不自动登录。
+   * @param email 账号邮箱。
+   * @param code 邮箱收到的 6 位验证码（purpose 为 reset_password）。
+   * @param newPassword 新密码，至少 8 位。
+   * @throws ApiError：400 验证码错误或已过期、status 0 服务端不可达。
+   */
+  async function resetPassword(email: string, code: string, newPassword: string): Promise<void> {
+    await apiFetch<void>('/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify({ email, code, newPassword }),
+    })
+  }
+
+  /**
+   * 修改显示姓名（PATCH /me）：邮箱是账号标识不可改。成功后以服务端返回的
+   * 个人信息覆盖本地登录态，界面称呼随即更新。
+   * @param name 新的显示姓名，1-50 字。
+   * @throws ApiError：400 姓名不合法、401 登录已失效。
+   */
+  async function updateName(name: string): Promise<void> {
+    user.value = await apiFetch<User>('/me', {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    })
+  }
+
+  /**
+   * 修改密码（PUT /me/password）：校验当前密码后设置新密码，
+   * 成功后其他设备令牌失效，当前设备保持登录。
+   * @param currentPassword 当前密码。
+   * @param newPassword 新密码，至少 8 位。
+   * @throws ApiError：401 当前密码不正确、400 新密码不合法。
+   */
+  async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    await apiFetch<void>('/me/password', {
+      method: 'PUT',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    })
+  }
+
+  /**
+   * 更换头像（PUT /me/avatar，multipart 上传）：服务端校验图片格式与 5MB 上限，
+   * 成功返回含新头像地址的个人信息，覆盖本地登录态后界面随即刷新。
+   * @param file 用户选择的图片文件。
+   * @throws ApiError：400 不是图片或超过大小上限、401 登录已失效。
+   */
+  async function uploadAvatar(file: File): Promise<void> {
+    // form：multipart 表单，字段名 file 与契约一致；Content-Type 由浏览器自动带边界
+    const form = new FormData()
+    form.append('file', file)
+    user.value = await apiFetch<User>('/me/avatar', { method: 'PUT', body: form })
+  }
+
+  /**
+   * 常用设备列表（GET /me/devices）：各端登录设备按最近活跃倒序，
+   * 来源端为登录时记录的 X-Client-Platform。
+   * @returns 设备条目列表，current 标记当前设备。
+   * @throws ApiError：401 登录已失效、status 0 服务端不可达。
+   */
+  async function listDevices(): Promise<Device[]> {
+    // result：契约返回 { items } 包裹的设备列表
+    const result = await apiFetch<{ items: Device[] }>('/me/devices')
+    return result.items
+  }
+
+  /**
+   * 移除设备远程下线（DELETE /me/devices/{deviceId}）：吊销该设备令牌，
+   * 该设备下次请求即被要求重新登录。当前设备不可移除自己（界面不给入口）。
+   * @param deviceId 设备标识，来自常用设备列表。
+   * @throws ApiError：404 设备不存在、401 登录已失效。
+   */
+  async function removeDevice(deviceId: string): Promise<void> {
+    await apiFetch<void>(`/me/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' })
+  }
+
+  /**
+   * 注销账号（DELETE /me）：逻辑删除，账号停用、全部令牌失效、不能再登录，
+   * 对话与审计保留供管理员追溯，不删除数据。须输入当前密码确认；
+   * 唯一管理员不可注销自己，服务端返回 409。成功后清本地登录态与主进程凭据，
+   * 由调用方跳回登录页。
+   * @param password 当前密码，确认是本人操作。
+   * @throws ApiError：401 密码不正确、409 唯一管理员不可注销。
+   */
+  async function deleteAccount(password: string): Promise<void> {
+    await apiFetch<void>('/me', { method: 'DELETE', body: JSON.stringify({ password }) })
+    // 注销成功后服务端令牌已全部失效：本地清登录态，主进程清凭据（吊销请求失败也照常清）
+    await logout()
   }
 
   /**
@@ -135,5 +321,22 @@ export const useAuthStore = defineStore('auth', () => {
     await desktop.logoutSession(token)
   }
 
-  return { user, isAdmin, login, restore, logout }
+  return {
+    user,
+    isAdmin,
+    login,
+    restore,
+    logout,
+    setupStatus,
+    setupAdmin,
+    sendVerificationCode,
+    register,
+    resetPassword,
+    updateName,
+    changePassword,
+    uploadAvatar,
+    listDevices,
+    removeDevice,
+    deleteAccount,
+  }
 })

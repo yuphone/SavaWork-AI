@@ -13,6 +13,8 @@
 import hashlib
 # logging：业务日志，验证码发送占位与初始化令牌打印走日志
 import logging
+# re：头像文件名格式校验，防路径穿越
+import re
 # secrets：安全随机数，验证码与初始化令牌生成
 import secrets
 # uuid：不透明字符串 ID 生成
@@ -242,9 +244,9 @@ async def _avatar_url(
     """取用户头像地址。
 
     入参：session 会话、user 用户。
-    返回值：头像存储键路径字符串，未设置或文件已删除返回 None。
-    说明：文件下载接口在知识库/文件域实现前，先返回存储相对路径，
-    前端按文件服务约定拼接，契约字段 avatarUrl 不变。
+    返回值：头像访问路径字符串，未设置或文件已删除返回 None。
+    说明：返回 /api/v1/avatars/<文件名>，前端拼服务端根地址后
+    img 标签直接加载；存储键 avatars/<文件名> 不直接暴露为 URL。
     """
     # 未设置头像直接返回空
     if not user.avatar_file_id:
@@ -257,8 +259,8 @@ async def _avatar_url(
     )
     # 取文件记录
     record = result.scalars().first()
-    # 文件不存在返回空，存在返回存储键
-    return record.storage_key if record else None
+    # 文件不存在返回空，存在返回头像访问路径（只取文件名段）
+    return f"/api/v1/avatars/{Path(record.storage_key).name}" if record else None
 
 
 async def to_user_out(
@@ -1137,6 +1139,53 @@ async def update_avatar(
     await session.commit()
     # 返回含新头像的个人信息
     return await to_user_out(session, user)
+
+
+# 头像文件名合法格式：fil_ 加 32 位十六进制加图片扩展名，与上传生成规则一致
+AVATAR_FILENAME_RE = re.compile(r"^fil_[0-9a-f]{32}\.(png|jpg|gif|webp|bmp)$")
+
+
+async def get_avatar_file(
+    # 数据库会话
+    session: AsyncSession,
+    # 头像文件名，来自访问路径末段
+    filename: str,
+) -> tuple[Path, str]:
+    """取头像文件本地路径与 MIME，供接口层返回文件响应。
+
+    入参：session 会话、filename 头像文件名。
+    返回值：(本地文件路径, MIME 类型)。
+    异常：文件名格式非法、记录不存在/已逻辑删除、非头像类别、
+    非本地存储或文件缺失均抛 404，不泄露存储结构。
+    说明：头像公开可读（img 标签无法带 Authorization 头），
+    靠文件名不可猜测、只放行头像类别且已删除旧头像即失效收敛风险；
+    其他类别文件绝不经此接口暴露。
+    """
+    # 文件名格式先校验，挡住 ../ 等路径穿越写法
+    if not AVATAR_FILENAME_RE.match(filename):
+        raise ApiError(404, "not_found", "头像不存在")
+    # 按存储键查未删除的头像类别文件记录
+    result = await session.execute(
+        select(FileRecord).where(
+            FileRecord.storage_key == f"avatars/{filename}",
+            FileRecord.category == "avatar",
+            FileRecord.deleted_at.is_(None),
+        )
+    )
+    # 取文件记录
+    record = result.scalars().first()
+    # 无记录或非本地存储（对象存储后续走签名地址）一律 404
+    if record is None or record.storage_type != "local":
+        raise ApiError(404, "not_found", "头像不存在")
+    # 存储根目录绝对路径，作为穿越校验基准
+    root = Path(settings.file_storage_local_dir).resolve()
+    # 头像文件绝对路径
+    target = (root / record.storage_key).resolve()
+    # 解析后必须仍在存储根目录内且文件存在，否则 404
+    if root not in target.parents or not target.is_file():
+        raise ApiError(404, "not_found", "头像不存在")
+    # 返回路径与记录中的 MIME（缺失时按二进制兜底）
+    return target, record.mime_type or "application/octet-stream"
 
 
 async def list_devices(

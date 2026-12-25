@@ -1,7 +1,8 @@
 <script setup lang="ts">
 // 文件职责：「设置」页面，左侧导航切换五个分区：个人信息、添加模型、个人记忆数据管理、本地能力授权、通用设置。
 // 真实设置（本地能力开关、工作目录、快捷键、服务端地址、更新通道、自动上报、界面语言）经 settings store 走 IPC 落到主进程；
-// 个人信息、模型列表、个人记忆目前仍是演示数据（demo store），只做界面交互演示。
+// 个人信息走服务端账号域真实接口（改姓名、头像、改密码、常用设备、注销，经 auth store）；
+// 模型列表、个人记忆目前仍是演示数据（demo store），只做界面交互演示。
 // 当前分区由路由 query.tab 决定，便于从其它页面直达指定分区（如直达本地能力授权）。
 // 界面文案全部经 vue-i18n 的 t() 取自语言包 settings.*（见 i18n/messages/settings.ts），
 // 共享层只提供能力/模式/通道的键，名称与说明按 id 在语言包取词，切换语言即时生效；
@@ -18,6 +19,8 @@ import { useAuthStore } from '@/features/auth/store'
 import { LOCALE_STORAGE_KEY } from '@/i18n'
 import { resolveLocale, type LocalePreference } from '@/i18n/locale'
 import { desktop } from '@/lib/desktop'
+import { ApiError, resolveAvatarUrl } from '@/lib/api/client'
+import type { Device } from '@/lib/api/types'
 import { useDemoStore } from '@/lib/demo/store'
 import { useSettingsStore } from './store'
 
@@ -35,7 +38,10 @@ const store = useSettingsStore()
 // locale 改值即全界面即时切换语言。
 const { t, locale } = useI18n()
 // 页面挂载后加载主进程设置快照；store 内部去重，重复进入页面不会重复发 IPC。
-onMounted(() => void store.load())
+onMounted(() => {
+  void store.load()
+  if (tab.value === 'profile') void loadProfile()
+})
 // 当前设置分区，与路由 query.tab 双向绑定：读时缺省为 general（通用设置），写时 replace 路由而不新增历史记录，
 // 这样刷新/分享链接能停留在同一分区，浏览器后退也不会在分区之间来回跳。
 const tab = computed({
@@ -51,8 +57,101 @@ const tabs = computed(() => [
   { key: 'capability', label: t('settings.tabs.capability') },
   { key: 'general', label: t('settings.tabs.general') },
 ])
-// 用户新选头像的 data URL 预览；为空时头像处显示姓名首字。仅本地预览，未上传服务端。
-const avatarImg = ref('')
+/** 加载个人信息分区数据：姓名回填服务端值，常用设备调真实接口；失败准确 toast 不假装空列表。 */
+async function loadProfile(): Promise<void> {
+  nameInput.value = auth.user?.name ?? ''
+  devicesLoading.value = true
+  try {
+    devices.value = await auth.listDevices()
+  } catch (err) {
+    demo.toast(
+      t('settings.profile.devicesLoadFailed', {
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    )
+  } finally {
+    devicesLoading.value = false
+  }
+}
+// 切到个人信息分区时加载真实姓名与设备列表（tab 由路由 query 决定，声明在下方，watch 回调执行时已就绪）
+watch(
+  () => tab.value,
+  (v) => {
+    if (v === 'profile') void loadProfile()
+  },
+)
+/** 保存姓名：非空校验后调 PATCH /me，成功以服务端返回为准并 toast，失败带消息提示。 */
+async function saveName(): Promise<void> {
+  // 去首尾空格后的姓名，作为实际保存值
+  const name = nameInput.value.trim()
+  if (!name) return demo.toast(t('settings.profile.enterName'))
+  if (nameSaving.value) return
+  nameSaving.value = true
+  try {
+    await auth.updateName(name)
+    nameInput.value = auth.user?.name ?? name
+    demo.toast(t('settings.profile.nameSaved'))
+  } catch (err) {
+    demo.toast(
+      t('settings.profile.nameSaveFailed', {
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    )
+  } finally {
+    nameSaving.value = false
+  }
+}
+/** 设备来源端展示文案：desktop/web/mobile 按语言包取词，未知值原样显示。参数 platform：契约来源端枚举。 */
+function platformLabel(platform: Device['platform']): string {
+  if (platform === 'desktop') return t('settings.profile.platformDesktop')
+  if (platform === 'web') return t('settings.profile.platformWeb')
+  if (platform === 'mobile') return t('settings.profile.platformMobile')
+  return platform
+}
+/** 最近活跃时间展示：ISO 8601 转本地日期时间，解析失败原样显示。参数 iso：服务端时间字符串。 */
+function formatActiveAt(iso: string): string {
+  // 解析后的日期对象；无效时间回退原文，不显示 Invalid Date
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString()
+}
+/**
+ * 移除设备远程下线：确认后调 DELETE /me/devices/{deviceId}，
+ * 成功重新加载列表；当前设备界面不给移除入口。参数 device：待移除设备条目。
+ */
+async function removeDevice(device: Device): Promise<void> {
+  if (!window.confirm(t('settings.profile.deviceConfirmRemove'))) return
+  try {
+    await auth.removeDevice(device.id)
+    demo.toast(t('settings.profile.deviceRemoved'))
+    await loadProfile()
+  } catch (err) {
+    demo.toast(
+      t('settings.profile.deviceRemoveFailed', {
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    )
+  }
+}
+// 头像展示地址：服务端返回的 avatarUrl 拼完整 URL 后展示；为空时显示姓名首字。
+const avatarImg = computed(() => resolveAvatarUrl(auth.user?.avatarUrl))
+// 头像上传进行中标记：禁用更换按钮防重复上传。
+const avatarUploading = ref(false)
+// 姓名编辑输入值：进入个人信息分区时以服务端姓名回填，点保存调 PATCH /me。
+const nameInput = ref('')
+// 姓名保存进行中标记：禁用保存按钮防重复提交。
+const nameSaving = ref(false)
+// 常用设备真实列表：进入个人信息分区时调 GET /me/devices 加载，移除后重新加载。
+const devices = ref<Device[]>([])
+// 设备列表加载进行中标记：加载时显示占位文案。
+const devicesLoading = ref(false)
+// 注销确认弹框是否打开：须输入当前密码确认，唯一管理员服务端返回 409。
+const deleteOpen = ref(false)
+// 注销确认的当前密码输入。
+const deletePwd = ref('')
+// 注销请求进行中标记：禁用确认按钮防重复提交。
+const deleting = ref(false)
+// 修改密码请求进行中标记：禁用提交按钮防重复提交。
+const pwdSaving = ref(false)
 // 修改密码弹框是否打开。
 const pwdOpen = ref(false)
 // 修改密码表单：当前密码输入。
@@ -82,18 +181,32 @@ function protoLabel(proto: string): string {
   if (proto === '私有化部署') return t('settings.model.protoPrivate')
   return proto
 }
-// 处理头像文件选择：读所选图片为 data URL 做即时预览并 toast。参数 e：隐藏 file input 的 change 事件。无返回值。
-function pickAvatar(e: Event): void {
-  // 用户所选的第一个文件；未选（取消选择）时直接返回不做处理。
-  const f = (e.target as HTMLInputElement).files?.[0]
+// 处理头像文件选择：本地先校验图片类型与 5MB 上限，再调 PUT /me/avatar 上传，
+// 成功以服务端返回的新头像地址刷新展示；失败准确 toast，不假装已更换。
+// 参数 e：隐藏 file input 的 change 事件。返回 Promise。
+async function pickAvatar(e: Event): Promise<void> {
+  // 文件输入元素：取所选文件后清空 value，同一文件可再次选择触发 change
+  const input = e.target as HTMLInputElement
+  // 用户所选的第一个文件；未选（取消选择）时直接返回不做处理
+  const f = input.files?.[0]
+  input.value = ''
   if (!f) return
-  // 文件读取器：把图片读成 data URL 供 img 预览；读完在 onload 里回填 avatarImg。
-  const r = new FileReader()
-  r.onload = () => {
-    avatarImg.value = String(r.result)
+  if (!f.type.startsWith('image/')) return demo.toast(t('settings.profile.avatarNotImage'))
+  if (f.size > 5 * 1024 * 1024) return demo.toast(t('settings.profile.avatarTooLarge'))
+  if (avatarUploading.value) return
+  avatarUploading.value = true
+  try {
+    await auth.uploadAvatar(f)
     demo.toast(t('settings.profile.avatarChanged'))
+  } catch (err) {
+    demo.toast(
+      t('settings.profile.avatarUploadFailed', {
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    )
+  } finally {
+    avatarUploading.value = false
   }
-  r.readAsDataURL(f)
 }
 // 选择默认工作目录：桌面端走主进程文件夹选择器（受 pick-workspace 能力授权拦截，未授权时提示去开启）；
 // 浏览器预览没有主进程，退化为目录 input，取所选目录名拼成 ~/目录名 作为演示值。选定后经 store 落盘。
@@ -296,20 +409,66 @@ async function exportLogs(): Promise<void> {
   const ok = await desktop.exportLogs()
   demo.toast(t(ok ? 'settings.general.logsExported' : 'settings.general.exportCancelled'))
 }
-// 提交修改密码：依次校验当前密码已填、新密码至少 8 位、两次一致、不同于当前密码，全过才关弹框并 toast。
-// 演示版只做前端校验，不真正改密。无参数；无返回值。
-function savePwd(): void {
+// 提交修改密码：本地依次校验当前密码已填、新密码至少 8 位、两次一致、不同于当前密码，
+// 再调 PUT /me/password；成功关弹框清空表单并 toast（其他设备令牌已失效），
+// 401 准确提示当前密码不正确，其余失败带服务端消息。无参数；返回 Promise。
+async function savePwd(): Promise<void> {
   if (!pwdOld.value) return demo.toast(t('settings.password.enterCurrent'))
   if (pwdNew.value.length < 8) return demo.toast(t('settings.password.tooShort'))
   if (pwdNew.value !== pwdNew2.value) return demo.toast(t('settings.password.mismatch'))
   if (pwdNew.value === pwdOld.value) return demo.toast(t('settings.password.sameAsOld'))
-  pwdOpen.value = false
-  demo.toast(t('settings.password.changed'))
+  if (pwdSaving.value) return
+  pwdSaving.value = true
+  try {
+    await auth.changePassword(pwdOld.value, pwdNew.value)
+    pwdOpen.value = false
+    pwdOld.value = ''
+    pwdNew.value = ''
+    pwdNew2.value = ''
+    demo.toast(t('settings.password.changed'))
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401)
+      demo.toast(t('settings.password.currentWrong'))
+    else
+      demo.toast(
+        t('settings.password.changeFailed', {
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      )
+  } finally {
+    pwdSaving.value = false
+  }
 }
-// 注销账号：弹确认框警告数据将删除，确认后提交注销申请（演示版仅 toast）。无参数；无返回值。
+// 打开注销确认弹框：文案写明停用保留数据、不删除数据，须输当前密码确认。无参数；无返回值。
 function confirmDelete(): void {
-  if (window.confirm(t('settings.profile.confirmDelete')))
-    demo.toast(t('settings.profile.deleteSubmitted'))
+  deletePwd.value = ''
+  deleteOpen.value = true
+}
+// 提交注销：调 DELETE /me，成功清登录态回登录页；409 准确提示唯一管理员不能注销，
+// 401 提示密码不正确。无参数；返回 Promise。
+async function submitDelete(): Promise<void> {
+  if (!deletePwd.value) return demo.toast(t('settings.password.enterCurrent'))
+  if (deleting.value) return
+  deleting.value = true
+  try {
+    await auth.deleteAccount(deletePwd.value)
+    deleteOpen.value = false
+    demo.toast(t('settings.profile.deleteDone'))
+    void router.push('/login')
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409)
+      demo.toast(t('settings.profile.deleteOnlyAdmin'))
+    else if (err instanceof ApiError && err.status === 401)
+      demo.toast(t('settings.profile.deletePasswordWrong'))
+    else
+      demo.toast(
+        t('settings.profile.deleteFailed', {
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      )
+  } finally {
+    deleting.value = false
+  }
 }
 // 退出登录：调服务端吊销当前设备令牌并清本地凭据与登录态，再跳回登录页。
 // 无参数；返回 Promise，服务端不可达时本地照常退出、不卡界面。
@@ -394,7 +553,11 @@ function delModel(i: number): void {
                 <img v-if="avatarImg" :src="avatarImg" :alt="t('settings.profile.avatar')">
                 <span v-else>{{ auth.user?.name?.[0] ?? '张' }}</span>
               </div>
-              <button class="ghostBtn" @click="($refs.avatarPicker as HTMLInputElement).click()">
+              <button
+                class="ghostBtn"
+                :disabled="avatarUploading"
+                @click="($refs.avatarPicker as HTMLInputElement).click()"
+              >
                 {{ t('settings.profile.changeAvatar') }}
               </button>
               <input
@@ -406,9 +569,15 @@ function delModel(i: number): void {
               >
             </span>
           </div>
-          <!-- 真实用户信息来自服务端 /me：姓名、邮箱、角色按登录账号展示 -->
+          <!-- 真实用户信息来自服务端 /me：姓名可编辑保存（PATCH /me），邮箱、角色按登录账号展示 -->
           <div class="row">
-            <span>{{ t('settings.profile.name') }}</span><b>{{ auth.user?.name }}</b>
+            <span>{{ t('settings.profile.name') }}</span>
+            <span style="display: flex; gap: 8px; align-items: center">
+              <input v-model="nameInput" style="width: 240px">
+              <button class="ghostBtn" :disabled="nameSaving" @click="saveName">
+                {{ t('settings.actions.save') }}
+              </button>
+            </span>
           </div>
           <div class="row">
             <span>{{ t('settings.profile.email') }}</span><b>{{ auth.user?.email }}</b>
@@ -417,10 +586,29 @@ function delModel(i: number): void {
             <span>{{ t('settings.profile.role') }}</span>
             <b>{{ t(auth.isAdmin ? 'shell.roleAdmin' : 'shell.roleEmployee') }}</b>
           </div>
+          <!-- 常用设备真实列表（GET /me/devices）：名称、来源端、最近活跃，当前设备标注且不可移除 -->
           <div class="row">
-            <span>{{ t('settings.profile.commonDevice') }}</span><b>{{
-              t('settings.profile.thisDevice')
-            }}</b>
+            <span>{{ t('settings.profile.commonDevice') }}</span>
+          </div>
+          <div v-if="devicesLoading" class="row">
+            <span class="muted">{{ t('settings.profile.devicesEmpty') }}</span>
+          </div>
+          <div v-else-if="!devices.length" class="row">
+            <span class="muted">{{ t('settings.profile.devicesEmpty') }}</span>
+          </div>
+          <div v-for="device in devices" :key="device.id" class="row">
+            <span>
+              <b>{{ device.name || platformLabel(device.platform) }}</b>
+              <span class="muted" style="font-size: 12px">
+                {{ platformLabel(device.platform) }} · {{ formatActiveAt(device.lastActiveAt) }}
+                <template v-if="device.current">
+                  · {{ t('settings.profile.deviceCurrent') }}
+                </template>
+              </span>
+            </span>
+            <button v-if="!device.current" class="ghostBtn" @click="removeDevice(device)">
+              {{ t('settings.profile.deviceRemove') }}
+            </button>
           </div>
           <p style="display: flex; gap: 10px">
             <button class="ghostBtn" @click="pwdOpen = true">
@@ -679,8 +867,28 @@ function delModel(i: number): void {
         type="password"
       >
       <div class="modalBtns">
-        <button class="primary" @click="savePwd">{{ t('settings.password.submit') }}</button>
+        <button class="primary" :disabled="pwdSaving" @click="savePwd">
+          {{ pwdSaving ? t('settings.password.changing') : t('settings.password.submit') }}
+        </button>
         <button class="ghostBtn" @click="pwdOpen = false">
+          {{ t('settings.actions.cancel') }}
+        </button>
+      </div>
+    </Modal>
+    <!-- 注销确认弹框：写明停用保留数据，输当前密码确认，唯一管理员服务端拒绝 -->
+    <Modal
+      v-if="deleteOpen"
+      :title="t('settings.profile.deleteAccount')"
+      @close="deleteOpen = false"
+    >
+      <p class="muted" style="line-height: 1.7">{{ t('settings.profile.confirmDelete') }}</p>
+      <label class="flab">{{ t('settings.profile.deletePasswordLabel') }}</label>
+      <input v-model="deletePwd" type="password">
+      <div class="modalBtns">
+        <button class="primary" :disabled="deleting" @click="submitDelete">
+          {{ t('settings.profile.deleteSubmit') }}
+        </button>
+        <button class="ghostBtn" @click="deleteOpen = false">
           {{ t('settings.actions.cancel') }}
         </button>
       </div>

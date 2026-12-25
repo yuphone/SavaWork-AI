@@ -36,6 +36,37 @@ export interface AuthSession {
   user: User
 }
 
+/**
+ * 登录设备（契约 Device）：常用设备列表条目，一台设备一条，移除即吊销其令牌。
+ * 来源端按登录时的 X-Client-Platform 请求头记录。
+ */
+export interface Device {
+  /** 设备标识，移除设备时以此定位。 */
+  id: string
+  /** 设备名称，登录时客户端上报，未上报时缺省。 */
+  name?: string
+  /** 来源端：desktop 桌面端、web 网页端、mobile 手机端。 */
+  platform: 'desktop' | 'web' | 'mobile'
+  /** 最近活跃时间，ISO 8601 带时区，界面格式化后展示。 */
+  lastActiveAt: string
+  /** 是否为当前请求所在的设备，界面标注「当前设备」且不可移除自己。 */
+  current: boolean
+}
+
+/** 系统初始化状态（契约 GET /setup/status）：false 表示尚无人可用，须先创建首个管理员。 */
+export interface SetupStatus {
+  /** 是否已创建第一个管理员。 */
+  initialized: boolean
+}
+
+/** 发送验证码结果（契约 POST /auth/verification-codes）：前端据此做重发倒计时。 */
+export interface VerificationCodeResult {
+  /** 验证码有效期秒数（契约 600）。 */
+  expiresIn: number
+  /** 距下次可重发的秒数（契约 60）。 */
+  resendAfter: number
+}
+
 /** 左侧列表中的一条会话条目：普通对话与自动化任务共用同一列表形态。 */
 export interface Conversation {
   /** 会话唯一标识，打开会话、拉取消息时以此定位。 */

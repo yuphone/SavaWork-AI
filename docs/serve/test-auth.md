@@ -43,3 +43,55 @@ curl http://127.0.0.1:8000/api/v1/me -H "Authorization: Bearer 第四步的acces
 ```
 
 返回管理员信息即账号域主流程通。
+
+## 逐条测试其余接口
+
+登录拿到 accessToken 后逐条测，令牌只放请求头不要发聊天。地址用 http://118.25.113.146:8000 或本机 127.0.0.1:8000 均可，下面以本机为例。
+
+### 刷新令牌
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/auth/refresh -H "Content-Type: application/json" -H "X-Client-Platform: desktop" -d '{"refreshToken":"登录返回的refreshToken"}'
+```
+
+返回新双令牌，旧 refresh 再用应被拒绝并吊销全部设备（重放判定），测时注意顺序，最后测这一条。
+
+### 改个人信息
+
+```bash
+curl -X PATCH http://127.0.0.1:8000/api/v1/me -H "Content-Type: application/json" -H "Authorization: Bearer accessToken" -H "X-Client-Platform: desktop" -d '{"name":"新姓名"}'
+```
+
+方法与字段以契约 auth.yaml 为准，报错把返回发回来。
+
+### 设备列表
+
+```bash
+curl http://127.0.0.1:8000/api/v1/me/devices -H "Authorization: Bearer accessToken" -H "X-Client-Platform: desktop"
+```
+
+应看到登录设备与来源端。
+
+### 改密码
+
+```bash
+curl -X PUT http://127.0.0.1:8000/api/v1/me/password -H "Content-Type: application/json" -H "Authorization: Bearer accessToken" -H "X-Client-Platform: desktop" -d '{"currentPassword":"旧密码","newPassword":"新密码至少8位"}'
+```
+
+改后其他设备令牌失效，当前设备保留。
+
+### 退出登录
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/auth/logout -H "Content-Type: application/json" -H "Authorization: Bearer accessToken" -H "X-Client-Platform: desktop" -d '{"refreshToken":"当前refreshToken"}'
+```
+
+退出后 refresh 再刷新应失败。
+
+### 注册与验证码
+
+邮件未接通，验证码只打服务端日志且不记明文，注册流程暂时测不了，接企业邮件服务后再测。
+
+### 注销
+
+唯一管理员注销应返回 409 拒绝；普通员工注销为停用保留数据。不要拿管理员账号测注销成功路径。

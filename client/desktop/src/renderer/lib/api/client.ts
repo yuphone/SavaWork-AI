@@ -89,7 +89,8 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     res = await fetch(`${serverBase}/api/v1${path}`, {
       ...init,
       headers: {
-        'Content-Type': 'application/json',
+        // FormData（头像上传）不手动设 Content-Type，浏览器自动带 multipart 边界
+        ...(init.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
         // 来源端标记：契约要求每请求带，服务端记入注册来源/登录设备/审计
         'X-Client-Platform': 'desktop',
         // 未登录时不带 Authorization 头，登录接口本身也能走同一通道
@@ -118,4 +119,17 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   // 204 无内容（如退出登录）：没有响应体可解析
   if (res.status === 204) return undefined as T
   return (await res.json()) as T
+}
+
+/**
+ * 把服务端返回的头像地址拼成可直接展示的完整 URL：
+ * 已是 http(s) 绝对地址原样返回；相对路径（如 /files/xxx 或 files/xxx）
+ * 按当前企业服务端根地址拼接。未设置头像（null/空）返回空串，界面显示姓名首字。
+ * @param avatarUrl 契约 User.avatarUrl，可能为相对路径、绝对地址或空。
+ * @returns 可放进 img src 的完整地址；无头像时为空串。
+ */
+export function resolveAvatarUrl(avatarUrl: string | null | undefined): string {
+  if (!avatarUrl) return ''
+  if (/^https?:\/\//i.test(avatarUrl)) return avatarUrl
+  return `${serverBase}/${avatarUrl.replace(/^\/+/, '')}`
 }

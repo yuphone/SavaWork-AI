@@ -3,7 +3,7 @@
 第一版 14 接口业务：会话、本人只读上下文摘要、游标历史、
 发送、SSE 流、停止、重新生成、修改问题、评分、附件上传。
 分享、导出与动态推荐后续实现，本层不提供对应业务。
-本人隔离、逻辑删除、幂等、当前分支、五路本地意图路由、
+本人隔离、逻辑删除、幂等、当前分支、五路语义意图路由、
 未开通明确提示、附件静态分析、普通聊天流式生成、上下文
 自动压缩、评分复盘、用量与审计均在本层收口；跨域只走
 auth、models、knowledge 业务层接口，不直查对方表。
@@ -104,8 +104,10 @@ from app.modules.chat.models import (
     MessageSource,
     UsageRecord,
 )
-# 五路本地意图路由
+# 五路路由决定：语义分数为主，确定性状态与护栏为辅
 from app.modules.chat.router_intent import route_intent, route_result_dict
+# Embedding 语义分类：只调用企业已授权默认 embedding 模型
+from app.modules.chat.semantic_router import SemanticRouteResult, classify_semantic
 # 聊天出入参模型
 from app.modules.chat.schemas import (
     ChatAttachmentOut,
@@ -1858,6 +1860,95 @@ def _schedule_generation(
     task.add_done_callback(_cleanup)
 
 
+async def _route_with_semantic(
+    # 数据库会话，取默认 embedding 配置
+    session: AsyncSession,
+    # 用户问题正文
+    content: str,
+    # 是否携带附件
+    has_attachment: bool,
+    # 附件是否可分析
+    has_analyzable_attachment: bool,
+    # 智能搜索开关
+    smart_search: bool,
+    # 会话类型
+    conversation_kind: str,
+    # 上一轮路线
+    previous_route: str | None,
+    # 待确认选项
+    confirmation_option_id: str | None,
+) -> tuple[object, SemanticRouteResult | None]:
+    """异步语义分类后生成五路路由决定。
+
+    入参：session、问题与确定性状态。返回值：(路由决定,
+    语义结果或 None)。用户已点待确认选项时不重复调用
+    embedding；其余情况调用企业已授权默认 embedding，
+    未配置或失败由 route_intent 透明降级，不回退关键词分类。
+    """
+    # 待确认承接是确定性用户选择，不重复语义调用
+    if confirmation_option_id:
+        return route_intent(
+            content=content, has_attachment=has_attachment,
+            has_analyzable_attachment=has_analyzable_attachment,
+            smart_search=smart_search, conversation_kind=conversation_kind,
+            previous_route=previous_route,
+            confirmation_option_id=confirmation_option_id,
+        ), None
+    # 调用语义分类，内部只选默认且公司指定 embedding
+    semantic = await classify_semantic(session, content)
+    # 语义分数与状态传入路由决定层
+    decision = route_intent(
+        content=content, has_attachment=has_attachment,
+        has_analyzable_attachment=has_analyzable_attachment,
+        smart_search=smart_search, conversation_kind=conversation_kind,
+        previous_route=previous_route, confirmation_option_id=None,
+        semantic_scores=semantic.scores, semantic_status=semantic.status,
+        semantic_reason=semantic.unavailable_reason,
+    )
+    return decision, semantic
+
+
+def _add_semantic_usage(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户 ID
+    user_id: str,
+    # 会话 ID
+    conversation_id: str,
+    # 回答消息 ID
+    assistant_message_id: str,
+    # 来源端
+    platform: str,
+    # 当前时间
+    now: datetime,
+    # 语义分类结果，可为空
+    semantic: SemanticRouteResult | None,
+) -> None:
+    """记录语义路由 embedding 用量，不记问题全文。
+
+    入参：会话与消息标识、来源端、时间、语义结果。
+    出参：无。仅真实调用且有模型 ID 时写 usage_records，
+    call_type=route；供应商未返回 token 时标记估算。
+    """
+    # 未调用或未配置不写用量
+    if semantic is None or not semantic.model_id or semantic.status != "available":
+        return
+    # 用量行与问答同一事务提交
+    session.add(
+        UsageRecord(
+            id=_new_id("use"), user_id=user_id, model_id=semantic.model_id,
+            conversation_id=conversation_id, message_id=assistant_message_id,
+            summary_id=None, platform=platform,
+            input_tokens=max(0, semantic.input_tokens), output_tokens=0,
+            cost_amount=Decimal("0"), cache_hit=0,
+            token_estimated=0 if semantic.input_tokens else 1,
+            call_type="route", created_at=now, updated_at=now,
+            deleted_at=None, created_platform=platform,
+            updated_platform=platform,
+        )
+    )
+
+
 async def send_message(
     # 数据库会话
     session: AsyncSession,
@@ -1989,15 +2080,12 @@ async def send_message(
         attachment.extracted_text and attachment.extracted_text.strip()
         for attachment, _ in attachment_rows
     ) or bool(reused_attachment_ids)
-    # 五路本地意图路由，不为分类外发问题
-    decision = route_intent(
-        content=body.content,
-        has_attachment=bool(attachment_rows or reused_attachment_ids),
-        has_analyzable_attachment=has_analyzable,
-        smart_search=body.smartSearch,
-        conversation_kind=conversation.kind,
-        previous_route=previous.route if previous else None,
-        confirmation_option_id=body.confirmationOptionId,
+    # 五路语义意图路由：只发给企业已授权默认 embedding 模型
+    decision, semantic_result = await _route_with_semantic(
+        session, body.content,
+        bool(attachment_rows or reused_attachment_ids), has_analyzable,
+        body.smartSearch, conversation.kind,
+        previous.route if previous else None, body.confirmationOptionId,
     )
     # 附件全不可分析时不调用模型假装看懂
     attachment_unparsed_only = bool(attachment_rows) and not has_analyzable
@@ -2110,6 +2198,11 @@ async def send_message(
     # 问答落库
     session.add(user_message)
     session.add(assistant_message)
+    # 语义路由用量同事务记录，不记问题全文
+    _add_semantic_usage(
+        session, user.id, conversation_id, assistant_message_id,
+        platform, now, semantic_result,
+    )
     # 附件同事务绑定会话与用户消息
     for index, (attachment, _file_record) in enumerate(attachment_rows):
         attachment.conversation_id = conversation_id
@@ -3345,15 +3438,11 @@ async def regenerate_message(
         item.extracted_text and item.extracted_text.strip()
         for item in original_attachments
     )
-    # 重新路由原问题，确认承接沿用原选项
-    decision = route_intent(
-        content=source_user.content or "",
-        has_attachment=bool(original_attachments),
-        has_analyzable_attachment=has_analyzable,
-        smart_search=smart_search,
-        conversation_kind=conversation.kind,
-        previous_route=None,
-        confirmation_option_id=original.confirmation_option_id,
+    # 重新语义路由原问题，确认承接沿用原选项不重复调用
+    decision, semantic_result = await _route_with_semantic(
+        session, source_user.content or "", bool(original_attachments),
+        has_analyzable, smart_search, conversation.kind, None,
+        original.confirmation_option_id,
     )
     # 附件全不可分析不调用模型
     attachment_unparsed_only = bool(original_attachments) and not has_analyzable
@@ -3420,6 +3509,11 @@ async def regenerate_message(
     original.updated_at = now
     original.updated_platform = platform
     session.add(new_assistant)
+    # 语义路由用量同事务记录
+    _add_semantic_usage(
+        session, user.id, conversation.id, new_assistant_id,
+        platform, now, semantic_result,
+    )
     # 分支变化摘要失效
     await _invalidate_summary(session, conversation.id, platform)
     # 会话状态更新
@@ -3556,14 +3650,10 @@ async def edit_message(
         attachment.extracted_text and attachment.extracted_text.strip()
         for attachment, _ in attachment_rows
     )
-    decision = route_intent(
-        content=body.content,
-        has_attachment=bool(attachment_rows),
-        has_analyzable_attachment=has_analyzable,
-        smart_search=body.smartSearch,
-        conversation_kind=conversation.kind,
-        previous_route=None,
-        confirmation_option_id=body.confirmationOptionId,
+    decision, semantic_result = await _route_with_semantic(
+        session, body.content, bool(attachment_rows), has_analyzable,
+        body.smartSearch, conversation.kind, None,
+        body.confirmationOptionId,
     )
     attachment_unparsed_only = bool(attachment_rows) and not has_analyzable
     will_call_model = decision.action == "model" and not attachment_unparsed_only
@@ -3688,6 +3778,11 @@ async def edit_message(
     # 新问答落库
     session.add(new_user)
     session.add(new_assistant)
+    # 语义路由用量同事务记录
+    _add_semantic_usage(
+        session, user.id, conversation.id, new_assistant_id,
+        platform, now, semantic_result,
+    )
     # 附件绑定新问题
     for index, (attachment, _file_record) in enumerate(attachment_rows):
         attachment.conversation_id = conversation.id

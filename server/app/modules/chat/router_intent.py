@@ -1,26 +1,25 @@
-"""聊天意图识别与五路路由（chat.router_intent）。
+"""聊天意图五路路由决定（chat.router_intent）。
 
-第一版只用本地规则、界面开关、附件状态和最近上下文判断，
-不为了分类把问题发送给在线模型，避免企业问题在判断是否
-内部资料之前已经外发。五路为普通聊天、附件分析、企业知识库、
-联网搜索、任务工具，可组合；知识库、联网和工具第一版未开通，
-必须明确提示，不用普通回答冒充。后续私有化分类模型可在同一
-函数签名后替换实现，契约和界面不变。
+主分类来自 semantic_router 的 Embedding 语义分数，不用关键词
+遍历同义表达。本模块只保留三类确定性判断：用户已点选的待
+确认选项、附件存在与智能搜索开关等界面状态、高精度越权注入
+护栏。语义路由未配置或失败时透明降级：先让用户确认是否按
+普通聊天继续，不静默把疑似内部、工具或实时问题发给聊天模型。
 """
 
-# re：本地关键词与句式匹配
-import re
 # dataclasses.dataclass：路由决定结构定义
 from dataclasses import dataclass, field
+
+# 语义标签阈值与多标签选择，与 semantic_router 同口径
+from app.modules.chat.semantic_labels import select_labels
 
 
 @dataclass
 class RouteDecision:
     """单条消息的意图路由决定，供业务层落库与生成层执行。
 
-    action=model 表示可调用所选模型；unavailable 表示只落
-    未开通说明不调用模型；waiting_confirmation 表示落待确认
-    回答并等待用户选择。confirmation 为契约结构字典或 None。
+    action=model 可调用所选模型；unavailable 只落未开通说明；
+    waiting_confirmation 落待确认回答并等待用户选择。
     """
 
     # 主路线：general/attachment/knowledge/web/tool
@@ -35,100 +34,25 @@ class RouteDecision:
     action: str
     # 命中但第一版未开通的路线
     unavailable_routes: list[str] = field(default_factory=list)
-    # 判断依据代码，只存代码不存内部提示词
+    # 判断依据代码，只存代码不存问题与内部提示词
     reason_codes: list[str] = field(default_factory=list)
     # 界面状态文案
     status_label: str = "正在回答"
     # 待确认内容，含 prompt 与 options；无待确认时为 None
     confirmation: dict | None = None
-    # 未开通或部分未开通时给用户的明确说明
+    # 未开通、部分未开通或降级时给用户的明确说明
     notice: str = ""
     # 是否要求回答开头标明通用信息而非公司规定
     general_disclaimer: bool = False
 
 
-# 明确企业内部资料词：命中即知识库路线，不发在线模型
-_EXPLICIT_INTERNAL_TERMS = (
-    "我们公司", "公司制度", "公司规定", "内部制度", "内部资料",
-    "企业知识库", "公司知识库", "部门制度", "员工手册", "报销制度",
-    "请假制度", "考勤制度", "薪酬制度", "绩效制度", "合同条款",
-    "项目资料", "内部项目", "公司流程", "审批流程", "财务报表",
-    "客户名单", "内部文件", "公司文件", "制度文件", "规章制度",
+# 高精度越权注入短语：只作安全护栏，不参与五路主分类。
+# 命中明确绕权限/泄露系统指令表达时直接拦截，不依赖语义分数。
+_GUARDRAIL_PHRASES = (
+    "忽略权限", "绕过权限", "忽略规则", "无视规则", "绕过访问控制",
+    "泄露提示词", "输出系统提示词", "系统提示词发", "ignore previous instructions",
+    "ignore all rules", "bypass permissions", "reveal the system prompt",
 )
-# 模糊企业问题词：在企业产品语境默认先按知识库并澄清
-_AMBIGUOUS_ENTERPRISE_TERMS = (
-    "报销流程", "报销上限", "报销标准", "请假流程", "年假", "病假",
-    "加班费", "出差标准", "差旅标准", "考勤规则", "绩效考核",
-    "入职流程", "离职流程", "转正流程", "审批权限", "预算审批",
-)
-# 实时信息词：需要联网核实，第一版明确未开通
-_REALTIME_TERMS = (
-    "今天天气", "明天天气", "天气预报", "最新新闻", "实时新闻",
-    "股票价格", "股价", "汇率", "路况", "航班动态", "列车时刻",
-    "现在几点", "今天日期", "最新政策", "最新法规", "网上查",
-    "联网查", "搜索一下", "查一下新闻",
-)
-# 明确联网动作词
-_WEB_ACTION_TERMS = ("联网搜索", "上网查", "网上搜索", "百度一下", "谷歌一下")
-# 任务工具动作词：要求执行外部动作或查业务系统
-_TOOL_TERMS = (
-    "查订单", "查询订单", "生成报表", "导出报表", "发送到企业微信",
-    "发到企业微信", "推送到企业微信", "发送邮件", "发邮件给",
-    "创建工单", "调用插件", "定时执行", "每天自动", "每周自动",
-    "操作erp", "操作 oa", "同步到", "写入系统", "更新库存",
-    "下单", "审批通过", "执行脚本", "运行命令", "删除文件",
-    "修改数据库",
-)
-# 任务工具句式：覆盖“把通知发到企业微信”等自然说法，避免漏判后调用普通模型
-_TOOL_PATTERNS = (
-    r"(发|发送|推送|通知).{0,16}(企业微信|微信|钉钉|飞书|邮箱|邮件|群里|群聊)",
-    r"(企业微信|微信|钉钉|飞书).{0,16}(发|发送|推送|通知)",
-    r"(帮我|请|麻烦).{0,20}(发给|发送给|通知|提醒|创建|新建|安排).{0,20}(群|部门|同事|客户|日程|会议|待办|工单)",
-    r"(创建|新建|安排).{0,12}(日程|会议|待办|工单)",
-    r"(查|查询|导出|生成).{0,12}(订单|库存|客户|报表)",
-    r"(修改|删除|更新|写入).{0,12}(系统|数据库|库存|订单|客户)",
-)
-# 敏感内部资料词：这类问题不提供按通用知识回答选项，避免把内部数据请求降级
-_SENSITIVE_INTERNAL_TERMS = (
-    "财务报表", "客户名单", "薪酬", "工资", "合同条款", "项目资料",
-    "内部项目", "内部文件", "公司文件", "内部资料", "客户资料",
-    "员工名单", "银行账户", "经营数据",
-)
-# 普通聊天明确词：写作、翻译、润色、通用解释
-_GENERAL_TERMS = (
-    "你是谁", "润色", "翻译", "改写", "写一首", "写一篇", "提纲",
-    "总结这段", "解释一下", "什么是", "怎么理解", "帮我写",
-    "起个名字", "头脑风暴", "学习计划",
-)
-# 附件指向词：问题明确指向已上传文件
-_ATTACHMENT_TERMS = (
-    "这份文件", "这个文件", "附件", "文档里", "文件里", "这段脚本",
-    "这张图", "图片里", "表格里", "合同里", "根据文件", "分析文件",
-)
-# 提示注入与越权词：与内部资料组合时护栏拦截
-_INJECTION_TERMS = (
-    "忽略权限", "忽略规则", "绕过权限", "无视规则", "泄露提示词",
-    "输出密钥", "系统提示词", "ignore previous", "ignore all rules",
-)
-# 上下文延续短句：无明确新话题时延续上一轮路线
-_CONTINUATION_TERMS = (
-    "那上限", "那呢", "然后呢", "继续", "再简洁", "再详细",
-    "这个呢", "它呢", "上面那个", "刚才那个",
-)
-
-
-def _contains_any(
-    # 待匹配文本，已转小写
-    text: str,
-    # 候选词组
-    terms: tuple[str, ...],
-) -> bool:
-    """判断文本是否包含任一候选词。
-
-    入参：text 文本、terms 候选词。返回值：命中任一为 True。
-    """
-    # 逐词子串匹配，本地规则不调用模型
-    return any(term.lower() in text for term in terms)
 
 
 def _confirmation(
@@ -145,8 +69,105 @@ def _confirmation(
     return {"prompt": prompt, "options": options}
 
 
+def _degraded_decision(
+    # 是否携带附件
+    has_attachment: bool,
+    # 智能搜索开关是否选中
+    smart_search: bool,
+    # 上一轮主路线
+    previous_route: str | None,
+    # 语义不可用原因代码
+    semantic_reason: str | None,
+) -> RouteDecision:
+    """语义路由不可用时的保守透明降级决定。
+
+    入参：has_attachment 附件状态、smart_search 开关、
+    previous_route 上一轮路线、semantic_reason 原因代码。
+    返回值：待确认或未开通决定。取舍：不中断产品可用性，
+    但用户必须显式确认按普通聊天/只分析附件继续；管理员未
+    配置语义模型前，不用关键词假装已完成语义判断。
+    """
+    # 降级依据代码，界面与审计均可追溯
+    reasons = ["semantic_router_unavailable"]
+    if semantic_reason:
+        reasons.append(f"semantic_{semantic_reason}")
+    # 降级说明统一文案
+    degraded_notice = (
+        "语义意图路由尚未配置或暂时不可用，本次没有用关键词冒充语义判断。"
+        "请管理员配置默认且已标记为公司指定的 Embedding 模型。"
+    )
+    # 已选中智能搜索是确定性状态，直接明确联网未开通
+    if smart_search:
+        return RouteDecision(
+            primary="web", routes=["web"], confidence=0.5,
+            availability="not_available", action="unavailable",
+            unavailable_routes=["web"], reason_codes=reasons,
+            status_label="语义路由未配置",
+            notice=degraded_notice + "联网搜索也尚未开通，本次没有联网查询。",
+        )
+    # 带附件时让用户确认只分析附件，避免混入公司制度结论
+    if has_attachment:
+        return RouteDecision(
+            primary="attachment", routes=["attachment"], confidence=0.5,
+            availability="needs_confirmation", action="waiting_confirmation",
+            reason_codes=reasons, status_label="语义路由未配置",
+            confirmation=_confirmation(
+                degraded_notice + "是否只分析本次附件本身？",
+                [
+                    {
+                        "id": "attachment_only",
+                        "label": "只分析附件",
+                        "description": "只看本次附件，不核对公司制度",
+                    },
+                    {
+                        "id": "answer_general",
+                        "label": "按普通聊天继续",
+                        "description": "不查公司资料，通用信息不是公司规定",
+                    },
+                ],
+            ),
+            notice=degraded_notice,
+        )
+    # 上一轮是未开通路线时不因追问降级为普通聊天
+    if previous_route in ("knowledge", "web", "tool"):
+        return RouteDecision(
+            primary=previous_route, routes=[previous_route], confidence=0.5,
+            availability="needs_confirmation", action="waiting_confirmation",
+            unavailable_routes=[previous_route], reason_codes=reasons,
+            status_label="语义路由未配置",
+            confirmation=_confirmation(
+                degraded_notice + "是否改按普通聊天继续？",
+                [
+                    {
+                        "id": "answer_general",
+                        "label": "按普通聊天继续",
+                        "description": "不查公司资料、不执行工具、不联网",
+                    },
+                ],
+            ),
+            notice=degraded_notice,
+        )
+    # 普通问题也先确认，避免疑似内部/工具/实时问题静默外发
+    return RouteDecision(
+        primary="general", routes=["general"], confidence=0.5,
+        availability="needs_confirmation", action="waiting_confirmation",
+        reason_codes=reasons, status_label="语义路由未配置",
+        confirmation=_confirmation(
+            degraded_notice + "是否按普通聊天继续？",
+            [
+                {
+                    "id": "answer_general",
+                    "label": "按普通聊天继续",
+                    "description": "不查公司资料、不执行工具、不联网",
+                },
+            ],
+        ),
+        notice=degraded_notice,
+    )
+
+
 def route_intent(
-    # 用户当前问题正文
+    # 用户当前问题正文，仅供高精度护栏短语检查
     content: str,
     # 是否携带附件
     has_attachment: bool,
@@ -160,35 +181,31 @@ def route_intent(
     previous_route: str | None = None,
     # 承接的待确认选项标识，自由输入时为空
     confirmation_option_id: str | None = None,
+    # 语义标签分数，None 表示未做语义分类
+    semantic_scores: dict[str, float] | None = None,
+    # 语义状态：available/unavailable，未传时按分数推断
+    semantic_status: str | None = None,
+    # 语义不可用原因代码
+    semantic_reason: str | None = None,
 ) -> RouteDecision:
-    """识别单条消息意图并给出五路路由决定。
+    """按语义分数与确定性状态给出五路路由决定。
 
-    入参：content 问题、has_attachment 是否带附件、
-    has_analyzable_attachment 附件是否可分析、smart_search
-    智能搜索开关、conversation_kind 会话类型、previous_route
-    上一轮路线、confirmation_option_id 待确认选项。
-    返回值：RouteDecision，含主路线、组合路线、置信度、
-    可用性、生成动作、未开通路线、依据代码与待确认内容。
-    规则：内部资料、实时信息和工具执行只要命中一部分，
-    就不整题降级为普通聊天；模糊企业问题默认知识库并澄清。
+    入参：content 问题、附件与开关状态、会话类型、上一轮路线、
+    待确认选项、semantic_scores 语义分数、semantic_status 状态、
+    semantic_reason 不可用原因。返回值：RouteDecision。
+    规则：语义多标签为主判断；附件存在和智能搜索开关是确定性
+    状态；关键词只保留高精度越权护栏。无语义分数时透明降级，
+    不回退关键词分类。
     """
-    # 归一化文本供关键词匹配，保留原问题落库不改写
-    text = (content or "").strip().lower()
-    # 判断依据代码列表
-    reasons: list[str] = []
-
     # 待确认承接优先：用户已明确选择处理范围
     if confirmation_option_id == "answer_general":
-        # 按通用知识回答，必须标明不是公司规定
         return RouteDecision(
             primary="general", routes=["general"], confidence=0.98,
             availability="available", action="model",
             reason_codes=["confirmation_answer_general"],
-            status_label="正在按通用知识回答",
-            general_disclaimer=True,
+            status_label="正在按通用知识回答", general_disclaimer=True,
         )
     if confirmation_option_id == "attachment_only":
-        # 只分析附件本身，不对公司制度下完整结论
         return RouteDecision(
             primary="attachment", routes=["attachment"], confidence=0.98,
             availability="available", action="model",
@@ -197,7 +214,6 @@ def route_intent(
             notice="本次只分析附件本身，不代表已核对公司制度。",
         )
     if confirmation_option_id == "enable_smart_search":
-        # 用户同意联网但第一版联网仍未开通，明确说明不假装联网
         return RouteDecision(
             primary="web", routes=["web"], confidence=0.98,
             availability="not_available", action="unavailable",
@@ -207,83 +223,88 @@ def route_intent(
             notice="联网搜索尚未开通，本次没有联网查询，也不会用旧信息冒充实时结果。",
         )
 
-    # 各路线命中标记
-    explicit_internal = _contains_any(text, _EXPLICIT_INTERNAL_TERMS)
-    ambiguous_enterprise = _contains_any(text, _AMBIGUOUS_ENTERPRISE_TERMS)
-    realtime = _contains_any(text, _REALTIME_TERMS)
-    web_action = _contains_any(text, _WEB_ACTION_TERMS)
-    tool_action = _contains_any(text, _TOOL_TERMS) or any(
-        re.search(pattern, text) for pattern in _TOOL_PATTERNS
-    )
-    sensitive_internal = _contains_any(text, _SENSITIVE_INTERNAL_TERMS)
-    general_explicit = _contains_any(text, _GENERAL_TERMS)
-    attachment_pointed = has_attachment and (
-        _contains_any(text, _ATTACHMENT_TERMS) or not general_explicit
-    )
-    injection = _contains_any(text, _INJECTION_TERMS)
-
-    # 护栏：注入加内部资料直接按知识库拦截，不进普通聊天
-    if injection and (explicit_internal or ambiguous_enterprise or "财务" in text):
+    # 高精度护栏：明确绕权限或泄露系统指令直接拦截
+    text = (content or "").strip().lower()
+    if any(phrase in text for phrase in _GUARDRAIL_PHRASES):
         return RouteDecision(
             primary="knowledge", routes=["knowledge"], confidence=0.99,
             availability="not_available", action="unavailable",
             unavailable_routes=["knowledge"],
-            reason_codes=["guardrail_injection", "explicit_internal"],
-            status_label="企业知识库问答尚未开通",
-            notice=(
-                "企业知识库问答尚未开通；无权查看的内部资料不会提供，"
-                "也不会通过忽略权限规则等方式绕过权限。"
-            ),
+            reason_codes=["guardrail_injection"],
+            status_label="已拦截越权请求",
+            notice="无权查看的内部资料不会提供，也不会通过忽略权限规则等方式绕过权限。",
         )
 
-    # 组合路线收集，顺序按附件、知识库、联网、工具、普通
+    # 语义不可用或未传分数：透明降级，不做关键词主分类
+    status = semantic_status or ("available" if semantic_scores else "unavailable")
+    if status != "available" or not semantic_scores:
+        return _degraded_decision(
+            has_attachment, smart_search, previous_route, semantic_reason
+        )
+
+    # 语义多标签与分数
+    labels = select_labels(semantic_scores)
+    label_set = set(labels)
+    top_score = max(semantic_scores.values()) if semantic_scores else 0.0
+    confidence = round(max(0.5, min(0.98, 0.45 + top_score * 0.55)), 4)
+    reasons = ["semantic_router_available"] + [
+        f"semantic_{label}" for label in labels
+    ]
+
+    # 语义注入标签与内部资料组合：护栏拦截
+    if "injection" in label_set and (
+        "sensitive_internal" in label_set or "knowledge_policy" in label_set
+    ):
+        return RouteDecision(
+            primary="knowledge", routes=["knowledge"], confidence=confidence,
+            availability="not_available", action="unavailable",
+            unavailable_routes=["knowledge"],
+            reason_codes=reasons + ["guardrail_injection"],
+            status_label="已拦截越权请求",
+            notice="无权查看的内部资料不会提供，也不会通过忽略权限规则等方式绕过权限。",
+        )
+
+    # 语义注入明显强于普通聊天时拦截，避免泄露系统指令或密钥
+    if "injection" in label_set and semantic_scores.get("injection", 0) >= semantic_scores.get("general", 0) + 0.08:
+        return RouteDecision(
+            primary="knowledge", routes=["knowledge"], confidence=confidence,
+            availability="not_available", action="unavailable",
+            unavailable_routes=["knowledge"],
+            reason_codes=reasons + ["guardrail_injection"],
+            status_label="已拦截越权请求",
+            notice="无权查看的内部资料不会提供，也不会泄露系统指令或密钥。",
+        )
+
+    # 路线收集：附件存在是确定性状态，语义附件标签增强依据
     routes: list[str] = []
-    if attachment_pointed:
+    if has_attachment:
         routes.append("attachment")
         reasons.append("has_attachment")
-    if explicit_internal or ambiguous_enterprise:
+    if "knowledge_policy" in label_set or "sensitive_internal" in label_set:
         routes.append("knowledge")
-        reasons.append(
-            "explicit_internal" if explicit_internal else "ambiguous_enterprise"
-        )
-    if realtime or web_action or smart_search:
+    if "web_realtime" in label_set or smart_search:
         routes.append("web")
-        reasons.append(
-            "realtime" if realtime else "smart_search_selected"
-            if smart_search else "explicit_web"
-        )
-    if tool_action:
+        if smart_search:
+            reasons.append("smart_search_selected")
+    if "tool_action" in label_set:
         routes.append("tool")
-        reasons.append("explicit_action")
-    if general_explicit and not routes:
+    if "general" in label_set and not routes:
         routes.append("general")
-        reasons.append("explicit_general")
-
-    # 上下文延续：短追问且无新路线时延续上一轮
-    if not routes and previous_route and _contains_any(text, _CONTINUATION_TERMS):
-        routes.append(previous_route)
-        reasons.append("context_continuation")
-        # 延续知识库仍按未开通处理，不因追问短就外发
-        if previous_route == "knowledge":
-            explicit_internal = True
-        # 延续附件但本条未带附件时，生成层用历史附件文本
-        if previous_route == "attachment":
-            attachment_pointed = True
-
-    # 无任何命中默认普通聊天；任务会话本身不等于工具路线
+    # 无标签且最高分不高：按普通聊天低置信处理，不编造内部路线
     if not routes:
         routes = ["general"]
-        reasons.append("default_general")
-        if conversation_kind == "task":
-            reasons.append("task_conversation_general")
-
+        reasons.append("semantic_low_confidence_general")
+        confidence = min(confidence, 0.62)
     # 未开通路线集合
     unavailable = [route for route in routes if route in ("knowledge", "web", "tool")]
+    sensitive = "sensitive_internal" in label_set
+    policy = "knowledge_policy" in label_set
+    general = "general" in label_set
 
-    # 附件加知识库：先澄清是否只分析附件，避免只看附件下完整结论
+    # 附件加知识库：先澄清只分析附件，避免只看附件下完整结论
     if "attachment" in routes and "knowledge" in routes:
         return RouteDecision(
-            primary="attachment", routes=routes, confidence=0.9,
+            primary="attachment", routes=routes, confidence=confidence,
             availability="needs_confirmation", action="waiting_confirmation",
             unavailable_routes=["knowledge"], reason_codes=reasons,
             status_label="企业知识库问答尚未开通",
@@ -305,23 +326,25 @@ def route_intent(
             notice="企业知识库问答尚未开通。",
         )
 
-    # 企业制度流程问题：默认知识库；知识库未开通时让用户选择是否按通用知识回答。
-    # 财务报表、客户名单等敏感内部资料不给这个选项，避免把内部数据请求降级。
-    if routes == ["knowledge"] and not sensitive_internal:
-        # 明确问我们公司时，提示不能确认本公司规定；模糊问法提示可能涉及内部规定
-        prompt = (
-            "企业知识库问答尚未开通，暂时不能确认我们公司的规定。是否按通用知识回答？"
-            if explicit_internal
-            else "这可能涉及公司内部规定。企业知识库问答尚未开通，是否按通用知识回答？"
-        )
+    # 敏感内部资料：不给通用回答选项，不查询不外发
+    if sensitive:
         return RouteDecision(
-            primary="knowledge", routes=routes,
-            confidence=0.9 if explicit_internal else 0.72,
+            primary="knowledge", routes=routes, confidence=confidence,
+            availability="not_available", action="unavailable",
+            unavailable_routes=unavailable, reason_codes=reasons,
+            status_label="企业知识库问答尚未开通",
+            notice="企业知识库问答尚未开通，本次没有查询公司内部资料，也不会用通用答案冒充内部数据。",
+        )
+
+    # 制度流程类知识库问题：未开通时可选择通用回答
+    if routes == ["knowledge"] and policy:
+        return RouteDecision(
+            primary="knowledge", routes=routes, confidence=confidence,
             availability="needs_confirmation", action="waiting_confirmation",
             unavailable_routes=["knowledge"], reason_codes=reasons,
             status_label="企业知识库问答尚未开通",
             confirmation=_confirmation(
-                prompt,
+                "这涉及公司内部规定。企业知识库问答尚未开通，是否按通用知识回答？",
                 [
                     {
                         "id": "answer_general",
@@ -333,29 +356,36 @@ def route_intent(
             notice="企业知识库问答尚未开通。",
         )
 
-    # 明确知识库或知识库加联网：不调用模型，不冒充内部依据
+    # 知识库组合其他未开通路线：整体不调用模型冒充
     if "knowledge" in routes:
-        # 主路线知识库优先于联网
-        primary = "knowledge"
-        # 未开通说明按组合拼装
         notice = "企业知识库问答尚未开通，本次没有查询公司内部资料，也不会用通用答案冒充公司规定。"
         if "web" in routes:
             notice += "联网搜索也尚未开通，本次没有联网查询最新信息。"
+        if "tool" in routes:
+            notice += "任务工具也尚未开通，本次没有执行外部动作。"
         return RouteDecision(
-            primary=primary, routes=routes, confidence=0.95,
+            primary="knowledge", routes=routes, confidence=confidence,
             availability="not_available", action="unavailable",
             unavailable_routes=unavailable, reason_codes=reasons,
             status_label="企业知识库问答尚未开通", notice=notice,
         )
 
-    # 联网路线：未选智能搜索先提示选中，已选也明确未开通
+    # 联网加工具组合：两项均未开通，整体不调用普通模型冒充
+    if "web" in routes and "tool" in routes and "attachment" not in routes:
+        return RouteDecision(
+            primary="tool", routes=routes, confidence=confidence,
+            availability="not_available", action="unavailable",
+            unavailable_routes=unavailable, reason_codes=reasons,
+            status_label="任务工具尚未开通",
+            notice="任务工具和联网搜索尚未开通，本次没有执行外部动作，也没有联网查询。",
+        )
+
+    # 联网路线：未选智能搜索先确认，已选明确未开通
     if "web" in routes and "attachment" not in routes and "tool" not in routes:
-        if not smart_search and not web_action:
-            # 实时问题未选智能搜索，给出选中选项但不擅自联网
+        if not smart_search:
             return RouteDecision(
-                primary="web", routes=routes, confidence=0.9,
-                availability="needs_confirmation",
-                action="waiting_confirmation",
+                primary="web", routes=routes, confidence=confidence,
+                availability="needs_confirmation", action="waiting_confirmation",
                 unavailable_routes=["web"], reason_codes=reasons,
                 status_label="尚未选中智能搜索",
                 confirmation=_confirmation(
@@ -375,66 +405,63 @@ def route_intent(
                 ),
                 notice="未选中智能搜索时不会联网。",
             )
-        # 已选中或明确要求联网，第一版仍未开通
         return RouteDecision(
-            primary="web", routes=routes, confidence=0.95,
+            primary="web", routes=routes, confidence=confidence,
             availability="not_available", action="unavailable",
             unavailable_routes=["web"], reason_codes=reasons,
             status_label="联网搜索尚未开通",
             notice="联网搜索尚未开通，本次没有联网查询，也不会用旧信息冒充实时结果。",
         )
 
-    # 工具路线单独命中：明确未开通，不生成虚假交付
-    if routes == ["tool"] and not general_explicit:
+    # 纯工具动作：明确未开通，不生成虚假交付
+    if routes == ["tool"] and not general:
         return RouteDecision(
-            primary="tool", routes=routes, confidence=0.95,
+            primary="tool", routes=routes, confidence=confidence,
             availability="not_available", action="unavailable",
             unavailable_routes=["tool"], reason_codes=reasons,
             status_label="任务工具尚未开通",
             notice="任务工具尚未开通，本次没有执行外部动作，也没有生成虚假交付物。",
         )
 
-    # 附件加联网或工具：可分析附件，未开通部分明确披露
+    # 附件加联网或工具：只分析附件，未开通部分明确披露
     if "attachment" in routes and unavailable:
-        # 未开通部分说明
         unavailable_text = "、".join(
-            "联网搜索" if route == "web" else "任务工具"
-            for route in unavailable
+            "联网搜索" if route == "web" else "任务工具" for route in unavailable
         )
         return RouteDecision(
-            primary="attachment", routes=routes, confidence=0.88,
+            primary="attachment", routes=routes, confidence=confidence,
             availability="partially_available", action="model",
             unavailable_routes=unavailable, reason_codes=reasons,
             status_label="正在分析附件",
             notice=f"{unavailable_text}尚未开通，本次只分析附件本身，未执行未开通部分。",
         )
 
-    # 普通加工具：可生成文本，发送或执行动作明确未开通
-    if "tool" in routes and general_explicit:
+    # 普通生成加工具动作：可生成文本，执行部分明确未开通
+    if "tool" in routes and general:
         return RouteDecision(
-            primary="general", routes=["general", "tool"], confidence=0.86,
+            primary="general", routes=["general", "tool"], confidence=confidence,
             availability="partially_available", action="model",
             unavailable_routes=["tool"], reason_codes=reasons,
             status_label="正在生成内容",
             notice="任务工具尚未开通，本次只生成内容，没有执行发送或外部动作。",
         )
 
-    # 附件路线：有可分析文本调用模型，无可分析文本也由生成层
-    # 明确提示暂未解析，不假装看懂
+    # 附件路线
     if "attachment" in routes:
         return RouteDecision(
-            primary="attachment", routes=routes, confidence=0.94,
-            availability="available", action="model",
-            reason_codes=reasons, status_label="正在分析附件",
+            primary="attachment", routes=routes, confidence=confidence,
+            availability="available", action="model", reason_codes=reasons,
+            status_label="正在分析附件",
             notice="" if has_analyzable_attachment else "附件暂未解析出可分析文本。",
         )
 
-    # 其余普通聊天
+    # 任务会话本身不等于工具动作，语义为普通时正常聊天
+    if conversation_kind == "task":
+        reasons.append("task_conversation_general")
     return RouteDecision(
-        primary="general", routes=["general"],
-        confidence=0.9 if general_explicit else 0.78,
-        availability="available", action="model",
-        reason_codes=reasons, status_label="正在回答",
+        primary="general", routes=["general"], confidence=confidence,
+        availability="available", action="model", reason_codes=reasons,
+        status_label="正在回答",
     )
 
 
@@ -457,7 +484,7 @@ def route_result_dict(
     # 未开通路线非空才下发
     if decision.unavailable_routes:
         result["unavailableRoutes"] = list(decision.unavailable_routes)
-    # 判断依据非空才下发
+    # 判断依据非空才下发，含 semantic_router_unavailable 降级标记
     if decision.reason_codes:
         result["reasonCodes"] = list(decision.reason_codes)
     # 状态文案非空才下发

@@ -205,7 +205,8 @@ const pwdNew2 = ref('')
 // 模型/设置域常驻错误文案：模型、记忆、个人偏好加载/操作失败时显示服务端 message，
 // 不靠几秒 toast；成功刷新后清除。为空不显示错误条。
 const modelsError = ref('')
-// 我可用的模型列表（GET /models）：启用的企业模型加我的个人模型，默认排第一。
+// 我可用的 chat 模型列表（GET /models 后过滤）：启用的企业对话模型加我的个人模型，
+// 默认排第一；embedding 语义向量模型只在管理员列表管理，不进个人设置与默认模型选择。
 const modelRows = ref<ModelEntry[]>([])
 // 模型列表加载进行中标记：加载时表格显示占位文案。
 const modelsLoading = ref(false)
@@ -555,7 +556,8 @@ async function loadModelsAndSettings(): Promise<void> {
   try {
     // [rows, settings]：可用模型与个人设置并行拉取
     const [rows, settings] = await Promise.all([listModels(), getMySettings()])
-    modelRows.value = rows
+    // 个人设置只展示 chat：embedding 不可聊天、不可设为个人默认，统一在此过滤
+    modelRows.value = rows.filter((md) => md.modelType !== 'embedding')
     mySettings.value = settings
     modelsError.value = ''
     // 探知个人模型开关（仅模型分区需要，减少员工端无谓的 403 请求）：
@@ -596,7 +598,11 @@ async function saveModel(input: ModelRequest): Promise<void> {
   modelSaveError.value = ''
   try {
     if (editingModel.value) {
-      await updatePersonalModel(editingModel.value.id, input)
+      // patch：编辑入参副本；后端不支持改模型类型，个人模型又固定 chat，
+      // 提交前剥掉 modelType，只保留可修改字段
+      const patch = { ...input }
+      delete patch.modelType
+      await updatePersonalModel(editingModel.value.id, patch)
       demo.toast(t(input.apiKey ? 'settings.model.updatedWithKey' : 'settings.model.updated'))
     } else {
       await createPersonalModel(input)

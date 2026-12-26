@@ -10,6 +10,9 @@ apiKey 没传不改、传空字符串清除为无 Key；defaultModelId 没传
 不改、传空字符串清除偏好回落企业默认。
 """
 
+# typing.Literal：模型类型枚举 chat/embedding
+from typing import Literal
+
 # pydantic 基础模型、配置、字段定义与字段校验器
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -57,6 +60,11 @@ class ModelRequestIn(_CamelModel):
     # 访问 Key，可选；不传或空字符串为无 Key 本地模型，
     # 服务端 Fernet 加密存储，接口不回显
     apiKey: str | None = None
+    # 模型类型：chat 对话模型 / embedding 向量模型，历史缺省 chat；
+    # 个人模型只许 chat，企业 embedding 供语义路由与知识检索
+    modelType: Literal["chat", "embedding"] = "chat"
+    # 向量维度，仅 embedding 模型可选；有值时连通与调用显式传 dimensions
+    embeddingDimensions: int | None = Field(default=None, ge=1, le=65536)
     # 是否支持深度思考，决定输入框深度思考开关是否可用，默认不支持
     supportsDeepThinking: bool = False
     # 是否公司指定模型；企业自主设置，仅管理员添加企业模型时可设 true，
@@ -92,6 +100,10 @@ class UpdateAdminModelIn(_CamelModel):
     baseUrl: str | None = Field(default=None, min_length=1, max_length=1000)
     # 新 Key，未传不改、传空字符串清除；加密存储不回显
     apiKey: str | None = None
+    # 模型类型，未传不改；改类型时业务层按同类型重新处理默认隔离
+    modelType: Literal["chat", "embedding"] | None = None
+    # 向量维度，未传不改；仅 embedding 模型使用
+    embeddingDimensions: int | None = Field(default=None, ge=1, le=65536)
     # 是否支持深度思考，未传不改
     supportsDeepThinking: bool | None = None
     # 是否公司指定模型，未传不改；企业自主设置，在线或私有化均可
@@ -173,6 +185,10 @@ class ModelOut(_CamelModel):
     isDefault: bool
     # 是否启用中，停用企业模型只在管理员列表出现
     enabled: bool
+    # 模型类型：chat 对话 / embedding 向量，历史模型缺省 chat
+    modelType: Literal["chat", "embedding"]
+    # 向量维度，未配置时省略
+    embeddingDimensions: int | None = None
     # 是否支持深度思考
     supportsDeepThinking: bool
     # 是否公司指定模型；true 表示企业自主决定可处理公司内部资料，

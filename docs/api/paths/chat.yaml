@@ -915,12 +915,12 @@ components:
           items:
             type: string
             enum: [knowledge, web, tool]
-        # 判断依据代码，如 has_attachment、explicit_internal、realtime、explicit_action、context_continuation。
+        # 判断依据代码，如 semantic_router_available、semantic_tool_action、semantic_router_unavailable、has_attachment、smart_search_selected、guardrail_injection。语义路由未配置时明确降级待确认，不用关键词冒充。
         reasonCodes:
           type: array
           items:
             type: string
-        # 界面状态文案，如“正在分析附件”“企业知识库问答尚未开通”。
+        # 界面状态文案，如“正在分析附件”“企业知识库问答尚未开通”“语义路由未配置”。
         statusLabel:
           type: string
     # 待确认内容：模糊问题澄清、未开通路线下一步选择或后续高风险动作确认。

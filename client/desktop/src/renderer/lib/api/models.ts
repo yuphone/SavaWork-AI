@@ -14,6 +14,14 @@ import { apiFetch } from './client'
 /** 模型来源（契约 Model.source）：company 企业统一配置、personal 员工个人添加。 */
 export type ModelSource = 'company' | 'personal'
 
+/**
+ * 模型类型（契约 Model.modelType）：chat 对话模型可用于聊天生成；
+ * embedding 语义向量模型只把文本转成向量，用于意图语义识别与知识检索，
+ * 不能出现在聊天模型选择或个人默认模型中。个人模型固定为 chat，
+ * 只有管理员可添加企业 embedding 模型；已有模型类型不可修改。
+ */
+export type ModelType = 'chat' | 'embedding'
+
 /** 模型条目（契约 Model）：企业模型与个人模型共用，source 区分；出参永不带 Key。 */
 export interface ModelEntry {
   /** 模型唯一标识，mdl_ 前缀；编辑/删除/设默认与发消息引用都以此定位。 */
@@ -26,6 +34,10 @@ export interface ModelEntry {
   baseUrl?: string
   /** 来源：company 企业统一配置、personal 员工个人添加。 */
   source: ModelSource
+  /** 模型类型：chat 对话模型、embedding 语义向量模型；个人模型恒为 chat。 */
+  modelType: ModelType
+  /** 向量维度：仅 embedding 模型有值，chat 模型缺省或为 null。 */
+  embeddingDimensions?: number | null
   /** 是否企业默认模型；个人模型恒为 false，个人偏好走 MySettings.defaultModelId。 */
   isDefault: boolean
   /** 是否启用中；停用的企业模型员工不可选，管理员全量列表仍可见。 */
@@ -54,7 +66,14 @@ export interface ModelRequest {
   baseUrl: string
   /** 访问 Key，可选；不传或空字符串为无 Key 本地模型，服务端加密存储不回显。 */
   apiKey?: string
-  /** 是否支持深度思考，缺省 false。 */
+  /**
+   * 模型类型：管理员添加企业模型时选择 chat 或 embedding；
+   * 个人模型固定传 chat。连通测试也靠本字段区分对话接口与向量接口。
+   */
+  modelType?: ModelType
+  /** 向量维度：仅 embedding 模型填写，表单默认 1024，须与服务商实际输出维度一致。 */
+  embeddingDimensions?: number
+  /** 是否支持深度思考，缺省 false；embedding 模型恒为 false。 */
   supportsDeepThinking?: boolean
   /**
    * 是否公司指定模型：企业自主设置，仅管理员添加企业模型时可设 true；
@@ -65,7 +84,10 @@ export interface ModelRequest {
   contextWindowTokens?: number
 }
 
-/** 修改企业模型入参（PATCH /admin/models/{modelId}）：未传字段不改。 */
+/**
+ * 修改企业模型入参（PATCH /admin/models/{modelId}）：未传字段不改。
+ * 后端不支持修改 modelType，编辑表单只展示类型、提交时不发送该字段。
+ */
 export interface UpdateAdminModelInput {
   /** 展示名称，1–50 字；不传不改。 */
   name?: string
@@ -75,7 +97,9 @@ export interface UpdateAdminModelInput {
   baseUrl?: string
   /** 新 Key：不传不改、传空字符串清除为无 Key、传非空整体更换。 */
   apiKey?: string
-  /** 是否支持深度思考；不传不改。 */
+  /** 向量维度：仅 embedding 模型可改，不传不改；chat 模型不发送。 */
+  embeddingDimensions?: number
+  /** 是否支持深度思考；不传不改，embedding 模型恒为 false。 */
   supportsDeepThinking?: boolean
   /** 是否公司指定模型；企业自主设置，只有管理员可改，不传不改。 */
   companyDesignated?: boolean
@@ -160,7 +184,8 @@ export interface PublicSettings {
 
 /**
  * 我可用的模型列表（GET /models，登录用户）：启用的企业模型加我的个人模型，
- * 默认模型排第一，供设置页模型列表与聊天输入框模型选择器共用同一份数据。
+ * 默认模型排第一。服务端可能同时下发 embedding 模型，聊天 store 与个人设置
+ * 只保留 chat 模型，embedding 只在管理员企业模型列表中管理。
  * 企业模型不下发 baseUrl，个人模型带本人 baseUrl；
  * 企业个人模型开关关闭时不下发个人模型。
  * @returns 模型条目列表，默认模型排第一。
@@ -186,7 +211,8 @@ export async function listAdminModels(): Promise<ModelEntry[]> {
 
 /**
  * 添加企业模型（POST /admin/models，管理员）：只 OpenAI 兼容协议，
- * Key 可空（无 Key 本地模型）；第一个企业模型自动设为默认。
+ * 可添加 chat 对话模型或 embedding 语义向量模型；Key 可空（无 Key 本地模型）。
+ * 第一个企业 chat 模型自动设为默认，embedding 不参与聊天默认模型。
  * @param input 添加入参，见 ModelRequest。
  * @returns 已创建的企业模型。
  * @throws ApiError：409 企业模型名称已存在、400 参数不合法、403 非管理员。
@@ -200,7 +226,7 @@ export async function createAdminModel(input: ModelRequest): Promise<ModelEntry>
 
 /**
  * 测试企业模型连通性（POST /admin/models/test，管理员）：用提交的地址与 Key
- * 向 OpenAI 兼容对话接口发最小请求（max_tokens=1）验证地址、Key、模型名，不落库。
+ * 按 modelType 验证：chat 发最小对话请求，embedding 发最小向量请求；不落库。
  * 管理员可测内网地址，云元数据等危险目标仍被服务端拦截。
  * @param input 待测试的模型配置，见 ModelRequest。
  * @returns 测试结果：是否连通、耗时与失败原因。
@@ -215,7 +241,8 @@ export async function testAdminModel(input: ModelRequest): Promise<ModelTestResu
 
 /**
  * 修改企业模型（PATCH /admin/models/{modelId}，管理员）：改名称、模型名、地址、
- * Key、深度思考、公司指定标记、上下文窗口、启用状态；Key 不传不改、传空字符串清除。
+ * Key、向量维度、深度思考、公司指定标记、上下文窗口、启用状态；模型类型不可改。
+ * Key 不传不改、传空字符串清除。
  * 停用默认模型时服务端自动顺延下一个启用模型为默认。
  * @param modelId 企业模型标识。
  * @param patch 要改的字段，见 UpdateAdminModelInput。
@@ -244,7 +271,7 @@ export async function deleteAdminModel(modelId: string): Promise<void> {
 
 /**
  * 设为企业默认模型（PUT /admin/models/{modelId}/default，管理员）：
- * 新会话默认使用该模型，员工仍可自行切换；只许启用模型。
+ * 新会话默认使用该模型，员工仍可自行切换；只许启用的 chat 模型。
  * @param modelId 企业模型标识。
  * @returns 设置后的企业模型（isDefault 为 true）。
  * @throws ApiError：409 停用模型不能设为默认、404 模型不存在、403 非管理员。
@@ -257,7 +284,7 @@ export async function setDefaultAdminModel(modelId: string): Promise<ModelEntry>
 
 /**
  * 添加个人模型（POST /me/models，登录用户）：员工用自己的 Key 添加，仅本人可用，
- * 只许公网 https 地址；Key 服务端加密存储不回显，可空。
+ * 固定为 chat 对话模型，只许公网 https 地址；Key 服务端加密存储不回显，可空。
  * @param input 添加入参，见 ModelRequest。
  * @returns 已创建的个人模型。
  * @throws ApiError：403 企业已关闭个人模型、409 个人模型名称已存在、400 地址不合规。
@@ -270,8 +297,8 @@ export async function createPersonalModel(input: ModelRequest): Promise<ModelEnt
 }
 
 /**
- * 测试个人模型连通性（POST /me/models/test，登录用户）：向 OpenAI 兼容对话接口
- * 发最小请求（max_tokens=1）验证，不落库；只许公网 https 地址，内网地址被拒绝。
+ * 测试个人模型连通性（POST /me/models/test，登录用户）：个人模型固定为 chat，
+ * 向 OpenAI 兼容对话接口发最小请求验证，不落库；只许公网 https 地址。
  * @param input 待测试的模型配置，见 ModelRequest。
  * @returns 测试结果：是否连通、耗时与失败原因。
  * @throws ApiError：400 参数不合法或地址非公网 https。

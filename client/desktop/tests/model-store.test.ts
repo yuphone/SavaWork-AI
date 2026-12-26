@@ -2,7 +2,8 @@
  * 聊天可用模型 store 偏好同步测试：钉死「个人偏好变化即同步聊天选中、
  * 偏好不变的普通重拉保留手动选择」口径——设置页保存/清除默认模型后
  * load() 按「个人偏好→企业默认→第一项」重选，切语言等重拉不覆盖手动选中，
- * 个人设置拉取失败不误判偏好被清除。接口层以 mock 替身注入，不发真实请求。
+ * 个人设置拉取失败不误判偏好被清除；embedding 语义向量模型不进入聊天选择。
+ * 接口层以 mock 替身注入，不发真实请求。
  */
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -41,12 +42,18 @@ import { useModelsStore } from '../src/renderer/features/chat/modelStore'
  * @param isDefault 是否企业默认模型，缺省 false。
  * @returns 模型条目。
  */
-function model(id: string, isDefault = false): ModelEntry {
+function model(
+  id: string,
+  isDefault = false,
+  modelType: ModelEntry['modelType'] = 'chat',
+): ModelEntry {
   return {
     id,
     name: id,
     modelName: id,
     source: 'company',
+    modelType,
+    ...(modelType === 'embedding' ? { embeddingDimensions: 1024 } : {}),
     isDefault,
     enabled: true,
     supportsDeepThinking: false,
@@ -67,6 +74,17 @@ describe('useModelsStore 偏好同步', () => {
     const store = useModelsStore()
     await store.load()
     expect(store.selectedId).toBe('c')
+  })
+
+  it('embedding 不进入聊天选择，偏好误指向 embedding 时回落企业默认', async () => {
+    api.list = [model('emb', false, 'embedding'), model('b', true), model('c')]
+    api.settings = { defaultModelId: 'emb' }
+    const store = useModelsStore()
+    await store.load()
+    expect(store.items.map((m) => m.id)).toEqual(['b', 'c'])
+    expect(store.selectedId).toBe('b')
+    store.select('emb')
+    expect(store.selectedId).toBe('b')
   })
 
   it('无偏好首次加载回落企业默认；无企业默认回落第一项', async () => {

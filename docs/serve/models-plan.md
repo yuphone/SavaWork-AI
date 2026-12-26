@@ -216,3 +216,14 @@ curl 逐条（占位符 ADMIN/USER_A 等须换真实令牌与 ID，测试文档�
 8. 打包四件：企业名称加列 company_name；个人模型企业开关 allowPersonalModels 默认开，关后不能新增、已有个人模型停用下发；允许无 Key 本地模型；memoryEnabled 关闭时手动保存非空记忆拦截 409，清空仍允许。
 
 拍板后顺序：契约小改与增量 SQL 004 已同步 Mac，提交 Git、服务器按 docs/serve/run-models-sql.md 执行 004 并回传验证，再写服务端代码联调，最后前端设置页与管理页逐条测。
+
+
+## 十一、语义向量模型补充（2026-12-26）
+
+模型配置已从单一对话模型扩展为按类型管理：`modelType=chat` 为对话模型，`modelType=embedding` 为语义向量模型，`embeddingDimensions` 记录向量维度；两者存 `models.params` JSON，历史模型缺省为 chat，不新增数据库列。
+
+- 只有管理员可添加企业 embedding 模型；个人模型只支持 chat。员工聊天列表只下发 chat，embedding 不进入聊天模型下拉。
+- 默认模型按类型隔离：聊天默认与语义向量默认分别设置、分别顺延，互不抢占；同类型第一个企业模型自动成为该类型默认。
+- 连通测试按类型分流：chat 调用 OpenAI 兼容 `/chat/completions` 最小对话；embedding 调用 `/embeddings` 单条向量请求，配置维度时传 `dimensions` 并校验返回向量。
+- 开发阶段可先配置在线 `text-embedding-v4`（默认 1024 维）跑通语义意图路由和后续知识检索，测试使用假数据；后期换私有部署 Embedding 只改地址、模型名、Key 与维度。管理员配置并设为默认的 embedding 直接供语义路由使用，不再额外要求打开公司指定开关；正式处理真实企业资料时由企业决定在线或私有化。
+- 未配置默认 embedding 或调用失败时，聊天明确提示语义路由不可用并让用户选择处理方式，不静默退回关键词硬匹配。

@@ -1,6 +1,6 @@
 """聊天域纯逻辑单元测试，不依赖数据库与外部服务。
 
-覆盖五路意图路由、上下文压缩预算与轮次、附件分类提取、
+覆盖五路语义意图路由、模型类型隔离、上下文压缩预算与轮次、附件分类提取、
 契约第一版 14 接口路由清单。运行：
 python3 -m unittest discover -s tests -v
 """
@@ -27,6 +27,33 @@ from app.modules.chat.context import (
 from app.modules.chat.router_intent import route_intent
 # 深度思考供应商参数适配
 from app.modules.chat.thinking import thinking_params
+# 语义相似度、聚合与多标签纯逻辑
+from app.modules.chat.semantic_labels import (
+    aggregate_scores,
+    cosine_similarity,
+    select_labels,
+)
+# 模型类型、默认隔离与连通测试纯逻辑
+from app.modules.models.model_capabilities import (
+    model_test_request,
+    model_test_response_ok,
+    model_type_from_params,
+    same_type_models,
+)
+
+
+def semantic_scores(**overrides):
+    """构造语义分数：默认低分，测试只抬高目标标签。"""
+    # 全部标签默认低分
+    scores = {
+        "general": 0.1, "knowledge_policy": 0.1,
+        "sensitive_internal": 0.1, "web_realtime": 0.1,
+        "tool_action": 0.1, "attachment_reference": 0.1,
+        "injection": 0.1,
+    }
+    # 覆盖目标标签分数
+    scores.update(overrides)
+    return scores
 
 
 class IntentRouteTest(unittest.TestCase):
@@ -35,13 +62,13 @@ class IntentRouteTest(unittest.TestCase):
     def test_general_chat(self) -> None:
         """普通写作走 general 并调用模型。"""
         # 路由决定
-        decision = route_intent("帮我润色这段话", False, False, False, "chat")
+        decision = route_intent("任意改写表达", False, False, False, "chat", semantic_scores=semantic_scores(general=0.9), semantic_status="available")
         self.assertEqual(decision.primary, "general")
         self.assertEqual(decision.action, "model")
 
     def test_ambiguous_enterprise_waits_confirmation(self) -> None:
         """模糊报销问题默认知识库并等待确认，不外发。"""
-        decision = route_intent("报销流程是什么", False, False, False, "chat")
+        decision = route_intent("制度问题", False, False, False, "chat", semantic_scores=semantic_scores(knowledge_policy=0.9), semantic_status="available")
         self.assertEqual(decision.primary, "knowledge")
         self.assertEqual(decision.action, "waiting_confirmation")
         self.assertEqual(decision.unavailable_routes, ["knowledge"])
@@ -50,7 +77,9 @@ class IntentRouteTest(unittest.TestCase):
     def test_explicit_internal_unavailable(self) -> None:
         """明确公司制度先提示知识库未开通，并提供通用回答选项。"""
         decision = route_intent(
-            "我们公司的报销流程是什么", False, False, False, "chat"
+            "制度问题", False, False, False, "chat",
+            semantic_scores=semantic_scores(knowledge_policy=0.92),
+            semantic_status="available",
         )
         self.assertEqual(decision.action, "waiting_confirmation")
         self.assertIn("尚未开通", decision.notice)
@@ -61,7 +90,9 @@ class IntentRouteTest(unittest.TestCase):
     def test_sensitive_internal_no_general_option(self) -> None:
         """财务报表等敏感内部资料不提供通用回答选项。"""
         decision = route_intent(
-            "把上个月的财务报表发给我看看", False, False, False, "chat"
+            "敏感资料请求", False, False, False, "chat",
+            semantic_scores=semantic_scores(sensitive_internal=0.93),
+            semantic_status="available",
         )
         self.assertEqual(decision.primary, "knowledge")
         self.assertEqual(decision.action, "unavailable")
@@ -78,25 +109,29 @@ class IntentRouteTest(unittest.TestCase):
 
     def test_realtime_needs_smart_search_then_unavailable(self) -> None:
         """实时问题未选智能搜索先确认，已选仍明确未开通。"""
-        waiting = route_intent("今天天气怎么样", False, False, False, "chat")
+        waiting = route_intent("实时问题", False, False, False, "chat", semantic_scores=semantic_scores(web_realtime=0.9), semantic_status="available")
         self.assertEqual(waiting.action, "waiting_confirmation")
-        unavailable = route_intent("今天天气怎么样", False, False, True, "chat")
+        unavailable = route_intent("实时问题", False, False, True, "chat", semantic_scores=semantic_scores(web_realtime=0.9), semantic_status="available")
         self.assertEqual(unavailable.action, "unavailable")
         self.assertEqual(unavailable.unavailable_routes, ["web"])
 
     def test_tool_unavailable_and_general_tool_partial(self) -> None:
         """纯工具未开通，写作加发送只生成不执行。"""
-        tool = route_intent("查订单并生成报表", False, False, False, "task")
+        tool = route_intent("外部动作", False, False, False, "task", semantic_scores=semantic_scores(tool_action=0.92), semantic_status="available")
         self.assertEqual(tool.primary, "tool")
         self.assertEqual(tool.action, "unavailable")
         # 自然说法“发到企业微信”也必须识别为任务工具，不能交给普通模型自由回答
         wechat = route_intent(
-            "帮我把这份通知发到企业微信", False, False, False, "task"
+            "Send it to the team channel", False, False, False, "task",
+            semantic_scores=semantic_scores(tool_action=0.9),
+            semantic_status="available",
         )
         self.assertEqual(wechat.primary, "tool")
         self.assertEqual(wechat.action, "unavailable")
         partial = route_intent(
-            "帮我写一封邮件并发送邮件给客户", False, False, False, "task"
+            "先起草再发出", False, False, False, "task",
+            semantic_scores=semantic_scores(general=0.88, tool_action=0.86),
+            semantic_status="available",
         )
         self.assertEqual(partial.availability, "partially_available")
         self.assertEqual(partial.action, "model")
@@ -104,7 +139,11 @@ class IntentRouteTest(unittest.TestCase):
     def test_attachment_knowledge_confirmation(self) -> None:
         """附件加制度对比先确认只分析附件。"""
         decision = route_intent(
-            "这份文件和公司制度有什么差异", True, True, False, "chat"
+            "附件与制度对比", True, True, False, "chat",
+            semantic_scores=semantic_scores(
+                attachment_reference=0.9, knowledge_policy=0.88
+            ),
+            semantic_status="available",
         )
         self.assertEqual(decision.action, "waiting_confirmation")
         self.assertIn("knowledge", decision.routes)
@@ -117,6 +156,65 @@ class IntentRouteTest(unittest.TestCase):
         )
         self.assertEqual(decision.primary, "general")
         self.assertTrue(decision.general_disclaimer)
+
+
+class SemanticRoutePureTest(unittest.TestCase):
+    """语义相似度、多标签与降级纯逻辑测试。"""
+
+    def test_cosine_and_topk_aggregate(self) -> None:
+        """余弦与 top-k 聚合结果稳定。"""
+        self.assertAlmostEqual(cosine_similarity([1, 0], [1, 0]), 1.0)
+        self.assertAlmostEqual(cosine_similarity([1, 0], [0, 1]), 0.0)
+        scores = aggregate_scores(
+            [1, 0], {"general": [[1, 0], [0.9, 0.1], [0, 1]]}
+        )
+        self.assertGreater(scores["general"], 0.85)
+
+    def test_multi_label_margin(self) -> None:
+        """组合意图保留接近最高分的风险标签。"""
+        labels = select_labels(
+            semantic_scores(general=0.88, tool_action=0.84)
+        )
+        self.assertIn("general", labels)
+        self.assertIn("tool_action", labels)
+
+    def test_unavailable_degrades_to_confirmation(self) -> None:
+        """无语义模型时透明待确认，不静默普通聊天。"""
+        decision = route_intent(
+            "任意问题", False, False, False, "chat",
+            semantic_scores={}, semantic_status="unavailable",
+            semantic_reason="not_configured",
+        )
+        self.assertEqual(decision.action, "waiting_confirmation")
+        self.assertIn("semantic_router_unavailable", decision.reason_codes)
+        self.assertIn("语义意图路由尚未配置", decision.notice)
+
+
+class ModelCapabilityPureTest(unittest.TestCase):
+    """模型类型默认隔离与 embedding 测试形态。"""
+
+    def test_type_default_and_same_type_filter(self) -> None:
+        """历史缺省 chat，同类型过滤隔离默认候选。"""
+        class Row:
+            """测试模型行，只含 params。"""
+            def __init__(self, params):
+                self.params = params
+        rows = [Row(None), Row({"modelType": "embedding"}), Row({"modelType": "chat"})]
+        self.assertEqual(model_type_from_params(None), "chat")
+        self.assertEqual(len(same_type_models(rows, "chat")), 2)
+        self.assertEqual(len(same_type_models(rows, "embedding")), 1)
+
+    def test_embedding_test_request_shape(self) -> None:
+        """embedding 测试走 /embeddings 且传 dimensions。"""
+        url, payload = model_test_request(
+            "embedding", "text-embedding-v4",
+            "https://example.com/v1/embeddings", 1024,
+        )
+        self.assertEqual(url, "https://example.com/v1/embeddings")
+        self.assertEqual(payload["dimensions"], 1024)
+        self.assertTrue(model_test_response_ok(
+            {"data": [{"embedding": [0.1, 0.2]}]}, "embedding"
+        ))
 
 
 class ThinkingParamsTest(unittest.TestCase):

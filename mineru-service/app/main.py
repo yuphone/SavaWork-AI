@@ -10,6 +10,10 @@ from app.config import Settings, load_settings
 from app.demo_page import DEMO_HTML
 from app.mineru_client import MineruClient, MineruError
 from app.preflight import TIER_ORDER, cap_tier, preflight
+from app.text_native import parse_plain_text
+
+# 纯文本扩展名：MinerU 不支持 txt，适配层原生转 Markdown，不进 MinerU
+PLAIN_TEXT_EXTENSIONS: frozenset[str] = frozenset({".txt", ".md", ".markdown"})
 
 # 全局配置：进程启动时加载一次
 SETTINGS: Settings = load_settings()
@@ -96,6 +100,31 @@ def parse(file: UploadFile = File(...), tier: str = Form("auto")) -> JSONRespons
         requested_tier = cap_tier(tier, SETTINGS.tier_ceiling)
     else:
         return JSONResponse({"code": "invalid_tier", "message": f"未知档位：{tier}"}, status_code=400)
+    # 纯文本走适配层原生解析，MinerU 不支持 txt，硬送会报 Unsupported file type
+    if pre.extension in PLAIN_TEXT_EXTENSIONS:
+        text_outcome = parse_plain_text(file_name, data)
+        SETTINGS.result_dir.mkdir(parents=True, exist_ok=True)
+        result_name = f"{secrets.token_hex(16)}.zip"
+        (SETTINGS.result_dir / result_name).write_bytes(text_outcome.result_zip)
+        return JSONResponse(
+            {
+                "fileName": file_name,
+                "preflight": {
+                    "documentKind": pre.document_kind,
+                    "suggestedTier": pre.suggested_tier,
+                    "signals": pre.signals,
+                    "reasons": pre.reasons + [f"纯文本由适配层原生解析，编码 {text_outcome.encoding}，不进 MinerU"],
+                },
+                "requestedTier": requested_tier,
+                "actualTier": "flash",
+                "status": "completed",
+                "durationMs": 0,
+                "parserVersion": "savawork-text-native",
+                "markdown": text_outcome.markdown,
+                "zipEntries": text_outcome.zip_entries,
+                "resultZipUrl": f"/api/results/{result_name}",
+            }
+        )
     try:
         # 调用 MinerU 本体解析并等终态
         outcome = _client().parse_file(file_name, data, requested_tier)

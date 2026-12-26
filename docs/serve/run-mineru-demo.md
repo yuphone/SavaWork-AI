@@ -42,6 +42,13 @@ uv sync
 - `pyproject.toml` 里全部是精确版本，MinerU 锁 `4.5.4`，不装最新版。
 - 首次 `uv sync` 会生成 `uv.lock`。生成后必须把 `uv.lock` 带回 Mac 提交进 Git，之后所有机器只按锁文件安装。检查方法：`git status --short`，看到 `uv.lock` 是新增文件就说明要带回。
 - 开发机公网带宽小，首次下载依赖可能很久，不要中途关终端；失败把完整报错发回来，不要自己改版本号绕过。
+- 下载超时（报错含 `operation timed out`、`Invalid tar file` 这类）是网络问题不是版本问题，换国内镜像重试，版本不变：
+
+```bash
+UV_HTTP_TIMEOUT=300 uv sync --index-url https://mirrors.cloud.tencent.com/pypi/simple
+```
+
+注意：阿里云镜像没有 mineru 4.5.4（同步滞后），报 `no version of mineru==4.5.4` 时不要降版本，换腾讯云镜像（上面这条）或清华镜像 `https://pypi.tuna.tsinghua.edu.cn/simple`；镜像都没有就回官方源加长超时重试：`UV_HTTP_TIMEOUT=600 uv sync`。全部失败把完整报错发回来，不要改版本号、不要单独 pip 装包绕过。
 
 验证版本：
 
@@ -50,7 +57,7 @@ uv sync
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-预期：MinerU 版本为 4.5.4；7 个测试全部通过。
+预期：MinerU 版本为 4.5.4；9 个测试全部通过。
 
 ## 四、下载 basic 模型并校验
 
@@ -111,7 +118,7 @@ ssh -L 8200:127.0.0.1:8200 <用户名>@118.25.113.146
 ## 八、页面测试步骤与预期
 
 1. 点「检查 MinerU 健康」。预期：状态区显示健康检查结果，`ok` 为 true。
-2. 选一份小的 TXT 或 Markdown，档位选自动，点「开始解析」。预期：预检定性原生文档，实际档位 flash，结果区出现 Markdown 全文，能下载结果 ZIP。
+2. 选一份小的 TXT 或 Markdown，档位选自动，点「开始解析」。预期：预检定性原生文档，实际档位 flash，结果区出现 Markdown 全文，能下载结果 ZIP。TXT 与 Markdown 由适配层原生解析不进 MinerU（MinerU 4.5.4 不支持 txt），版本显示 savawork-text-native 属正常。
 3. 选一份带表格的 Word，自动档位解析。预期：实际档位 flash，表格在 Markdown 里不拍扁。
 4. 选一份小的文字版 PDF，自动档位解析。预期：预检定性文字版 PDF，建议 flash，Markdown 有正文与页码相关结构。
 5. 选一份小的扫描件 PDF，自动档位解析。预期：预检定性扫描件，建议 standard 但被开发机封顶 basic，实际档位 basic；解析期间在开发机另开终端看内存：`free -m`，记下最低可用内存。

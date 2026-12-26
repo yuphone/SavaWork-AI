@@ -40,6 +40,9 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [聊天/任务域第一版实现说明](docs/serve/chat-plan.md) | 会话与消息、五路意图路由、SSE 流式、停止重连、评分、权限护栏与待拍板清单 |
 | [执行聊天/任务域增量 SQL](docs/serve/run-chat-sql.md) | 服务器拉代码、备份检查、执行 005 增量、验证分支路由附件摘要与公司指定模型字段 |
 | [验证聊天/任务域第一版](docs/serve/test-chat.md) | 服务器重启、桌面端启动、会话流式评分附件路由与公司指定模型页面逐项验证 |
+| [MinerU 解析服务](mineru-service/README.md) | 独立文档解析服务，与主服务轻量交互，目录已建待设计 |
+| [MinerU 解析服务实现说明](docs/serve/mineru-plan.md) | 架构、任务契约、状态重试、部署档位、版本锁定与待拍板清单 |
+| [MinerU 解析 demo 运行说明](docs/serve/run-mineru-demo.md) | 开发机安装锁定依赖、下载 basic 模型、启动本体与 demo 页面、页面测试步骤 |
 
 ## 目录结构
 
@@ -55,5 +58,6 @@ SavaWork-AI/
 │   ├── desktop/        # 桌面客户端（Windows / macOS / Linux）
 │   ├── web/            # 浏览器网页端
 │   └── mobile/         # 手机 App 端
-└── server/             # 服务端代码（FastAPI，九个业务域模块）
+├── server/             # 服务端代码（FastAPI，九个业务域模块）
+└── mineru-service/     # MinerU 独立文档解析服务（与主服务轻量交互）
 ```

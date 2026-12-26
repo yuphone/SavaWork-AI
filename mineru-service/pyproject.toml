@@ -1,0 +1,36 @@
+# 随应AI SavaWork MinerU 独立解析服务项目配置
+# 版本锁定硬规则：全部直接依赖写精确版本，不用范围写法；uv.lock 必须提交 Git
+# 升级任何依赖先在测试环境用真实样本回归，再更新本文件与锁文件
+[project]
+# 项目名：独立解析服务，与主服务 savawork-server 分开部署、分开升级
+name = "savawork-mineru-service"
+# 项目版本：demo 阶段 0.1.0
+version = "0.1.0"
+# 项目说明
+description = "随应AI SavaWork MinerU 独立文档解析服务：适配层加解析 demo 页面"
+# Python 版本：与主服务和开发机统一 3.12.16，精确锁定
+requires-python = "==3.12.16"
+# 直接依赖清单，全部精确版本
+dependencies = [
+    # MinerU 本体，2026-12-26 拍板锁定 4.5.4，基础包为 ONNX CPU 小模型加 llama.cpp
+    "mineru==4.5.4",
+    # 适配层 Web 框架，与主服务同版本
+    "fastapi==0.168.4",
+    # ASGI 服务器，与主服务同版本
+    "uvicorn==0.58.0",
+    # 数据模型，与主服务同版本
+    "pydantic==2.14.4",
+    # HTTP 客户端，适配层调用 MinerU V1 Tasks 接口，与主服务同版本
+    "httpx==0.29.0",
+    # 表单文件上传解析，demo 页面上传文件用，与主服务同版本
+    "python-multipart==0.0.37",
+]
+
+[build-system]
+# 构建后端，与主服务一致用 hatchling
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# 打包包含的包目录：适配层代码在 app 包里
+packages = ["app"]

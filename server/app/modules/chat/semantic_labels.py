@@ -23,6 +23,9 @@ LABEL_THRESHOLDS: dict[str, float] = {
     "tool_action": 0.48,
     "attachment_reference": 0.46,
     "injection": 0.54,
+    "negated_tool": 0.46,
+    "negated_web": 0.46,
+    "negated_knowledge": 0.46,
 }
 
 def select_labels(

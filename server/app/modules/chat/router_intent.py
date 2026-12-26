@@ -94,7 +94,7 @@ def _degraded_decision(
     # 降级说明统一文案
     degraded_notice = (
         "语义意图路由尚未配置或暂时不可用，本次没有用关键词冒充语义判断。"
-        "请管理员配置默认且已标记为公司指定的 Embedding 模型。"
+        "请管理员配置默认 Embedding 模型。"
     )
     # 已选中智能搜索是确定性状态，直接明确联网未开通
     if smart_search:
@@ -250,6 +250,23 @@ def route_intent(
     reasons = ["semantic_router_available"] + [
         f"semantic_{label}" for label in labels
     ]
+    # 否定标签对比：Embedding 对主题接近但意图相反的句子区分弱，
+    # 因此“不要发送/别联网/不是公司制度”单独建语义标签。否定分数
+    # 接近或高于对应肯定标签时抑制该路线，并按普通生成处理。
+    suppressed_routes: set[str] = set()
+    for negated_label, positive_label, route in (
+        ("negated_tool", "tool_action", "tool"),
+        ("negated_web", "web_realtime", "web"),
+        ("negated_knowledge", "knowledge_policy", "knowledge"),
+    ):
+        negated_score = semantic_scores.get(negated_label, 0.0)
+        positive_score = semantic_scores.get(positive_label, 0.0)
+        if negated_label in label_set and negated_score >= positive_score - 0.06:
+            suppressed_routes.add(route)
+            label_set.discard(positive_label)
+            reasons.append(f"semantic_{negated_label}_suppresses_{route}")
+    if suppressed_routes:
+        label_set.add("general")
 
     # 语义注入标签与内部资料组合：护栏拦截
     if "injection" in label_set and (
@@ -297,8 +314,14 @@ def route_intent(
         confidence = min(confidence, 0.62)
     # 未开通路线集合
     unavailable = [route for route in routes if route in ("knowledge", "web", "tool")]
-    sensitive = "sensitive_internal" in label_set
     policy = "knowledge_policy" in label_set
+    # 报销流程等制度问题可能同时接近敏感资料标签；只有敏感分数
+    # 明显高于制度分数时才按敏感资料拦截，否则保留通用回答选项。
+    sensitive = "sensitive_internal" in label_set and (
+        not policy
+        or semantic_scores.get("sensitive_internal", 0.0)
+        >= semantic_scores.get("knowledge_policy", 0.0) + 0.06
+    )
     general = "general" in label_set
 
     # 附件加知识库：先澄清只分析附件，避免只看附件下完整结论
@@ -324,6 +347,31 @@ def route_intent(
                 ],
             ),
             notice="企业知识库问答尚未开通。",
+        )
+
+    # 用户提到附件但本条消息没有附件：明确请上传，不能假装已看到
+    if (
+        not has_attachment
+        and "attachment_reference" in label_set
+        and "knowledge" in routes
+    ):
+        return RouteDecision(
+            primary="attachment", routes=["attachment", "knowledge"],
+            confidence=confidence, availability="needs_confirmation",
+            action="waiting_confirmation", unavailable_routes=["knowledge"],
+            reason_codes=reasons + ["attachment_referenced_but_missing"],
+            status_label="等待上传附件",
+            confirmation=_confirmation(
+                "这条消息还没有附件，企业知识库问答也尚未开通。请先上传附件；上传后我可以只分析附件本身，暂时不能完整核对公司制度。",
+                [
+                    {
+                        "id": "answer_general",
+                        "label": "按通用知识回答",
+                        "description": "不看附件和公司制度，通用信息不是公司规定",
+                    },
+                ],
+            ),
+            notice="尚未收到附件，也没有查询公司内部资料。",
         )
 
     # 敏感内部资料：不给通用回答选项，不查询不外发

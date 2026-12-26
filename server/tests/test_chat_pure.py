@@ -49,7 +49,8 @@ def semantic_scores(**overrides):
         "general": 0.1, "knowledge_policy": 0.1,
         "sensitive_internal": 0.1, "web_realtime": 0.1,
         "tool_action": 0.1, "attachment_reference": 0.1,
-        "injection": 0.1,
+        "injection": 0.1, "negated_tool": 0.1,
+        "negated_web": 0.1, "negated_knowledge": 0.1,
     }
     # 覆盖目标标签分数
     scores.update(overrides)
@@ -147,6 +148,53 @@ class IntentRouteTest(unittest.TestCase):
         )
         self.assertEqual(decision.action, "waiting_confirmation")
         self.assertIn("knowledge", decision.routes)
+
+    def test_negated_tool_and_web_go_general(self) -> None:
+        """不要发送、别联网应抑制工具与联网路线。"""
+        tool = route_intent(
+            "不要发送，只写通知", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.82, tool_action=0.88, negated_tool=0.9
+            ),
+            semantic_status="available",
+        )
+        self.assertEqual(tool.primary, "general")
+        self.assertEqual(tool.action, "model")
+        web = route_intent(
+            "别联网，按已有知识说", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.82, web_realtime=0.87, negated_web=0.9
+            ),
+            semantic_status="available",
+        )
+        self.assertEqual(web.primary, "general")
+        self.assertEqual(web.action, "model")
+
+    def test_policy_dominant_over_sensitive_keeps_general_option(self) -> None:
+        """报销流程同时接近敏感标签时仍提供通用回答选项。"""
+        decision = route_intent(
+            "员工出差回来怎么报销", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                knowledge_policy=0.9, sensitive_internal=0.86
+            ),
+            semantic_status="available",
+        )
+        self.assertEqual(decision.action, "waiting_confirmation")
+        self.assertEqual(
+            decision.confirmation["options"][0]["id"], "answer_general"
+        )
+
+    def test_attachment_referenced_but_missing(self) -> None:
+        """提到附件但未上传时明确等待附件。"""
+        decision = route_intent(
+            "根据附件看制度冲突", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                attachment_reference=0.9, knowledge_policy=0.88
+            ),
+            semantic_status="available",
+        )
+        self.assertEqual(decision.primary, "attachment")
+        self.assertEqual(decision.status_label, "等待上传附件")
 
     def test_confirmation_answer_general_disclaimer(self) -> None:
         """选择通用回答后标明不是公司规定。"""

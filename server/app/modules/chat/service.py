@@ -151,11 +151,14 @@ def _new_id(
 ) -> str:
     """生成不透明字符串 ID。
 
-    入参：prefix 前缀。返回值：前缀加下划线加 32 位十六进制，
-    总长不超过库表 36 字符。
+    入参：prefix 前缀。返回值：前缀加下划线加十六进制随机串，
+    总长不超过库表 36 字符；conv 等四字符前缀只取 31 位随机串，
+    避免 MySQL 严格模式因 ID 超长拒绝插入。
     """
-    # uuid4 十六进制拼前缀
-    return f"{prefix}_{uuid.uuid4().hex}"
+    # 随机串可用长度：总长 36 减前缀与下划线
+    random_length = 36 - len(prefix) - 1
+    # uuid4 十六进制按可用长度截取后拼前缀
+    return f"{prefix}_{uuid.uuid4().hex[:random_length]}"
 
 
 def _normalize_platform(

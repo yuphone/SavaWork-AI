@@ -229,6 +229,8 @@ class ChatApiTest(unittest.TestCase):
             json={"kind": "chat"}, headers=self.headers,
         )
         self.assertEqual(response.status_code, 201, response.text)
+        # 会话 ID 必须适配 MySQL varchar(36)，conv 前缀不能拼满 32 位随机串
+        self.assertLessEqual(len(response.json()["id"]), 36)
         return response.json()["id"]
 
     def _wait_completed(self, conversation_id: str) -> list[dict]:

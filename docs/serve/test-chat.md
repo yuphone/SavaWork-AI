@@ -8,7 +8,8 @@
 
 ```bash
 cd ~/savawork
-git pull
+git fetch origin
+git pull --ff-only origin chat-task
 cd ~/savawork/server
 uv sync
 uv run uvicorn app.main:app --host 0.0.0.0 --port 8000

@@ -1,13 +1,19 @@
-# 聊天/任务域：会话、消息、流式回答的发起与控制、评分、导出与分享。
+# 聊天/任务域：会话、消息、流式回答的发起与控制、评分、附件。
 # 聊天与任务是同一会话实体，用 kind 区分；任务多执行状态字段。
+# 第一版实现会话、历史、发送、两步 SSE、停止、重新生成、修改问题、评分、
+# 文本类附件分析、五路意图路由、长会话自动上下文压缩与本人查看摘要正文。
+# 分享、导出与动态推荐问题接口保留为后续能力：第一版前端隐藏分享和导出入口，
+# 推荐问题使用前端固定文案，不调用推荐问题接口；后续启用时仍须重新判权并记审计。
 paths:
   /conversations:
     get:
       tags: [聊天任务]
       summary: 会话列表（聊天与任务）
       description: |
-        当前用户的会话，按最近更新倒序。界面按 kind 分「聊天」「任务」两组展示；
-        keyword 按标题搜索。已逻辑删除的会话不出现。
+        当前用户的会话，按最近消息时间倒序；无消息时按创建时间倒序。
+        界面按 kind 分「聊天」「任务」两组展示；keyword 只按标题搜索。
+        已逻辑删除的会话不出现。列表同时返回任务状态、最近使用模型、
+        生成中回答标识与上下文摘要状态，供刷新后恢复界面。
       operationId: listConversations
       parameters:
         - name: kind
@@ -44,7 +50,7 @@ paths:
     post:
       tags: [聊天任务]
       summary: 新建会话
-      description: 创建空会话，标题缺省时由首条提问自动生成。来源端按请求头记录。
+      description: 创建空会话，标题缺省时由首条提问截断生成，不额外调用模型总结。来源端按请求头记录。
       operationId: createConversation
       requestBody:
         required: true
@@ -127,7 +133,7 @@ paths:
     delete:
       tags: [聊天任务]
       summary: 删除会话
-      description: 逻辑删除，只打标记；删除后列表与搜索不可见，管理员审计仍可追溯。
+      description: 逻辑删除，只打标记；若有回答正在生成，服务端先停止生成再删除。删除后列表、搜索与历史不可见，管理员审计仍可追溯。
       operationId: deleteConversation
       parameters:
         - $ref: '#/components/parameters/ConversationId'
@@ -138,13 +144,37 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
+  /conversations/{conversationId}/context-summary:
+    get:
+      tags: [聊天任务]
+      summary: 查看本人会话上下文摘要
+      description: |
+        只允许会话本人查看自己的当前上下文摘要，第一版只读、不提供直接编辑。
+        尚未压缩、正在压缩、已失效或压缩失败时仍返回状态，摘要正文可省略；
+        摘要可用时返回结构化正文、覆盖范围、版本与生成时间。
+        他人会话统一返回 404，不泄露会话或摘要是否存在。管理员查看员工对话走管理域接口。
+      operationId: getConversationContextSummary
+      parameters:
+        - $ref: '#/components/parameters/ConversationId'
+      responses:
+        '200':
+          description: 本人会话当前上下文摘要状态与可用正文
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContextSummaryDetail'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
   /conversations/{conversationId}/messages:
     get:
       tags: [聊天任务]
       summary: 消息历史（游标分页）
       description: |
         首次不传 cursor 返回最新一页，页内按时间正序；上滚时原样传回 nextCursor 取更早消息。
-        长会话分段加载，不一次性全量返回。
+        只返回当前有效分支：重新生成或修改问题后被替代的旧问答保留追溯，但默认历史不重复展示。
+        长会话分段加载，不一次性全量返回。游标为不透明字符串，前端不得解析。
       operationId: listMessages
       parameters:
         - $ref: '#/components/parameters/ConversationId'
@@ -174,9 +204,15 @@ paths:
       tags: [聊天任务]
       summary: 发送消息（发起回答）
       description: |
-        服务端收下提问并创建一条生成中的回答消息，返回回答编号；
-        客户端随后订阅该编号的流接收增量。断网重连、关窗重开都可凭编号续收。
-        无权内容不进入上下文；问到无权信息时回答中引导一键申请权限。
+        两步 SSE 第一步：校验会话归属、模型可用性、深度思考支持、附件归属与同会话并发，
+        在同一事务中保存用户消息、绑定附件并创建生成中的回答，返回 202；
+        客户端随后订阅回答编号的流。clientRequestId 为幂等键，重复提交返回第一次创建的消息，
+        不重复落库、不重复调用模型。服务端先做五路意图路由：普通聊天调用所选模型；
+        企业知识库、联网搜索、任务工具第一版明确提示尚未开通，不把内部资料发给在线模型，
+        也不用通用答案冒充公司规定、实时信息或工具交付。模糊企业问题默认按企业知识库处理，
+        并通过 waiting_confirmation 给出按通用知识回答等选项；用户选择时以新消息带
+        replyToMessageId 与 confirmationOptionId 承接。当前模型不是公司指定模型时，
+        前端常驻提示“涉及公司内部资料时，使用公司指定模型”。
       operationId: sendMessage
       parameters:
         - $ref: '#/components/parameters/ConversationId'
@@ -193,10 +229,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [userMessage, assistantMessageId]
+                required: [userMessage, assistantMessage, assistantMessageId]
                 properties:
                   # 已落库的用户提问消息。
                   userMessage:
+                    $ref: '#/components/schemas/Message'
+                  # 已创建的生成中回答消息，含模型与初始状态；路线以流事件为准。
+                  assistantMessage:
                     $ref: '#/components/schemas/Message'
                   # 本次回答的消息编号，订阅流与停止生成都以此定位。
                   assistantMessageId:
@@ -219,10 +258,13 @@ paths:
       tags: [聊天任务]
       summary: 订阅回答流（SSE）
       description: |
-        以 SSE 推送回答增量。事件类型：started 开始、delta 正文增量、sources 出处、
-        tool_progress 工具进度、waiting_confirmation 待用户确认（信息不全时反问或高风险动作确认）、
-        completed 完成（带完整消息）、error 出错。
-        断线重连时带 Last-Event-ID 头，服务端从断点续推，不重复不丢失。
+        两步 SSE 第二步：以 text/event-stream 推送回答事件。事件类型固定七种：
+        started 开始、delta 正文增量、sources 出处、tool_progress 阶段进度、
+        waiting_confirmation 待用户选择或确认、completed 完成（带完整消息）、error 出错。
+        每条事件的 SSE id 与 data.eventId 一致并递增。断线重连时带 Last-Event-ID 头，
+        服务端从断点续推；事件已过期时先给正文快照或终态完整消息校正。
+        断开 SSE 不等于停止生成。请求须带 Authorization 与 X-Client-Platform 头；
+        非本人或不存在统一返回 404。
       operationId: streamMessage
       parameters:
         - name: messageId
@@ -234,9 +276,10 @@ paths:
         - name: Last-Event-ID
           in: header
           required: false
-          description: 断线重连时带上最后收到的事件编号，服务端从断点续推
+          description: 断线重连时带上最后收到的事件编号，服务端从该编号之后续推
           schema:
             type: string
+            pattern: '^[0-9]+$'
       responses:
         '200':
           description: SSE 事件流，每条事件 data 为 StreamEvent 的 JSON
@@ -252,7 +295,7 @@ paths:
     post:
       tags: [聊天任务]
       summary: 停止生成
-      description: 真正取消服务端生成任务，已生成的部分保留，消息状态变为已停止。
+      description: 真正取消服务端生成任务，已生成的部分保留，消息状态变为已停止。接口幂等：回答已完成、已停止或已失败时直接返回当前消息，不改写终态。
       operationId: stopMessage
       parameters:
         - name: messageId
@@ -272,17 +315,16 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
-        '409':
-          description: 该回答不在生成中，无需停止
-          content:
-            application/json:
-              schema:
-                $ref: '../openapi.yaml#/components/schemas/Error'
   /messages/{messageId}/regenerate:
     post:
       tags: [聊天任务]
       summary: 重新生成回答
-      description: 对同一提问重新生成，新回答作为新消息，旧回答逻辑保留可追溯。
+      description: |
+        对任意已完成、已停止或已失败的回答重新生成；生成中的回答返回 409。
+        新回答作为新消息，parentMessageId 指向原回答，旧回答标记已被替代并保留追溯，
+        默认历史只显示新回答。评分不自动复制。clientRequestId 为幂等键；
+        模型、深度思考、智能搜索等选项不传时沿用原回答发送选项，传了则覆盖并再次校验。
+        原问题附件沿用，不重新上传。
       operationId: regenerateMessage
       parameters:
         - name: messageId
@@ -292,15 +334,11 @@ paths:
           schema:
             type: string
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                # 换一个模型重新生成，不传沿用原模型。
-                modelId:
-                  type: string
+              $ref: '#/components/schemas/RegenerateMessageRequest'
       responses:
         '202':
           description: 已发起重新生成，订阅新回答编号的流
@@ -308,20 +346,34 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [assistantMessageId]
+                required: [assistantMessage, assistantMessageId]
                 properties:
+                  # 新创建的生成中回答消息。
+                  assistantMessage:
+                    $ref: '#/components/schemas/Message'
                   # 新回答的消息编号。
                   assistantMessageId:
                     type: string
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
         '401':
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 该会话已有回答正在生成，或原回答仍在生成中
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
   /messages/{messageId}/edit:
     post:
       tags: [聊天任务]
       summary: 修改问题再发
-      description: 修改一条已发提问并重新发起回答；原问答逻辑保留，界面以新问答为准。
+      description: |
+        修改一条已发用户提问并重新发起回答。新用户消息的 parentMessageId 指向原提问；
+        原提问及其回答标记已被替代并保留追溯，默认历史和上下文只使用新问答分支。
+        clientRequestId 为幂等键；同会话已有回答生成中时返回 409。
       operationId: editMessage
       parameters:
         - name: messageId
@@ -343,10 +395,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [userMessage, assistantMessageId]
+                required: [userMessage, assistantMessage, assistantMessageId]
                 properties:
                   # 修改后的提问消息。
                   userMessage:
+                    $ref: '#/components/schemas/Message'
+                  # 已创建的生成中回答消息。
+                  assistantMessage:
                     $ref: '#/components/schemas/Message'
                   # 本次回答的消息编号。
                   assistantMessageId:
@@ -357,11 +412,20 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 该会话已有回答正在生成，请先停止或等待完成
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
   /messages/{messageId}/rating:
     put:
       tags: [聊天任务]
       summary: 给回答评分
-      description: 0 到 10 分，可附纠错反馈；低分回答进入管理员复盘清单。重复评分以最后一次为准。
+      description: |
+        给已完成回答，或已停止且有正文的回答评分；生成中、失败或无正文回答返回 409。
+        0 到 10 分，纠错反馈可选且不强制填写，低分时前端重点引导。
+        重复评分以最后一次为准；低于企业低分阈值进入复盘，改到阈值以上退出待复盘但保留痕迹。
       operationId: rateMessage
       parameters:
         - name: messageId
@@ -401,13 +465,26 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 该回答当前状态不可评分
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
   /chat/attachments:
     post:
       tags: [聊天任务]
       summary: 上传提问附件
       description: |
-        临时上传文件针对其提问，不入库为企业资料。前后端双重校验类型与大小，
-        服务端查真实内容防改后缀；可执行文件只隔离存放不执行。
+        先上传、后绑定：上传时不要求会话，附件只归上传者；发送消息带 attachmentIds 时
+        服务端校验归属与状态，并在同一事务中绑定会话与用户消息。附件不自动进入企业知识库，
+        也不写入个人长期记忆。第一版文本、Markdown、代码和脚本提取文本后分析；
+        图片、Office、PDF 上传展示并明确标记暂未解析，不假装已经看懂；
+        可执行文件隔离存放，只作静态文本解读，绝不执行、绝不调用系统解释器。
+        前后端双重校验类型与大小，服务端查真实内容防改后缀。第一版默认限制：单个文件最大 20MB，
+        一条消息最多 5 个附件、总大小最大 50MB；未绑定附件 24 小时后过期，逻辑删除并清理文件；
+        每个文件提取文本最多保存 500000 字，超过时标记截断并明确提示只分析前一部分。
+        上述数值由服务端配置管理，前端不得写死为唯一校验依据。
       operationId: uploadChatAttachment
       requestBody:
         required: true
@@ -417,7 +494,7 @@ paths:
               type: object
               required: [file]
               properties:
-                # 附件文件，支持 Word、Excel、PPT、PDF、TXT、Markdown 等。
+                # 附件文件。第一版可分析文本、Markdown、代码和脚本；图片、Office、PDF 暂未解析；可执行文件只静态解读。
                 file:
                   type: string
                   format: binary
@@ -440,8 +517,11 @@ paths:
   /conversations/{conversationId}/shares:
     post:
       tags: [聊天任务]
-      summary: 创建分享链接
+      summary: 创建分享链接（后续启用，第一版隐藏入口）
+      x-implementation-phase: later
       description: |
+        【后续启用】第一版前端隐藏分享入口、服务端不实现本接口；保留契约避免后续重做。
+        后续分享分企业内部与公开链接两档，创建时重新判权并记审计。
         分享时由用户选择可见范围：internal 企业内部（打开须登录本企业账号，
         且只能看到其本来有权看的内容），public 公开链接（无需登录，可发给客户沟通）。
         分享的是创建时刻的对话快照，之后的新消息不会出现在分享里。
@@ -489,7 +569,9 @@ paths:
           $ref: '../openapi.yaml#/components/responses/NotFound'
     get:
       tags: [聊天任务]
-      summary: 本会话的分享列表
+      summary: 本会话的分享列表（后续启用，第一版隐藏入口）
+      x-implementation-phase: later
+      description: 【后续启用】第一版前端隐藏分享入口、服务端不实现本接口。
       operationId: listShares
       parameters:
         - $ref: '#/components/parameters/ConversationId'
@@ -514,8 +596,9 @@ paths:
   /shares/{shareId}:
     delete:
       tags: [聊天任务]
-      summary: 撤销分享
-      description: 撤销后链接立即失效；记录逻辑删除保留审计。
+      summary: 撤销分享（后续启用，第一版隐藏入口）
+      x-implementation-phase: later
+      description: 【后续启用】第一版不实现。后续撤销后链接立即失效，记录逻辑删除保留审计。
       operationId: revokeShare
       parameters:
         - name: shareId
@@ -534,8 +617,10 @@ paths:
   /shares/view/{shareToken}:
     get:
       tags: [聊天任务]
-      summary: 打开分享链接查看对话
+      summary: 打开分享链接查看对话（后续启用，第一版隐藏入口）
+      x-implementation-phase: later
       description: |
+        【后续启用】第一版不实现。后续打开时按分享档位重新判权。
         public 分享无需登录；internal 分享须登录本企业账号，未登录返回 401。
         返回创建时刻的对话快照。链接过期或已撤销返回 404。
       operationId: viewShare
@@ -587,8 +672,11 @@ paths:
   /conversations/{conversationId}/export:
     get:
       tags: [聊天任务]
-      summary: 导出对话
-      description: 把对话导出为文档下载，导出动作记入审计（含来源端与格式）。
+      summary: 导出对话（后续启用，第一版隐藏入口）
+      x-implementation-phase: later
+      description: |
+        【后续启用】第一版前端隐藏导出入口、服务端不实现本接口；保留契约避免后续重做。
+        后续支持 Markdown、PDF、DOCX，导出前重新判权，导出动作记入审计（含来源端与格式）。
       operationId: exportConversation
       parameters:
         - $ref: '#/components/parameters/ConversationId'
@@ -614,8 +702,12 @@ paths:
   /chat/suggested-questions:
     get:
       tags: [聊天任务]
-      summary: 推荐问题
-      description: 新会话界面展示的常用问题，如公司制度、报销流程，帮助新用户上手。
+      summary: 动态推荐问题（后续评估，第一版不用接口）
+      x-implementation-phase: later
+      description: |
+        【后续评估】第一版推荐问题使用前端固定文案，点击后填入输入框，不调用本接口，
+        固定文案不得承诺尚未开通的企业知识库、联网或工具能力。
+        本接口保留给后续按上下文动态生成推荐问题时启用。
       operationId: listSuggestedQuestions
       responses:
         '200':
@@ -649,7 +741,7 @@ components:
     # 会话条目：聊天与任务共用，kind 区分；任务带执行状态，事事有回应。
     Conversation:
       type: object
-      required: [id, kind, title, createdAt, updatedAt, createdPlatform]
+      required: [id, kind, title, createdAt, updatedAt, createdPlatform, contextSummary]
       properties:
         # 会话唯一标识。
         id:
@@ -664,17 +756,31 @@ components:
         title:
           type: string
           example: 报销流程怎么走
-        # 任务执行状态，仅 kind 为 task 时有：pending 已接收、running 处理中、
-        # waiting_confirmation 待确认、completed 已完成、failed 失败。
+        # 任务执行状态，仅 kind 为 task 时返回；只反映回答进度，不代表外部工具已执行。
         taskStatus:
           type: string
           enum: [pending, running, waiting_confirmation, completed, failed]
+        # 最近一次发送选用的模型标识；尚未发送时省略。
+        modelId:
+          type: string
+          example: mdl_01JXYZABCDEF
+        # 当前生成中回答标识；无生成中回答时省略，刷新后据此恢复订阅。
+        generatingMessageId:
+          type: string
+          example: msg_01JXYZABCDEF
+        # 最近一条当前分支消息时间；空会话省略，列表排序以它优先。
+        lastMessageAt:
+          type: string
+          format: date-time
+        # 上下文摘要状态；会话列表与详情只带状态和覆盖范围，正文经专用接口由本人查看。
+        contextSummary:
+          $ref: '#/components/schemas/ContextSummaryStatus'
         # 创建时间，ISO 8601 带时区。
         createdAt:
           type: string
           format: date-time
           example: '2026-12-25T08:44:28+08:00'
-        # 最近更新时间，列表按它排序并格式化为今天/昨天/日期展示。
+        # 最近更新时间，ISO 8601 带时区。
         updatedAt:
           type: string
           format: date-time
@@ -684,10 +790,167 @@ components:
           type: string
           enum: [desktop, web, mobile]
           example: desktop
-    # 会话中的一条消息：用户提问与 AI 回答共用，回答可附出处与评分。
+    # 上下文摘要状态：用于会话列表与详情，不含正文；本人查看正文走专用接口。
+    ContextSummaryStatus:
+      type: object
+      required: [status]
+      properties:
+        # 状态：none 尚未压缩、generating 正在压缩、ready 可用、stale 已失效待重建、failed 压缩失败。
+        status:
+          type: string
+          enum: [none, generating, ready, stale, failed]
+          example: none
+        # 当前摘要版本；尚未压缩时省略。
+        version:
+          type: integer
+          minimum: 1
+        # 摘要覆盖到的最后一条消息标识；尚未压缩时省略。
+        coveredThroughMessageId:
+          type: string
+        # 摘要最近生成或失效时间，ISO 8601 带时区。
+        updatedAt:
+          type: string
+          format: date-time
+    # 结构化上下文摘要正文：只记录已确认内容，不把推测写成事实。
+    StructuredContextSummary:
+      type: object
+      required: [goal, confirmedDecisions, constraintsAndPreferences, keyEntitiesAndFacts, completedItems, openItems]
+      properties:
+        # 当前目标；尚不明确时为空字符串。
+        goal:
+          type: string
+        # 已确认决定列表。
+        confirmedDecisions:
+          type: array
+          items:
+            type: string
+        # 明确约束与偏好列表。
+        constraintsAndPreferences:
+          type: array
+          items:
+            type: string
+        # 关键实体和事实列表。
+        keyEntitiesAndFacts:
+          type: array
+          items:
+            type: string
+        # 已完成事项列表。
+        completedItems:
+          type: array
+          items:
+            type: string
+        # 未完成事项与待确认问题列表。
+        openItems:
+          type: array
+          items:
+            type: string
+    # 本人查看的上下文摘要详情：第一版只读，摘要不可用时正文字段省略。
+    ContextSummaryDetail:
+      type: object
+      required: [conversationId, status]
+      properties:
+        # 会话标识。
+        conversationId:
+          type: string
+        # 状态：none 尚未压缩、generating 正在压缩、ready 可用、stale 已失效待重建、failed 压缩失败。
+        status:
+          type: string
+          enum: [none, generating, ready, stale, failed]
+        # 当前摘要版本；尚未压缩时省略。
+        version:
+          type: integer
+          minimum: 1
+        # 结构化摘要正文；仅摘要可用时返回。
+        summary:
+          $ref: '#/components/schemas/StructuredContextSummary'
+        # 摘要覆盖起始消息标识；尚未压缩时省略。
+        coveredFromMessageId:
+          type: string
+        # 摘要覆盖截止消息标识；尚未压缩时省略。
+        coveredThroughMessageId:
+          type: string
+        # 摘要覆盖的当前分支消息条数。
+        coveredMessageCount:
+          type: integer
+          minimum: 0
+        # 生成摘要的模型标识；尚未生成时省略。
+        modelId:
+          type: string
+        # 摘要生成完成时间，ISO 8601 带时区；尚未生成时省略。
+        generatedAt:
+          type: string
+          format: date-time
+        # 摘要最近生成或失效时间，ISO 8601 带时区。
+        updatedAt:
+          type: string
+          format: date-time
+    # 意图路由结果：五路可组合，未开通路线明确标记，不用普通回答冒充。
+    RouteResult:
+      type: object
+      required: [primary, routes, confidence, availability]
+      properties:
+        # 主路线：general 普通聊天、attachment 附件分析、knowledge 企业知识库、web 联网搜索、tool 任务工具。
+        primary:
+          type: string
+          enum: [general, attachment, knowledge, web, tool]
+        # 全部命中路线，含组合意图；第一项通常与 primary 一致。
+        routes:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            enum: [general, attachment, knowledge, web, tool]
+        # 路由置信度，0 到 1。
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        # 可用性：available 可处理、partially_available 部分未开通、not_available 未开通、needs_confirmation 需用户选择。
+        availability:
+          type: string
+          enum: [available, partially_available, not_available, needs_confirmation]
+        # 本次命中但第一版尚未开通的路线。
+        unavailableRoutes:
+          type: array
+          items:
+            type: string
+            enum: [knowledge, web, tool]
+        # 判断依据代码，如 has_attachment、explicit_internal、realtime、explicit_action、context_continuation。
+        reasonCodes:
+          type: array
+          items:
+            type: string
+        # 界面状态文案，如“正在分析附件”“企业知识库问答尚未开通”。
+        statusLabel:
+          type: string
+    # 待确认内容：模糊问题澄清、未开通路线下一步选择或后续高风险动作确认。
+    Confirmation:
+      type: object
+      required: [prompt, options]
+      properties:
+        # 向用户提出的问题或确认说明，只问一个问题。
+        prompt:
+          type: string
+        # 可选项；用户点选后以新消息带 replyToMessageId 与 confirmationOptionId 承接，也可自由输入。
+        options:
+          type: array
+          items:
+            type: object
+            required: [id, label]
+            properties:
+              # 选项标识，如 answer_general、attachment_only、enable_smart_search。
+              id:
+                type: string
+              # 选项展示文案。
+              label:
+                type: string
+              # 选项补充说明，可选。
+              description:
+                type: string
+    # 会话中的一条消息：用户提问与 AI 回答共用，回答可附出处、路线与评分。
     Message:
       type: object
-      required: [id, conversationId, role, content, createdAt, platform]
+      required: [id, conversationId, role, content, createdAt, platform, isSuperseded]
       properties:
         # 消息唯一标识，评分、重新生成等操作以此定位。
         id:
@@ -705,12 +968,33 @@ components:
         # 消息正文，Markdown 文本；渲染时转义显示不执行其中代码。
         content:
           type: string
-        # 回答状态，仅 assistant 有：generating 生成中、completed 已完成、
-        # stopped 已停止、failed 失败（附失败原因提示，可重试或切换模型）。
+        # 回答状态，仅 assistant 有：generating 生成中、completed 已完成、stopped 已停止、failed 失败。
         status:
           type: string
           enum: [generating, completed, stopped, failed]
-        # 回答引用出处，命中知识库或联网搜索时有，逐条标明来源供核对。
+        # 父消息标识：回答指向对应提问；重新生成的新回答指向原回答；修改后的提问指向原提问。
+        parentMessageId:
+          type: string
+        # 是否已被新分支替代；默认历史只返回 false，true 仅供追溯场景。
+        isSuperseded:
+          type: boolean
+          default: false
+        # 实际生成模型标识，仅 assistant 有；未开通路线未调用模型时省略。
+        modelId:
+          type: string
+        # 本次是否真实启用深度思考；普通模型不支持时服务端拒绝开启，不以提示词冒充。
+        deepThinking:
+          type: boolean
+        # 本次发送时智能搜索开关状态；选中不等于已经联网。
+        smartSearch:
+          type: boolean
+        # 意图路由结果；用户消息和尚未路由的生成中回答可省略。
+        route:
+          $ref: '#/components/schemas/RouteResult'
+        # 待用户选择或确认内容；模糊企业问题等场景有。
+        confirmation:
+          $ref: '#/components/schemas/Confirmation'
+        # 回答引用出处，命中知识库或联网搜索时有；第一版普通聊天不伪造出处。
         sources:
           type: array
           items:
@@ -720,11 +1004,21 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ChatAttachment'
-        # 员工对该回答的评分 0 到 10 分，未评分时省略；低分进入管理员复盘。
+        # 员工对该回答的评分 0 到 10 分，未评分时省略；0 分与未评分严格区分。
         rating:
           type: integer
           minimum: 0
           maximum: 10
+        # 可选纠错反馈，未填写时省略；低分重点引导但不强制。
+        feedback:
+          type: string
+          maxLength: 500
+        # 失败错误码，仅 failed 回答有，如 MODEL_TIMEOUT。
+        errorCode:
+          type: string
+        # 可展示失败原因，仅 failed 回答有，不透传供应商原始响应。
+        errorMessage:
+          type: string
         # 发送时间，ISO 8601 带时区。
         createdAt:
           type: string
@@ -735,10 +1029,10 @@ components:
           type: string
           enum: [desktop, web, mobile]
           example: desktop
-    # 回答出处：内部资料标明文件与页码，联网搜索给出来源链接。
+    # 回答出处：内部资料标明文件与页码，联网搜索给出来源链接。第一版不发送虚假出处。
     Source:
       type: object
-      required: [title]
+      required: [kind, title]
       properties:
         # 来源类型：document 企业资料，web 联网网页。
         kind:
@@ -762,48 +1056,98 @@ components:
         url:
           type: string
           format: uri
-    # 提问附件：员工临时上传针对文件提问，不入库为企业资料。
+        # 引用片段快照，可选；不得包含当前用户无权查看的内容。
+        snippet:
+          type: string
+    # 提问附件：先上传后绑定，不入库为企业资料；解析状态决定第一版能否分析。
     ChatAttachment:
       type: object
-      required: [id, name, size]
+      required: [id, name, size, category, parseStatus, analysisMode, quarantined]
       properties:
-        # 附件唯一标识。
+        # 附件唯一标识，发送消息时以 attachmentIds 引用。
         id:
           type: string
           example: att_01JXYZABCDEF
         # 文件名，含扩展名。
         name:
           type: string
-          example: 销售数据.xlsx
+          example: 说明.txt
         # 文件大小，字节。
         size:
           type: integer
           minimum: 0
           example: 204800
+        # 服务端识别的 MIME 类型。
+        mimeType:
+          type: string
+          example: text/plain
+        # 附件类别：text 文本、code 代码或脚本、image 图片、office Office、pdf PDF、executable 可执行文件、other 其他。
+        category:
+          type: string
+          enum: [text, code, image, office, pdf, executable, other]
+        # 解析状态：ready 可分析、pending_parse 待解析、not_parsed 第一版暂未解析、failed 解析失败。
+        parseStatus:
+          type: string
+          enum: [ready, pending_parse, not_parsed, failed]
+        # 分析方式：text 文本提取、static_text 静态文本解读、none 第一版不分析。
+        analysisMode:
+          type: string
+          enum: [text, static_text, none]
+        # 是否隔离：可执行文件为 true，只静态解读，绝不执行。
+        quarantined:
+          type: boolean
+        # 是否已有可供模型分析的提取文本；提取文本正文不通过本接口下发。
+        extractedTextAvailable:
+          type: boolean
+        # 提取文本是否因超过 500000 字上限被截断；为 true 时界面须提示只分析前一部分。
+        extractedTextTruncated:
+          type: boolean
+        # 未绑定附件过期时间，ISO 8601 带时区；上传后 24 小时过期，绑定后省略。
+        expiresAt:
+          type: string
+          format: date-time
+        # 解析失败或暂未解析的可展示原因。
+        parseMessage:
+          type: string
+        # 已绑定会话标识；上传后尚未发送时省略。
+        conversationId:
+          type: string
+        # 已绑定用户消息标识；上传后尚未发送时省略。
+        messageId:
+          type: string
+        # 上传时间，ISO 8601 带时区。
+        createdAt:
+          type: string
+          format: date-time
 
     # 发送消息请求：提问正文与输入框工具行选项，与原型一一对应。
     SendMessageRequest:
       type: object
-      required: [content, modelId]
+      required: [content, modelId, clientRequestId]
       properties:
-        # 提问正文，至少一个字符。
+        # 提问正文，至少一个字符；点选待确认选项时可为选项文案。
         content:
           type: string
           minLength: 1
-        # 选用的模型标识，来自模型列表。
+        # 选用的模型标识，来自模型列表；服务端再次校验可用性，不静默换模型。
         modelId:
           type: string
           example: mdl_01JXYZABCDEF
-        # 深度思考开关：true 深度思考，false 普通聊天。
+        # 客户端幂等键，本次发送唯一；网络重试必须原样复用。
+        clientRequestId:
+          type: string
+          minLength: 8
+          maxLength: 64
+          example: req_01JXYZABCDEF
+        # 深度思考开关；仅模型 supportsDeepThinking 为 true 时可开启，否则返回 400。
         deepThinking:
           type: boolean
           default: false
-        # 智能搜索开关：true 可联网搜索，false 只搜内部资料库；
-        # 选中也不强制联网，服务端判断问题是否需要联网。
+        # 智能搜索开关：true 表示允许联网搜索，false 不联网；第一版联网未开通时明确提示。
         smartSearch:
           type: boolean
           default: false
-        # 本地权限档位：readonly 只读、default 默认权限、full 完全访问。
+        # 本地权限档位：readonly 只读、default 默认权限、full 完全访问；第一版只记界面状态与审计，不授予服务端本地执行权。
         permissionMode:
           type: string
           enum: [readonly, default, full]
@@ -811,55 +1155,103 @@ components:
         # 工作区名称，任务型会话用；本地路径不上传，只记名称供展示与审计。
         workspaceName:
           type: string
+          maxLength: 200
           example: 默认工作区
-        # 提问附件标识列表，先经上传附件接口拿到。
+        # 提问附件标识列表，先经上传附件接口拿到；一条消息最多 5 个、总大小最大 50MB。
+        # 服务端校验本人、未删除、未过期且未绑定其他消息。
         attachmentIds:
           type: array
+          maxItems: 5
+          uniqueItems: true
           items:
             type: string
-    # 回答流事件：SSE 每条事件的 data 结构，按 type 区分。
+        # 承接的待确认回答标识；回答模糊问题澄清时填写。
+        replyToMessageId:
+          type: string
+        # 选中的待确认选项标识，如 answer_general；自由输入时可省略。
+        confirmationOptionId:
+          type: string
+          maxLength: 64
+    # 重新生成请求：幂等键必填，发送选项可选覆盖。
+    RegenerateMessageRequest:
+      type: object
+      required: [clientRequestId]
+      properties:
+        # 客户端幂等键，本次重新生成唯一；网络重试必须原样复用。
+        clientRequestId:
+          type: string
+          minLength: 8
+          maxLength: 64
+        # 换一个模型重新生成，不传沿用原模型。
+        modelId:
+          type: string
+        # 是否深度思考，不传沿用原回答选项；模型不支持时返回 400。
+        deepThinking:
+          type: boolean
+        # 是否允许智能搜索，不传沿用原回答选项。
+        smartSearch:
+          type: boolean
+        # 本地权限档位，不传沿用原回答选项；只记状态与审计。
+        permissionMode:
+          type: string
+          enum: [readonly, default, full]
+        # 工作区名称，不传沿用原回答选项；只记名称。
+        workspaceName:
+          type: string
+          maxLength: 200
+    # 回答流事件：SSE 每条事件的 data 结构，按 type 区分；SSE id 与 eventId 一致。
     StreamEvent:
       type: object
-      required: [type]
+      required: [eventId, messageId, type]
       properties:
-        # 事件类型：started 开始、delta 正文增量、sources 出处、tool_progress 工具进度、
+        # 事件序号，同一回答内从 1 递增；断线重连以 Last-Event-ID 承接。
+        eventId:
+          type: integer
+          minimum: 1
+        # 回答消息标识。
+        messageId:
+          type: string
+        # 事件类型：started 开始、delta 正文增量、sources 出处、tool_progress 阶段进度、
         # waiting_confirmation 待确认、completed 完成、error 出错。
         type:
           type: string
           enum: [started, delta, sources, tool_progress, waiting_confirmation, completed, error]
+        # 意图路由结果，started、tool_progress、waiting_confirmation、completed 可带。
+        route:
+          $ref: '#/components/schemas/RouteResult'
+        # 阶段代码，如 routing、compacting_context、analyzing_attachment、waiting_model、generating、unavailable。
+        stage:
+          type: string
+          enum: [routing, compacting_context, analyzing_attachment, waiting_model, generating, unavailable]
+        # 阶段展示文案，如“正在分析附件”“企业知识库问答尚未开通”。
+        progressLabel:
+          type: string
         # 正文增量，仅 delta 事件有，前端拼接渲染。
         text:
           type: string
-        # 出处列表，仅 sources 事件有。
+        # 正文快照，事件过期重连时校正本地拼接结果；与 delta 二选一使用。
+        snapshotText:
+          type: string
+        # 出处列表，仅 sources 事件有；第一版普通聊天不发送。
         sources:
           type: array
           items:
             $ref: '#/components/schemas/Source'
-        # 工具进度说明，仅 tool_progress 事件有，如「正在检索企业资料库」。
-        progressLabel:
-          type: string
-        # 待确认内容，仅 waiting_confirmation 事件有：反问补全信息或高风险动作确认。
+        # 待确认内容，仅 waiting_confirmation 事件有。
         confirmation:
-          type: object
-          required: [prompt]
-          properties:
-            # 向用户提出的问题或确认说明。
-            prompt:
-              type: string
-            # 可选项，用户点选或自由输入回答，下一条消息即为答复。
-            options:
-              type: array
-              items:
-                type: string
-        # 完整消息，仅 completed 事件有，为落库后的最终形态。
+          $ref: '#/components/schemas/Confirmation'
+        # 完整消息，completed 与 error 事件带落库后的最终形态；停止也走 completed。
         message:
           $ref: '#/components/schemas/Message'
-        # 错误码，仅 error 事件有，如 MODEL_TIMEOUT 模型超时，可重试或切换模型。
+        # 错误码，仅 error 事件有，如 MODEL_TIMEOUT。
         code:
           type: string
-        # 错误提示，仅 error 事件有。
+        # 可展示错误提示，仅 error 事件有。
         errorMessage:
           type: string
+        # 是否可重新生成或切换模型重试，仅 error 事件有。
+        retryable:
+          type: boolean
 
     # 分享链接：可见范围由创建者选择，企业内部或公开链接。
     Share:

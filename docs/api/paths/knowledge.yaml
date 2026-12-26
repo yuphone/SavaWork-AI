@@ -1,6 +1,11 @@
 # 知识库/资料域：企业资料的上传、处理、可见范围与下载。
 # 资料管理入口仅管理员可见；员工通过问答引用出处接触资料，下载须有该资料权限。
 # 无权内容不进入 AI 上下文，检索在权限过滤之后进行。
+# 解析对接（MinerU 独立解析服务，见 docs/serve/mineru-integration-plan.md）：
+# 上传后自动解析 pending_parse -> processing -> ready / failed；图片与表格摘要
+# 在 ready 后后台异步补，资料出参带摘要状态与进度，客户端显示「摘要生成中 x/y」
+# 徽标，问答用到摘要未完成资料时明示回答可能不完整。解析服务与主服务之间的
+# 内部接口不进本对外契约，单独写在 docs/api/internal/parse-service.yaml。
 paths:
   /documents:
     get:
@@ -246,10 +251,30 @@ paths:
     post:
       tags: [知识库资料]
       summary: 重新处理资料（管理员）
-      description: 处理失败或解析不理想时重新排解析任务；状态回到 pending_parse。已在待解析队列、处理中或资料已隔离（quarantined 为 true）时返回 409。
+      description: |
+        处理失败或解析不理想时手动重新处理，不限次数，产生新解析任务；
+        scope 为 parse（缺省）或 both 时状态回到 pending_parse 重新解析，
+        scope 为 summary 时不重解析、只对图片与表格元素重新生成摘要，
+        资料保持 ready、摘要状态回 generating。已在待解析队列、处理中、
+        摘要生成中（scope 为 summary 时）或资料已隔离（quarantined 为
+        true）时返回 409。自动重试规则（共 3 次、退避 1/5 分钟）不占
+        手动次数。
       operationId: reprocessDocument
       parameters:
         - $ref: '#/components/parameters/DocumentId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                # 重新处理范围：parse 重新解析（缺省）、summary 只补图片表格摘要、both 两者都做。
+                scope:
+                  type: string
+                  enum: [parse, summary, both]
+                  default: parse
+                  example: parse
       responses:
         '200':
           description: 已开始重新处理
@@ -264,11 +289,38 @@ paths:
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
         '409':
-          description: 资料已在待解析队列、正在处理中或已隔离，不能重复触发
+          description: 资料已在待解析队列、正在处理中、摘要生成中或已隔离，不能重复触发
           content:
             application/json:
               schema:
                 $ref: '../openapi.yaml#/components/schemas/Error'
+  /documents/{documentId}/parse-status:
+    get:
+      tags: [知识库资料]
+      summary: 查询资料解析与摘要进度
+      description: |
+        返回当前版本的解析状态、实际档位、页数、元素数、尝试次数、失败
+        原因与图片表格摘要进度，供资料库列表徽标与详情轮询使用。管理员
+        或对该资料有可见权限的员工可看；无权返回 404，不暴露资料存在。
+        摘要未完成时资料仍可看可下载，问答检索只用已生成部分并明示
+        回答可能不完整，不冒充完整。界面口径：企业资料库入口只有
+        管理员，列表徽标与详情实际只有管理员看得到，普通员工到不了
+        该页面；普通员工靠聊天回答下的「摘要生成中，回答可能不完整」
+        提示知悉，接口仍按可见权限放行以备后续员工端资料入口。
+      operationId: getDocumentParseStatus
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '200':
+          description: 解析与摘要进度
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentParseStatus'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
   /documents/{documentId}/download:
     get:
       tags: [知识库资料]
@@ -329,7 +381,7 @@ components:
     # 企业资料条目：文件信息、处理状态与可见范围。
     Document:
       type: object
-      required: [id, name, size, status, quarantined, version, visibility, uploadedBy, uploadedAt, updatedAt, platform]
+      required: [id, name, size, status, summaryStatus, summaryDoneCount, summaryTotalCount, quarantined, version, visibility, uploadedBy, uploadedAt, updatedAt, platform]
       properties:
         # 资料唯一标识，回答出处以此定位。
         id:
@@ -356,6 +408,52 @@ components:
         # 失败原因，status 为 failed 时有，给管理员看并可重新处理。
         failureReason:
           type: string
+        # 失败代码，status 为 failed 时有，机器可读，共十项：FILE_CORRUPTED、
+        # FILE_ENCRYPTED、FORMAT_UNSUPPORTED、FILE_TOO_LARGE、PAGE_LIMIT_EXCEEDED
+        # （以上不可重试）；PARSE_TIMEOUT、PARSE_SERVICE_UNAVAILABLE、
+        # DOWNLOAD_FAILED、RESOURCE_EXHAUSTED、UNKNOWN_INTERNAL（以上可重试）。
+        # 前端按代码分支提示。
+        failureCode:
+          type: string
+          example: FILE_ENCRYPTED
+        # 实际解析档位，解析完成后有：flash 快速、basic 基础、standard 标准；
+        # TXT/Markdown 原生解析为 flash。预检自动选档、管理员封顶，员工不选档。
+        parseTier:
+          type: string
+          enum: [flash, basic, standard]
+          example: basic
+        # 解析出页数，解析完成后有；无分页格式为 0 或省略。
+        pageCount:
+          type: integer
+          minimum: 0
+          example: 12
+        # 解析元素总数（标题、段落、表格、图片、公式），解析完成后有。
+        elementCount:
+          type: integer
+          minimum: 0
+          example: 348
+        # 图片与表格摘要状态：pending 待生成、generating 生成中、done 已完成、
+        # failed 生成失败。ready 后后台异步补，生成完资料库徽标消失；
+        # 无图片表格的资料直接为 done、总数为 0。
+        summaryStatus:
+          type: string
+          enum: [pending, generating, done, failed]
+          example: generating
+        # 摘要已完成元素数，与 summaryTotalCount 组成「摘要生成中 x/y」徽标。
+        summaryDoneCount:
+          type: integer
+          minimum: 0
+          example: 20
+        # 需生成摘要的元素总数（图片加表格），解析完成后确定。
+        summaryTotalCount:
+          type: integer
+          minimum: 0
+          example: 62
+        # 当前版本解析完成时间，ISO 8601 带时区；未解析完成时省略。
+        parsedAt:
+          type: string
+          format: date-time
+          example: '2026-12-26T19:40:00+08:00'
         # 是否隔离：true 为可执行等文件隔离存放，不解析、不进 AI 上下文，
         # 仅管理员可查看详情与下载，重新处理返回 409；false 为正常资料。
         quarantined:
@@ -400,3 +498,79 @@ components:
           type: string
           enum: [desktop, web, mobile]
           example: desktop
+    # 资料解析与摘要进度：当前版本的解析任务与摘要生成状态汇总。
+    DocumentParseStatus:
+      type: object
+      required: [documentId, version, status, summaryStatus, summaryDoneCount, summaryTotalCount, attemptCount]
+      properties:
+        # 资料唯一标识。
+        documentId:
+          type: string
+          example: doc_01JXYZABCDEF
+        # 当前版本号，从 1 起。
+        version:
+          type: integer
+          minimum: 1
+          example: 2
+        # 解析状态：pending_parse 待解析、processing 处理中、ready 可引用、failed 处理失败。
+        status:
+          type: string
+          enum: [pending_parse, processing, ready, failed]
+          example: processing
+        # 实际解析档位，开始解析后有：flash、basic、standard。
+        parseTier:
+          type: string
+          enum: [flash, basic, standard]
+          example: standard
+        # 解析出页数，解析完成后有。
+        pageCount:
+          type: integer
+          minimum: 0
+          example: 494
+        # 解析元素总数，解析完成后有。
+        elementCount:
+          type: integer
+          minimum: 0
+          example: 10240
+        # 本版本解析已尝试次数，含自动重试；手动重新处理产生新任务后重新计数。
+        attemptCount:
+          type: integer
+          minimum: 0
+          example: 1
+        # 失败代码，status 为 failed 时有，口径同 Document.failureCode。
+        failureCode:
+          type: string
+          example: PARSE_TIMEOUT
+        # 失败原因，status 为 failed 时有，给管理员看。
+        failureReason:
+          type: string
+        # 图片与表格摘要状态：pending、generating、done、failed。
+        summaryStatus:
+          type: string
+          enum: [pending, generating, done, failed]
+          example: pending
+        # 摘要已完成元素数。
+        summaryDoneCount:
+          type: integer
+          minimum: 0
+          example: 0
+        # 需生成摘要的元素总数（图片加表格）。
+        summaryTotalCount:
+          type: integer
+          minimum: 0
+          example: 62
+        # 本次解析开始时间，ISO 8601 带时区；未开始时省略。
+        startedAt:
+          type: string
+          format: date-time
+          example: '2026-12-26T19:36:00+08:00'
+        # 本次解析完成或失败时间，ISO 8601 带时区；未结束时省略。
+        finishedAt:
+          type: string
+          format: date-time
+          example: '2026-12-26T19:40:00+08:00'
+        # 最近更新时间，ISO 8601 带时区。
+        updatedAt:
+          type: string
+          format: date-time
+          example: '2026-12-26T19:40:00+08:00'

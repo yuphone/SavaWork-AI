@@ -22,8 +22,12 @@ curl -s http://127.0.0.1:8100/health || echo "MinerU 本体未启动"
 ```
 
 检查要点：Python 3.12、uv 可用、Redis 返回 PONG、MySQL 8.0。
-MinerU 本体未启动时按 `run-mineru-demo.md` 先启动本体（8100，只监听本机），
-模型档位封顶 basic、页数护栏 120 保持开发机口径。
+MinerU 本体未启动时用兼容启动脚本启动（8100，只监听本机）：
+`cd ~/savawork/mineru-service && bash scripts/start-mineru.sh`，
+脚本自动判断有 GPU 用 GPU、无 GPU 降级 CPU，并按内存给护栏建议
+（开发机内存 <4Gi 时 basic + 60 页，大文件可能 OOM，拆分或换 GPU 机；
+适配层 .env 的封顶与护栏按脚本打印的建议同步）。
+只看判定不启动用 `bash scripts/start-mineru.sh --check`。
 
 ## 第三步：配置两端 .env（同机跑法）
 
@@ -64,10 +68,16 @@ cd ~/savawork/mineru-service && cp .env.example .env
 
 ## 第四步：装依赖并按顺序启动
 
+国内服务器直连 PyPI 慢，用清华镜像加速（锁文件哈希仍校验，版本不变）：
+
 ```bash
+export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 cd ~/savawork/server && uv sync
 cd ~/savawork/mineru-service && uv sync
 ```
+
+镜像不可用时去掉 `UV_INDEX_URL` 回官方源重试；已装好的依赖走本地缓存，
+中断后重跑同一命令即可续装。
 
 `mineru-service/uv.lock` 若被更新，记下带回 Mac 提交。
 启动顺序：MinerU 本体（8100）→ 适配层（8200）→ 主服务（8000）：

@@ -22,6 +22,7 @@ from app.main_client import PARSE_SERVICE_KEY_HEADER, MainServiceClient
 from app.mineru_client import MineruClient, MineruError
 from app.pipeline import ParsePipeline
 from app.preflight import PreflightResult, TIER_ORDER, cap_tier, preflight
+from app.runtime_mode import detect_runtime_mode
 from app.task_store import TaskStore, result_package_url, verify_result_package_token
 from app.text_native import parse_plain_text
 from app.worker import QueueWorker, create_redis_client
@@ -165,7 +166,8 @@ def create_app(
         """解析服务健康检查，契约 ParseServiceHealth。
 
         入参 request: HTTP 请求，须带 X-Parse-Service-Key。
-        出参: JSON 含 ok、adapterVersion、mineruVersion、mineruOk、tierCeiling、
+        出参: JSON 含 ok、adapterVersion、mineruVersion、mineruOk、mineruMode
+        （gpu 用 GPU、cpu 降级 CPU、unknown 未知）、tierCeiling、
         queueDepth、runningCount，异常时带 reason 与 lastFailureReason。
         """
         denied = check_parse_service_key(request)
@@ -198,6 +200,8 @@ def create_app(
             "adapterVersion": settings.adapter_version,
             "mineruVersion": mineru_version,
             "mineruOk": mineru_ok,
+            # 本体运行模式透出：有 GPU 用 GPU、无 GPU 降级 CPU，排障不用翻本体日志
+            "mineruMode": detect_runtime_mode(),
             "tierCeiling": settings.tier_ceiling,
             "queueDepth": queue_depth,
             "runningCount": task_store.running_count(),

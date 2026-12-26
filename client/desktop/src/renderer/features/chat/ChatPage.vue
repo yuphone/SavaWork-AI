@@ -229,7 +229,14 @@ function attachmentStatus(attachment: ChatAttachment): string {
  */
 function routeLabel(msg: ChatMessage): string {
   if (!msg.route) return ''
-  if (msg.route.statusLabel) return msg.route.statusLabel
+  // 待确认消息正文已经说明状态，不再重复显示路线小字
+  if (msg.confirmation) return ''
+  if (msg.route.statusLabel) {
+    // 正文已包含同一状态文案时不重复展示
+    return msg.content?.includes(msg.route.statusLabel)
+      ? ''
+      : msg.route.statusLabel
+  }
   if (msg.route.primary === 'attachment') return t('chat.routeAttachment')
   if (msg.route.primary === 'knowledge') return t('chat.routeKnowledge')
   if (msg.route.primary === 'web') return t('chat.routeWeb')
@@ -354,7 +361,11 @@ function summaryStateLabel(): string {
               </div>
               <!-- 待确认选项：点选承接发送，也可自由输入 -->
               <div v-if="msg.confirmation" class="confirmation">
-                <div class="confirmationPrompt">
+                <!-- 正文与待确认问题相同时只显示一次，避免同一句话出现两遍 -->
+                <div
+                  v-if="(msg.content || '').trim() !== (msg.confirmation.prompt || '').trim()"
+                  class="confirmationPrompt"
+                >
                   {{ msg.confirmation.prompt || t('chat.confirmationTitle') }}
                 </div>
                 <div class="confirmationBtns">

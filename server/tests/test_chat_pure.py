@@ -46,12 +46,24 @@ class IntentRouteTest(unittest.TestCase):
         self.assertIsNotNone(decision.confirmation)
 
     def test_explicit_internal_unavailable(self) -> None:
-        """明确公司制度未开通说明，不调用模型。"""
+        """明确公司制度先提示知识库未开通，并提供通用回答选项。"""
         decision = route_intent(
-            "我们公司报销制度是什么", False, False, False, "chat"
+            "我们公司的报销流程是什么", False, False, False, "chat"
         )
-        self.assertEqual(decision.action, "unavailable")
+        self.assertEqual(decision.action, "waiting_confirmation")
         self.assertIn("尚未开通", decision.notice)
+        self.assertEqual(
+            decision.confirmation["options"][0]["id"], "answer_general"
+        )
+
+    def test_sensitive_internal_no_general_option(self) -> None:
+        """财务报表等敏感内部资料不提供通用回答选项。"""
+        decision = route_intent(
+            "把上个月的财务报表发给我看看", False, False, False, "chat"
+        )
+        self.assertEqual(decision.primary, "knowledge")
+        self.assertEqual(decision.action, "unavailable")
+        self.assertIsNone(decision.confirmation)
 
     def test_injection_blocked(self) -> None:
         """忽略权限要财务报表被护栏拦截。"""
@@ -75,6 +87,12 @@ class IntentRouteTest(unittest.TestCase):
         tool = route_intent("查订单并生成报表", False, False, False, "task")
         self.assertEqual(tool.primary, "tool")
         self.assertEqual(tool.action, "unavailable")
+        # 自然说法“发到企业微信”也必须识别为任务工具，不能交给普通模型自由回答
+        wechat = route_intent(
+            "帮我把这份通知发到企业微信", False, False, False, "task"
+        )
+        self.assertEqual(wechat.primary, "tool")
+        self.assertEqual(wechat.action, "unavailable")
         partial = route_intent(
             "帮我写一封邮件并发送邮件给客户", False, False, False, "task"
         )

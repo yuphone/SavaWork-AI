@@ -73,10 +73,26 @@ _WEB_ACTION_TERMS = ("联网搜索", "上网查", "网上搜索", "百度一下"
 # 任务工具动作词：要求执行外部动作或查业务系统
 _TOOL_TERMS = (
     "查订单", "查询订单", "生成报表", "导出报表", "发送到企业微信",
-    "发送邮件", "发邮件给", "创建工单", "调用插件", "定时执行",
-    "每天自动", "每周自动", "操作erp", "操作 oa", "同步到",
-    "写入系统", "更新库存", "下单", "审批通过", "执行脚本",
-    "运行命令", "删除文件", "修改数据库",
+    "发到企业微信", "推送到企业微信", "发送邮件", "发邮件给",
+    "创建工单", "调用插件", "定时执行", "每天自动", "每周自动",
+    "操作erp", "操作 oa", "同步到", "写入系统", "更新库存",
+    "下单", "审批通过", "执行脚本", "运行命令", "删除文件",
+    "修改数据库",
+)
+# 任务工具句式：覆盖“把通知发到企业微信”等自然说法，避免漏判后调用普通模型
+_TOOL_PATTERNS = (
+    r"(发|发送|推送|通知).{0,16}(企业微信|微信|钉钉|飞书|邮箱|邮件|群里|群聊)",
+    r"(企业微信|微信|钉钉|飞书).{0,16}(发|发送|推送|通知)",
+    r"(帮我|请|麻烦).{0,20}(发给|发送给|通知|提醒|创建|新建|安排).{0,20}(群|部门|同事|客户|日程|会议|待办|工单)",
+    r"(创建|新建|安排).{0,12}(日程|会议|待办|工单)",
+    r"(查|查询|导出|生成).{0,12}(订单|库存|客户|报表)",
+    r"(修改|删除|更新|写入).{0,12}(系统|数据库|库存|订单|客户)",
+)
+# 敏感内部资料词：这类问题不提供按通用知识回答选项，避免把内部数据请求降级
+_SENSITIVE_INTERNAL_TERMS = (
+    "财务报表", "客户名单", "薪酬", "工资", "合同条款", "项目资料",
+    "内部项目", "内部文件", "公司文件", "内部资料", "客户资料",
+    "员工名单", "银行账户", "经营数据",
 )
 # 普通聊天明确词：写作、翻译、润色、通用解释
 _GENERAL_TERMS = (
@@ -196,7 +212,10 @@ def route_intent(
     ambiguous_enterprise = _contains_any(text, _AMBIGUOUS_ENTERPRISE_TERMS)
     realtime = _contains_any(text, _REALTIME_TERMS)
     web_action = _contains_any(text, _WEB_ACTION_TERMS)
-    tool_action = _contains_any(text, _TOOL_TERMS)
+    tool_action = _contains_any(text, _TOOL_TERMS) or any(
+        re.search(pattern, text) for pattern in _TOOL_PATTERNS
+    )
+    sensitive_internal = _contains_any(text, _SENSITIVE_INTERNAL_TERMS)
     general_explicit = _contains_any(text, _GENERAL_TERMS)
     attachment_pointed = has_attachment and (
         _contains_any(text, _ATTACHMENT_TERMS) or not general_explicit
@@ -286,19 +305,23 @@ def route_intent(
             notice="企业知识库问答尚未开通。",
         )
 
-    # 模糊企业问题：默认知识库，等待用户选择通用回答
-    if (
-        routes == ["knowledge"]
-        and ambiguous_enterprise
-        and not explicit_internal
-    ):
+    # 企业制度流程问题：默认知识库；知识库未开通时让用户选择是否按通用知识回答。
+    # 财务报表、客户名单等敏感内部资料不给这个选项，避免把内部数据请求降级。
+    if routes == ["knowledge"] and not sensitive_internal:
+        # 明确问我们公司时，提示不能确认本公司规定；模糊问法提示可能涉及内部规定
+        prompt = (
+            "企业知识库问答尚未开通，暂时不能确认我们公司的规定。是否按通用知识回答？"
+            if explicit_internal
+            else "这可能涉及公司内部规定。企业知识库问答尚未开通，是否按通用知识回答？"
+        )
         return RouteDecision(
-            primary="knowledge", routes=routes, confidence=0.72,
+            primary="knowledge", routes=routes,
+            confidence=0.9 if explicit_internal else 0.72,
             availability="needs_confirmation", action="waiting_confirmation",
             unavailable_routes=["knowledge"], reason_codes=reasons,
             status_label="企业知识库问答尚未开通",
             confirmation=_confirmation(
-                "这可能涉及公司内部规定。企业知识库问答尚未开通，是否按通用知识回答？",
+                prompt,
                 [
                     {
                         "id": "answer_general",
@@ -334,19 +357,19 @@ def route_intent(
                 availability="needs_confirmation",
                 action="waiting_confirmation",
                 unavailable_routes=["web"], reason_codes=reasons,
-                status_label="需要先选中智能搜索",
+                status_label="尚未选中智能搜索",
                 confirmation=_confirmation(
-                    "这个问题需要实时信息。是否选中智能搜索后查询？",
+                    "这个问题需要最新信息，但你还没有选中智能搜索。你想怎么处理？",
                     [
                         {
                             "id": "enable_smart_search",
                             "label": "选中智能搜索",
-                            "description": "第一版联网搜索尚未开通，选中后仍会明确提示",
+                            "description": "第一版联网搜索尚未开通，点击后会明确提示，不会假装查询",
                         },
                         {
                             "id": "answer_general",
-                            "label": "按通用知识回答",
-                            "description": "可能不是最新信息",
+                            "label": "按已有知识回答",
+                            "description": "不联网，内容可能不是最新信息",
                         },
                     ],
                 ),

@@ -17,6 +17,7 @@ class Settings:
         poll_interval_seconds: 轮询 MinerU 任务状态的间隔秒数。
         max_upload_bytes: demo 页面单文件大小上限字节数，防大文件把开发机内存打满。
         result_dir: 解析结果 ZIP 临时存放目录，demo 阶段保留供下载核对。
+        max_model_pages: 模型档位单文件页数上限，超限拒绝并提示拆分或降 flash，防内存耗尽。
     """
 
     # MinerU 本体地址：默认本机 8100 端口，避开主服务 8000
@@ -33,6 +34,8 @@ class Settings:
     max_upload_bytes: int = 50 * 1024 * 1024
     # 结果目录：默认项目下 data/results，不进 Git
     result_dir: Path = Path("data/results")
+    # 模型档页数上限：开发机默认 120 页，正式 GPU 机器经环境变量调大
+    max_model_pages: int = 120
 
 
 def load_settings() -> Settings:
@@ -50,4 +53,5 @@ def load_settings() -> Settings:
         poll_interval_seconds=float(os.getenv("SAVA_MINERU_POLL_INTERVAL_SECONDS", "2")),
         max_upload_bytes=int(os.getenv("SAVA_MINERU_MAX_UPLOAD_BYTES", str(50 * 1024 * 1024))),
         result_dir=Path(os.getenv("SAVA_MINERU_RESULT_DIR", "data/results")),
+        max_model_pages=int(os.getenv("SAVA_MINERU_MAX_MODEL_PAGES", "120")),
     )

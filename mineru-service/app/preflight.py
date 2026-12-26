@@ -191,7 +191,8 @@ def preflight(file_name: str, data: bytes) -> PreflightResult:
                 signals=signals,
                 reasons=["未检出文字层且含页面图片，判定为扫描件，建议 standard 档做 OCR 与版面解析"],
             )
-        # 文字版判定：文字信号充足，轻量档即可，表格图片多时升 basic
+        # 文字版判定：文字信号充足，图片表格多升 basic 保版面质量，不强制 flash
+        # 大文件在低配机器跑不动靠页数护栏与更高规格机器解决，不靠降档牺牲质量
         if text_per_page >= 5:
             tier = "basic" if signals["image_count"] > signals["page_count"] else "flash"
             return PreflightResult(

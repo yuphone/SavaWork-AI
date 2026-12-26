@@ -203,6 +203,15 @@ def parse(file: UploadFile = File(...), tier: str = Form("auto")) -> JSONRespons
         requested_tier = cap_tier(tier, SETTINGS.tier_ceiling)
     else:
         return JSONResponse({"code": "invalid_tier", "message": f"未知档位：{tier}"}, status_code=400)
+    # 大文件模型档护栏：页数超限直接拒绝，防开发机内存耗尽把 MinerU 进程拖死
+    page_count = pre.signals.get("page_count", 0)
+    if requested_tier != "flash" and page_count > SETTINGS.max_model_pages:
+        return JSONResponse(
+            {"code": "too_many_pages_for_tier",
+             "message": f"这份文件 {page_count} 页，{requested_tier} 档在本机上限 {SETTINGS.max_model_pages} 页。"
+                        "文字版 PDF 请选 flash 档；扫描件请拆分文件，或等更高规格机器再跑模型档。"},
+            status_code=400,
+        )
     # 建任务记录并起后台线程，页面靠 jobId 轮询进度条
     job_id = secrets.token_hex(16)
     with JOBS_LOCK:

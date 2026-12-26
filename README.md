@@ -43,6 +43,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [MinerU 解析服务](mineru-service/README.md) | 独立文档解析服务，与主服务轻量交互，目录已建待设计 |
 | [MinerU 解析服务实现说明](docs/serve/mineru-plan.md) | 架构、任务契约、状态重试、部署档位、版本锁定与待拍板清单 |
 | [MinerU 解析 demo 运行说明](docs/serve/run-mineru-demo.md) | 开发机安装锁定依赖、下载 basic 模型、启动本体与 demo 页面、页面测试步骤 |
+| [MinerU GPU 测试机部署说明](docs/serve/run-mineru-gpu.md) | GPU 测试机装锁定版 MinerU、下载 standard 模型、SSH 隧道开 demo 页面、494 页与扫描件测试记录 |
 
 ## 目录结构
 

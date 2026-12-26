@@ -174,6 +174,9 @@ export interface MessageSource {
   url?: string
   /** 引用片段快照，可选。 */
   snippet?: string
+  /** 该资料图片/表格摘要是否尚未生成完：true 时回答下明示可能不完整，
+   * 不冒充完整（MinerU 对接双透明口径）；摘要完成或非资料出处时省略/false。 */
+  summaryIncomplete?: boolean
 }
 
 /** 提问附件（契约 ChatAttachment）：先上传后绑定，不自动进入企业知识库。 */
@@ -238,6 +241,10 @@ export interface ChatMessage {
   confirmation?: Confirmation
   /** 回答引用出处；第一版普通聊天不伪造。 */
   sources?: MessageSource[]
+  /** 本次回答是否用到摘要未完成资料：true 时回答下明示
+   * 「该资料图片/表格摘要生成中，回答可能不完整」；未用到或
+   * 知识库检索未接入时省略/false，界面不显示提示。 */
+  summaryIncomplete?: boolean
   /** 提问时上传的附件，仅 user 消息有。 */
   attachments?: ChatAttachment[]
   /** 员工评分 0 到 10 分，未评分时省略；0 分与未评分严格区分。 */

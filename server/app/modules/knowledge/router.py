@@ -43,6 +43,8 @@ from app.modules.knowledge import service
 from app.modules.knowledge.schemas import (
     CategoryListOut,
     DocumentOut,
+    DocumentParseStatusOut,
+    ReprocessIn,
     UpdateDocumentIn,
 )
 # 权限域管理员校验依赖别名，复用同一 403 口径
@@ -271,19 +273,46 @@ async def reprocess_document(
     admin: CurrentAdmin,
     # 当前请求，取来源 IP
     request: Request,
+    # 请求体：重新处理范围，缺省 parse，可不传
+    body: ReprocessIn | None = None,
     # 来源端请求头
     platform: ClientPlatform = None,
 ) -> DocumentOut:
-    """重新处理资料（管理员），状态回待解析重新排队。
+    """重新处理资料（管理员），按 scope 重新解析或只补摘要。
 
     入参：documentId 资料标识、session 会话、admin 管理员、
-    request 请求、platform 来源端。
-    返回值：重新排队后的 Document，已在队列重复触发 409。
+    request 请求、body 范围（parse/summary/both，缺省 parse）、
+    platform 来源端。
+    返回值：重新处理后的 Document，已在队列重复触发 409。
     """
-    # 业务层重新排队
+    # 业务层按范围重新处理
     return await service.reprocess_document(
-        session, admin, documentId, platform, _client_ip(request)
+        session, admin, documentId, platform, _client_ip(request),
+        body.scope if body else "parse",
     )
+
+
+@router.get(
+    "/documents/{documentId}/parse-status",
+    response_model=DocumentParseStatusOut,
+)
+async def get_document_parse_status(
+    # 路径参数：资料标识
+    documentId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户与设备
+    current: CurrentUser,
+) -> DocumentParseStatusOut:
+    """查询资料解析与摘要进度，可见权限放行、无权 404。
+
+    入参：documentId 资料标识、session 会话、current 当前用户。
+    返回值：解析与摘要进度，供列表徽标与详情轮询。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层判权取进度
+    return await service.get_document_parse_status(session, user, documentId)
 
 
 @router.get("/documents/{documentId}/download")

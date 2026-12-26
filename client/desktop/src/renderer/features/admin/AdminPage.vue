@@ -5,7 +5,7 @@
 // 真实接口（lib/api/knowledge），企业模型与企业设置已接模型/设置域真实接口
 // （lib/api/models），审计由服务端记录；低分、审计、员工对话仍是演示数据。
 // 初始子页面由路由 query.sec 决定，便于从其它入口直达（如直达资料库）。
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import CapSwitch from '@/components/CapSwitch.vue'
@@ -47,6 +47,7 @@ import {
   isAllowedDocumentFile,
   deleteDocument,
   downloadDocument,
+  getDocumentParseStatus,
   listDocumentCategories,
   listDocuments,
   reprocessDocument,
@@ -55,6 +56,8 @@ import {
   uploadDocument,
   type DocumentStatus,
   type KnowledgeDocument,
+  type ParseTier,
+  type ReprocessScope,
   type VisibilityScope,
   type VisibilityType,
 } from '@/lib/api/knowledge'
@@ -71,6 +74,14 @@ import {
   type ModelRequest,
 } from '@/lib/api/models'
 import { useModelsStore } from '@/features/chat/modelStore'
+import {
+  canReprocessParse,
+  canReprocessSummary,
+  documentNeedsPolling,
+  failureCodeKey,
+  isRetryableFailure,
+  summaryBadge,
+} from '@/lib/documentStatus'
 
 // 演示数据 store：低分回答、审计记录与 toast 等共享状态与动作（资料库/管人/审批已接真实接口）。
 const demo = useDemoStore()
@@ -303,6 +314,8 @@ async function loadLibrary(refreshMeta = false): Promise<void> {
       allUsers.value = meta[1]
     }
     libError.value = ''
+    // 本页有待解析/解析中/摘要生成中的资料时启动轮询刷新徽标，全部完成自动停
+    syncLibPolling()
     // 删除等操作后本页被删空但还有数据：回退一页重拉，不停留在空页
     if (!result.items.length && result.total > 0 && libPage.value > 1) {
       libPage.value -= 1
@@ -351,6 +364,142 @@ function libStatusLabel(status: DocumentStatus): string {
   }
   return t(map[status])
 }
+// 资料状态徽标颜色（el-tag 类型）：待解析灰、解析中橙、就绪绿、失败红，
+// 与隔离标记同用 el-tag 一套，不自创徽标样式。
+// 参数 status：契约状态枚举；返回值：el-tag 的 type 值。
+function libStatusTagType(status: DocumentStatus): 'info' | 'warning' | 'success' | 'danger' {
+  const map: Record<DocumentStatus, 'info' | 'warning' | 'success' | 'danger'> = {
+    pending_parse: 'info',
+    processing: 'warning',
+    ready: 'success',
+    failed: 'danger',
+  }
+  return map[status]
+}
+// 摘要徽标文案：就绪后摘要生成中显示「摘要生成中 x/y」、失败显示失败徽标，
+// 摘要完成或未就绪不显示（判断口径见 lib/documentStatus 的 summaryBadge）。
+// 参数 doc：资料条目；返回值：徽标文案，无徽标时为空串。
+function libSummaryBadgeLabel(doc: KnowledgeDocument): string {
+  // badge：摘要徽标形态（生成中带进度/失败/无）
+  const badge = summaryBadge(doc)
+  if (!badge) return ''
+  return badge.kind === 'failed'
+    ? t('admin.lib.summaryFailed')
+    : t('admin.lib.summaryGenerating', { done: badge.done, total: badge.total })
+}
+// 失败原因展示文案：优先按 failureCode 映射中英文（十项口径见契约），
+// 未知代码回落服务端 failureReason，都没有回落通用失败文案；
+// 服务端原因与映射文案不同时附在后面供管理员排查，不丢信息。
+// 参数 doc：资料条目；返回值：失败行文案（非失败状态不调用）。
+function libFailureLabel(doc: KnowledgeDocument): string {
+  // key：失败代码对应的语言包键名，未知代码为 null
+  const key = failureCodeKey(doc.failureCode)
+  // mapped：按代码映射的本地文案，无映射时为空串
+  const mapped = key ? t(key) : ''
+  // reason：服务端给出的失败原因原文
+  const reason = doc.failureReason?.trim() ?? ''
+  if (mapped && reason && reason !== mapped) return `${mapped}（${reason}）`
+  return mapped || reason || t('admin.lib.stateFailed')
+}
+// 失败可否重新处理提示：可重试五项提示可重新处理，不可重试五项提示换文件；
+// 无代码或未知代码不提示，避免误导。
+// 参数 doc：资料条目；返回值：提示文案，无提示时为空串。
+function libFailureHint(doc: KnowledgeDocument): string {
+  if (!failureCodeKey(doc.failureCode)) return ''
+  return isRetryableFailure(doc.failureCode)
+    ? t('admin.lib.failureRetryableHint')
+    : t('admin.lib.failureNotRetryableHint')
+}
+// 解析详情小字：实际档位、页数、元素数，解析完成后展示；无档位不展示，
+// 无分页格式（页数为 0 或缺省）只报档位与元素数，不报假页数。
+// 参数 doc：资料条目；返回值：详情文案，无详情时为空串。
+function libParseMetaLabel(doc: KnowledgeDocument): string {
+  if (!doc.parseTier) return ''
+  // tierKeys：档位到语言包键名（快速/基础/标准）
+  const tierKeys: Record<ParseTier, string> = {
+    flash: 'admin.lib.tierFlash',
+    basic: 'admin.lib.tierBasic',
+    standard: 'admin.lib.tierStandard',
+  }
+  // tier：档位展示文案；elements：元素总数，缺省按 0 展示
+  const tier = t(tierKeys[doc.parseTier])
+  const elements = doc.elementCount ?? 0
+  return doc.pageCount
+    ? t('admin.lib.parseMeta', { tier, pages: doc.pageCount, elements })
+    : t('admin.lib.parseMetaNoPages', { tier, elements })
+}
+// 资料库轮询定时器：本页有待解析/解析中/摘要生成中资料时每 3 秒逐份查
+// parse-status 刷新徽标，全部完成、离开资料库子页面或组件卸载时停。
+let libPollTimer: ReturnType<typeof setInterval> | null = null
+// 轮询单飞标记：一轮未查完不发下一轮，避免慢请求叠加。
+let libPolling = false
+/**
+ * 按本页资料状态同步轮询开关：有需要轮询的资料且在资料库子页面时启动
+ * （已启动不重复建定时器），否则停掉。loadLibrary 与每轮轮询后调用。
+ */
+function syncLibPolling(): void {
+  // need：本页是否存在待解析/解析中/摘要生成中的资料（隔离资料不解析不轮询）
+  const need =
+    sec.value === 'lib' &&
+    libRows.value.some((doc) => !doc.quarantined && documentNeedsPolling(doc.status, doc.summaryStatus))
+  if (need && !libPollTimer) {
+    libPollTimer = setInterval(() => void pollLibParseStatus(), 3000)
+  } else if (!need && libPollTimer) {
+    clearInterval(libPollTimer)
+    libPollTimer = null
+  }
+}
+/**
+ * 轮询一轮解析进度：对本页仍在处理中的资料逐份查 parse-status，
+ * 把状态、摘要进度、失败代码与解析详情合并回行数据（徽标随之刷新）；
+ * 单份查询失败静默跳过等下一轮，不刷错误条打扰管理员，列表手动刷新
+ * 仍会如实报错。一轮结束后重新判断是否还要继续轮询。
+ */
+async function pollLibParseStatus(): Promise<void> {
+  if (libPolling || sec.value !== 'lib') return
+  libPolling = true
+  try {
+    // targets：本轮要查的资料（处理中且未隔离）
+    const targets = libRows.value.filter(
+      (doc) => !doc.quarantined && documentNeedsPolling(doc.status, doc.summaryStatus),
+    )
+    await Promise.all(
+      targets.map(async (doc) => {
+        try {
+          // progress：该资料当前解析与摘要进度（契约 DocumentParseStatus）
+          const progress = await getDocumentParseStatus(doc.id)
+          // 行可能已被刷新替换：按标识找回当前行再合并，不写过期对象
+          const row = libRows.value.find((item) => item.id === doc.id)
+          if (!row) return
+          row.status = progress.status
+          row.summaryStatus = progress.summaryStatus
+          row.summaryDoneCount = progress.summaryDoneCount
+          row.summaryTotalCount = progress.summaryTotalCount
+          row.failureCode = progress.failureCode ?? null
+          row.failureReason = progress.failureReason ?? null
+          row.parseTier = progress.parseTier ?? row.parseTier ?? null
+          row.pageCount = progress.pageCount ?? row.pageCount ?? null
+          row.elementCount = progress.elementCount ?? row.elementCount ?? null
+          row.version = progress.version
+        } catch {
+          // 单份进度查询失败（网络抖动/资料刚被删）静默等下一轮或手动刷新
+        }
+      }),
+    )
+  } finally {
+    libPolling = false
+    syncLibPolling()
+  }
+}
+// 离开资料库子页面停轮询，切回时 loadLibrary 会按状态重新启动。
+watch(sec, () => syncLibPolling())
+// 组件卸载清理轮询与搜索防抖定时器，不留后台请求。
+onUnmounted(() => {
+  if (libPollTimer) clearInterval(libPollTimer)
+  libPollTimer = null
+  if (libSearchTimer) clearTimeout(libSearchTimer)
+  libSearchTimer = null
+})
 // 可见范围类型展示文案：全公司/指定部门角色/指定人/仅管理员，筛选与弹框单选共用。
 // 参数 type：契约可见范围类型；返回值：展示文案。
 function visibilityTypeLabel(type: VisibilityType): string {
@@ -537,15 +686,26 @@ async function submitUpdateLib(doc: KnowledgeDocument, file: File): Promise<void
   }
 }
 /**
- * 重新处理资料：重新排解析任务、状态回待解析；已在队列或处理中服务端 409，
- * 错误条显示服务端 message。解析服务接入前只是排队，文案说清不假装完成。
+ * 重新处理资料：先弹应用内确认框说清影响（复用既有 confirmDialog 风格），
+ * 确认后按 scope 触发——parse 整份重新解析回待解析，summary 只补图片
+ * 表格摘要不重解析；已在队列/处理中/摘要生成中/已隔离服务端 409，
+ * 错误条显示服务端 message。成功后刷新列表，轮询自动跟进徽标进度。
  * @param doc 要重新处理的资料条目。
+ * @param scope 重新处理范围：parse 整份重新解析、summary 只补摘要。
  */
-async function retryLib(doc: KnowledgeDocument): Promise<void> {
+async function retryLib(doc: KnowledgeDocument, scope: ReprocessScope): Promise<void> {
+  // confirmKey/toastKey：按范围取确认与成功文案键名
+  const confirmKey =
+    scope === 'summary' ? 'admin.lib.retrySummaryConfirm' : 'admin.lib.retryParseConfirm'
+  if (!(await confirmDialog({ message: t(confirmKey, { name: doc.name }) }))) return
   libBusyId.value = doc.id
   try {
-    await reprocessDocument(doc.id)
-    demo.toast(t('admin.lib.retryToast', { name: doc.name }))
+    await reprocessDocument(doc.id, scope)
+    demo.toast(
+      t(scope === 'summary' ? 'admin.lib.retrySummaryToast' : 'admin.lib.retryParseToast', {
+        name: doc.name,
+      }),
+    )
     await loadLibrary()
   } catch (err) {
     await reportLibError(err)
@@ -583,13 +743,14 @@ async function downloadLib(doc: KnowledgeDocument): Promise<void> {
 /**
  * 资料库行内下拉菜单命令分发：鼠标移上「操作」展开菜单，点选后按命令执行
  * 编辑/设置范围（同一弹框）、更新版本、重新处理、下载或删除。
- * @param command 菜单项命令标识（edit/scope/update/retry/download/delete）。
+ * @param command 菜单项命令标识（edit/scope/update/retryParse/retrySummary/download/delete）。
  * @param doc 该行资料条目。
  */
 function libAction(command: string, doc: KnowledgeDocument): void {
   if (command === 'edit' || command === 'scope') openEditDoc(doc)
   else if (command === 'update') updateLib(doc)
-  else if (command === 'retry') void retryLib(doc)
+  else if (command === 'retryParse') void retryLib(doc, 'parse')
+  else if (command === 'retrySummary') void retryLib(doc, 'summary')
   else if (command === 'download') void downloadLib(doc)
   else if (command === 'delete') void delLib(doc)
 }
@@ -2192,10 +2353,31 @@ function exportReport(): void {
               <div class="muted libQuarantineHint">{{ t('admin.lib.quarantinedHint') }}</div>
             </template>
             <template v-else>
-              {{ libStatusLabel(x.status) }}
-              <div v-if="x.status === 'failed' && x.failureReason" class="muted">
-                {{ x.failureReason }}
+              <!-- 状态徽标：待解析/解析中/就绪/失败，el-tag 与隔离标记同一套 -->
+              <span class="libStateTags">
+                <el-tag :type="libStatusTagType(x.status)" size="small">
+                  {{ libStatusLabel(x.status) }}
+                </el-tag>
+                <!-- 摘要徽标：就绪后摘要生成中 x/y 或摘要失败，完成自动消失 -->
+                <el-tag
+                  v-if="libSummaryBadgeLabel(x)"
+                  :type="x.summaryStatus === 'failed' ? 'danger' : 'warning'"
+                  size="small"
+                >
+                  {{ libSummaryBadgeLabel(x) }}
+                </el-tag>
+              </span>
+              <!-- 解析详情：实际档位、页数、元素数（解析完成后） -->
+              <div v-if="libParseMetaLabel(x)" class="muted libParseMeta">
+                {{ libParseMetaLabel(x) }}
               </div>
+              <!-- 失败原因：按 failureCode 映射文案 + 服务端原因 + 可否重新处理提示 -->
+              <template v-if="x.status === 'failed'">
+                <div class="muted libFailureReason">{{ libFailureLabel(x) }}</div>
+                <div v-if="libFailureHint(x)" class="muted libFailureReason">
+                  {{ libFailureHint(x) }}
+                </div>
+              </template>
             </template>
           </td>
           <td>v{{ x.version }}</td>
@@ -2222,12 +2404,13 @@ function exportReport(): void {
                   <el-dropdown-item command="update">
                     {{ t('admin.lib.updateVersion') }}
                   </el-dropdown-item>
-                  <el-dropdown-item
-                    v-if="x.status !== 'ready'"
-                    command="retry"
-                    :disabled="x.status === 'processing' || x.quarantined"
-                  >
-                    {{ t('admin.lib.retry') }}
+                  <!-- 整份重新解析：就绪/失败可触发，待解析/解析中/隔离不展示 -->
+                  <el-dropdown-item v-if="canReprocessParse(x)" command="retryParse">
+                    {{ t('admin.lib.retryParse') }}
+                  </el-dropdown-item>
+                  <!-- 只补摘要：已就绪且有图片表格、摘要未在生成中时展示 -->
+                  <el-dropdown-item v-if="canReprocessSummary(x)" command="retrySummary">
+                    {{ t('admin.lib.retrySummary') }}
                   </el-dropdown-item>
                   <el-dropdown-item command="download">
                     {{ t('admin.lib.download') }}
@@ -3381,6 +3564,20 @@ function exportReport(): void {
 .libTable {
   // 状态列加宽容纳隔离说明后，表格最小宽度同步加大，窄窗口横向滚动不塌陷
   min-width: 1064px;
+}
+// 状态列徽标行：状态徽标与摘要徽标横排、窄列内自动折行，间距与既有标签一致
+.libStateTags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+// 解析详情与失败原因小字：整段换行，不撑破定宽状态列（同隔离说明口径）
+.libParseMeta,
+.libFailureReason {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 // 状态列隔离影响说明：小字整段换行，不撑破定宽列
 .libQuarantineHint {

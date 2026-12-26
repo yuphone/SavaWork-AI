@@ -49,6 +49,34 @@ export interface VisibilityScope {
 /** 资料处理状态（契约 Document.status）：pending_parse 待解析为本期上传后状态。 */
 export type DocumentStatus = 'pending_parse' | 'processing' | 'ready' | 'failed'
 
+/** 图片与表格摘要状态（契约 Document.summaryStatus）：解析 ready 后后台异步补，
+ * pending 待生成、generating 生成中、done 已完成、failed 生成失败；
+ * 无图片表格的资料直接为 done、总数为 0。 */
+export type SummaryStatus = 'pending' | 'generating' | 'done' | 'failed'
+
+/** 实际解析档位（契约 Document.parseTier）：flash 快速、basic 基础、standard 标准；
+ * 预检自动选档、管理员封顶，员工不选档；TXT/Markdown 原生解析为 flash。 */
+export type ParseTier = 'flash' | 'basic' | 'standard'
+
+/** 解析失败代码（契约 Document.failureCode）：共十项，前五项不可重试
+ * （文件本身问题，换文件才行），后五项可重试（服务或资源问题）；
+ * 前端按代码映射中英文文案，映射表见 lib/documentStatus。 */
+export type FailureCode =
+  | 'FILE_CORRUPTED'
+  | 'FILE_ENCRYPTED'
+  | 'FORMAT_UNSUPPORTED'
+  | 'FILE_TOO_LARGE'
+  | 'PAGE_LIMIT_EXCEEDED'
+  | 'PARSE_TIMEOUT'
+  | 'PARSE_SERVICE_UNAVAILABLE'
+  | 'DOWNLOAD_FAILED'
+  | 'RESOURCE_EXHAUSTED'
+  | 'UNKNOWN_INTERNAL'
+
+/** 重新处理范围（契约 reprocess 入参 scope）：parse 整份重新解析（缺省）、
+ * summary 只补图片表格摘要不重解析、both 两者都做。 */
+export type ReprocessScope = 'parse' | 'summary' | 'both'
+
 /** 企业资料条目（契约 Document）：文件信息、处理状态与可见范围。 */
 export interface KnowledgeDocument {
   /** 资料唯一标识，doc_ 前缀；详情/修改/删除/下载以此定位。 */
@@ -63,10 +91,27 @@ export interface KnowledgeDocument {
   status: DocumentStatus
   /** 失败原因，status 为 failed 时有，给管理员看并可重新处理。 */
   failureReason?: string | null
+  /** 失败代码，status 为 failed 时有，机器可读共十项（见 FailureCode）；
+   * 前端按代码映射中英文文案，failureReason 作补充说明。 */
+  failureCode?: FailureCode | string | null
+  /** 实际解析档位，解析完成后有（见 ParseTier）；未解析时缺省或为 null。 */
+  parseTier?: ParseTier | null
+  /** 解析出页数，解析完成后有；无分页格式为 0 或缺省。 */
+  pageCount?: number | null
+  /** 解析元素总数（标题、段落、表格、图片、公式），解析完成后有。 */
+  elementCount?: number | null
+  /** 图片与表格摘要状态（契约必填）：ready 后后台异步补，生成完资料库徽标消失。 */
+  summaryStatus: SummaryStatus
+  /** 摘要已完成元素数，与 summaryTotalCount 组成「摘要生成中 x/y」徽标。 */
+  summaryDoneCount: number
+  /** 需生成摘要的元素总数（图片加表格），解析完成后确定。 */
+  summaryTotalCount: number
+  /** 当前版本解析完成时间，ISO 8601 带时区；未解析完成时缺省或为 null。 */
+  parsedAt?: string | null
   /** 是否隔离（契约 Document.quarantined）：true 为可执行等文件隔离存放，
    * 不解析、不进 AI 上下文，仅管理员可查看与下载，重新处理不可用。 */
   quarantined: boolean
-  /** 切分片段数，解析完成后有；本期未接解析恒为 0。 */
+  /** 切分片段数，解析完成后有，反映资料被拆成多少可检索片段。 */
   chunkCount?: number | null
   /** 版本号，从 1 起，每次更新版本加一。 */
   version: number
@@ -245,16 +290,74 @@ export async function updateDocumentContent(
 
 /**
  * 重新处理资料（POST /documents/{documentId}/reprocess，管理员）：
- * 重新排解析任务、状态回待解析；已在待解析队列、处理中或已隔离返回 409，
- * 文案以服务端 message 为准。解析服务接入前只是排队，不假装处理完成。
+ * scope 为 parse/both 时状态回待解析重新解析，scope 为 summary 时不重解析、
+ * 只对图片与表格元素重新生成摘要（资料保持 ready、摘要状态回 generating）；
+ * 已在待解析队列、处理中、摘要生成中（scope 为 summary 时）或已隔离返回 409，
+ * 文案以服务端 message 为准。自动重试不占手动次数，手动不限次数。
  * @param documentId 资料标识。
- * @returns 重新排队后的资料。
- * @throws ApiError：409 已在队列或处理中、404 资料不存在、403 非管理员。
+ * @param scope 重新处理范围，缺省 parse 整份重新解析。
+ * @returns 重新处理已开始的资料（新状态以服务端为准）。
+ * @throws ApiError：409 已在队列/处理中/摘要生成中/已隔离、404 资料不存在、403 非管理员。
  */
-export async function reprocessDocument(documentId: string): Promise<KnowledgeDocument> {
+export async function reprocessDocument(
+  documentId: string,
+  scope: ReprocessScope = 'parse',
+): Promise<KnowledgeDocument> {
   return apiFetch<KnowledgeDocument>(`/documents/${encodeURIComponent(documentId)}/reprocess`, {
     method: 'POST',
+    body: JSON.stringify({ scope }),
   })
+}
+
+/** 资料解析与摘要进度（契约 DocumentParseStatus）：当前版本的解析任务与摘要状态汇总，
+ * 供资料库列表徽标与详情轮询使用。 */
+export interface DocumentParseStatus {
+  /** 资料唯一标识。 */
+  documentId: string
+  /** 当前版本号，从 1 起。 */
+  version: number
+  /** 解析状态：pending_parse 待解析、processing 处理中、ready 可引用、failed 处理失败。 */
+  status: DocumentStatus
+  /** 实际解析档位，开始解析后有：flash、basic、standard。 */
+  parseTier?: ParseTier | null
+  /** 解析出页数，解析完成后有。 */
+  pageCount?: number | null
+  /** 解析元素总数，解析完成后有。 */
+  elementCount?: number | null
+  /** 本版本解析已尝试次数，含自动重试；手动重新处理产生新任务后重新计数。 */
+  attemptCount: number
+  /** 失败代码，status 为 failed 时有，口径同 Document.failureCode。 */
+  failureCode?: FailureCode | string | null
+  /** 失败原因，status 为 failed 时有，给管理员看。 */
+  failureReason?: string | null
+  /** 图片与表格摘要状态：pending、generating、done、failed。 */
+  summaryStatus: SummaryStatus
+  /** 摘要已完成元素数。 */
+  summaryDoneCount: number
+  /** 需生成摘要的元素总数（图片加表格）。 */
+  summaryTotalCount: number
+  /** 本次解析开始时间，ISO 8601 带时区；未开始时缺省或为 null。 */
+  startedAt?: string | null
+  /** 本次解析完成或失败时间，ISO 8601 带时区；未结束时缺省或为 null。 */
+  finishedAt?: string | null
+  /** 最近更新时间，ISO 8601 带时区。 */
+  updatedAt?: string | null
+}
+
+/**
+ * 查询资料解析与摘要进度（GET /documents/{documentId}/parse-status）：
+ * 管理员或对该资料有可见权限的员工可看，无权返回 404 不暴露资料存在；
+ * 资料库列表在解析中/摘要生成中时轮询本接口刷新徽标，完成后停。
+ * @param documentId 资料标识。
+ * @returns 当前版本解析状态、档位、页数、元素数、尝试次数、失败原因与摘要进度。
+ * @throws ApiError：404 不存在或无权查看、401 登录失效。
+ */
+export async function getDocumentParseStatus(
+  documentId: string,
+): Promise<DocumentParseStatus> {
+  return apiFetch<DocumentParseStatus>(
+    `/documents/${encodeURIComponent(documentId)}/parse-status`,
+  )
 }
 
 /**

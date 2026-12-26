@@ -244,6 +244,26 @@ function routeLabel(msg: ChatMessage): string {
   return t('chat.routeGeneral')
 }
 /**
+ * 摘要未完成不完整提示文案：回答用到图片/表格摘要尚未生成完的资料时
+ * 明示回答可能不完整，不冒充完整（MinerU 对接双透明口径）。
+ * 判定看回答级 summaryIncomplete 或任一出处级 summaryIncomplete；
+ * 出处带资料名时点名提示。知识库检索未接入、服务端未下发字段时
+ * 返回空串，界面不显示，不假装有提示机制已生效。
+ * @param msg 回答消息。
+ * @returns 提示文案；无需提示时为空串。
+ */
+function summaryIncompleteLabel(msg: ChatMessage): string {
+  if (msg.role !== 'assistant') return ''
+  // names：摘要未完成出处资料名，去重后点名展示
+  const names = [
+    ...new Set((msg.sources ?? []).filter((src) => src.summaryIncomplete).map((src) => src.title)),
+  ]
+  if (!msg.summaryIncomplete && !names.length) return ''
+  return names.length
+    ? t('chat.summaryIncompleteNoticeNamed', { names: names.join(t('chat.sourceSeparator')) })
+    : t('chat.summaryIncompleteNotice')
+}
+/**
  * 任务状态文案：以服务端 taskStatus 为准，只反映回答进度。
  * @returns 当前任务状态文案。
  */
@@ -358,6 +378,10 @@ function summaryStateLabel(): string {
                   {{ src.title }}<template v-if="src.page"> · {{ src.page }}</template>
                   <template v-if="i < msg.sources.length - 1">；</template>
                 </span>
+              </div>
+              <!-- 摘要未完成不完整提示：服务端下发标记才显示，无数据不占位 -->
+              <div v-if="summaryIncompleteLabel(msg)" class="summaryIncompleteNotice" role="note">
+                {{ summaryIncompleteLabel(msg) }}
               </div>
               <!-- 待确认选项：点选承接发送，也可自由输入 -->
               <div v-if="msg.confirmation" class="confirmation">
@@ -749,6 +773,13 @@ function summaryStateLabel(): string {
   color: var(--sw-faint);
   font-size: 12.5px;
   margin-top: 8px;
+}
+// 摘要未完成不完整提示：出处下方小字警示，与路线状态同字号、橙色提醒不抢正文
+.summaryIncompleteNotice {
+  color: var(--sw-accent);
+  font-size: 12.5px;
+  margin-top: 8px;
+  line-height: 1.5;
 }
 .msgAttachments {
   display: flex;

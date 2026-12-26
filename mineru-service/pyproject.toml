@@ -4,10 +4,10 @@
 [project]
 # 项目名：独立解析服务，与主服务 savawork-server 分开部署、分开升级
 name = "savawork-mineru-service"
-# 项目版本：demo 阶段 0.1.0
-version = "0.1.0"
+# 项目版本：正式对接主服务版 1.0.0（demo 版为 0.1.0）
+version = "1.0.0"
 # 项目说明
-description = "随应AI SavaWork MinerU 独立文档解析服务：适配层加解析 demo 页面"
+description = "随应AI SavaWork MinerU 独立文档解析服务：队列消费适配层加解析 demo 页面"
 # Python 版本：与主服务和开发机统一 3.12.16，精确锁定
 requires-python = "==3.12.16"
 # 直接依赖清单，全部精确版本
@@ -20,10 +20,14 @@ dependencies = [
     "uvicorn==0.58.0",
     # 数据模型，与主服务同版本
     "pydantic==2.14.4",
-    # HTTP 客户端，适配层调用 MinerU V1 Tasks 接口，与主服务同版本
+    # HTTP 客户端，适配层调用 MinerU V1 Tasks 与主服务内部接口，与主服务同版本
     "httpx==0.29.0",
     # 表单文件上传解析，demo 页面上传文件用，与主服务同版本
     "python-multipart==0.0.37",
+    # Redis 客户端，队列消费用；选 5.2.1 是为兼容开发机 Redis 服务端 6.0.16
+    # （redis-py 6+ 只支持服务端 7.2+，5.2.1 支持服务端 5.0-7.4 且兼容 Python 3.12；
+    # 服务端升 7.x 时再评估升客户端，见 README 配置与部署说明）
+    "redis==5.2.1",
 ]
 
 [build-system]

@@ -62,6 +62,22 @@ class DocumentOut(_CamelModel):
     status: str
     # 失败原因，status 为 failed 时有
     failureReason: str | None = None
+    # 失败代码十项，status 为 failed 时有，前端按代码分支提示
+    failureCode: str | None = None
+    # 实际解析档位 flash/basic/standard，解析开始后有
+    parseTier: str | None = None
+    # 解析出页数，解析完成后有
+    pageCount: int | None = None
+    # 解析元素总数，解析完成后有
+    elementCount: int | None = None
+    # 图片表格摘要状态 pending/generating/done/failed，ready 后异步补
+    summaryStatus: str = "pending"
+    # 摘要已完成元素数，徽标 x/y 的 x
+    summaryDoneCount: int = 0
+    # 需生成摘要元素总数（图片加表格），徽标 x/y 的 y
+    summaryTotalCount: int = 0
+    # 当前版本解析完成时间 ISO 8601，未完成省略
+    parsedAt: str | None = None
     # 是否隔离：True 可执行等文件隔离存放，不解析、不进 AI 上下文，
     # 仅管理员可查看详情与下载，重新处理 409；False 正常资料
     quarantined: bool = False
@@ -101,3 +117,49 @@ class UpdateDocumentIn(_CamelModel):
     category: str | None = Field(default=None, max_length=100)
     # 可见范围，未传不动，传了整体替换
     visibility: VisibilityScope | None = None
+
+
+class ReprocessIn(_CamelModel):
+    """重新处理入参，对应 POST /documents/{documentId}/reprocess。
+
+    scope 缺省 parse 重新解析；summary 只补图片表格摘要不重解析；
+    both 两者都做（先重解析，摘要随解析完成自动补）。
+    """
+
+    # 重新处理范围：parse/summary/both，缺省 parse
+    scope: Literal["parse", "summary", "both"] = "parse"
+
+
+class DocumentParseStatusOut(_CamelModel):
+    """资料解析与摘要进度出参，对应契约 DocumentParseStatus。"""
+
+    # 资料唯一标识
+    documentId: str
+    # 当前版本号，从 1 起
+    version: int
+    # 解析状态 pending_parse/processing/ready/failed
+    status: str
+    # 实际解析档位，开始解析后有
+    parseTier: str | None = None
+    # 解析出页数，解析完成后有
+    pageCount: int | None = None
+    # 解析元素总数，解析完成后有
+    elementCount: int | None = None
+    # 本版本解析已尝试次数，含自动重试
+    attemptCount: int = 0
+    # 失败代码，status 为 failed 时有
+    failureCode: str | None = None
+    # 失败原因，status 为 failed 时有
+    failureReason: str | None = None
+    # 图片表格摘要状态 pending/generating/done/failed
+    summaryStatus: str = "pending"
+    # 摘要已完成元素数
+    summaryDoneCount: int = 0
+    # 需生成摘要元素总数（图片加表格）
+    summaryTotalCount: int = 0
+    # 本次解析开始时间 ISO 8601，未开始省略
+    startedAt: str | None = None
+    # 本次解析完成或失败时间 ISO 8601，未结束省略
+    finishedAt: str | None = None
+    # 最近更新时间 ISO 8601
+    updatedAt: str | None = None

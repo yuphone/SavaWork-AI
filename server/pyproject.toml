@@ -35,6 +35,8 @@ dependencies = [
     "mcp==2.4.1",
     "greenlet>=3.5.6",
     "bcrypt>=5.1.0",
+    # aiosqlite 仅测试内存库用，版本锁死与 uv.lock 对应
+    "aiosqlite==0.22.1",
 ]
 
 [build-system]

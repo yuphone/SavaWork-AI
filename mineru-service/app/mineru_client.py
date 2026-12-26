@@ -164,14 +164,16 @@ class MineruClient:
         # 有密钥才带 Bearer 头，密钥只进请求头不进日志
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
-    def _client(self) -> httpx.Client:
+    def _client(self, timeout_seconds: float = 60.0) -> httpx.Client:
         """创建 HTTP 客户端。
 
-        入参：无。
-        出参: httpx.Client，单次请求超时 60 秒，总等待由轮询上限控制。
+        入参 timeout_seconds: 单次请求超时秒数，健康检查传短超时快速报错。
+        出参: httpx.Client，总等待由轮询上限控制。
         """
         # trust_env=False：MinerU 只在本机或内网，绝不走系统代理
-        return httpx.Client(timeout=60.0, transport=self.transport, follow_redirects=True, trust_env=False)
+        return httpx.Client(
+            timeout=timeout_seconds, transport=self.transport, follow_redirects=True, trust_env=False
+        )
 
     @staticmethod
     def _raise_for_error(response: httpx.Response, action: str) -> None:
@@ -195,14 +197,14 @@ class MineruClient:
             pass
         raise MineruError(code, message)
 
-    def health(self) -> dict[str, object]:
+    def health(self, timeout_seconds: float = 5.0) -> dict[str, object]:
         """查 MinerU 本体健康状态。
 
-        入参：无。
+        入参 timeout_seconds: 探活超时秒数，默认 5 秒快速报错不拖住调用方。
         出参: 健康检查 JSON 原样返回，连接失败抛 MineruError。
         """
         try:
-            with self._client() as client:
+            with self._client(timeout_seconds=timeout_seconds) as client:
                 response = client.get(f"{self.api_url}/v1/health", headers=self._headers())
         except httpx.HTTPError as exc:
             raise MineruError("mineru_unreachable", f"连不上 MinerU 本体 {self.api_url}：{exc}") from exc

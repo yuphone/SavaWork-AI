@@ -1,13 +1,15 @@
 """知识库资料域业务层（knowledge）。
 
-承载契约 docs/api/paths/knowledge.yaml 全部 9 个接口的业务规则，
+承载契约 docs/api/paths/knowledge.yaml 全部 10 个接口的业务规则，
 依据 docs/serve/knowledge-plan.md 第三节 23 条与第十节八条拍板：
 上传必选可见范围四档、格式不限单文件 200MB、可执行文件隔离存放
 不执行不解析、上传后待解析 pending_parse 并排 parse 任务、
 个人授权叠加判权含 admin_only、重复内容允许各自独立、
 更新版本名称类型都可换名称随新文件、分类空字符串清空、
 多文件由前端逐个调用本单文件接口、删资料申请授权保留批准 409。
-解析向量化属大模型相关后期接入，本期只做资料管理与排队。
+解析由 MinerU 独立服务对接（parse_service）：上传更新重新处理后
+派 Redis 队列，元素整批换版落库、图片表格摘要后台异步补；
+向量化与检索属后续批次。
 全部逻辑删除、来源端标记、审计与业务同一事务，出错抛 ApiError
 走统一 Error。接口层只做参数与响应转换，跨域判权经权限域
 业务层对外函数，不直查权限域表。
@@ -49,6 +51,7 @@ from app.modules.auth.models import AuditLog, FileRecord, User
 from app.modules.knowledge.models import (
     Document,
     DocumentCategory,
+    DocumentElement,
     DocumentVersion,
     DocumentVisibilityRole,
     DocumentVisibilityUser,
@@ -58,10 +61,13 @@ from app.modules.knowledge.models import (
 from app.modules.knowledge.schemas import (
     CategoryListOut,
     DocumentOut,
+    DocumentParseStatusOut,
     UpdateDocumentIn,
     UploadedByOut,
     VisibilityScope,
 )
+# 解析对接业务层：派单、摘要任务与状态流转，上传更新重新处理后调用
+from app.modules.knowledge import parse_service
 # 权限域业务层对外判权函数：员工角色、名单校验、个人授权有效性
 from app.modules.permissions import service as permissions_service
 
@@ -636,6 +642,14 @@ async def _documents_out(
                 category=category_names.get(doc.category_id or ""),
                 status=doc.status,
                 failureReason=doc.process_error,
+                failureCode=doc.failure_code,
+                parseTier=doc.parse_tier,
+                pageCount=doc.page_count,
+                elementCount=doc.element_count,
+                summaryStatus=doc.summary_status or "pending",
+                summaryDoneCount=doc.summary_done_count or 0,
+                summaryTotalCount=doc.summary_total_count or 0,
+                parsedAt=_iso_utc(doc.parsed_at),
                 quarantined=(
                     file_quarantined.get(version.file_id, False)
                     if version
@@ -726,27 +740,32 @@ def _queue_parse_task(
     platform: str,
     # 排队时间
     now: datetime,
-) -> None:
+) -> str:
     """写一条 parse 排队任务，只 add 不提交。
 
     入参：session 会话、document_id 资料 ID、version_id 版本 ID、
     platform 来源端、now 排队时间。
-    出参：无。本期无消费端，解析流水线接入后直接消费 queued 任务；
-    消费时须校验任务版本仍为当前版本且文件未隔离。
+    返回值：新任务标识，调用方提交后派发 Redis 队列；
+    派发失败任务留 queued 由巡检补派，不重复建任务。
     """
+    # 新任务标识
+    task_id = _new_id("ing")
     # 组装排队任务并加入会话
     session.add(
         IngestionTask(
-            id=_new_id("ing"),
+            id=task_id,
             document_id=document_id,
             document_version_id=version_id,
             task_type="parse",
             status="queued",
+            protocol_version=parse_service.PROTOCOL_VERSION,
             created_at=now,
             updated_at=now,
             created_platform=platform,
         )
     )
+    # 返回任务标识供提交后派发
+    return task_id
 
 
 async def list_documents(
@@ -989,6 +1008,7 @@ async def create_document(
                 file_id=file_id,
                 version_no=1,
                 status="pending_parse",
+                content_hash=saved.sha256,
                 created_at=now,
                 updated_at=now,
                 created_platform=platform,
@@ -1019,8 +1039,11 @@ async def create_document(
                 )
             )
         # 非隔离文件排 parse 任务，隔离文件不进解析
+        parse_task_id = None
         if not quarantined:
-            _queue_parse_task(session, document_id, version_id, platform, now)
+            parse_task_id = _queue_parse_task(
+                session, document_id, version_id, platform, now
+            )
         # 记上传审计，隔离文件标注 quarantined
         await _audit(
             session, admin.id, "knowledge.document_upload", platform,
@@ -1041,6 +1064,9 @@ async def create_document(
         await session.rollback()
         storage.delete_file(storage_key)
         raise
+    # 提交后派发 Redis 队列，失败留巡检补派不影响上传结果
+    if parse_task_id:
+        await parse_service.dispatch_task(parse_task_id)
     # 组装出参
     items = await _documents_out(session, [document])
     # 返回新建资料
@@ -1400,7 +1426,7 @@ async def delete_document(
         )
         .values(deleted_at=now, updated_at=now, updated_platform=platform)
     )
-    # 未完成入库任务一并逻辑删除，不再被消费
+    # 未完成入库任务取消并逻辑删除，迟到回推按丢弃处理不复活
     await session.execute(
         update(IngestionTask)
         .where(
@@ -1408,7 +1434,10 @@ async def delete_document(
             IngestionTask.status.in_(("queued", "running")),
             IngestionTask.deleted_at.is_(None),
         )
-        .values(deleted_at=now, updated_at=now, updated_platform=platform)
+        .values(
+            status="cancelled", deleted_at=now,
+            updated_at=now, updated_platform=platform,
+        )
     )
     # 记删除审计
     await _audit(
@@ -1516,22 +1545,44 @@ async def update_document_content(
                 file_id=file_id,
                 version_no=version_no,
                 status="pending_parse",
+                content_hash=saved.sha256,
                 created_at=now,
                 updated_at=now,
                 created_platform=platform,
             )
         )
-        # 资料指向新版：名称随新文件、状态回待解析、清失败原因
+        # 旧版本未完成任务取消，迟到回推丢弃不覆盖新版
+        await session.execute(
+            update(IngestionTask)
+            .where(
+                IngestionTask.document_id == document.id,
+                IngestionTask.status.in_(("queued", "running")),
+                IngestionTask.deleted_at.is_(None),
+            )
+            .values(status="cancelled", updated_at=now)
+        )
+        # 资料指向新版：名称随新文件、状态回待解析、清失败与摘要汇总
         document.title = filename
         document.status = "pending_parse"
         document.process_error = None
+        document.failure_code = None
+        document.parse_tier = None
+        document.page_count = None
+        document.element_count = None
+        document.summary_status = "pending"
+        document.summary_done_count = 0
+        document.summary_total_count = 0
+        document.parsed_at = None
         document.current_version_id = version_id
         document.content_hash = saved.sha256
         document.updated_at = now
         document.updated_platform = platform
         # 非隔离文件排 parse 任务
+        parse_task_id = None
         if not quarantined:
-            _queue_parse_task(session, document.id, version_id, platform, now)
+            parse_task_id = _queue_parse_task(
+                session, document.id, version_id, platform, now
+            )
         # 记更新版本审计，隔离标注
         await _audit(
             session, admin.id, "knowledge.document_version_update", platform,
@@ -1550,6 +1601,9 @@ async def update_document_content(
         await session.rollback()
         storage.delete_file(storage_key)
         raise
+    # 提交后派发 Redis，失败留巡检补派
+    if parse_task_id:
+        await parse_service.dispatch_task(parse_task_id)
     # 组装出参
     items = await _documents_out(session, [document])
     # 返回更新后资料
@@ -1567,49 +1621,100 @@ async def reprocess_document(
     platform: str | None,
     # 请求 IP，可为空
     ip_address: str | None,
+    # 重新处理范围：parse 重新解析、summary 只补摘要、both 两者都做
+    scope: str = "parse",
 ) -> DocumentOut:
-    """重新处理资料（管理员）：状态回待解析并重新排 parse 任务。
+    """重新处理资料（管理员），按 scope 分三档。
 
     入参：session 会话、admin 管理员、document_id 资料 ID、
-    platform 来源端、ip_address 操作 IP。
-    返回值：重新排队后的 DocumentOut。
-    异常：资料不存在 404；已在待解析队列或处理中重复触发 409；
-    隔离文件不进解析队列 409。
-    说明：本期无消费端只是重新排队，不假装处理完成；
-    failed 重新处理清失败原因。
+    platform 来源端、ip_address 操作 IP、scope 范围。
+    返回值：重新处理后的 DocumentOut。
+    异常：资料不存在 404；已在待解析队列、处理中、摘要生成中
+    （scope=summary 时）或隔离文件重复触发 409。
+    说明：parse/both 状态回 pending_parse 产生新解析任务并派发，
+    摘要随解析完成自动补（both 与 parse 差别只在审计口径，
+    元素整批换版后未改摘要哈希复用）；summary 不重解析，
+    资料保持 ready、图片表格摘要重置待生成由 worker 补，
+    无公司指定模型时保持 pending 不冒充 generating。
+    手动次数不限，自动重试不占手动次数。
     """
-    # 归一化来源端
+    # 归一化来源端与范围
     platform = _normalize_platform(platform)
+    if scope not in ("parse", "summary", "both"):
+        raise ApiError(400, "invalid_argument", "重新处理范围不合法")
     # 查资料，不存在 404
     document = await _get_document(session, document_id)
-    # 处理中重复触发冲突
-    if document.status == "processing":
-        raise ApiError(409, "document_processing", "资料正在处理中，不能重复触发")
     # 当前版本与文件，隔离与排队判断用
     version = None
     file_record = None
     if document.current_version_id:
-        # 查当前版本
         result = await session.execute(
             select(DocumentVersion).where(
                 DocumentVersion.id == document.current_version_id
             )
         )
-        # 当前版本对象
         version = result.scalars().first()
     if version is not None:
-        # 查当前版本文件记录
         result = await session.execute(
             select(FileRecord).where(FileRecord.id == version.file_id)
         )
-        # 文件记录对象
         file_record = result.scalars().first()
     # 隔离文件不进解析队列，重新处理无意义
     if file_record is not None and file_record.quarantined:
         raise ApiError(
             409, "document_quarantined", "隔离文件不进入解析队列，不能重新处理"
         )
-    # 已有排队或执行中的 parse 任务则重复触发冲突
+    # 当前版本缺失属数据异常
+    if version is None:
+        raise ApiError(409, "document_no_version", "资料当前版本缺失")
+    # 条件更新守卫兼刷新更新时间
+    now = await _touch_document(session, document.id, platform)
+    if scope == "summary":
+        # 只补摘要：解析未完成或摘要生成中重复触发冲突
+        if document.status != "ready":
+            raise ApiError(
+                409, "document_not_ready", "资料尚未解析完成，不能只补摘要"
+            )
+        if document.summary_status == "generating":
+            raise ApiError(
+                409, "summary_generating", "摘要正在生成中，不能重复触发"
+            )
+        # 图片表格元素摘要重置待生成，旧摘要清空不冒充新结果
+        await session.execute(
+            update(DocumentElement)
+            .where(
+                DocumentElement.document_version_id == version.id,
+                DocumentElement.element_type.in_(
+                    ("image", "table")
+                ),
+                DocumentElement.deleted_at.is_(None),
+            )
+            .values(
+                summary=None, summary_status="pending",
+                summary_model=None, summary_error=None,
+                summarized_at=None, updated_at=now,
+            )
+        )
+        # 排摘要任务并刷新计数，状态 pending 等 worker 生成
+        await parse_service.ensure_summary_task_async(
+            session, document, version, now
+        )
+        await parse_service.refresh_summary_counts(session, document, version)
+        document.updated_at = now
+        document.updated_platform = platform
+        # 记重新处理审计，带范围
+        await _audit(
+            session, admin.id, "knowledge.document_reprocess", platform,
+            "document", document.id, ip_address,
+            {"name": document.title, "scope": scope},
+        )
+        await session.commit()
+        items = await _documents_out(session, [document])
+        return items[0]
+    # parse/both：处理中重复触发冲突
+    if document.status == "processing":
+        raise ApiError(409, "document_processing", "资料正在处理中，不能重复触发")
+    # 已有排队或执行中的 parse 任务则重复触发冲突，不重复派
     result = await session.execute(
         select(func.count())
         .select_from(IngestionTask)
@@ -1620,37 +1725,102 @@ async def reprocess_document(
             IngestionTask.deleted_at.is_(None),
         )
     )
-    # 已在队列 409 说明已排队
     if (result.scalar() or 0) > 0:
         raise ApiError(409, "document_queued", "资料已在待解析队列，不能重复触发")
-    # 条件更新守卫兼刷新更新时间
-    now = await _touch_document(session, document.id, platform)
-    # 状态回待解析并清失败原因
+    # 状态回待解析并清失败与摘要汇总，旧元素保留到新结果整批换版
     document.status = "pending_parse"
     document.process_error = None
+    document.failure_code = None
+    document.summary_status = "pending"
+    document.summary_done_count = 0
+    document.summary_total_count = 0
     document.updated_at = now
     document.updated_platform = platform
-    # 当前版本状态同步回待解析
-    if version is not None:
-        version.status = "pending_parse"
-        version.process_error = None
-        version.updated_at = now
-        version.updated_platform = platform
-    # 新排 parse 任务，旧任务保留
-    _queue_parse_task(
-        session, document.id, document.current_version_id or "", platform, now
+    version.status = "pending_parse"
+    version.process_error = None
+    version.failure_code = None
+    version.summary_status = "pending"
+    version.summary_done_count = 0
+    version.summary_total_count = 0
+    version.updated_at = now
+    version.updated_platform = platform
+    # 新排 parse 任务，旧任务保留追溯
+    parse_task_id = _queue_parse_task(
+        session, document.id, version.id, platform, now
     )
-    # 记重新处理审计
+    # 记重新处理审计，带范围
     await _audit(
         session, admin.id, "knowledge.document_reprocess", platform,
-        "document", document.id, ip_address, {"name": document.title},
+        "document", document.id, ip_address,
+        {"name": document.title, "scope": scope},
     )
     # 提交事务
     await session.commit()
+    # 提交后派发 Redis，失败留巡检补派
+    await parse_service.dispatch_task(parse_task_id)
     # 组装出参
     items = await _documents_out(session, [document])
     # 返回重新排队后资料
     return items[0]
+
+
+async def get_document_parse_status(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前登录用户
+    user: User,
+    # 资料 ID
+    document_id: str,
+) -> DocumentParseStatusOut:
+    """查询资料解析与摘要进度，可见权限放行、无权 404。
+
+    入参：session 会话、user 当前用户、document_id 资料 ID。
+    返回值：DocumentParseStatusOut，含档位、页数、元素数、
+    尝试次数、失败信息与摘要进度。
+    异常：不存在、已删除或无权一律 404 不暴露资料存在。
+    """
+    # 判权取资料，与详情下载同口径
+    document = await _get_visible_document(session, user, document_id)
+    # 当前版本
+    version = None
+    if document.current_version_id:
+        result = await session.execute(
+            select(DocumentVersion).where(
+                DocumentVersion.id == document.current_version_id
+            )
+        )
+        version = result.scalars().first()
+    # 当前版本最近一条 parse 任务，尝试次数与起止时间取它
+    task = None
+    if version is not None:
+        result = await session.execute(
+            select(IngestionTask)
+            .where(
+                IngestionTask.document_version_id == version.id,
+                IngestionTask.task_type == "parse",
+                IngestionTask.deleted_at.is_(None),
+            )
+            .order_by(IngestionTask.created_at.desc())
+        )
+        task = result.scalars().first()
+    # 组装进度出参
+    return DocumentParseStatusOut(
+        documentId=document.id,
+        version=version.version_no if version else 1,
+        status=document.status,
+        parseTier=document.parse_tier,
+        pageCount=document.page_count,
+        elementCount=document.element_count,
+        attemptCount=task.attempt_count if task else 0,
+        failureCode=document.failure_code,
+        failureReason=document.process_error,
+        summaryStatus=document.summary_status or "pending",
+        summaryDoneCount=document.summary_done_count or 0,
+        summaryTotalCount=document.summary_total_count or 0,
+        startedAt=_iso_utc(task.started_at) if task else None,
+        finishedAt=_iso_utc(task.finished_at) if task else None,
+        updatedAt=_iso_utc(document.updated_at),
+    )
 
 
 async def download_document(

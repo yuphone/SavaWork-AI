@@ -182,7 +182,9 @@ export default {
         setScope: '设置范围',
         download: '下载',
         updateVersion: '更新版本',
-        retry: '重新处理',
+        // 重新处理两项（reprocess 的 scope）：整份重新解析 / 只补图片表格摘要
+        retryParse: '整份重新解析',
+        retrySummary: '只补摘要',
         empty: '没有找到资料',
         loading: '加载中…',
         unit: '份',
@@ -196,6 +198,28 @@ export default {
         stateProcessing: '处理中',
         stateReady: '已入库可引用',
         stateFailed: '处理失败',
+        // 摘要徽标：就绪后图片表格摘要后台异步补，生成完徽标消失
+        summaryGenerating: '摘要生成中 {done}/{total}',
+        summaryFailed: '摘要生成失败',
+        // 解析详情小字：实际档位、页数、元素数（解析完成后展示）
+        parseMeta: '{tier}档 · {pages} 页 · {elements} 个元素',
+        parseMetaNoPages: '{tier}档 · {elements} 个元素',
+        tierFlash: '快速',
+        tierBasic: '基础',
+        tierStandard: '标准',
+        // 失败代码文案（契约 failureCode 十项，前五项不可重试、后五项可重试）
+        failureFileCorrupted: '文件已损坏，无法解析，请换一份完好的文件更新版本',
+        failureFileEncrypted: '文件已加密，无法解析，请解除密码后更新版本',
+        failureFormatUnsupported: '文件格式不支持解析，请换成 TXT、Word、PPT、PDF、Excel 或 Markdown',
+        failureFileTooLarge: '文件超过解析大小上限，请拆分或压缩后更新版本',
+        failurePageLimitExceeded: '文件页数超过解析上限，请拆分后更新版本',
+        failureParseTimeout: '解析超时，可整份重新解析再试',
+        failureParseServiceUnavailable: '解析服务暂时不可用，可稍后整份重新解析',
+        failureDownloadFailed: '解析服务取原文件失败，可整份重新解析再试',
+        failureResourceExhausted: '解析资源不足（内存或显存不够），可稍后整份重新解析',
+        failureUnknownInternal: '解析出现未知内部错误，可整份重新解析再试一次',
+        failureRetryableHint: '这类失败可以重新处理',
+        failureNotRetryableHint: '这类失败重新处理多半仍失败，建议更新版本换文件',
         // 隔离标记与影响说明：可执行等文件隔离存放时状态列展示
         quarantinedTag: '已隔离',
         quarantinedHint:
@@ -205,7 +229,12 @@ export default {
         updateToast: '《{name}》已更新为 v{version}，待解析，旧版本保留可追溯',
         updateQuarantinedToast:
           '《{name}》已更新为 v{version}，新文件已隔离：不解析、不进 AI 上下文，仅管理员可下载查看',
-        retryToast: '《{name}》已排队，解析服务接入后处理',
+        retryParseConfirm:
+          '确定整份重新解析《{name}》吗？资料会回到待解析重新排队，解析完成前问答继续引用当前版本。',
+        retrySummaryConfirm:
+          '确定只为《{name}》重新生成图片与表格摘要吗？不重新解析正文，资料保持可引用，摘要生成中回答可能不完整。',
+        retryParseToast: '《{name}》已排队整份重新解析，状态会自动刷新',
+        retrySummaryToast: '《{name}》已开始只补摘要，进度会自动刷新',
         downloadToast: '《{name}》已开始下载',
         editModalTitle: '编辑资料：{name}',
         editNameLabel: '资料名称',
@@ -660,7 +689,9 @@ export default {
         setScope: 'Visibility',
         download: 'Download',
         updateVersion: 'New version',
-        retry: 'Reprocess',
+        // Reprocess scopes: full re-parse / summaries only
+        retryParse: 'Re-parse whole document',
+        retrySummary: 'Regenerate summaries only',
         empty: 'No documents found',
         loading: 'Loading…',
         unit: 'documents',
@@ -674,6 +705,28 @@ export default {
         stateProcessing: 'Processing',
         stateReady: 'Indexed',
         stateFailed: 'Failed',
+        // Summary badge: image/table summaries are filled in after ready; badge disappears when done
+        summaryGenerating: 'Summaries {done}/{total}',
+        summaryFailed: 'Summary generation failed',
+        // Parse detail line: actual tier, page count, element count (after parsing)
+        parseMeta: '{tier} tier · {pages} pages · {elements} elements',
+        parseMetaNoPages: '{tier} tier · {elements} elements',
+        tierFlash: 'Flash',
+        tierBasic: 'Basic',
+        tierStandard: 'Standard',
+        // Failure code messages (contract failureCode, ten codes; first five not retryable)
+        failureFileCorrupted: 'File is corrupted and cannot be parsed; upload a good copy as a new version',
+        failureFileEncrypted: 'File is encrypted and cannot be parsed; remove the password and upload a new version',
+        failureFormatUnsupported: 'File format is not supported for parsing; use TXT, Word, PPT, PDF, Excel or Markdown',
+        failureFileTooLarge: 'File exceeds the parsing size limit; split or compress it and upload a new version',
+        failurePageLimitExceeded: 'File exceeds the parsing page limit; split it and upload a new version',
+        failureParseTimeout: 'Parsing timed out; re-parsing the whole document may succeed',
+        failureParseServiceUnavailable: 'Parsing service is temporarily unavailable; re-parse later',
+        failureDownloadFailed: 'Parsing service could not fetch the original file; re-parsing may succeed',
+        failureResourceExhausted: 'Not enough parsing resources (memory/VRAM); re-parse later',
+        failureUnknownInternal: 'Unknown internal parsing error; re-parsing may succeed',
+        failureRetryableHint: 'This kind of failure can be reprocessed',
+        failureNotRetryableHint: 'Reprocessing will likely fail again; upload a new version instead',
         // Quarantine tag and impact note shown in the status column
         quarantinedTag: 'Quarantined',
         quarantinedHint:
@@ -684,7 +737,12 @@ export default {
         updateToast: '"{name}" updated to v{version}, pending parse; old version kept',
         updateQuarantinedToast:
           '"{name}" updated to v{version}; the new file is quarantined: not parsed, never enters the AI context, admins only can download it',
-        retryToast: '"{name}" queued; it will be processed once the parsing service is connected',
+        retryParseConfirm:
+          'Re-parse the whole document "{name}"? It goes back to pending parse; Q&A keeps citing the current version until parsing finishes.',
+        retrySummaryConfirm:
+          'Regenerate only the image and table summaries for "{name}"? The body is not re-parsed and the document stays citable; answers may be incomplete while summaries generate.',
+        retryParseToast: '"{name}" queued for a full re-parse; status refreshes automatically',
+        retrySummaryToast: '"{name}" summary regeneration started; progress refreshes automatically',
         downloadToast: 'Downloading "{name}"',
         editModalTitle: 'Edit document: {name}',
         editNameLabel: 'Document name',

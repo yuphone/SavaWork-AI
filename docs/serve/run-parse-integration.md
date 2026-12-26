@@ -103,6 +103,70 @@ ok、MinerU 版本 4.5.4、队列积压数。密钥不对时适配层返回 401�
 管理员另需在模型设置里把一个企业模型标记为公司指定模型，
 否则图片/表格摘要一直 pending（资料仍 ready，徽标显示摘要生成中）。
 
+## 开发机应急：加 4G swap（内存不足被 Killed 时）
+
+仅开发机应急：1.9Gi 内存同机跑主服务、适配层、MinerU 本体、MySQL、
+Redis，解析峰值会 OOM 被 Killed。加 swap 后解析会变慢（换页），但不被杀。
+正式环境不要靠 swap 顶，应加大内存或用独立 GPU 机。
+
+先查现有 swap 与磁盘空间（40G 盘，确认剩余大于 6G 再继续）：
+
+```bash
+free -h
+swapon --show
+df -h /
+ls -lh /swapfile 2>/dev/null || echo "无 /swapfile，可创建"
+```
+
+已有 4G 左右 swap 就跳过创建，只做下面 swappiness 与验证。
+创建并启用 4G swap 文件：
+
+```bash
+sudo fallocate -l 4G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+```
+
+`fallocate` 报错时改用 `sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=progress`，
+再从 `chmod 600` 继续。写入 fstab 持久化（重启后自动启用，先备份、防重复追加）：
+
+```bash
+sudo cp /etc/fstab /etc/fstab.bak-$(date +%F)
+grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
+
+swappiness 建议 10：平时少换页保速度，内存真不够时才用 swap 兜底防 Killed。
+立即生效并持久化：
+
+```bash
+sudo sysctl vm.swappiness=10
+echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-savawork-swap.conf
+```
+
+验证（预期：Swap 行总量约 4.0Gi、swapon 列出 /swapfile、swappiness 为 10）：
+
+```bash
+free -h
+swapon --show
+cat /proc/sys/vm/swappiness
+grep swapfile /etc/fstab
+```
+
+回滚删除（不用时执行，顺序不可颠倒，先停用再删文件与配置行）：
+
+```bash
+sudo swapoff /swapfile
+sudo rm /swapfile
+sudo sed -i '\|^/swapfile |d' /etc/fstab
+sudo rm -f /etc/sysctl.d/99-savawork-swap.conf
+free -h && swapon --show
+```
+
+加好 swap 后用兼容启动脚本重启 MinerU 本体（内存 <4Gi 时脚本自动注入
+省内存配置：处理窗口 8 页、ONNX/CPU 线程 2、malloc_trim 等），
+再重新解析之前被 Killed 的文件验证。
+
 ## 第五步：开发机 CPU 小文件联调（页面五步验证）
 
 用管理员账号登录桌面端，管理 → 企业资料库，逐项验：

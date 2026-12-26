@@ -9,11 +9,13 @@ import zlib
 from pathlib import Path
 
 import httpx
+from pypdf import PdfWriter
 
 from app.config import Settings
 from app.main_client import MainServiceClient
 from app.mineru_client import MineruError, ParseOutcome
-from app.pipeline import ParsePipeline
+from app.failures import ParseFailure
+from app.pipeline import ParsePipeline, check_file_integrity
 from app.task_store import TaskStore
 
 
@@ -32,6 +34,22 @@ def make_text_pdf() -> bytes:
         b"3 0 obj << /Length " + str(len(compressed)).encode() + b" /Filter /FlateDecode >>\nstream\n"
         + compressed + b"\nendstream endobj\n%%EOF"
     )
+
+
+def make_encrypted_pdf(user_password: str, owner_password: str) -> bytes:
+    """造一份真加密的 PDF 字节。
+
+    入参 user_password: 打开密码（用户密码），空串模拟厂商手册所有者密码加密；
+    owner_password: 所有者密码，限制复制/打印。
+    出参: PDF 字节，1 页空白页、带 /Encrypt 加密字典。
+    """
+    # 写一份一页空白 PDF 再加密，算法用 pypdf 默认（RC4-128）
+    writer = PdfWriter()
+    writer.add_blank_page(612, 792)
+    writer.encrypt(user_password=user_password, owner_password=owner_password)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
 
 
 def make_result_zip(markdown: str) -> bytes:
@@ -198,13 +216,35 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(fake.requested_tiers, ["flash"])
 
     def test_encrypted_pdf_non_retryable(self) -> None:
-        """加密 PDF 归 FILE_ENCRYPTED 且不可重试，不调 MinerU。"""
-        encrypted = make_text_pdf() + b"\ntrailer << /Encrypt 5 0 R >>"
+        """真设打开密码的 PDF 归 FILE_ENCRYPTED 且不可重试，不调 MinerU。"""
+        encrypted = make_encrypted_pdf(user_password="secret", owner_password="owner123")
         outcome, body, _, fake = self.run_pipeline("机密.pdf", encrypted)
         self.assertEqual(outcome, "failed")
         self.assertEqual(body["failureCode"], "FILE_ENCRYPTED")
         self.assertFalse(body["retryable"])
         self.assertEqual(fake.requested_tiers, [])
+
+    def test_owner_password_empty_user_password_parses(self) -> None:
+        """所有者密码加密但打开密码为空（厂商手册常见）应放行送 MinerU 解析成功。"""
+        encrypted = make_encrypted_pdf(user_password="", owner_password="owner123")
+        markdown = "# MELSEC 手册\n\n" + "模块规格与接线说明。".ljust(60, "。")
+        outcome, body, _, fake = self.run_pipeline(
+            "MELSEC手册.pdf", encrypted, [completed_outcome(markdown)]
+        )
+        self.assertEqual(outcome, "succeeded")
+        self.assertEqual(body["status"], "succeeded")
+        self.assertEqual(len(fake.requested_tiers), 1)
+
+    def test_check_file_integrity_encryption_variants(self) -> None:
+        """完整性检查：空打开密码通过、真打开密码抛 FILE_ENCRYPTED、未加密通过。"""
+        # 所有者密码加密、打开密码为空：不抛异常
+        check_file_integrity(".pdf", make_encrypted_pdf("", "owner123"))
+        # 未加密普通 PDF：不抛异常
+        check_file_integrity(".pdf", make_text_pdf())
+        # 真打开密码：抛 FILE_ENCRYPTED
+        with self.assertRaises(ParseFailure) as ctx:
+            check_file_integrity(".pdf", make_encrypted_pdf("secret", "owner123"))
+        self.assertEqual(ctx.exception.code, "FILE_ENCRYPTED")
 
     def test_unsupported_format_non_retryable(self) -> None:
         """白名单外格式归 FORMAT_UNSUPPORTED 不可重试。"""

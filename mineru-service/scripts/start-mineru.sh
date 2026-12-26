@@ -24,6 +24,8 @@
 #                             适配层仍以其 SAVA_MINERU_MAX_MODEL_PAGES 为准
 #   MINERU_MODEL_SOURCE       模型来源，默认 modelscope
 #   MINERU_TELEMETRY_DISABLED 遥测开关，默认 1（关闭）
+# 低内存（可用内存 <4Gi）时脚本还会自动补一组省内存环境变量（见下方
+# 「低内存省内存配置」一节），已手动设置过的变量不覆盖。
 set -euo pipefail
 
 # 脚本所在目录的上一级即 mineru-service 根目录，本体可执行文件在其 .venv。
@@ -102,6 +104,44 @@ elif [[ "${RUNTIME_MODE}" == "gpu" ]]; then
   DEFAULT_MAX_PAGES=1000
 fi
 
+# ---------- 低内存省内存配置 ----------
+# 背景：开发机 1.9Gi 且主服务/适配层/MySQL/Redis 同机，1.7MB 快速档
+# PDF 也在表格方向检测阶段 OOM 被 Killed。以下开关均经 MinerU 4.5.4
+# 本体包源码核对（非猜测）：
+#   MINERU_PROCESSING_WINDOW_SIZE 处理窗口页数，默认 64；调小到 8 后
+#     每窗口驻留的页图与中间结果大减，峰值内存随之下降。质量影响：
+#     跨窗口的跨页表格合并/标题连续性在窗口边界可能被切开，长文档
+#     边界处表格完整性略降；单页内容识别不受影响。
+#   MINERU_INTRA_OP_NUM_THREADS ONNX 算子内线程，默认 4；2 核机器
+#     设 2 避免超额线程各自占 arena。质量无影响，速度可能略变。
+#   MINERU_INTER_OP_NUM_THREADS ONNX 算子间线程，默认即 1，显式写明。
+#   MINERU_CPU_NUM_THREADS / OMP_NUM_THREADS / MKL_NUM_THREADS
+#     CPU 线程上限统一 2，与核数对齐。质量无影响。
+#   MINERU_MALLOC_TRIM=1 每窗口后把空闲堆页归还系统（本体默认关），
+#     降低长任务内存水位。质量无影响，略增回收开销。
+#   MINERU_MAX_CONCURRENT_WINDOWS=1 禁止双窗口并发（CPU 本就不开，
+#     显式写明防误开）。质量无影响。
+#   MALLOC_ARENA_MAX=2 glibc 线程 arena 上限（系统级，非 MinerU 开关），
+#     防多线程 arena 碎片把 RSS 撑高。质量无影响。
+# 查无的开关：表格识别没有关闭开关（api-server 只有
+# --disable-image-analysis 关图片分析，会降图片理解质量且不解决表格
+# 阶段内存，故不用）；ONNX arena 无环境变量，本体已固定
+# kSameAsRequested 省内存策略，表格 UNet 会话已关 cpu_mem_arena。
+# 只补未设置的变量，手动设置优先；内存充足/GPU 机不注入，保持默认。
+LOW_MEMORY=0
+if [[ "${MEM_AVAILABLE_MIB}" -gt 0 && "${MEM_AVAILABLE_MIB}" -lt 4096 ]]; then
+  LOW_MEMORY=1
+  export MINERU_PROCESSING_WINDOW_SIZE="${MINERU_PROCESSING_WINDOW_SIZE:-8}"
+  export MINERU_INTRA_OP_NUM_THREADS="${MINERU_INTRA_OP_NUM_THREADS:-2}"
+  export MINERU_INTER_OP_NUM_THREADS="${MINERU_INTER_OP_NUM_THREADS:-1}"
+  export MINERU_CPU_NUM_THREADS="${MINERU_CPU_NUM_THREADS:-2}"
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+  export MKL_NUM_THREADS="${MKL_NUM_THREADS:-2}"
+  export MINERU_MALLOC_TRIM="${MINERU_MALLOC_TRIM:-1}"
+  export MINERU_MAX_CONCURRENT_WINDOWS="${MINERU_MAX_CONCURRENT_WINDOWS:-1}"
+  export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+fi
+
 # 最终档位与护栏：环境变量优先，未设用上面判定值。
 TIER="${SAVA_MINERU_TIER:-${DEFAULT_TIER}}"
 MAX_PAGES="${SAVA_MINERU_MAX_MODEL_PAGES:-${DEFAULT_MAX_PAGES}}"
@@ -113,6 +153,9 @@ echo "== MinerU 本体启动判定 =="
 echo "运行模式：${RUNTIME_MODE}（${MODE_REASON}）"
 echo "可用内存：${MEM_AVAILABLE_MIB}MiB"
 echo "本体档位：${TIER}；建议页数护栏：${MAX_PAGES} 页（适配层请同步 SAVA_MINERU_MAX_MODEL_PAGES=${MAX_PAGES}、SAVA_MINERU_TIER_CEILING=${TIER}）"
+if [[ "${LOW_MEMORY}" == "1" ]]; then
+  echo "低内存省内存配置：窗口 ${MINERU_PROCESSING_WINDOW_SIZE} 页、ONNX 线程 ${MINERU_INTRA_OP_NUM_THREADS}/${MINERU_INTER_OP_NUM_THREADS}、CPU 线程 ${MINERU_CPU_NUM_THREADS}、malloc_trim ${MINERU_MALLOC_TRIM}、并发窗口 ${MINERU_MAX_CONCURRENT_WINDOWS}、arena 上限 ${MALLOC_ARENA_MAX}"
+fi
 if [[ -n "${MEMORY_WARNING}" ]]; then
   echo "警告：${MEMORY_WARNING}" >&2
 fi
@@ -140,4 +183,5 @@ export SAVA_MINERU_RUNTIME_MODE="${RUNTIME_MODE}"
 
 echo "启动 MinerU 本体：${HOST}:${PORT}，档位 ${TIER}（终端不要关，Ctrl+C 停止）"
 cd "${SERVICE_ROOT}"
-exec "${MINERU_KIT}" api-server --host "${HOST}" --port "${PORT}" --tier "${TIER}"
+# --concurrency 1 与本体默认值一致，显式写明：同机内存紧张时绝不并发解析。
+exec "${MINERU_KIT}" api-server --host "${HOST}" --port "${PORT}" --tier "${TIER}" --concurrency 1

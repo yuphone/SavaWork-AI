@@ -10,6 +10,8 @@ from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 
+from pypdf import PdfReader
+
 from app.config import Settings
 from app.failures import ParseFailure, classify_mineru_error
 from app.main_client import PROTOCOL_VERSION, MainServiceClient, MainServiceError, ParseTaskDetail
@@ -80,9 +82,10 @@ def check_file_integrity(extension: str, data: bytes) -> None:
         # PDF 头应在文件前 1024 字节内出现
         if b"%PDF-" not in data[:1024]:
             raise ParseFailure("FILE_CORRUPTED", "文件不是合法 PDF，文件头缺失")
-        # 加密 PDF 尾部字典带 /Encrypt 引用，无密码无法解析
-        if b"/Encrypt" in data:
-            raise ParseFailure("FILE_ENCRYPTED", "PDF 已加密，需要打开密码才能解析")
+        # 带 /Encrypt 不等于需要打开密码：厂商手册常设所有者密码限制复制/打印，
+        # 打开密码（用户密码）为空，普通阅读器与 MinerU 都能直接打开，
+        # 必须试空密码解密后再定性，不能见 /Encrypt 就判死
+        _check_pdf_open_password(data)
         return
     if extension in OOXML_MAIN_PARTS:
         # 加密 OOXML 是 OLE 容器而非 ZIP
@@ -102,6 +105,37 @@ def check_file_integrity(extension: str, data: bytes) -> None:
         # 文本里大量 NUL 字节说明是二进制文件伪装成文本
         if data.count(b"\x00") > max(1, len(data) // 100):
             raise ParseFailure("FILE_CORRUPTED", "文本文件含大量二进制内容，文件已损坏")
+
+
+def _check_pdf_open_password(data: bytes) -> None:
+    """核查 PDF 是否真的需要打开密码。
+
+    入参 data: PDF 文件字节。
+    出参：无；无加密、空密码可解、或无法确证时直接返回，继续走 MinerU。
+    异常：确证空密码解不开（真设了打开密码）时抛 ParseFailure(FILE_ENCRYPTED)。
+    说明：所有者密码加密（限制复制/打印、打开密码为空）空密码解密成功，
+    原文件直接送 MinerU 解析，不改写文件；pypdf 读不了或缺 AES 组件
+    （AES-256 需 cryptography）无法确证时不误判，放行由 MinerU 尝试，
+    MinerU 若报密码错误再由失败归类映射为 FILE_ENCRYPTED。
+    """
+    # 尾部字典无 /Encrypt 引用：未加密，直接通过
+    if b"/Encrypt" not in data:
+        return
+    try:
+        # strict=False 容忍厂商手册常见的交叉引用小毛病，只为读加密字典
+        reader = PdfReader(BytesIO(data), strict=False)
+        # /Encrypt 只是正文或元数据里的字样、实际未加密：通过
+        if not reader.is_encrypted:
+            return
+        # 试空密码：返回值非零（用户密码或所有者密码命中）说明打开密码为空
+        if reader.decrypt(""):
+            logger.info("PDF 为所有者密码加密且打开密码为空，按可解析继续送 MinerU")
+            return
+    except Exception as exc:  # 无法确证不误判，交 MinerU 实测
+        logger.warning("PDF 加密状态无法确证（%s），放行由 MinerU 尝试解析", exc)
+        return
+    # 空密码明确解不开：真设了打开密码，无密码无法解析
+    raise ParseFailure("FILE_ENCRYPTED", "PDF 已加密，需要打开密码才能解析")
 
 
 class ParsePipeline:

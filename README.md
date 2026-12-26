@@ -47,6 +47,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [MinerU 主服务对接实现说明](docs/serve/mineru-integration-plan.md) | 派任务、签名下载、结果回推、元素落库、摘要异步补、同机与独立 GPU 机两种部署配置 |
 | [执行 MinerU 解析对接增量 SQL](docs/serve/run-parse-sql.md) | 服务器拉代码、备份、执行 006 增量、验证摘要状态与元素任务字段 |
 | [MinerU 主服务对接部署联调](docs/serve/run-parse-integration.md) | 两端 .env 配置、启动顺序、健康检查、开发机 CPU 小文件页面五步验证与回报清单 |
+| [MinerU 解析改走远程 GPU 机](docs/serve/run-parse-gpu-remote.md) | 腾讯云主服务经 SSH 隧道连 muliao GPU 机解析，两端 .env、隧道方向、启动顺序、健康检查与失败对照 |
 
 ## 目录结构
 

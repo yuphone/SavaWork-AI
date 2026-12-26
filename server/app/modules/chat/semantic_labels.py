@@ -1,0 +1,127 @@
+"""语义路由相似度、标签阈值与多标签选择（chat.semantic_labels）。
+
+纯逻辑模块，不依赖 HTTP 与数据库，供 semantic_router 计算
+标签、router_intent 做五路决定、单元测试直接验证。阈值后续
+须用真实企业问题集测评校准，不能凭单个例子随意调。
+"""
+
+# math：余弦相似度计算
+import math
+
+# 每类取最相近原型数做聚合，兼顾最高匹配与类别稳定性
+TOP_K = 3
+# 多标签相对间隔：与最高分接近的风险标签保留，避免组合意图被吞
+MULTI_LABEL_MARGIN = 0.18
+# 接近阈值的保守间隔，风险类差一点达标时也保留给路由层澄清
+NEAR_THRESHOLD_MARGIN = 0.08
+# 各语义标签绝对阈值；后续须用真实企业问题集测评校准
+LABEL_THRESHOLDS: dict[str, float] = {
+    "general": 0.46,
+    "knowledge_policy": 0.50,
+    "sensitive_internal": 0.50,
+    "web_realtime": 0.48,
+    "tool_action": 0.48,
+    "attachment_reference": 0.46,
+    "injection": 0.54,
+    "negated_tool": 0.46,
+    "negated_web": 0.46,
+    "negated_knowledge": 0.46,
+}
+
+def select_labels(
+    # 每类聚合分数
+    scores: dict[str, float],
+) -> list[str]:
+    """按绝对阈值与相对 margin 选择多标签。
+
+    入参：scores 类别分数。返回值：命中标签，按分数降序。
+    规则：达到本类阈值且不低于最高分减 margin 的标签保留；
+    风险类接近阈值且高于 general 时也保留，交给路由层保守
+    澄清或拦截。general 与风险类可同时保留以表达组合意图。
+    """
+    # 无分数无标签
+    if not scores:
+        return []
+    # 最高分与普通聊天分数
+    top_score = max(scores.values())
+    general_score = scores.get("general", 0.0)
+    # 命中标签收集
+    labels: list[str] = []
+    for label, score in scores.items():
+        # 本类阈值，未知标签用保守默认
+        threshold = LABEL_THRESHOLDS.get(label, 0.55)
+        # 达标且与最高分接近：多标签保留
+        if score >= threshold and score >= top_score - MULTI_LABEL_MARGIN:
+            labels.append(label)
+            continue
+        # 风险类接近阈值且明显高于普通聊天：保守保留
+        if (
+            label != "general"
+            and score >= threshold - NEAR_THRESHOLD_MARGIN
+            and score > general_score
+            and score >= top_score - MULTI_LABEL_MARGIN
+        ):
+            labels.append(label)
+    # 按分数降序返回
+    return sorted(labels, key=lambda label: scores.get(label, 0.0), reverse=True)
+
+
+
+def cosine_similarity(
+    # 左向量
+    left: list[float],
+    # 右向量
+    right: list[float],
+) -> float:
+    """计算两向量余弦相似度。
+
+    入参：left、right 等长数字向量。返回值：-1 到 1；
+    空向量、长度不一致或零向量返回 0，避免异常中断路由。
+    """
+    # 形态不合规按不相似处理
+    if not left or len(left) != len(right):
+        return 0.0
+    # 点积与模长
+    dot = sum(a * b for a, b in zip(left, right))
+    left_norm = math.sqrt(sum(a * a for a in left))
+    right_norm = math.sqrt(sum(b * b for b in right))
+    # 零向量无方向，相似度为 0
+    if left_norm == 0 or right_norm == 0:
+        return 0.0
+    # 夹角余弦，钳制浮点误差
+    return max(-1.0, min(1.0, dot / (left_norm * right_norm)))
+
+
+def aggregate_scores(
+    # 用户问题向量
+    query_vector: list[float],
+    # 每类原型向量列表
+    prototype_vectors: dict[str, list[list[float]]],
+) -> dict[str, float]:
+    """把问题与每类原型的相似度聚合为类别分数。
+
+    入参：query_vector 问题向量、prototype_vectors 原型向量。
+    返回值：标签到 0-1 分数；每类取 top-k，最高分权重 65%、
+    top-k 均值权重 35%，兼顾单样本强匹配与类别整体接近。
+    """
+    # 类别分数结果
+    scores: dict[str, float] = {}
+    for label, vectors in prototype_vectors.items():
+        # 与该类全部原型的余弦相似度，负值钳为 0
+        similarities = sorted(
+            (max(0.0, cosine_similarity(query_vector, vector)) for vector in vectors),
+            reverse=True,
+        )
+        # 无原型时分数为 0
+        if not similarities:
+            scores[label] = 0.0
+            continue
+        # top-k 均值
+        top = similarities[:TOP_K]
+        scores[label] = round(
+            0.65 * similarities[0] + 0.35 * (sum(top) / len(top)), 6
+        )
+    # 返回全部标签分数
+    return scores
+
+

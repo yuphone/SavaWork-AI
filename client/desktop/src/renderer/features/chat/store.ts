@@ -1,288 +1,801 @@
 /**
- * 聊天 / 任务 store：管理会话列表、当前会话、消息流与流式生成状态。
+ * 聊天/任务 store：服务端会话、消息历史与回答流的唯一状态来源。
  *
- * 当前为演示实现：会话与历史消息是内置样例数据，发送后按关键词匹配出
- * 预置回答，再用定时器逐字吐出模拟流式输出。正式版接入服务端后，
- * 这里应改为调用接口拉会话/消息、订阅 SSE 流式回答，
- * 对外暴露的状态与 action 接口尽量保持不变，页面层无需改动。
+ * 职责：会话列表/搜索/新建/详情/重命名/删除、消息游标历史、发送、
+ * 带鉴权 SSE 订阅与断线重连、停止、重新生成、修改问题、评分和摘要查看。
+ * 页面只渲染这里的状态并转发用户动作，不直接拼接口地址、不处理令牌。
+ * 切换会话只断开本地订阅，不停止服务端生成；切回时按生成中回答标识恢复。
+ * 发送、重新生成、修改问题都带客户端幂等键，网络失败后原样重试复用同一键，
+ * 避免重复落库与重复调用模型。
  */
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
-import { i18n } from '@/i18n'
+import { computed, ref } from 'vue'
+import { ApiError } from '@/lib/api/client'
+import {
+  createConversation,
+  deleteConversation,
+  editMessage,
+  getContextSummary,
+  getConversation,
+  listConversations,
+  listMessages,
+  rateMessage,
+  regenerateMessage,
+  renameConversation,
+  sendMessage,
+  stopMessage,
+  subscribeMessageStream,
+  type ChatMessage,
+  type ContextSummaryDetail,
+  type Conversation,
+  type ConversationKind,
+  type PermissionMode,
+  type RouteResult,
+  type StreamEvent,
+} from '@/lib/api/chat'
+import { useAuthStore } from '@/features/auth/store'
+import { useModelsStore } from './modelStore'
 
-/** 会话列表中的一条会话（聊天或任务），左侧列表与当前会话切换都以它为单位。 */
-export interface Conv {
-  /** 会话唯一标识；演示数据为 c1~c5，新建会话用时间戳生成，列表渲染与选中态都靠它对齐。 */
-  id: string
-  /** 会话类型：「聊天」为随问随答，「任务」为多 Agent 执行并交付，决定输入框与任务状态条的形态。 */
-  kind: '聊天' | '任务'
-  /** 会话标题，显示在左侧列表；新建时为占位名，用户可双击重命名。 */
-  title: string
-  /** 最近活跃时间的展示文案（如「今天 14:32:08」「刚刚」），仅用于列表显示，不参与排序。 */
-  time: string
+/** 会话条目别名：与契约 Conversation 同形，供会话列表组件引用。 */
+export type Conv = Conversation
+/** 消息别名：与契约 ChatMessage 同形，供聊天页引用。 */
+export type Msg = ChatMessage
+
+/** 发送选项：输入框工具行与模型选择组装后交给 store，再补幂等键组装契约请求。 */
+export interface ChatSendOptions {
+  /** 本次选用模型标识，来自可用模型列表。 */
+  modelId: string
+  /** 是否真实启用深度思考；仅模型支持时输入框才允许选中。 */
+  deepThinking: boolean
+  /** 是否选中智能搜索；选中才允许服务端联网。 */
+  smartSearch: boolean
+  /** 本地权限档位；第一版只记界面状态与审计。 */
+  permissionMode: PermissionMode
+  /** 工作区名称；本地路径不上传。 */
+  workspaceName: string
+  /** 已真实上传成功的附件标识列表。 */
+  attachmentIds: string[]
+  /** 修改问题时原用户消息标识；普通发送不传。 */
+  editMessageId?: string | undefined
+  /** 承接的待确认回答标识；点选确认选项时传。 */
+  replyToMessageId?: string
+  /** 选中的待确认选项标识；自由输入时不传。 */
+  confirmationOptionId?: string
 }
-/** 消息流中的一条消息，用户提问与 AI 回答共用同一结构，靠 who 区分左右气泡。 */
-export interface Msg {
-  /** 消息唯一标识，消息列表渲染的 key；由模块级自增序号 seq 分配。 */
-  id: number
-  /** 发送方：me 为当前用户，ai 为随应AI，决定气泡方向、头像与底部操作区。 */
-  who: 'me' | 'ai'
-  /** 发送方显示名（「我」/「随应AI」），显示在气泡上方。 */
-  name: string
-  /** 消息正文；AI 回答生成中会被定时器逐字追加，生成结束即为完整回答。 */
-  text: string
-  /** 回答出处/来源说明（如引用文件页码、联网来源）；有值时气泡下方显示出处并出现评分行，无值不显示。 */
-  src?: string
-  /** 特殊消息类型：apply 为无权限需申请（气泡内带一键申请按钮），modelerr 为模型超时（带重试/切换模型按钮）；普通消息不设。 */
-  kind?: 'apply' | 'modelerr'
-  /** 用户对该回答的评分（0~10 分）；未评分时不设，评分行据此高亮已选分数。 */
-  rating?: number
+
+/** 未确认成功的发送/重新生成请求：同签名重试复用幂等键，避免重复落库。 */
+interface PendingRequest {
+  /** 请求签名：会话、动作、目标消息与请求内容拼成的稳定字符串。 */
+  signature: string
+  /** 客户端幂等键，8–64 字。 */
+  clientRequestId: string
 }
-/** 消息 id 自增序号，模块级共享，保证同一会话内每条消息 id 不重复。 */
-let seq = 1
+
 /**
- * 构造一条消息的快捷函数，统一分配 id 并按发送方填显示名。
- * @param who 发送方：me 为用户，ai 为随应AI。
- * @param text 消息正文；AI 流式回答先传空串，之后逐字填充。
- * @param src 可选的出处说明，传入才写入消息（不传则消息无 src 字段）。
- * @returns 组装好的 Msg 对象。
+ * 生成客户端幂等键：优先 crypto.randomUUID，旧环境回落时间戳加随机数；
+ * 带 req_ 前缀且不超过契约 64 字上限。
+ * @returns 本次请求唯一的幂等键。
  */
-const m = (who: 'me' | 'ai', text: string, src?: string): Msg => ({
-  id: seq++,
-  who,
-  // 显示名按创建时的当前语言取词；页面展示层另按 who 映射，切换语言后也随之变化
-  name: who === 'me' ? i18n.global.t('chat.meName') : i18n.global.t('chat.aiName'),
-  text,
-  ...(src ? { src } : {}),
-})
-
-/**
- * 按会话类型与标题生成演示用的历史消息，打开已有会话时填充消息流。
- * 靠标题关键词区分场景（会议纪要、创始人、年假等），未命中时回落到报销咨询样例。
- * @param kind 会话类型：「聊天」或「任务」。
- * @param title 会话标题，用于匹配预置场景。
- * @returns 该会话的历史消息数组（每次调用重新生成，id 重新分配）。
- */
-function demoMessages(kind: string, title: string): Msg[] {
-  if (kind === '任务' && title.includes('会议纪要'))
-    return [
-      m('me', '帮我把昨天的产品评审会录音整理成会议纪要，待办单独列出来。'),
-      m(
-        'ai',
-        '好的，我先拆一下这个任务：\n① 转写会议录音\n② 提炼议题与结论\n③ 提取待办事项和负责人\n④ 生成纪要文档',
-        '状态：执行中 · 主 Agent 调度 2 个子 Agent 协作',
-      ),
-      m(
-        'ai',
-        '任务完成 ✅\n交付物：产品评审会纪要.md（已保存到工作区）\n结论：新版首页方案通过；待办 4 项，已标注负责人和截止时间。',
-        '事事有回应：状态、过程、交付物都在这里',
-      ),
-    ]
-  if (kind === '任务')
-    return [
-      m('me', '帮我把上季度的销售数据整理成汇总表，再做一页汇报要点。'),
-      m(
-        'ai',
-        '好的，我先拆一下这个任务：\n① 读取销售数据（工作区内）\n② 按月份和产品线汇总\n③ 生成汇总表文件\n④ 提炼一页汇报要点',
-        '状态：执行中 · 主 Agent 调度 2 个子 Agent 协作',
-      ),
-      m(
-        'ai',
-        '处理进度：\n✓ 数据整理完成：读取《销售数据.xlsx》1,248 条记录，已按月份和产品线汇总\n✓ 文档生成完成：汇总表和汇报要点已生成',
-      ),
-      m(
-        'ai',
-        '任务完成 ✅\n交付物：上季度销售汇总.xlsx、汇报要点.md（已保存到工作区）\n要点：总销售额环比 +12%，华东区增长最快，A 产品线占比最高。',
-        '事事有回应：状态、过程、交付物都在这里',
-      ),
-    ]
-  if (title.includes('创始人'))
-    return [
-      m('me', '我们公司的创始人是谁？'),
-      m(
-        'ai',
-        '公司创始人是王建国先生，2015 年创办公司，现任董事长。',
-        '出处：《公司简介.pdf》第 1 页 · 确定性问题，可读缓存加速',
-      ),
-    ]
-  if (title.includes('年假'))
-    return [
-      m('me', '年假怎么申请？需要提前多久？'),
-      m(
-        'ai',
-        '年假在 OA 系统里提交申请，直属领导审批即可；连续休 3 天以上需提前一周申请。您今年还剩 6 天年假。',
-        '出处：《考勤制度.docx》第 4 页',
-      ),
-    ]
-  return [
-    m('me', '公司报销流程是什么？单笔超过 5000 元怎么办？'),
-    m(
-      'ai',
-      '报销流程：1）填写报销单并附发票；2）直属领导审批；3）财务复核；4）每月 15 日统一打款。\n单笔超过 5000 元，需要部门负责人加签后才能进入财务复核。',
-      '出处：《报销制度.docx》第 2 页',
-    ),
-    m('me', '那发票丢了能报吗？'),
-    m(
-      'ai',
-      '制度里没有写发票丢失的处理办法，我不能编造。建议您问财务同事确认，或者我帮您把问题转给财务。',
-      '查不到时明确说明，不编造',
-    ),
-  ]
+function makeClientRequestId(): string {
+  /** uuid：随机 UUID 去连字符后的唯一串。 */
+  const uuid =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID().replaceAll('-', '')
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 18)}`
+  return `req_${uuid.slice(0, 32)}`
 }
 
+/**
+ * 可中断等待：SSE 退避期间切换/删除会话时立即结束，不让旧订阅继续重连。
+ * @param ms 等待毫秒数。
+ * @param signal 当前订阅取消信号。
+ * @returns 等待完成或取消时 resolve，取消不抛错。
+ */
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve()
+      return
+    }
+    /** timer：退避定时器句柄，取消时清除。 */
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer)
+        resolve()
+      },
+      { once: true },
+    )
+  })
+}
+
+/** 聊天 store 本体：ref 为 state、computed 为 getter、函数为 action。 */
 export const useChatStore = defineStore('chat', () => {
-  /** 全部会话列表（聊天与任务混排，左侧列表再按 kind 分组展示）；初始为 5 条演示会话，新建会话插到最前。 */
-  const convs = ref<Conv[]>([
-    { id: 'c1', kind: '聊天', title: '报销流程咨询', time: '今天 14:32:08' },
-    { id: 'c2', kind: '任务', title: '上季度销售汇总', time: '今天 11:05:41' },
-    { id: 'c3', kind: '聊天', title: '公司创始人是谁', time: '昨天 16:20:35' },
-    { id: 'c4', kind: '任务', title: '整理会议纪要', time: '昨天 10:08:12' },
-    { id: 'c5', kind: '聊天', title: '年假怎么申请', time: '2026-12-21 09:15:42' },
-  ])
-  /** 当前打开的会话 id，左侧列表据此高亮选中项；初始选中第一条演示会话。 */
-  const currentId = ref('c1')
-  /** 当前会话模式（随当前会话的 kind 切换）：决定顶栏标语、输入框占位文案与任务状态条是否显示。 */
-  const mode = ref<'聊天' | '任务'>('聊天')
-  /** 当前会话的消息流，按发送顺序排列；切换会话时整体替换，发送时在末尾追加。 */
-  const messages = ref<Msg[]>([])
-  /** 是否显示欢迎区（问候语+快捷问题）；空会话时为 true，一旦有消息或打开已有会话即隐藏。 */
-  const showWelcome = ref(true)
-  /** AI 是否正在流式生成回答；为 true 时输入框出现「停止生成」，且未出字的新回答不显示底部操作区。 */
-  const generating = ref(false)
-  /** 最近一次发送的问题原文，供「重新生成」与模型超时重试时原样重发。 */
-  const lastQ = ref('')
-  /** 流式输出的定时器句柄；生成中持有，停止/完成时清除并置空，避免多条回答同时吐字。 */
-  let timer: ReturnType<typeof setInterval> | undefined
+  /** 会话列表：服务端按最近消息时间倒序，搜索时为 keyword 过滤结果。 */
+  const convs = ref<Conversation[]>([])
+  /** 当前打开会话详情；搜索过滤掉当前会话时仍保留，不丢消息流。 */
+  const currentConversation = ref<Conversation | null>(null)
+  /** 当前会话消息流：只含当前有效分支，按时间正序。 */
+  const messages = ref<ChatMessage[]>([])
+  /** 当前搜索关键词：服务端只按标题匹配。 */
+  const keyword = ref('')
+  /** 无当前会话时欢迎区待新建类型。 */
+  const pendingKind = ref<ConversationKind>('chat')
+  /** 会话列表加载中标记。 */
+  const listLoading = ref(false)
+  /** 当前会话消息加载中标记。 */
+  const messagesLoading = ref(false)
+  /** 更早历史加载中标记，防重复请求同一游标。 */
+  const olderLoading = ref(false)
+  /** 新建会话请求进行中标记，防重复创建空会话。 */
+  const creating = ref(false)
+  /** 发送/重新生成/修改问题请求进行中标记。 */
+  const sending = ref(false)
+  /** 停止生成请求进行中标记。 */
+  const stopping = ref(false)
+  /** 是否已完成首次初始化；重复进入只刷新列表。 */
+  const initialized = ref(false)
+  /** 是否还有更早消息。 */
+  const hasMore = ref(false)
+  /** 下一页游标，不透明字符串原样传回。 */
+  const nextCursor = ref<string | undefined>(undefined)
+  /** 当前生成阶段文案，来自 SSE progressLabel/route.statusLabel。 */
+  const progressLabel = ref('')
+  /** 当前生成路线，来自 SSE route。 */
+  const currentRoute = ref<RouteResult | null>(null)
+  /** 最近一次流订阅错误原始消息；不把回答误标失败。 */
+  const streamError = ref('')
+  /** 打开会话序号：快速切换只认最后一次结果。 */
+  let openSeq = 0
+  /** 当前 SSE 订阅取消控制器。 */
+  let streamController: AbortController | null = null
+  /** 当前 SSE 订阅序号：旧订阅迟到事件不写入新会话。 */
+  let streamSeq = 0
+  /** 每条回答最后收到的事件序号：重连断点与去重依据。 */
+  const lastEventIds = new Map<string, number>()
+  /** 未确认成功请求的幂等记录；成功后清空。 */
+  let pendingRequest: PendingRequest | null = null
+
+  /** 当前会话标识；无当前会话时为空串。 */
+  const currentId = computed(() => currentConversation.value?.id ?? '')
+  /** 当前模式：有会话按 kind，无会话按待新建类型。 */
+  const mode = computed<ConversationKind>(
+    () => currentConversation.value?.kind ?? pendingKind.value,
+  )
+  /** 当前生成中回答标识：优先会话详情，其次消息流 generating 回答。 */
+  const generatingMessageId = computed(
+    () =>
+      currentConversation.value?.generatingMessageId ??
+      messages.value.find((m) => m.role === 'assistant' && m.status === 'generating')?.id ??
+      '',
+  )
+  /** 当前会话是否有回答生成中。 */
+  const generating = computed(() => Boolean(generatingMessageId.value))
+  /** 是否显示欢迎区：无当前会话，或当前会话尚无消息且不在加载。 */
+  const showWelcome = computed(
+    () => !messagesLoading.value && (!currentConversation.value || messages.value.length === 0),
+  )
 
   /**
-   * 打开一条已有会话：切换选中态与模式，并载入该会话的历史消息。
-   * @param c 被点击的会话对象（来自左侧列表）。
+   * 按最近消息时间（无消息按创建时间）倒序排列，与服务端排序一致。
+   * @param list 待排序会话列表，原地排序。
+   * @returns 排序后的同一列表。
    */
-  function openConv(c: Conv): void {
-    currentId.value = c.id
-    mode.value = c.kind
-    showWelcome.value = false
-    messages.value = demoMessages(c.kind, c.title)
-  }
-  /**
-   * 新建一条空会话并立即打开：插入列表最前，消息清空并回到欢迎区。
-   * @param kind 新会话类型：「聊天」或「任务」，决定占位标题与当前模式。
-   */
-  function newConv(kind: '聊天' | '任务'): void {
-    /** 新建的会话对象；id 用当前时间戳保证不与演示数据重复，时间为「刚刚」。 */
-    const c: Conv = {
-      id: `c${Date.now()}`,
-      kind,
-      // 默认标题与相对时间是界面生成的文案，按新建时的当前语言取词；标题之后即用户数据可重命名
-      title:
-        kind === '任务' ? i18n.global.t('chat.newTaskTitle') : i18n.global.t('chat.newChatTitle'),
-      time: i18n.global.t('chat.justNow'),
-    }
-    convs.value.unshift(c)
-    currentId.value = c.id
-    mode.value = kind
-    messages.value = []
-    showWelcome.value = true
-  }
-  /** 往当前消息流追加一条自动化定时任务的执行结果通知（演示：每日销售汇总），并隐藏欢迎区。 */
-  function pushAutoMsg(): void {
-    showWelcome.value = false
-    // 系统通知句式按当前语言取词（其中的演示数字随句式一并维护在语言包）
-    messages.value.push(
-      m('ai', i18n.global.t('chat.autoTaskMsg'), i18n.global.t('chat.autoTaskSrc')),
+  function sortConversations(list: Conversation[]): Conversation[] {
+    return list.sort((a, b) =>
+      (b.lastMessageAt ?? b.createdAt).localeCompare(a.lastMessageAt ?? a.createdAt),
     )
   }
-  /** 停止流式生成：清掉吐字定时器并复位生成状态；已吐出的部分回答保留在消息中。 */
-  function stopGen(): void {
-    if (timer) clearInterval(timer)
-    timer = undefined
-    generating.value = false
-  }
+
   /**
-   * 发送一条问题并生成回答（演示实现）：
-   * 先把问题（含附件名）追加进消息流，再按关键词与选项匹配预置回答，
-   * 最后用定时器每 24ms 吐 3 个字模拟流式输出，吐完才补上出处与特殊类型标记。
-   * 匹配顺序即优先级：模型超时 > 需联网未开智能搜索 > 天气 > 无权限 > 已知知识 > 需澄清 > 兜底。
-   * @param q 问题原文（输入框已去首尾空格）。
-   * @param opts 本次发送的选项：web 是否选中智能搜索（联网），deep 是否选中深度思考，attachments 附件文件名列表。
+   * 把会话写入列表与当前详情：存在则替换，不存在则插入并重排。
+   * @param conversation 服务端返回的会话条目。
    */
-  function send(q: string, opts: { web: boolean; deep: boolean; attachments: string[] }): void {
-    lastQ.value = q
-    showWelcome.value = false
-    messages.value.push(
-      m(
-        'me',
-        q +
-          (opts.attachments.length
-            ? i18n.global.t('chat.attachmentsSuffix', {
-                names: opts.attachments.join(i18n.global.t('chat.attachmentSep')),
-              })
-            : ''),
-      ),
-    )
-    /** 匹配出的完整回答正文，流式吐字的数据源。 */
-    let ans: string
-    /** 回答出处说明，生成结束后才写入消息，避免吐字途中先露出出处。 */
-    let src = ''
-    /** 回答的特殊类型（申请权限/模型超时），生成结束后才写入消息以便按钮随完整回答出现。 */
-    let kind: Msg['kind']
-    if (/模型连不上|超时|timed out|timeout/i.test(q)) {
-      ans = '模型响应超时，已停止等待。您可以重试，或切换其他模型。'
-      kind = 'modelerr'
-    } else if (/天气|新闻|股票|路况|weather|news|stock|traffic/i.test(q) && !opts.web)
-      ans =
-        '这个问题需要实时信息，当前未选中智能搜索、不能联网。请先选中下方「智能搜索」，我再继续为您处理。'
-    else if (/天气|weather/i.test(q)) {
-      ans = '今天多云，18–26℃，适合出行。（联网实时数据，原型演示）'
-      src = '来源：联网搜索结果链接'
-    } else if (/财务报表|financial report/i.test(q)) {
-      ans = '当前该信息您没有权限读取，您可以先向管理员进行权限申请。'
-      kind = 'apply'
-    } else if (/创始人|founder|founded/i.test(q)) {
-      ans =
-        '我们公司的创始人是王建国，2015 年创办公司，现任董事长。（确定性问题，可读缓存快速回答）'
-      src = '出处：《公司简介.pdf》第 1 页'
-    } else if (/报销|reimburs/i.test(q)) {
-      ans =
-        '报销流程：1）填写报销单并附发票；2）直属领导审批；3）财务复核；4）每月 15 日统一打款。单笔超过 5000 元需部门负责人加签。'
-      src = '出处：《报销制度.docx》第 2 页'
-    } else if (/订单|退换|order|return/i.test(q))
-      ans =
-        '我先帮您确认一下：您说的是哪一笔订单？可以告诉我订单号，或者从最近订单里选：1）上周的办公用品订单；2）本月的设备订单。'
-    else {
-      ans =
-        '已收到。我先在您有权限的内部资料里检索；如果查不到，我会明确告诉您，不会编造。' +
-        (opts.deep ? '（深度思考模式）' : '')
-      src = '出处：企业资料库检索结果'
+  function upsertConversation(conversation: Conversation): void {
+    /** index：列表中同标识会话下标。 */
+    const index = convs.value.findIndex((c) => c.id === conversation.id)
+    if (index >= 0) convs.value.splice(index, 1, conversation)
+    else convs.value.push(conversation)
+    sortConversations(convs.value)
+    if (currentConversation.value?.id === conversation.id) {
+      currentConversation.value = conversation
     }
-    /** 占位 AI 消息：先以空正文入列，定时器往它的 text 里逐字填充，页面靠响应式自动刷新。 */
-    const ai = m('ai', '')
-    messages.value.push(ai)
-    generating.value = true
-    /** 已吐出的字符数，定时器每拍加 3，直到覆盖完整回答。 */
-    let i = 0
-    timer = setInterval(() => {
-      i += 3
-      ai.text = ans.slice(0, i)
-      if (i >= ans.length) {
-        stopGen()
-        if (src) ai.src = src
-        if (kind) ai.kind = kind
+  }
+
+  /**
+   * 把消息写入当前消息流：同标识替换终态校正，不存在则追加；不串其他会话。
+   * @param message 服务端消息或 SSE 终态完整消息。
+   */
+  function upsertMessage(message: ChatMessage): void {
+    if (message.conversationId !== currentId.value) return
+    /** index：消息流中同标识消息下标。 */
+    const index = messages.value.findIndex((m) => m.id === message.id)
+    if (index >= 0) messages.value.splice(index, 1, message)
+    else messages.value.push(message)
+  }
+
+  /** 断开当前 SSE 本地订阅：只 abort fetch，不停止服务端生成。 */
+  function disconnectStream(): void {
+    streamSeq += 1
+    streamController?.abort()
+    streamController = null
+    progressLabel.value = ''
+    currentRoute.value = null
+  }
+
+  /**
+   * 拉取会话列表全部分页：每页 100 条顺序拉完，搜索词服务端过滤；
+   * 失败保留旧列表并抛错。
+   * @param searchKeyword 标题搜索词；不传沿用当前 keyword。
+   * @returns 本次完整会话列表。
+   * @throws ApiError：401 登录失效、status 0 不可达。
+   */
+  async function loadConversations(searchKeyword?: string): Promise<Conversation[]> {
+    if (searchKeyword !== undefined) keyword.value = searchKeyword
+    listLoading.value = true
+    try {
+      /** all：逐页累计的会话条目。 */
+      const all: Conversation[] = []
+      /** page：当前请求页码。 */
+      let page = 1
+      /** total：服务端总条数，首页后确定。 */
+      let total = Number.POSITIVE_INFINITY
+      while (all.length < total) {
+        /** result：本页会话与分页信息。 */
+        const result = await listConversations({ keyword: keyword.value, page, pageSize: 100 })
+        total = result.total
+        all.push(...result.items)
+        if (!result.items.length) break
+        page += 1
       }
-    }, 24)
+      // 空会话前端兜底去重：同类型只显示最新一条，防旧列表残留
+      const seenEmptyKinds = new Set<ConversationKind>()
+      const deduped = sortConversations(all).filter((conversation) => {
+        if (conversation.lastMessageAt) return true
+        if (seenEmptyKinds.has(conversation.kind)) return false
+        seenEmptyKinds.add(conversation.kind)
+        return true
+      })
+      convs.value = deduped
+      /** currentInList：结果中当前会话最新条目。 */
+      const currentInList = convs.value.find((c) => c.id === currentId.value)
+      if (currentInList) currentConversation.value = currentInList
+      return convs.value
+    } finally {
+      listLoading.value = false
+    }
   }
+
+  /**
+   * 打开会话：并行拉详情与最新消息页，恢复模型选择与生成中订阅。
+   * @param conversation 列表中的会话条目。
+   * @throws ApiError：404 非本人或不存在、401 登录失效。
+   */
+  async function openConv(conversation: Conversation): Promise<void> {
+    /** seq：本次打开序号，切换后旧结果失效。 */
+    const seq = ++openSeq
+    disconnectStream()
+    currentConversation.value = conversation
+    pendingKind.value = conversation.kind
+    messages.value = []
+    hasMore.value = false
+    nextCursor.value = undefined
+    streamError.value = ''
+    messagesLoading.value = true
+    try {
+      /** detail：会话详情；page：最新消息页。 */
+      const [detail, page] = await Promise.all([
+        getConversation(conversation.id),
+        listMessages(conversation.id),
+      ])
+      if (seq !== openSeq) return
+      upsertConversation(detail)
+      currentConversation.value = detail
+      messages.value = page.items
+      hasMore.value = page.hasMore
+      nextCursor.value = page.nextCursor
+      if (detail.modelId) useModelsStore().select(detail.modelId)
+      if (generatingMessageId.value) void subscribeLoop(generatingMessageId.value, detail.id)
+    } finally {
+      if (seq === openSeq) messagesLoading.value = false
+    }
+  }
+
+  /**
+   * 首次进入初始化：拉列表并打开最近会话；无会话只显示欢迎区不预创建。
+   * 重复调用只刷新列表，切语言不丢当前会话与消息。
+   * @throws ApiError：列表或首个会话拉取失败。
+   */
+  async function initialize(): Promise<void> {
+    /** list：本次会话列表。 */
+    const list = await loadConversations(initialized.value ? undefined : '')
+    if (initialized.value) return
+    initialized.value = true
+    if (list.length) await openConv(list[0]!)
+  }
+
+  /**
+   * 按标题搜索会话：服务端 keyword 查询，清空恢复完整列表。
+   * @param searchKeyword 标题搜索词。
+   * @throws ApiError：401 登录失效、status 0 不可达。
+   */
+  async function search(searchKeyword: string): Promise<void> {
+    await loadConversations(searchKeyword)
+  }
+
+  /**
+   * 加载更早一页消息拼到头部：游标原样传回，按标识去重。
+   * @returns 是否实际加载了更早消息。
+   * @throws ApiError：404 会话不存在、401 登录失效。
+   */
+  async function loadOlder(): Promise<boolean> {
+    if (!currentId.value || !hasMore.value || olderLoading.value) return false
+    /** conversationId：发起加载时的会话。 */
+    const conversationId = currentId.value
+    olderLoading.value = true
+    try {
+      /** page：更早一页消息。 */
+      const page = await listMessages(conversationId, nextCursor.value)
+      if (conversationId !== currentId.value) return false
+      /** knownIds：当前消息标识集合。 */
+      const knownIds = new Set(messages.value.map((m) => m.id))
+      /** older：尚未展示的更早消息。 */
+      const older = page.items.filter((m) => !knownIds.has(m.id))
+      messages.value = [...older, ...messages.value]
+      hasMore.value = page.hasMore
+      nextCursor.value = page.nextCursor
+      return older.length > 0
+    } finally {
+      olderLoading.value = false
+    }
+  }
+
+  /**
+   * 新建并打开空会话：服务端成功后插入列表并打开，创建中防重复。
+   * @param kind 会话类型。
+   * @returns 已创建并打开的会话。
+   * @throws ApiError：409 重复点击、400 参数不合法、401 登录失效。
+   */
+  async function newConv(kind: ConversationKind): Promise<Conversation> {
+    if (creating.value) throw new ApiError(409, 'CREATING', 'creating')
+    creating.value = true
+    try {
+      /** conversation：服务端创建的空会话。 */
+      const conversation = await createConversation(kind)
+      // 重新拉完整列表，清掉服务端已逻辑删除的历史多余空会话残影
+      await loadConversations('')
+      upsertConversation(conversation)
+      disconnectStream()
+      openSeq += 1
+      currentConversation.value = conversation
+      pendingKind.value = kind
+      messages.value = []
+      hasMore.value = false
+      nextCursor.value = undefined
+      initialized.value = true
+      return conversation
+    } finally {
+      creating.value = false
+    }
+  }
+
+  /**
+   * 重命名会话：服务端保存后同步列表与当前详情，失败抛错供恢复原标题。
+   * @param conversation 待重命名会话。
+   * @param title 新标题。
+   * @returns 重命名后的会话。
+   * @throws ApiError：400 标题不合法、404 不存在。
+   */
+  async function renameConv(conversation: Conversation, title: string): Promise<Conversation> {
+    /** updated：服务端重命名后会话。 */
+    const updated = await renameConversation(conversation.id, title.trim())
+    upsertConversation(updated)
+    return updated
+  }
+
+  /**
+   * 删除会话：服务端逻辑删除；删当前会话后打开下一条或回欢迎区。
+   * @param conversation 待删除会话。
+   * @throws ApiError：404 不存在、401 登录失效。
+   */
+  async function deleteConv(conversation: Conversation): Promise<void> {
+    /** wasCurrent：删除的是否为当前会话。 */
+    const wasCurrent = conversation.id === currentId.value
+    await deleteConversation(conversation.id)
+    convs.value = convs.value.filter((c) => c.id !== conversation.id)
+    if (!wasCurrent) return
+    disconnectStream()
+    openSeq += 1
+    currentConversation.value = null
+    messages.value = []
+    hasMore.value = false
+    nextCursor.value = undefined
+    /** next：删除后下一条最近会话。 */
+    const next = convs.value[0]
+    if (next) await openConv(next)
+  }
+
+  /**
+   * 取或生成幂等键：同签名失败重试复用，内容变化生成新键。
+   * @param signature 请求签名。
+   * @returns clientRequestId。
+   */
+  function clientRequestIdFor(signature: string): string {
+    if (pendingRequest?.signature === signature) return pendingRequest.clientRequestId
+    /** clientRequestId：新生成幂等键。 */
+    const clientRequestId = makeClientRequestId()
+    pendingRequest = { signature, clientRequestId }
+    return clientRequestId
+  }
+
+  /**
+   * 发送或修改问题：无当前会话先创建；成功后消息入流并订阅 SSE。
+   * 修改问题时新问答替换原提问及其后旧分支展示。
+   * @param content 提问正文，非空。
+   * @param options 模型、工具行、附件与编辑/承接标识。
+   * @throws ApiError：400 参数不合法、409 生成中冲突、404 会话不存在。
+   */
+  async function send(content: string, options: ChatSendOptions): Promise<void> {
+    if (sending.value) return
+    sending.value = true
+    try {
+      if (!currentConversation.value) await newConv(pendingKind.value)
+      /** conversation：发送目标会话。 */
+      const conversation = currentConversation.value!
+      /** signature：幂等签名，含附件与承接标识。 */
+      const signature = JSON.stringify({
+        action: options.editMessageId ? 'edit' : 'send',
+        conversationId: conversation.id,
+        content,
+        options,
+      })
+      /** request：契约发送请求。 */
+      const request = {
+        content,
+        modelId: options.modelId,
+        clientRequestId: clientRequestIdFor(signature),
+        deepThinking: options.deepThinking,
+        smartSearch: options.smartSearch,
+        permissionMode: options.permissionMode,
+        workspaceName: options.workspaceName,
+        attachmentIds: options.attachmentIds,
+        ...(options.replyToMessageId ? { replyToMessageId: options.replyToMessageId } : {}),
+        ...(options.confirmationOptionId
+          ? { confirmationOptionId: options.confirmationOptionId }
+          : {}),
+      }
+      /** result：服务端用户消息、生成中回答与标识。 */
+      const result = options.editMessageId
+        ? await editMessage(options.editMessageId, request)
+        : await sendMessage(conversation.id, request)
+      pendingRequest = null
+      if (options.editMessageId) {
+        /** editIndex：原提问下标，新问答从此替换旧分支。 */
+        const editIndex = messages.value.findIndex((m) => m.id === options.editMessageId)
+        if (editIndex >= 0) {
+          messages.value.splice(
+            editIndex,
+            messages.value.length - editIndex,
+            result.userMessage,
+            result.assistantMessage,
+          )
+        } else {
+          upsertMessage(result.userMessage)
+          upsertMessage(result.assistantMessage)
+        }
+      } else {
+        upsertMessage(result.userMessage)
+        upsertMessage(result.assistantMessage)
+      }
+      upsertConversation({
+        ...conversation,
+        modelId: options.modelId,
+        generatingMessageId: result.assistantMessageId,
+        lastMessageAt: result.userMessage.createdAt,
+        updatedAt: result.userMessage.createdAt,
+        ...(conversation.kind === 'task' ? { taskStatus: 'running' as const } : {}),
+      })
+      void subscribeLoop(result.assistantMessageId, conversation.id)
+    } finally {
+      sending.value = false
+    }
+  }
+
+  /**
+   * 重新生成回答：新回答原位替换旧回答并订阅新流。
+   * @param message 要重新生成的回答。
+   * @param options 当前模型与工具行选项。
+   * @throws ApiError：409 生成中冲突、400 选项不合法、404 不存在。
+   */
+  async function regenerate(message: ChatMessage, options: ChatSendOptions): Promise<void> {
+    if (sending.value || !currentConversation.value) return
+    sending.value = true
+    try {
+      /** signature：重新生成幂等签名。 */
+      const signature = JSON.stringify({ action: 'regenerate', messageId: message.id, options })
+      /** result：服务端新建生成中回答。 */
+      const result = await regenerateMessage(message.id, {
+        clientRequestId: clientRequestIdFor(signature),
+        modelId: options.modelId,
+        deepThinking: options.deepThinking,
+        smartSearch: options.smartSearch,
+        permissionMode: options.permissionMode,
+        workspaceName: options.workspaceName,
+      })
+      pendingRequest = null
+      /** index：旧回答下标。 */
+      const index = messages.value.findIndex((m) => m.id === message.id)
+      if (index >= 0) messages.value.splice(index, 1, result.assistantMessage)
+      else upsertMessage(result.assistantMessage)
+      /** conversation：当前会话。 */
+      const conversation = currentConversation.value
+      upsertConversation({
+        ...conversation,
+        modelId: options.modelId,
+        generatingMessageId: result.assistantMessageId,
+        ...(conversation.kind === 'task' ? { taskStatus: 'running' as const } : {}),
+      })
+      void subscribeLoop(result.assistantMessageId, conversation.id)
+    } finally {
+      sending.value = false
+    }
+  }
+
+  /**
+   * 停止当前生成：服务端取消并保留已生成部分，终态校正本地。
+   * @throws ApiError：404 回答不存在、401 登录失效。
+   */
+  async function stopGen(): Promise<void> {
+    /** messageId：当前生成中回答标识。 */
+    const messageId = generatingMessageId.value
+    if (!messageId || stopping.value) return
+    stopping.value = true
+    try {
+      /** stopped：服务端停止后终态消息。 */
+      const stopped = await stopMessage(messageId)
+      disconnectStream()
+      upsertMessage(stopped)
+      if (currentConversation.value) {
+        /** conversation：当前会话。 */
+        const conversation = currentConversation.value
+        upsertConversation({
+          ...conversation,
+          generatingMessageId: undefined,
+          ...(conversation.kind === 'task' ? { taskStatus: 'completed' as const } : {}),
+        })
+      }
+      void refreshConversation()
+    } finally {
+      stopping.value = false
+    }
+  }
+
+  /**
+   * 给回答评分：0–10 分加可选反馈，服务端返回校正本地。
+   * @param message 被评分回答。
+   * @param score 评分 0–10。
+   * @param feedback 可选纠错反馈。
+   * @returns 评分后的消息。
+   * @throws ApiError：409 不可评分、400 参数不合法、404 不存在。
+   */
+  async function rate(
+    message: ChatMessage,
+    score: number,
+    feedback?: string,
+  ): Promise<ChatMessage> {
+    /** rated：服务端评分后消息。 */
+    const rated = await rateMessage(message.id, score, feedback?.trim() || undefined)
+    upsertMessage(rated)
+    return rated
+  }
+
+  /**
+   * 查看当前会话上下文摘要：本人只读。
+   * @returns 摘要详情。
+   * @throws ApiError：404 非本人或不存在、401 登录失效。
+   */
+  async function loadContextSummary(): Promise<ContextSummaryDetail> {
+    if (!currentId.value) throw new ApiError(404, 'NOT_FOUND', 'conversation not found')
+    return getContextSummary(currentId.value)
+  }
+
+  /** 静默刷新当前会话详情：终态/停止后校正标题、任务与摘要状态，失败不打扰。 */
+  async function refreshConversation(): Promise<void> {
+    /** conversationId：刷新目标会话。 */
+    const conversationId = currentId.value
+    if (!conversationId) return
+    try {
+      /** detail：服务端最新详情。 */
+      const detail = await getConversation(conversationId)
+      if (conversationId === currentId.value) upsertConversation(detail)
+    } catch {
+      // 静默刷新失败保留本地状态
+    }
+  }
+
+  /**
+   * 应用一条 SSE 事件：eventId 去重，delta 拼接、snapshot 校正、终态完整替换。
+   * @param event 服务端回答流事件。
+   * @returns 是否已到终态。
+   */
+  function applyStreamEvent(event: StreamEvent): boolean {
+    /** previousEventId：该回答已应用最后序号。 */
+    const previousEventId = lastEventIds.get(event.messageId) ?? 0
+    if (event.eventId <= previousEventId) {
+      return event.type === 'completed' || event.type === 'error'
+    }
+    lastEventIds.set(event.messageId, event.eventId)
+    if (event.route) {
+      currentRoute.value = event.route
+      if (event.route.statusLabel) progressLabel.value = event.route.statusLabel
+    }
+    if (event.progressLabel) progressLabel.value = event.progressLabel
+    /** index：事件对应回答下标。 */
+    const index = messages.value.findIndex((m) => m.id === event.messageId)
+    /** current：本地回答消息。 */
+    const current = index >= 0 ? messages.value[index] : undefined
+    if (current) {
+      /** next：合并事件后的回答副本。 */
+      const next: ChatMessage = { ...current }
+      if (event.snapshotText !== undefined) next.content = event.snapshotText
+      else if (event.type === 'delta' && event.text) next.content += event.text
+      if (event.route) next.route = event.route
+      if (event.sources) next.sources = event.sources
+      if (event.confirmation) next.confirmation = event.confirmation
+      if (event.type === 'error') {
+        next.status = 'failed'
+        next.errorCode = event.code ?? next.errorCode
+        next.errorMessage = event.errorMessage ?? next.errorMessage
+      }
+      messages.value.splice(index, 1, event.message ?? next)
+    } else if (event.message) {
+      upsertMessage(event.message)
+    }
+    /** terminal：完成、出错或完整消息非生成中。 */
+    const terminal =
+      event.type === 'completed' ||
+      event.type === 'error' ||
+      (event.message !== undefined && event.message.status !== 'generating')
+    if (terminal && currentConversation.value) {
+      /** conversation：当前会话。 */
+      const conversation = currentConversation.value
+      /** failed：终态是否失败。 */
+      const failed = event.type === 'error' || event.message?.status === 'failed'
+      /** waiting：终态是否带待确认内容。 */
+      const waiting = Boolean(event.confirmation ?? event.message?.confirmation)
+      upsertConversation({
+        ...conversation,
+        generatingMessageId: undefined,
+        lastMessageAt: event.message?.createdAt ?? conversation.lastMessageAt,
+        ...(conversation.kind === 'task'
+          ? {
+              taskStatus: failed
+                ? ('failed' as const)
+                : waiting
+                  ? ('waiting_confirmation' as const)
+                  : ('completed' as const),
+            }
+          : {}),
+      })
+      progressLabel.value = ''
+      void refreshConversation()
+    }
+    return terminal
+  }
+
+  /**
+   * 订阅回答流并断线重连：退避 0.5/1/2/5 秒封顶，带 Last-Event-ID；
+   * 401 先刷新令牌，404 不重试；流关闭未见终态先拉消息校正。
+   * @param messageId 回答消息标识。
+   * @param conversationId 回答所属会话标识。
+   */
+  async function subscribeLoop(messageId: string, conversationId: string): Promise<void> {
+    disconnectStream()
+    /** seq：本次订阅序号。 */
+    const seq = ++streamSeq
+    /** controller：本次订阅取消控制器。 */
+    const controller = new AbortController()
+    streamController = controller
+    streamError.value = ''
+    /** attempt：连续失败次数，决定退避。 */
+    let attempt = 0
+    /** refreshedAfter401：本轮是否已因 401 刷新令牌。 */
+    let refreshedAfter401 = false
+    while (!controller.signal.aborted && seq === streamSeq && conversationId === currentId.value) {
+      /** terminalSeen：本轮是否收到终态。 */
+      let terminalSeen = false
+      try {
+        await subscribeMessageStream(
+          messageId,
+          lastEventIds.get(messageId) ?? 0,
+          controller.signal,
+          (event) => {
+            attempt = 0
+            if (seq === streamSeq && conversationId === currentId.value) {
+              terminalSeen = applyStreamEvent(event) || terminalSeen
+            }
+          },
+        )
+        if (terminalSeen || controller.signal.aborted || seq !== streamSeq) break
+        /** page：最新消息页，确认终态是否已落库。 */
+        const page = await listMessages(conversationId)
+        if (seq !== streamSeq || conversationId !== currentId.value) break
+        /** latest：服务端该回答最新形态。 */
+        const latest = page.items.find((m) => m.id === messageId)
+        if (latest) upsertMessage(latest)
+        if (!latest || latest.status !== 'generating') {
+          if (currentConversation.value?.generatingMessageId === messageId) {
+            upsertConversation({ ...currentConversation.value, generatingMessageId: undefined })
+          }
+          progressLabel.value = ''
+          void refreshConversation()
+          break
+        }
+      } catch (err) {
+        if (controller.signal.aborted || seq !== streamSeq) break
+        if (err instanceof ApiError && err.status === 404) {
+          streamError.value = err.message
+          break
+        }
+        if (err instanceof ApiError && err.status === 401 && !refreshedAfter401) {
+          refreshedAfter401 = true
+          /** refreshed：令牌刷新是否成功。 */
+          const refreshed = await useAuthStore().refresh()
+          if (!refreshed) {
+            streamError.value = err.message
+            break
+          }
+          continue
+        }
+        streamError.value = err instanceof Error ? err.message : String(err)
+      }
+      attempt += 1
+      /** delay：退避毫秒数，5 秒封顶。 */
+      const delay = Math.min(5000, 500 * 2 ** Math.min(attempt - 1, 4))
+      await abortableDelay(delay, controller.signal)
+    }
+    if (seq === streamSeq) {
+      streamController = null
+      progressLabel.value = ''
+    }
+  }
+
   return {
     convs,
+    currentConversation,
     currentId,
     mode,
+    pendingKind,
     messages,
-    showWelcome,
+    keyword,
+    listLoading,
+    messagesLoading,
+    olderLoading,
+    creating,
+    sending,
+    stopping,
+    initialized,
+    hasMore,
+    progressLabel,
+    currentRoute,
+    streamError,
     generating,
-    lastQ,
+    generatingMessageId,
+    showWelcome,
+    initialize,
+    loadConversations,
+    search,
     openConv,
+    loadOlder,
     newConv,
-    pushAutoMsg,
-    stopGen,
+    renameConv,
+    deleteConv,
     send,
+    regenerate,
+    stopGen,
+    rate,
+    loadContextSummary,
+    disconnectStream,
   }
 })

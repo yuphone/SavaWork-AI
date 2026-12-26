@@ -305,6 +305,22 @@ def _is_quarantined(
     return False
 
 
+def is_executable_file(
+    # 清洗后的文件名，取扩展名判定
+    filename: str,
+    # 文件头采样字节，魔数判定
+    head: bytes,
+) -> bool:
+    """内部接口：判断文件是否可执行需隔离，供聊天附件复用。
+
+    入参：filename 文件名、head 文件头采样。
+    返回值：True 隔离且绝不执行；聊天附件只作静态文本解读，
+    知识库资料不解析不进上下文，两域共用同一判定口径。
+    """
+    # 复用本域隔离判定，不复制第二份清单与魔数
+    return _is_quarantined(filename, head)
+
+
 def _max_upload_bytes() -> int:
     """取单文件上传大小上限字节数。
 

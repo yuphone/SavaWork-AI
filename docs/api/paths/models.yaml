@@ -4,12 +4,17 @@
 # 接口永不回显明文；允许无 Key 本地模型。个人记忆为单个文本框。
 # 个人模型不分管理员与员工只许公网 https，内网只许走企业模型。
 # 公开企业设置未登录可读，只暴露企业名称与自注册开关两字段。
+# companyDesignated 表示公司指定模型，是企业自主设置功能：由企业管理员决定把哪个企业模型
+# 标记为可处理公司内部资料，可选在线模型或私有化部署模型，系统不按厂商、地址或部署方式写死。
+# 新模型默认未标记，个人模型恒为 false 且不得标记。
+# modelType 分 chat/embedding，默认模型按类型隔离；员工 /models 只下发 chat，
+# 管理员列表全量。语义路由只用默认启用且 companyDesignated=true 的企业 embedding。
 paths:
   /models:
     get:
       tags: [模型设置]
       summary: 我可用的模型列表
-      description: 启用的企业模型加我的个人模型，标明默认模型排第一，供输入框模型选择器使用。企业模型不下发 baseUrl，个人模型带本人 baseUrl。企业个人模型开关关闭时不下发个人模型。
+      description: 只下发启用的企业 chat 模型加我的个人 chat 模型，embedding 不下发员工；默认 chat 模型排第一，供输入框模型选择器使用。企业模型不下发 baseUrl，个人模型带本人 baseUrl。companyDesignated 供聊天区判断是否常驻提示“涉及公司内部资料时，使用公司指定模型”；个人模型恒为 false。企业个人模型开关关闭时不下发个人模型。
       operationId: listModels
       responses:
         '200':
@@ -31,7 +36,7 @@ paths:
     get:
       tags: [模型设置]
       summary: 企业模型全量列表（管理员）
-      description: 含停用项，带 baseUrl，供管理页编辑与重新启用；Key 不回显。
+      description: 含 chat 与 embedding、含停用项，带 baseUrl，供管理页编辑与重新启用；Key 不回显。默认按 modelType 分开。
       operationId: listAdminModels
       responses:
         '200':
@@ -54,7 +59,7 @@ paths:
     post:
       tags: [模型设置]
       summary: 添加企业模型（管理员）
-      description: 配置 OpenAI 兼容模型服务地址与 Key，Key 可空（无 Key 本地模型）；第一个企业模型自动设为默认；同名返回 409。建议先调连通测试再保存。
+      description: 配置 OpenAI 兼容模型服务地址与 Key，Key 可空（无 Key 本地模型）；modelType 默认 chat，可添加 embedding；同类型第一个企业模型自动设为该类型默认；同名返回 409。companyDesignated 默认 false，表示企业尚未指定；管理员可按企业自身决定把在线或私有化部署的企业模型设为 true，系统不预设厂商或部署方式。建议先调连通测试再保存。
       operationId: createAdminModel
       requestBody:
         required: true
@@ -85,7 +90,7 @@ paths:
     post:
       tags: [模型设置]
       summary: 测试企业模型连通性（管理员）
-      description: 用提交的地址与 Key 向 OpenAI 兼容对话接口发最小请求（max_tokens=1）验证地址、Key、模型名，不落库。管理员可测内网地址，云元数据等危险目标仍拦截。
+      description: 按 modelType 测试：chat 向对话接口发最小请求，embedding 向 /embeddings 发单条向量请求并在配置维度时传 dimensions；不落库。管理员可测内网地址，云元数据等危险目标仍拦截。
       operationId: testAdminModel
       requestBody:
         required: true
@@ -110,7 +115,7 @@ paths:
     patch:
       tags: [模型设置]
       summary: 修改企业模型（管理员）
-      description: 改名称、模型名、地址、Key、深度思考、启用状态；Key 不传不改、传空字符串清除为无 Key。停用后员工不能再选，正在生成的回答不受影响；停用默认模型时自动顺延下一个启用模型为默认。
+      description: 改名称、模型名、地址、Key、模型类型、向量维度、深度思考、公司指定标记、上下文窗口、启用状态；改类型时默认按同类型隔离维护；Key 不传不改、传空字符串清除为无 Key。companyDesignated 只有管理员可改，是企业自主设置；标记为 true 表示企业决定该模型可处理公司内部资料，在线或私有化部署均由企业决定。停用后员工不能再选，正在生成的回答不受影响；停用默认模型时自动顺延下一个同类型启用模型为默认。
       operationId: updateAdminModel
       parameters:
         - $ref: '#/components/parameters/ModelId'
@@ -140,9 +145,25 @@ paths:
                 apiKey:
                   type: string
                   format: password
+                # 模型类型：chat 对话 / embedding 向量；改类型时默认隔离维护。
+                modelType:
+                  type: string
+                  enum: [chat, embedding]
+                # 向量维度，仅 embedding 使用。
+                embeddingDimensions:
+                  type: integer
+                  minimum: 1
+                  maximum: 65536
                 # 是否支持深度思考。
                 supportsDeepThinking:
                   type: boolean
+                # 是否公司指定模型；true 表示企业管理员自主决定该模型可处理公司内部资料，在线或私有化部署均可。
+                companyDesignated:
+                  type: boolean
+                # 模型可用上下文窗口 token 数；不传保持不变，聊天压缩预算据此收紧。
+                contextWindowTokens:
+                  type: integer
+                  minimum: 1024
                 # 是否启用；停用默认模型自动顺延新默认。
                 enabled:
                   type: boolean
@@ -220,7 +241,7 @@ paths:
     post:
       tags: [模型设置]
       summary: 添加个人模型
-      description: 员工用自己的 Key 添加模型，仅本人可用，只许公网 https 地址（不分管理员与员工，内网、本机、localhost 与内网域名后缀一律拒绝，内网只许走企业模型）；Key 服务端加密存储不回显，可空。企业个人模型开关关闭时返回 403；同名返回 409。
+      description: 员工用自己的 Key 添加 chat 模型，仅本人可用，modelType 传 embedding 返回 400；只许公网 https 地址（不分管理员与员工，内网、本机、localhost 与内网域名后缀一律拒绝，内网只许走企业模型）；Key 服务端加密存储不回显，可空。个人模型 companyDesignated 恒为 false，请求传 true 返回 400。企业个人模型开关关闭时返回 403；同名返回 409。
       operationId: createPersonalModel
       requestBody:
         required: true
@@ -255,7 +276,7 @@ paths:
     post:
       tags: [模型设置]
       summary: 测试个人模型连通性
-      description: 向 OpenAI 兼容对话接口发最小请求（max_tokens=1）验证，不落库；只许公网 https 地址，内网、本机与 http 地址拒绝，与保存同口径校验。
+      description: 个人模型只许 chat，向 OpenAI 兼容对话接口发最小请求（max_tokens=1）验证，不落库；只许公网 https 地址，内网、本机与 http 地址拒绝，与保存同口径校验。
       operationId: testPersonalModel
       requestBody:
         required: true
@@ -278,7 +299,7 @@ paths:
     patch:
       tags: [模型设置]
       summary: 修改个人模型
-      description: 改名称、模型名、地址、Key、深度思考；Key 不传不改、传空字符串清除。地址只许公网 https，内网、本机与 http 地址拒绝。非本人或不存在返回 404。
+      description: 改名称、模型名、地址、Key、深度思考、上下文窗口；Key 不传不改、传空字符串清除。地址只许公网 https，内网、本机与 http 地址拒绝。个人模型不得标记公司指定模型。非本人或不存在返回 404。
       operationId: updatePersonalModel
       parameters:
         - $ref: '#/components/parameters/ModelId'
@@ -311,6 +332,10 @@ paths:
                 # 是否支持深度思考。
                 supportsDeepThinking:
                   type: boolean
+                # 模型可用上下文窗口 token 数；不传保持不变。
+                contextWindowTokens:
+                  type: integer
+                  minimum: 1024
       responses:
         '200':
           description: 修改后的模型
@@ -519,10 +544,28 @@ components:
         apiKey:
           type: string
           format: password
+        # 模型类型：chat 对话 / embedding 向量，缺省 chat；个人模型只许 chat。
+        modelType:
+          type: string
+          enum: [chat, embedding]
+          default: chat
+        # 向量维度，仅 embedding 可选；连通与语义调用时传 dimensions。
+        embeddingDimensions:
+          type: integer
+          minimum: 1
+          maximum: 65536
         # 是否支持深度思考，决定输入框深度思考开关是否可用。
         supportsDeepThinking:
           type: boolean
           default: false
+        # 是否公司指定模型；企业自主设置，仅管理员添加企业模型时可设 true，个人模型传 true 返回 400。
+        companyDesignated:
+          type: boolean
+          default: false
+        # 模型可用上下文窗口 token 数，可选；未填时聊天按服务端默认预算处理。
+        contextWindowTokens:
+          type: integer
+          minimum: 1024
     # 连通测试结果。
     ModelTestResult:
       type: object
@@ -541,7 +584,7 @@ components:
     # 模型条目：企业模型与个人模型共用，source 区分。
     Model:
       type: object
-      required: [id, name, modelName, source, isDefault, enabled, supportsDeepThinking]
+      required: [id, name, modelName, source, isDefault, enabled, modelType, supportsDeepThinking, companyDesignated]
       properties:
         # 模型唯一标识，发消息时以此引用。
         id:
@@ -569,9 +612,25 @@ components:
         # 是否启用中。
         enabled:
           type: boolean
+        # 模型类型：chat 对话 / embedding 向量；历史模型缺省 chat，默认按类型隔离。
+        modelType:
+          type: string
+          enum: [chat, embedding]
+        # 向量维度，未配置时省略。
+        embeddingDimensions:
+          type: integer
+          minimum: 1
+          maximum: 65536
         # 是否支持深度思考。
         supportsDeepThinking:
           type: boolean
+        # 是否公司指定模型；true 表示企业管理员自主决定该模型可处理公司内部资料。个人模型恒为 false。
+        companyDesignated:
+          type: boolean
+        # 模型可用上下文窗口 token 数，未配置时省略。
+        contextWindowTokens:
+          type: integer
+          minimum: 1024
         # 创建来源端：desktop 桌面端、web 网页端、mobile 手机端。
         platform:
           type: string

@@ -5,7 +5,7 @@
 openapi: 3.0.3
 info:
   title: 随应AI SavaWork 服务端接口
-  version: 0.1.0
+  version: 0.2.0
   description: |
     企业私有化部署的服务端接口契约。桌面端、网页端、手机端共用同一份契约。
     常规业务为 REST + JSON，流式回答与实时通知为 SSE。
@@ -25,7 +25,7 @@ tags:
   - name: 账号
     description: 注册、登录、令牌刷新、个人信息、密码与注销
   - name: 聊天任务
-    description: 会话、消息、流式回答的发起与控制、评分、导出与分享
+    description: 会话、消息、两步 SSE 流式回答、停止与重新生成、评分、附件；分享与导出后续启用
   - name: 知识库资料
     description: 企业资料上传、入库状态、可见范围与版本
   - name: 权限申请审批
@@ -72,6 +72,8 @@ paths:
     $ref: './paths/chat.yaml#/paths/~1conversations'
   /conversations/{conversationId}:
     $ref: './paths/chat.yaml#/paths/~1conversations~1{conversationId}'
+  /conversations/{conversationId}/context-summary:
+    $ref: './paths/chat.yaml#/paths/~1conversations~1{conversationId}~1context-summary'
   /conversations/{conversationId}/messages:
     $ref: './paths/chat.yaml#/paths/~1conversations~1{conversationId}~1messages'
   /messages/{messageId}/stream:
@@ -204,8 +206,6 @@ paths:
     $ref: './paths/models.yaml#/paths/~1me~1models~1{modelId}'
   /me/memory:
     $ref: './paths/models.yaml#/paths/~1me~1memory'
-  /me/memory/{memoryId}:
-    $ref: './paths/models.yaml#/paths/~1me~1memory~1{memoryId}'
   /me/settings:
     $ref: './paths/models.yaml#/paths/~1me~1settings'
   /admin/settings:

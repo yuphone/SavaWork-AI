@@ -63,7 +63,7 @@ export default {
       // 企业模型子页面：全量列表含停用项、添加/编辑/停用启用/删除/设默认/测试连通
       models: {
         title: '企业模型',
-        hint: '只支持 OpenAI 兼容协议；Key 服务端加密存储不回显，可留空（无 Key 本地模型）。第一个企业模型自动设为默认，停用默认模型时自动顺延下一个启用模型。',
+        hint: '只支持 OpenAI 兼容协议，可添加对话模型与语义向量模型；Key 服务端加密存储不回显，可留空（无 Key 本地模型）。默认模型按类型分开：对话默认用于聊天，语义向量默认用于意图识别；语义向量模型不进入聊天选择。',
         add: '添加企业模型',
         edit: '编辑企业模型',
         colModel: '模型',
@@ -84,6 +84,18 @@ export default {
         actionDisable: '停用',
         actionEnable: '启用',
         actionDelete: '删除',
+        formModelType: '模型类型',
+        modelTypeChat: '对话模型',
+        modelTypeEmbedding: '语义向量模型',
+        formModelTypeLockedHint: '模型类型创建后不可修改；如需换类型，请新建模型。',
+        formEmbeddingDesc:
+          '用于意图语义识别与知识检索。开发阶段可先用在线模型跑通流程，正式部署可切换为私有模型。',
+        formEmbeddingModelNamePlaceholder: '服务商处真实向量模型名，如 text-embedding-v4',
+        formEmbeddingDimensions: '向量维度',
+        formEmbeddingDimensionsPlaceholder: '如 1024',
+        formEmbeddingDimensionsHint: '默认 1024，须与服务商实际输出维度一致',
+        enterEmbeddingDimensions: '向量维度须为正整数',
+        testEmbeddingConnection: '测试向量连通',
         formName: '服务名称',
         formNamePlaceholder: '如：通义千问 Max',
         formModelName: '模型名',
@@ -96,13 +108,21 @@ export default {
         clearApiKey: '清除已保存的 API Key（改为无 Key）',
         formDeepThinking: '支持深度思考',
         formDeepThinkingDesc: '开启后聊天输入框可对该模型使用深度思考',
+        formCompanyDesignated: '公司指定模型',
+        formCompanyDesignatedDesc:
+          '企业自主设置：由企业决定该模型可处理公司内部资料，在线或私有化部署均可，系统不写死',
+        formContextWindow: '上下文窗口（token）',
+        formContextWindowPlaceholder: '可选，如 128000；不填按服务端默认预算',
+        formContextWindowHint: '至少 1024；长会话自动压缩会按此窗口收紧预算',
+        enterContextWindow: '上下文窗口须为至少 1024 的整数，或留空',
         testConnection: '测试连通',
         testing: '测试中…',
         testOk: '连通成功，耗时 {ms} 毫秒',
         testOkNoLatency: '连通成功',
         testFail: '连通失败：{message}',
         testFailNoMessage: '连通失败，请检查地址、模型名与 API Key',
-        testEditKeyHint: '编辑时测试用的是表单里填写的 Key；留空则按无 Key 测试，如已保存 Key 请重新填写再测。',
+        testEditKeyHint:
+          '编辑时测试用的是表单里填写的 Key；留空则按无 Key 测试，如已保存 Key 请重新填写再测。',
         enterName: '请先填写服务名称',
         enterModelName: '请先填写模型名',
         enterApiUrl: '请先填写 API 地址',
@@ -110,9 +130,10 @@ export default {
         saved: '企业模型已保存',
         updated: '企业模型已更新',
         updatedWithKey: '企业模型已更新，API Key 已更换',
-        confirmDelete: '确定删除企业模型「{name}」吗？删除后员工不能再选，Key 一并作废。',
+        confirmDelete: '确定删除企业模型「{name}」吗？删除后不能再使用，Key 一并作废。',
         deleted: '已删除企业模型：{name}',
-        confirmDisable: '确定停用企业模型「{name}」吗？停用后员工不能再选；若它是默认模型，将自动顺延下一个启用模型为默认。',
+        confirmDisable:
+          '确定停用企业模型「{name}」吗？停用后不能再使用；若它是默认对话模型，将自动顺延下一个启用对话模型为默认。',
         disabledToast: '已停用企业模型：{name}',
         enabledToast: '已启用企业模型：{name}',
         defaultSetToast: '已设为企业默认模型：{name}',
@@ -177,11 +198,13 @@ export default {
         stateFailed: '处理失败',
         // 隔离标记与影响说明：可执行等文件隔离存放时状态列展示
         quarantinedTag: '已隔离',
-        quarantinedHint: '可执行文件已隔离：不解析、不进 AI 上下文，仅管理员可下载查看，重新处理不可用。',
+        quarantinedHint:
+          '可执行文件已隔离：不解析、不进 AI 上下文，仅管理员可下载查看，重新处理不可用。',
         delConfirm: '确定删除《{name}》吗？删除后 AI 将无法再检索这份资料，操作会留痕。',
         delToast: '《{name}》已删除',
         updateToast: '《{name}》已更新为 v{version}，待解析，旧版本保留可追溯',
-        updateQuarantinedToast: '《{name}》已更新为 v{version}，新文件已隔离：不解析、不进 AI 上下文，仅管理员可下载查看',
+        updateQuarantinedToast:
+          '《{name}》已更新为 v{version}，新文件已隔离：不解析、不进 AI 上下文，仅管理员可下载查看',
         retryToast: '《{name}》已排队，解析服务接入后处理',
         downloadToast: '《{name}》已开始下载',
         editModalTitle: '编辑资料：{name}',
@@ -219,7 +242,8 @@ export default {
         fileTypeNotAllowed: '文件类型不允许：一期只允许 TXT、Word、PPT、PDF、Excel、Markdown',
         uploadToast: '已上传 {count} 份资料，待解析',
         uploadPartialToast: '成功 {ok} 份、失败 {fail} 份，失败原因见弹框逐个提示',
-        uploadQuarantinedToast: '已上传 {count} 份，其中 {quarantined} 份已隔离，隔离影响见弹框说明',
+        uploadQuarantinedToast:
+          '已上传 {count} 份，其中 {quarantined} 份已隔离，隔离影响见弹框说明',
         userSearchPlaceholder: '搜索员工姓名或邮箱…',
         noRolesYet: '暂无部门角色，请先在管人页新建',
         noUsersYet: '暂无员工可选',
@@ -508,7 +532,7 @@ export default {
       // Company models sub-page: full list incl. disabled, add/edit/enable/disable/delete/default/test
       models: {
         title: 'Company models',
-        hint: 'OpenAI-compatible APIs only. Keys are stored encrypted on the server and never shown back; leave blank for a keyless local model. The first company model becomes the default automatically; disabling the default moves it to the next enabled model.',
+        hint: 'OpenAI-compatible APIs only, for chat and semantic embedding models. Keys are stored encrypted on the server and never shown back; leave blank for a keyless local model. Defaults are separate by type: the chat default is used for chat, and the embedding default is used for intent routing. Embedding models never appear in chat selection.',
         add: 'Add company model',
         edit: 'Edit company model',
         colModel: 'Model',
@@ -529,6 +553,20 @@ export default {
         actionDisable: 'Disable',
         actionEnable: 'Enable',
         actionDelete: 'Delete',
+        formModelType: 'Model type',
+        modelTypeChat: 'Chat model',
+        modelTypeEmbedding: 'Semantic embedding model',
+        formModelTypeLockedHint:
+          'Model type cannot be changed after creation. Create a new model to use another type.',
+        formEmbeddingDesc:
+          'Used for semantic intent recognition and knowledge retrieval. An online model can be used during development, then replaced with a private deployment for production.',
+        formEmbeddingModelNamePlaceholder:
+          'The real embedding model name at the provider, e.g. text-embedding-v4',
+        formEmbeddingDimensions: 'Embedding dimensions',
+        formEmbeddingDimensionsPlaceholder: 'e.g. 1024',
+        formEmbeddingDimensionsHint: 'Default 1024; must match the provider output dimensions',
+        enterEmbeddingDimensions: 'Embedding dimensions must be a positive integer',
+        testEmbeddingConnection: 'Test embedding connection',
         formName: 'Service name',
         formNamePlaceholder: 'e.g. Qwen Max',
         formModelName: 'Model name',
@@ -542,6 +580,14 @@ export default {
         clearApiKey: 'Clear the saved API Key (switch to no key)',
         formDeepThinking: 'Supports deep thinking',
         formDeepThinkingDesc: 'When on, deep thinking can be used with this model in chat',
+        formCompanyDesignated: 'Company-designated model',
+        formCompanyDesignatedDesc:
+          'A company setting: the company decides this model may handle internal materials, online or privately deployed; nothing is hard-coded',
+        formContextWindow: 'Context window (tokens)',
+        formContextWindowPlaceholder: 'Optional, e.g. 128000; blank uses the server default budget',
+        formContextWindowHint:
+          'At least 1024; long-conversation compaction tightens its budget to this window',
+        enterContextWindow: 'Context window must be an integer of at least 1024, or blank',
         testConnection: 'Test connection',
         testing: 'Testing…',
         testOk: 'Connected in {ms} ms',
@@ -574,7 +620,8 @@ export default {
         companyNameDesc: 'Shown on the login page and in the window title, up to 100 characters',
         companyNamePlaceholder: 'e.g. Acme Technology Co., Ltd.',
         allowSelfRegister: 'Allow employee self-registration',
-        allowSelfRegisterDesc: 'When off, employees cannot register themselves; admins create accounts',
+        allowSelfRegisterDesc:
+          'When off, employees cannot register themselves; admins create accounts',
         allowPublicShare: 'Allow public share links',
         allowPublicShareDesc: 'When off, sharing stays inside the company',
         allowPersonalPlugins: 'Allow personal plugins',
@@ -583,13 +630,13 @@ export default {
         allowPersonalModelsDesc:
           'When off, employees cannot add personal models and existing ones are disabled until turned back on',
         lowScoreThreshold: 'Low-score threshold',
-        lowScoreThresholdDesc:
-          'Answers rated below this go to the low-score review list (1–10)',
+        lowScoreThresholdDesc: 'Answers rated below this go to the low-score review list (1–10)',
         effectiveNow: 'Takes effect immediately',
         effectiveLater: 'Takes effect when the feature launches',
         save: 'Save company settings',
         saving: 'Saving…',
-        saved: 'Company settings saved (self-registration and personal models are already in effect)',
+        saved:
+          'Company settings saved (self-registration and personal models are already in effect)',
         loading: 'Loading…',
       },
       // Company library: filters, table, upload/scope dialogs and toasts
@@ -672,7 +719,8 @@ export default {
         uploadFailedShort: 'Failed',
         uploadFailed: 'Failed: {reason}',
         fileTooLarge: 'Exceeds the 200MB per-file limit',
-        fileTypeNotAllowed: 'File type not allowed: phase 1 allows TXT, Word, PPT, PDF, Excel and Markdown only',
+        fileTypeNotAllowed:
+          'File type not allowed: phase 1 allows TXT, Word, PPT, PDF, Excel and Markdown only',
         uploadToast: 'Uploaded {count} document(s), pending parse',
         uploadPartialToast: '{ok} succeeded, {fail} failed; see per-file results in the dialog',
         uploadQuarantinedToast:

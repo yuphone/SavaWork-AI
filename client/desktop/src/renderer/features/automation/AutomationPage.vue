@@ -5,9 +5,7 @@
 // 任务时间文案里的中文频率（每天/每周一/…）是数据值，展示时经 timeLabel 映射取词，数据值不改。
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRouter } from 'vue-router'
 import Modal from '@/components/Modal.vue'
-import { useChatStore } from '@/features/chat/store'
 import { useDemoStore } from '@/lib/demo/store'
 import { confirmDialog } from '@/components/confirm'
 
@@ -15,10 +13,6 @@ import { confirmDialog } from '@/components/confirm'
 const { t } = useI18n()
 // 演示数据 store：提供定时任务列表 autoTasks 与全局 toast 提示。
 const demo = useDemoStore()
-// 聊天 store：模拟到点推送时往聊天里追加一条任务完成消息。
-const chat = useChatStore()
-// 路由实例：模拟推送时先跳回聊天首页，让用户看到刚推送的结果消息。
-const router = useRouter()
 // 新建定时任务弹框是否打开；点「新建」置 true，创建成功或取消时置 false。
 const formOpen = ref(false)
 // 执行频率枚举值：daily 每天、monday 每周一、friday 每周五、monthly 每月1日。
@@ -71,7 +65,12 @@ function toggle(i: number): void {
 // 删除第 i 个定时任务：先弹应用内确认框，用户确认后才从列表移除并 toast。
 // 参数 i：任务下标。返回 Promise，确认框等待期间挂起。
 async function del(i: number): Promise<void> {
-  if (await confirmDialog({ message: t('automation.deleteConfirm', { name: demo.autoTasks[i]!.name }), danger: true })) {
+  if (
+    await confirmDialog({
+      message: t('automation.deleteConfirm', { name: demo.autoTasks[i]!.name }),
+      danger: true,
+    })
+  ) {
     demo.autoTasks.splice(i, 1)
     demo.toast(t('automation.deleted'))
   }
@@ -89,12 +88,10 @@ function save(): void {
   demo.toast(t('automation.taskCreated', { name: name.value.trim() }))
   name.value = ''
 }
-// 模拟一次到点推送：跳回聊天首页、往聊天追加任务完成消息、再发一条系统通知样式的 toast，便于演示完整链路。
-// 无参数；无返回值。toast 里的任务名是演示数据本身，不翻译。
+// 模拟入口：自动化真实执行与任务会话推送尚未开通，只明确提示，不向真实聊天注入演示消息。
+// 无参数；无返回值。
 function simulate(): void {
-  void router.push('/')
-  chat.pushAutoMsg()
-  demo.toast(t('automation.simulateToast', { name: '每日销售数据汇总' }))
+  demo.toast(t('chat.taskToolUnavailable'))
 }
 </script>
 

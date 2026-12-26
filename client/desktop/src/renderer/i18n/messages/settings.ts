@@ -108,6 +108,18 @@ export default {
         empty: '暂无可用模型',
         loading: '加载中…',
         personalDisabled: '企业已关闭个人模型，不能添加；已有个人模型已停用，重新开启后恢复。',
+        formModelType: '模型类型',
+        modelTypeChat: '对话模型',
+        modelTypeEmbedding: '语义向量模型',
+        formModelTypeLockedHint: '模型类型创建后不可修改；如需换类型，请新建模型。',
+        formEmbeddingDesc:
+          '用于意图语义识别与知识检索。开发阶段可先用在线模型跑通流程，正式部署可切换为私有模型。',
+        formEmbeddingModelNamePlaceholder: '服务商处真实向量模型名，如 text-embedding-v4',
+        formEmbeddingDimensions: '向量维度',
+        formEmbeddingDimensionsPlaceholder: '如 1024',
+        formEmbeddingDimensionsHint: '默认 1024，须与服务商实际输出维度一致',
+        enterEmbeddingDimensions: '向量维度须为正整数',
+        testEmbeddingConnection: '测试向量连通',
         formName: '服务名称',
         formNamePlaceholder: '如：我的通义千问',
         formModelName: '模型名',
@@ -120,6 +132,13 @@ export default {
         clearApiKey: '清除已保存的 API Key（改为无 Key）',
         formDeepThinking: '支持深度思考',
         formDeepThinkingDesc: '开启后聊天输入框可对该模型使用深度思考',
+        formCompanyDesignated: '公司指定模型',
+        formCompanyDesignatedDesc:
+          '企业自主设置：由企业决定该模型可处理公司内部资料，在线或私有化部署均可',
+        formContextWindow: '上下文窗口（token）',
+        formContextWindowPlaceholder: '可选，如 128000；不填按服务端默认预算',
+        formContextWindowHint: '至少 1024；长会话自动压缩会按此窗口收紧预算',
+        enterContextWindow: '上下文窗口须为至少 1024 的整数，或留空',
         testConnection: '测试连通',
         testing: '测试中…',
         testOk: '连通成功，耗时 {ms} 毫秒',
@@ -442,6 +461,20 @@ export default {
         loading: 'Loading…',
         personalDisabled:
           'Personal models are turned off for this company, so you cannot add one. Existing personal models are disabled and will return if this is turned back on.',
+        formModelType: 'Model type',
+        modelTypeChat: 'Chat model',
+        modelTypeEmbedding: 'Semantic embedding model',
+        formModelTypeLockedHint:
+          'Model type cannot be changed after creation. Create a new model to use another type.',
+        formEmbeddingDesc:
+          'Used for semantic intent recognition and knowledge retrieval. An online model can be used during development, then replaced with a private deployment for production.',
+        formEmbeddingModelNamePlaceholder:
+          'The real embedding model name at the provider, e.g. text-embedding-v4',
+        formEmbeddingDimensions: 'Embedding dimensions',
+        formEmbeddingDimensionsPlaceholder: 'e.g. 1024',
+        formEmbeddingDimensionsHint: 'Default 1024; must match the provider output dimensions',
+        enterEmbeddingDimensions: 'Embedding dimensions must be a positive integer',
+        testEmbeddingConnection: 'Test embedding connection',
         formName: 'Service name',
         formNamePlaceholder: 'e.g. My Qwen',
         formModelName: 'Model name',
@@ -455,6 +488,14 @@ export default {
         clearApiKey: 'Clear the saved API Key (switch to no key)',
         formDeepThinking: 'Supports deep thinking',
         formDeepThinkingDesc: 'When on, deep thinking can be used with this model in chat',
+        formCompanyDesignated: 'Company-designated model',
+        formCompanyDesignatedDesc:
+          'A company setting: the company decides this model may handle internal materials, online or privately deployed',
+        formContextWindow: 'Context window (tokens)',
+        formContextWindowPlaceholder: 'Optional, e.g. 128000; blank uses the server default budget',
+        formContextWindowHint:
+          'At least 1024; long-conversation compaction tightens its budget to this window',
+        enterContextWindow: 'Context window must be an integer of at least 1024, or blank',
         testConnection: 'Test connection',
         testing: 'Testing…',
         testOk: 'Connected in {ms} ms',
@@ -468,10 +509,13 @@ export default {
         enterApiUrl: 'Enter an API URL first',
         // Personal model API URL pre-check errors (shown in the dialog before save/test; server still validates)
         apiUrlError: {
-          invalid: 'The API URL is not valid. Enter a full https URL, e.g. https://api.example.com/v1',
+          invalid:
+            'The API URL is not valid. Enter a full https URL, e.g. https://api.example.com/v1',
           notHttps: 'Personal models must use https. Change the URL to start with https://',
-          localHost: 'Personal models cannot use a local or intranet address. Enter a public https URL',
-          privateIp: 'Personal models cannot use a private or reserved IP address. Enter a public https URL',
+          localHost:
+            'Personal models cannot use a local or intranet address. Enter a public https URL',
+          privateIp:
+            'Personal models cannot use a private or reserved IP address. Enter a public https URL',
         },
         updated: 'Model updated',
         updatedWithKey: 'Model updated, API Key replaced',

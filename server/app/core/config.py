@@ -83,6 +83,39 @@ class Settings(BaseSettings):
         "jar,war,class,apk,ipa,dmg,pkg,deb,rpm,appimage,bin,run,elf,so,dylib,sys,drv,ocx,cpl"
     )
 
+    # 聊天附件单文件大小上限，单位 MB，第一版默认 20MB，服务端配置管理
+    chat_attachment_max_mb: int = 20
+    # 聊天一条消息最多附件个数，第一版默认 5 个
+    chat_attachment_max_count: int = 5
+    # 聊天一条消息附件总大小上限，单位 MB，第一版默认 50MB
+    chat_attachment_total_max_mb: int = 50
+    # 未绑定聊天附件过期小时数，第一版默认 24 小时
+    chat_attachment_expire_hours: int = 24
+    # 单个聊天附件提取文本最多保存字符数，超过标记截断
+    chat_attachment_extracted_text_max_chars: int = 500000
+    # 聊天单次输入上下文默认预算 token 数，模型窗口更小时按比例收紧
+    chat_context_budget_tokens: int = 32000
+    # 上下文达到预算的触发压缩百分比，第一版默认 70
+    chat_context_compact_trigger_percent: int = 70
+    # 压缩后核心摘要目标 token 上限，第一版默认 2000
+    chat_context_summary_max_tokens: int = 2000
+    # 压缩后保留最近完整轮次原文数，第一版默认 6 轮
+    chat_context_recent_rounds: int = 6
+    # 最近完整轮次原文 token 上限，超过时从新到旧截取完整轮次
+    chat_context_recent_max_tokens: int = 8000
+    # 模型流式调用连接超时秒数
+    chat_model_connect_timeout_seconds: float = 10.0
+    # 模型流式调用首字超时秒数，超过判定模型超时
+    chat_model_first_token_timeout_seconds: float = 60.0
+    # 模型流式调用总时长上限秒数
+    chat_model_total_timeout_seconds: float = 300.0
+    # SSE 事件短期保留秒数，供断线重连重放
+    chat_event_retention_seconds: int = 3600
+    # SSE 心跳间隔秒数，注释行不占用业务事件序号
+    chat_sse_heartbeat_seconds: float = 15.0
+    # 生成中消息超过该秒数且无进程内任务时，恢复检查标记失败
+    chat_generation_stale_seconds: int = 600
+
     # Milvus 向量库主机，后续检索阶段启用
     milvus_host: str = "127.0.0.1"
     # Milvus 端口

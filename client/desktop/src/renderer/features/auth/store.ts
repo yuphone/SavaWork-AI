@@ -422,6 +422,8 @@ export const useAuthStore = defineStore('auth', () => {
     mustChangePassword,
     pendingApplyCount,
     refreshPendingApplyCount,
+    // refresh：SSE 等长连接遇 401 时先换新 access 令牌再重连，不把生成中回答误报失败
+    refresh,
     refreshMe,
     applySelfIdentity,
     login,

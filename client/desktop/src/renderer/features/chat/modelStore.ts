@@ -1,6 +1,8 @@
 /**
  * 聊天可用模型 store（Pinia）：GET /models 的同一份数据供聊天输入框模型下拉、
  * 底部状态栏当前模型、设置页与管理页变更后刷新共用，避免各处各拉一份不一致。
+ * 本 store 只保留 chat 对话模型：embedding 语义向量模型只供服务端意图识别与
+ * 知识检索，绝不进入聊天选择、个人默认偏好或切换模型候选。
  *
  * 默认选中口径：首次加载优先个人偏好（GET /me/settings 的 defaultModelId，
  * 须仍在可用列表里），其次企业默认（isDefault），再其次列表第一项；
@@ -9,7 +11,7 @@
  * 重新选，聊天选中随偏好同步；偏好没变（切语言、模型增删改等重拉）
  * 且当前选中仍可用就保留，手动在聊天下拉选的模型不被重拉覆盖；
  * 当前选中已停用/已删除则回落默认口径，下拉同步消失不留悬空选项。
- * 聊天发送本期仍是演示，这里只管模型数据来源与选中态。
+ * 聊天发送已接真实接口，这里只管模型数据来源与选中态。
  */
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
@@ -20,7 +22,7 @@ import { getMySettings, listModels, type ModelEntry, type MySettings } from '@/l
  * 普通函数即 action，最后 return 的成员才对外暴露。
  */
 export const useModelsStore = defineStore('models', () => {
-  /** 我可用的模型列表（启用的企业模型加我的个人模型，默认排第一）；未加载或加载失败时为空。 */
+  /** 我可用的 chat 模型列表（启用的企业对话模型加我的个人模型，默认排第一）；embedding 已过滤。 */
   const items = ref<ModelEntry[]>([])
   /** 当前选中的模型标识；为空串表示无可用模型或尚未加载。 */
   const selectedId = ref('')
@@ -83,7 +85,10 @@ export const useModelsStore = defineStore('models', () => {
         () => null,
       ),
     ])
-    items.value = list
+    // chatList：只保留对话模型；embedding 即使被服务端下发也不进入聊天选择，
+    // 个人偏好若误指向 embedding，也会因不在 chatList 中而回落企业默认
+    const chatList = list.filter((m) => m.modelType !== 'embedding')
+    items.value = chatList
     // preferredId：本轮应按之选中的偏好；设置拉取失败时沿用上次已应用值
     // （从未应用过则为空串，即按企业默认），避免误判偏好被清除而覆盖手动选中
     const preferredId =
@@ -92,14 +97,9 @@ export const useModelsStore = defineStore('models', () => {
         : (appliedPreferredId.value ?? '')
     // preferenceChanged：本次成功拉到的偏好与上次已应用的不同（含首次应用），
     // 说明偏好刚保存/清除，聊天选中须随之同步；设置拉取失败时恒为 false
-    const preferenceChanged =
-      settingsResult !== null && appliedPreferredId.value !== preferredId
-    if (
-      !loaded.value ||
-      preferenceChanged ||
-      !list.some((m) => m.id === selectedId.value)
-    ) {
-      selectedId.value = pickDefault(list, preferredId)
+    const preferenceChanged = settingsResult !== null && appliedPreferredId.value !== preferredId
+    if (!loaded.value || preferenceChanged || !chatList.some((m) => m.id === selectedId.value)) {
+      selectedId.value = pickDefault(chatList, preferredId)
     }
     // 只有成功拉到个人设置才记为已应用；失败保持原值，待下一轮成功时再比对
     if (settingsResult !== null) appliedPreferredId.value = preferredId

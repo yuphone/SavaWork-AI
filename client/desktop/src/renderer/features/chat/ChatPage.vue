@@ -1,220 +1,415 @@
 <script setup lang="ts">
 /**
- * 聊天页：登录后的主界面，左侧会话列表 + 右侧消息流与输入框。
+ * 聊天页：登录后的主界面，左侧服务端会话列表 + 右侧消息流与输入框。
  *
- * 职责：渲染当前会话的消息（含出处、评分、复制、重新生成、修改问题再发），
- * 空会话时显示欢迎区与快捷问题；任务模式额外显示任务状态条；
- * 回答涉及无权限资料时，提供「一键申请权限」弹窗并提交到演示申请列表。
- * 消息数据与发送逻辑都在 chat store，本页只做展示与交互转发。
+ * 职责：初始化真实会话、游标历史与生成恢复；渲染 Markdown 回答、出处、
+ * 路线/阶段、待确认选项、附件状态、评分与可选反馈；固定推荐问题只填入
+ * 输入框；分享/导出第一版隐藏入口；上下文摘要本人只读查看。
+ * 数据与接口动作都在 chat store，本页只做展示、滚动与交互转发。
  */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Modal from '@/components/Modal.vue'
 import { useAuthStore } from '@/features/auth/store'
 import { useDemoStore } from '@/lib/demo/store'
 import { desktop } from '@/lib/desktop'
-import { nowStamp } from '@/lib/format'
+import { renderMarkdown } from '@/lib/markdown'
+import { apiErrorMessage } from '@/lib/api/permissions'
+import type {
+  ChatAttachment,
+  ChatMessage,
+  ConfirmationOption,
+  ContextSummaryDetail,
+} from '@/lib/api/chat'
 import ChatInput from './components/ChatInput.vue'
 import ConversationList from './components/ConversationList.vue'
-import { useChatStore, type Msg } from './store'
+import { useChatStore } from './store'
 import { useModelsStore } from './modelStore'
 
-/** 国际化取词函数：本页全部界面文案经 t() 按当前语言取词，切换语言即时生效。 */
-const { t } = useI18n()
-/** 聊天 store：当前会话、消息流、模式与发送/重新生成等状态和 action 的来源。 */
+/** 国际化取词函数与当前语言：切换语言刷新列表文案但不丢会话与消息。 */
+const { t, locale } = useI18n()
+/** 聊天 store：服务端会话、消息、生成与全部动作来源。 */
 const chat = useChatStore()
-/** 演示 store：toast 反馈与权限申请列表等演示数据（模型已接真实接口）。 */
+/** 全局 toast store：操作反馈。 */
 const demo = useDemoStore()
-/** 可用模型 store：模型超时消息「切换模型」时切到另一个真实可用模型。 */
+/** 可用模型 store：失败消息切换模型与当前模型状态。 */
 const modelsStore = useModelsStore()
-/** 登录态 store：取当前用户姓名首字做顶栏与消息头像。 */
+/** 登录态 store：当前用户姓名首字头像。 */
 const auth = useAuthStore()
-/** 消息列表滚动容器的 DOM 引用，新消息/流式吐字时靠它自动滚到底部。 */
+/** 消息列表滚动容器引用：自动滚动与上滚加载保持位置。 */
 const msgsEl = ref<HTMLElement | null>(null)
-/** 输入框组件实例引用，「修改问题再发」时调用它暴露的 setText 把原问题填回输入框。 */
+/** 输入框组件引用：推荐问题填入、修改问题与确认选项承接。 */
 const inputRef = ref<InstanceType<typeof ChatInput> | null>(null)
-/** 「申请查看权限」弹窗是否打开。 */
-const applyOpen = ref(false)
-/** 权限申请弹窗里填写的申请理由，必填，提交后清空。 */
-const applyReason = ref('')
-/** 欢迎区的快捷问题文案（随当前语言取词），点击即以默认选项（不联网、非深度思考、无附件）直接发送。 */
+/** 是否贴近消息底部：贴近时流式增量自动滚动，用户上看历史时不强制拉回。 */
+const nearBottom = ref(true)
+/** 评分反馈草稿：按消息标识保存，点分后展开可选填写。 */
+const feedbackDrafts = ref<Record<string, string>>({})
+/** 正在展开反馈输入的回答标识集合。 */
+const feedbackOpen = ref<Record<string, boolean>>({})
+/** 上下文摘要弹窗是否打开。 */
+const summaryOpen = ref(false)
+/** 上下文摘要加载中标记。 */
+const summaryLoading = ref(false)
+/** 上下文摘要详情；未加载或加载失败时为 null。 */
+const summary = ref<ContextSummaryDetail | null>(null)
+/** 欢迎区固定推荐问题：点击只填入输入框，不直接发送、不调动态推荐接口。 */
 const chips = computed(() => [t('chat.chip1'), t('chat.chip2'), t('chat.chip3'), t('chat.chip4')])
 
-// 监听全部消息正文拼接成的字符串：新消息入列或流式吐字都会触发，
-// 等 DOM 更新后把消息列表滚到底部，保证最新内容始终可见。
+/**
+ * 初始化聊天页：拉服务端会话并打开最近一条、恢复生成订阅；
+ * 失败 toast 服务端原因，不展示演示会话。
+ */
+async function initialize(): Promise<void> {
+  try {
+    await chat.initialize()
+    await scrollToBottom()
+  } catch (err) {
+    demo.toast(t('chat.loadFailed', { message: apiErrorMessage(err, t) }))
+  }
+}
+onMounted(() => void initialize())
+// 切语言只刷新会话列表与模型文案，store 保留当前会话和消息不丢
+watch(locale, () => void initialize())
+// 消息正文变化时贴近底部才自动滚动；用户上看历史不强制拉回
 watch(
-  () => chat.messages.map((x) => x.text).join('|'),
+  () => chat.messages.map((m) => `${m.id}:${m.content.length}:${m.status ?? ''}`).join('|'),
   async () => {
-    await nextTick()
-    if (msgsEl.value) msgsEl.value.scrollTop = msgsEl.value.scrollHeight
+    if (nearBottom.value) await scrollToBottom()
   },
 )
-/**
- * 输入框 send 事件的回调：把问题与发送选项原样转交 chat store 生成回答。
- * @param q 问题文本（输入框已去首尾空格）。
- * @param opts 发送选项：web 是否联网智能搜索，deep 是否深度思考，attachments 附件文件名列表。
- */
-function onSend(q: string, opts: { web: boolean; deep: boolean; attachments: string[] }): void {
-  chat.send(q, opts)
+/** 滚到消息底部：等 DOM 更新后设置滚动位置。 */
+async function scrollToBottom(): Promise<void> {
+  await nextTick()
+  if (msgsEl.value) msgsEl.value.scrollTop = msgsEl.value.scrollHeight
 }
 /**
- * 模型超时消息点「切换模型」：切到另一个可用模型（企业默认优先），
- * 成功 toast 新模型名；没有其他可用模型时 toast 说明，不假装已切换。
+ * 消息区滚动回调：记录是否贴近底部；滚到顶部且有更早消息时游标加载，
+ * 加载后按新增高度补偿 scrollTop，保持阅读位置不跳动。
+ */
+async function onMessagesScroll(): Promise<void> {
+  /** el：消息滚动容器。 */
+  const el = msgsEl.value
+  if (!el) return
+  nearBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 120
+  if (el.scrollTop > 40 || !chat.hasMore || chat.olderLoading) return
+  /** beforeHeight：加载前内容总高度。 */
+  const beforeHeight = el.scrollHeight
+  try {
+    /** loaded：是否实际加载了更早消息。 */
+    const loaded = await chat.loadOlder()
+    if (loaded) {
+      await nextTick()
+      el.scrollTop += el.scrollHeight - beforeHeight
+    }
+  } catch (err) {
+    demo.toast(t('chat.loadFailed', { message: apiErrorMessage(err, t) }))
+  }
+}
+/**
+ * 点击固定推荐问题：只填入输入框并聚焦，用户确认后再发送。
+ * @param question 推荐问题文案。
+ */
+function fillQuestion(question: string): void {
+  inputRef.value?.setText(question)
+}
+/**
+ * 切换到另一个可用模型：失败消息入口，成功 toast 新模型名。
  */
 function switchModel(): void {
-  // next：切换后的模型条目，无其他可用模型时为 null
+  /** next：切换后的模型条目。 */
   const next = modelsStore.switchToAnother()
   demo.toast(
     next ? t('chat.switchedModelToast', { model: next.modelName }) : t('chat.noOtherModelToast'),
   )
 }
 /**
- * 点击欢迎区快捷问题时直接发送，选项取默认（不联网、非深度思考、无附件）。
- * @param q 快捷问题文案。
+ * 判断回答是否可评分：已完成，或已停止且有正文；生成中/失败不可评分。
+ * @param msg 回答消息。
+ * @returns 是否显示评分行。
  */
-function ask(q: string): void {
-  chat.send(q, { web: false, deep: false, attachments: [] })
+function canRate(msg: ChatMessage): boolean {
+  return (
+    msg.role === 'assistant' &&
+    (msg.status === 'completed' || (msg.status === 'stopped' && Boolean(msg.content.trim())))
+  )
 }
 /**
- * 给一条 AI 回答评分（0~10 分），分数写回消息并 toast 反馈；低分会被统计用于改进。
- * @param msg 被评分的回答消息。
- * @param i 分数，0~10。
+ * 给回答评分并展开可选反馈：先保存分数，低分重点引导但不强制填写。
+ * @param msg 被评分回答。
+ * @param score 分数 0–10。
  */
-function rate(msg: Msg, i: number): void {
-  msg.rating = i
-  demo.toast(t('chat.ratedToast', { score: i }))
+async function rate(msg: ChatMessage, score: number): Promise<void> {
+  feedbackOpen.value[msg.id] = true
+  if (feedbackDrafts.value[msg.id] === undefined) {
+    feedbackDrafts.value[msg.id] = msg.feedback ?? ''
+  }
+  try {
+    await chat.rate(msg, score, feedbackDrafts.value[msg.id])
+    demo.toast(t('chat.ratedToast', { score }))
+  } catch (err) {
+    demo.toast(t('chat.rateFailed', { message: apiErrorMessage(err, t) }))
+  }
 }
 /**
- * 复制一条 AI 回答正文到剪贴板；剪贴板写入属本地能力，未授权时提示先去开启。
- * @param msg 要复制的回答消息。
+ * 保存评分反馈：沿用当前分数提交可选一句话纠错，未评分时不提交。
+ * @param msg 已评分回答。
  */
-async function copyAns(msg: Msg): Promise<void> {
-  /** 剪贴板是否写入成功；false 多为本地能力未授权，据此给出不同提示。 */
-  const ok = await desktop.clipboardWrite(msg.text)
+async function saveFeedback(msg: ChatMessage): Promise<void> {
+  if (msg.rating === undefined) return
+  try {
+    await chat.rate(msg, msg.rating, feedbackDrafts.value[msg.id] ?? '')
+    demo.toast(t('chat.feedbackSaved'))
+  } catch (err) {
+    demo.toast(t('chat.rateFailed', { message: apiErrorMessage(err, t) }))
+  }
+}
+/**
+ * 复制回答正文到剪贴板；未授权本地能力时提示开启。
+ * @param msg 要复制的回答。
+ */
+async function copyAns(msg: ChatMessage): Promise<void> {
+  /** ok：剪贴板是否写入成功。 */
+  const ok = await desktop.clipboardWrite(msg.content)
   demo.toast(ok ? t('chat.copiedToast') : t('chat.clipboardDeniedToast'))
 }
-/** 重新生成最近一次回答：原样重发上一问；从未发过问题时只提示。模型超时消息的「重试」也走这里。 */
-function regen(): void {
-  if (!chat.lastQ) return demo.toast(t('chat.noRegenToast'))
-  chat.send(chat.lastQ, { web: false, deep: false, attachments: [] })
+/**
+ * 重新生成指定回答：沿用输入框当前模型与工具行选项，新回答原位替换。
+ * @param msg 要重新生成的回答。
+ */
+async function regen(msg: ChatMessage): Promise<void> {
+  /** options：输入框当前发送选项；组件未挂载时无法组装。 */
+  const options = inputRef.value?.currentOptions()
+  if (!options?.modelId) {
+    demo.toast(t('chat.noModelSelected'))
+    return
+  }
+  try {
+    await chat.regenerate(msg, options)
+  } catch (err) {
+    demo.toast(t('chat.regenerateFailed', { message: apiErrorMessage(err, t) }))
+  }
 }
 /**
- * 「修改问题再发」：把已发送的问题填回输入框并聚焦，用户改完再发送。
+ * 修改指定问题：原问题填回输入框并记录原消息，发送走 edit 接口。
  * @param msg 要修改的用户消息。
  */
-function editQ(msg: Msg): void {
-  inputRef.value?.setText(msg.text)
+function editQ(msg: ChatMessage): void {
+  inputRef.value?.setText(msg.content, msg.id)
   demo.toast(t('chat.filledBackToast'))
 }
 /**
- * 提交权限申请：把申请（申请人、部门、目标文件、理由、时间、待审批状态）
- * 插入演示申请列表最前，关闭弹窗并清空理由，再延时模拟一条管理员待审批通知。
+ * 点选待确认选项：经输入框当前模型与工具行承接发送。
+ * @param msg 带待确认内容的回答。
+ * @param option 被点选选项。
  */
-function submitApply(): void {
-  /** 去首尾空格后的申请理由；为空不提交（提交按钮也已按此置灰）。 */
-  const r = applyReason.value.trim()
-  if (!r) return
-  demo.applies.unshift({
-    who: '张伟',
-    dept: '销售部',
-    target: '《财务报表.pdf》',
-    reason: r,
-    time: nowStamp().slice(0, 16),
-    status: '待审批',
-  })
-  applyOpen.value = false
-  applyReason.value = ''
-  demo.toast(t('chat.applySubmittedToast'))
-  setTimeout(
-    () =>
-      // 申请人与目标文件为演示数据原样插值，通知句式本身按当前语言取词
-      demo.toast(
-        t('chat.applyAdminNotify', {
-          name: '张伟',
-          target: '《财务报表.pdf》',
-          count: demo.pendingCount,
-        }),
-      ),
-    900,
-  )
+async function chooseConfirmation(msg: ChatMessage, option: ConfirmationOption): Promise<void> {
+  await inputRef.value?.submitConfirmation(msg.id, option.id, option.label)
+}
+/**
+ * 附件状态文案：解析状态、静态解读、截断与服务端说明组合展示。
+ * @param attachment 服务端附件。
+ * @returns 标签辅助文案。
+ */
+function attachmentStatus(attachment: ChatAttachment): string {
+  /** parts：状态文案片段。 */
+  const parts: string[] = []
+  if (attachment.parseStatus === 'ready') parts.push(t('chat.attachmentReady'))
+  else if (attachment.parseStatus === 'pending_parse') parts.push(t('chat.attachmentPendingParse'))
+  else if (attachment.parseStatus === 'not_parsed') parts.push(t('chat.attachmentNotParsed'))
+  else parts.push(t('chat.attachmentFailed'))
+  if (attachment.analysisMode === 'static_text') parts.push(t('chat.attachmentStaticText'))
+  if (attachment.extractedTextTruncated) parts.push(t('chat.attachmentTruncated'))
+  if (attachment.parseMessage) parts.push(attachment.parseMessage)
+  return parts.join(' · ')
+}
+/**
+ * 路线文案：五路名称按当前语言展示，未开通状态由服务端 statusLabel 优先。
+ * @param msg 回答消息。
+ * @returns 路线展示文案；无路线为空串。
+ */
+function routeLabel(msg: ChatMessage): string {
+  if (!msg.route) return ''
+  // 待确认消息正文已经说明状态，不再重复显示路线小字
+  if (msg.confirmation) return ''
+  if (msg.route.statusLabel) {
+    // 正文已包含同一状态文案时不重复展示
+    return msg.content?.includes(msg.route.statusLabel)
+      ? ''
+      : msg.route.statusLabel
+  }
+  if (msg.route.primary === 'attachment') return t('chat.routeAttachment')
+  if (msg.route.primary === 'knowledge') return t('chat.routeKnowledge')
+  if (msg.route.primary === 'web') return t('chat.routeWeb')
+  if (msg.route.primary === 'tool') return t('chat.routeTool')
+  return t('chat.routeGeneral')
+}
+/**
+ * 任务状态文案：以服务端 taskStatus 为准，只反映回答进度。
+ * @returns 当前任务状态文案。
+ */
+function taskStatusLabel(): string {
+  /** status：当前会话任务状态。 */
+  const status = chat.currentConversation?.taskStatus
+  if (chat.generating || status === 'running') return t('chat.taskRunning')
+  if (status === 'waiting_confirmation') return t('chat.taskWaiting')
+  if (status === 'completed') return t('chat.taskCompleted')
+  if (status === 'failed') return t('chat.taskFailed')
+  return t('chat.taskPendingState')
+}
+/**
+ * 打开上下文摘要弹窗并拉本人只读详情：未压缩等状态也如实展示。
+ */
+async function openSummary(): Promise<void> {
+  summaryOpen.value = true
+  summaryLoading.value = true
+  summary.value = null
+  try {
+    summary.value = await chat.loadContextSummary()
+  } catch (err) {
+    demo.toast(t('chat.summaryLoadFailed', { message: apiErrorMessage(err, t) }))
+  } finally {
+    summaryLoading.value = false
+  }
+}
+/**
+ * 摘要状态文案：正文不可用时按状态说明，不编造摘要。
+ * @returns 状态说明；摘要可用时为空串。
+ */
+function summaryStateLabel(): string {
+  if (!summary.value) return ''
+  if (summary.value.status === 'none') return t('chat.summaryNone')
+  if (summary.value.status === 'generating') return t('chat.summaryGenerating')
+  if (summary.value.status === 'stale') return t('chat.summaryStale')
+  if (summary.value.status === 'failed') return t('chat.summaryFailed')
+  return ''
 }
 </script>
 
 <template>
-  <!-- 顶栏：当前模式标语（聊天随问随答/任务事事有回应）、导出/分享对话与用户头像 -->
+  <!-- 顶栏：模式标语、本人摘要入口与用户头像；分享/导出第一版隐藏 -->
   <header class="chatHeader">
-    <span class="modeTip">{{ chat.mode === '聊天' ? t('chat.title') : t('chat.taskTitle') }}</span>
+    <span class="modeTip">{{ chat.mode === 'chat' ? t('chat.title') : t('chat.taskTitle') }}</span>
     <div class="spacer" />
-    <button class="headBtn" @click="demo.toast(t('chat.exportedToast'))">
-      {{ t('chat.exportChat') }}
-    </button>
-    <button class="headBtn" @click="demo.toast(t('chat.shareCopiedToast'))">
-      {{ t('chat.shareChat') }}
+    <button v-if="chat.currentConversation" class="headBtn" @click="openSummary">
+      {{ t('chat.summaryView') }}
     </button>
     <div class="avatar">{{ auth.user?.name?.[0] ?? t('chat.userAvatarFallback') }}</div>
   </header>
-  <!-- 主体：左侧会话列表 + 右侧聊天区 -->
   <section class="chatSec">
     <ConversationList />
     <div class="chatMain">
-      <!-- 消息列表滚动区 -->
-      <div ref="msgsEl" class="msgs">
-        <!-- 欢迎区：空会话时显示问候语与快捷问题 -->
+      <div ref="msgsEl" class="msgs" @scroll="onMessagesScroll">
+        <div v-if="chat.messagesLoading" class="msgsState">{{ t('chat.messagesLoading') }}</div>
+        <div v-else-if="chat.hasMore" class="msgsState">
+          {{ chat.olderLoading ? t('chat.loadingOlder') : t('chat.loadOlder') }}
+        </div>
+        <!-- 欢迎区：固定推荐问题点击只填入输入框 -->
         <div v-if="chat.showWelcome" class="welcome">
           <h1>{{ t('chat.welcomeTitle') }}</h1>
           <p>{{ t('chat.welcomeDesc') }}</p>
           <div class="chips">
-            <button v-for="c in chips" :key="c" class="chip" @click="ask(c)">{{ c }}</button>
+            <button v-for="c in chips" :key="c" class="chip" @click="fillQuestion(c)">
+              {{ c }}
+            </button>
           </div>
         </div>
-        <!-- 消息气泡：用户消息靠右、AI 回答靠左，含头像、显示名与正文 -->
         <div
           v-for="msg in chat.messages"
           :key="msg.id"
           class="msg"
-          :class="{ me: msg.who === 'me' }"
+          :class="{ me: msg.role === 'user' }"
         >
           <div class="mav">
             {{
-              msg.who === 'me'
+              msg.role === 'user'
                 ? (auth.user?.name?.[0] ?? t('chat.userAvatarFallback'))
                 : t('chat.aiAvatar')
             }}
           </div>
           <div class="msgCol">
-            <!-- 发送方显示名按 who 在展示层取词，切换语言后历史消息的「我/随应AI」也随之变化 -->
-            <div class="who">{{ msg.who === 'me' ? t('chat.meName') : t('chat.aiName') }}</div>
+            <div class="who">{{ msg.role === 'user' ? t('chat.meName') : t('chat.aiName') }}</div>
             <div class="body">
-              {{ msg.text }}
-              <!-- 回答出处/来源说明，无出处时不显示 -->
-              <div v-if="msg.src" class="src">{{ msg.src }}</div>
-              <!-- 无权限消息：一键申请权限入口 -->
-              <template v-if="msg.kind === 'apply'">
-                <br><button class="primary applyBtn" @click="applyOpen = true">
-                  {{ t('chat.applyBtn') }}
-                </button>
-              </template>
-              <!-- 模型超时消息：重试或切换模型 -->
-              <div v-if="msg.kind === 'modelerr'" class="errBtns">
-                <button class="primary" @click="regen">{{ t('chat.retry') }}</button>
-                <button class="ghostBtn" @click="switchModel">
-                  {{ t('chat.switchModel') }}
-                </button>
+              <!-- Markdown 安全渲染：renderMarkdown 已转义原始 HTML 并消毒，代码只显示不执行 -->
+              <!-- eslint-disable-next-line vue/no-v-html -->
+              <div v-if="msg.content" class="mdBody" v-html="renderMarkdown(msg.content)" />
+              <div v-else-if="msg.status === 'generating'" class="genState">
+                {{ chat.progressLabel || t('chat.generating') }}
+              </div>
+              <!-- 用户附件真实状态 -->
+              <div v-if="msg.attachments?.length" class="msgAttachments">
+                <span v-for="att in msg.attachments" :key="att.id" class="msgAttachment">
+                  {{ att.name }} · {{ attachmentStatus(att) }}
+                </span>
+              </div>
+              <!-- 路线/阶段状态：未开通路线如实展示，不伪造出处或交付 -->
+              <div v-if="msg.role === 'assistant' && routeLabel(msg)" class="routeState">
+                {{ routeLabel(msg) }}
+              </div>
+              <div
+                v-if="msg.status === 'generating' && msg.content && chat.progressLabel"
+                class="genState"
+              >
+                {{ chat.progressLabel }}
+              </div>
+              <!-- 出处：服务端真实下发才显示 -->
+              <div v-if="msg.sources?.length" class="src">
+                {{ t('chat.sourcesTitle') }}：
+                <span v-for="(src, i) in msg.sources" :key="`${src.title}-${i}`">
+                  {{ src.title }}<template v-if="src.page"> · {{ src.page }}</template>
+                  <template v-if="i < msg.sources.length - 1">；</template>
+                </span>
+              </div>
+              <!-- 待确认选项：点选承接发送，也可自由输入 -->
+              <div v-if="msg.confirmation" class="confirmation">
+                <!-- 正文与待确认问题相同时只显示一次，避免同一句话出现两遍 -->
+                <div
+                  v-if="(msg.content || '').trim() !== (msg.confirmation.prompt || '').trim()"
+                  class="confirmationPrompt"
+                >
+                  {{ msg.confirmation.prompt || t('chat.confirmationTitle') }}
+                </div>
+                <div class="confirmationBtns">
+                  <button
+                    v-for="option in msg.confirmation.options"
+                    :key="option.id"
+                    class="ghostBtn"
+                    :disabled="chat.generating || chat.sending"
+                    :title="option.description"
+                    @click="chooseConfirmation(msg, option)"
+                  >
+                    {{ option.label }}
+                  </button>
+                </div>
+              </div>
+              <!-- 失败状态：保留问题与失败原因，提供重新生成/切换模型 -->
+              <div v-if="msg.status === 'failed'" class="errBox">
+                <div>{{ msg.errorMessage || t('chat.answerFailed') }}</div>
+                <div class="errBtns">
+                  <button class="primary" @click="regen(msg)">{{ t('chat.retry') }}</button>
+                  <button class="ghostBtn" @click="switchModel">{{ t('chat.switchModel') }}</button>
+                </div>
               </div>
             </div>
-            <!-- 用户消息底部操作：修改问题再发 -->
-            <div v-if="msg.who === 'me'" class="msgActions">
-              <button class="actBtn" @click="editQ(msg)">{{ t('chat.editQuestion') }}</button>
+            <div v-if="msg.role === 'user'" class="msgActions">
+              <button class="actBtn" :disabled="chat.generating" @click="editQ(msg)">
+                {{ t('chat.editQuestion') }}
+              </button>
             </div>
-            <!-- AI 回答底部操作：复制、重新生成；有出处时另有 0~10 分评分行。生成中且尚无正文时不显示 -->
-            <div v-else-if="!chat.generating || msg.text" class="msgFoot">
+            <div v-else-if="msg.status !== 'generating'" class="msgFoot">
               <span class="footBtns">
                 <button class="actBtn ico" :title="t('chat.copyAnswer')" @click="copyAns(msg)">
                   ⧉
                 </button>
-                <button class="actBtn ico" :title="t('chat.regenerate')" @click="regen">↻</button>
+                <button
+                  class="actBtn ico"
+                  :title="t('chat.regenerate')"
+                  :disabled="chat.generating || chat.sending"
+                  @click="regen(msg)"
+                >
+                  ↻
+                </button>
               </span>
-              <span v-if="msg.src" class="rate">
+              <span v-if="canRate(msg)" class="rate">
                 {{ t('chat.rateLabel') }}
                 <button
                   v-for="i in 11"
@@ -226,35 +421,81 @@ function submitApply(): void {
                 </button>
               </span>
             </div>
+            <!-- 可选纠错反馈：点分后展开，低分重点引导但不强制 -->
+            <div v-if="canRate(msg) && feedbackOpen[msg.id]" class="feedbackRow">
+              <input
+                v-model="feedbackDrafts[msg.id]"
+                maxlength="500"
+                :placeholder="t('chat.feedbackPlaceholder')"
+              >
+              <button class="ghostBtn" @click="saveFeedback(msg)">
+                {{ t('chat.feedbackSave') }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
-      <!-- 任务模式状态条：任务状态、工作区、权限与执行步骤 -->
-      <div v-if="chat.mode === '任务'" class="taskBar">
-        <b>{{ t('chat.taskMode') }}</b> · {{ t('chat.statusLabel')
-        }}<span style="color: #1d4ed8">{{ t('chat.taskPending') }}</span> ·
-        {{ t('chat.workspaceLabel') }}~/SavaWork · {{ t('chat.permissionLabel')
-        }}{{ t('chat.permDefault') }}
+      <!-- 任务状态条：服务端任务状态与当前阶段，不冒充工具交付 -->
+      <div v-if="chat.mode === 'task'" class="taskBar">
+        <b>{{ t('chat.taskMode') }}</b> · {{ t('chat.statusLabel') }}
+        <span style="color: #1d4ed8">{{ taskStatusLabel() }}</span>
+        <template v-if="chat.progressLabel"> · {{ chat.progressLabel }}</template>
         <div class="steps">{{ t('chat.taskSteps') }}</div>
       </div>
-      <!-- 输入框：发送事件由 onSend 转交 chat store -->
-      <ChatInput ref="inputRef" @send="onSend" />
+      <ChatInput ref="inputRef" />
     </div>
   </section>
-  <!-- 申请查看权限弹窗：填写必填的申请理由后提交 -->
-  <Modal v-if="applyOpen" :title="t('chat.applyTitle')" @close="applyOpen = false">
-    <!-- 目标文件名为演示数据，原样插值进按语言取词的句式 -->
-    <p style="margin: 10px 0">{{ t('chat.applyTarget', { target: '《财务报表.pdf》' }) }}</p>
-    <p style="margin: 12px 0 8px">
-      <b>{{ t('chat.applyReasonLabel') }}</b>
-      <span style="color: #dc2626">{{ t('chat.requiredMark') }}</span>
-    </p>
-    <textarea v-model="applyReason" rows="3" :placeholder="t('chat.applyReasonPlaceholder')" />
+  <!-- 上下文摘要只读弹窗：本人查看结构化正文，第一版不提供编辑 -->
+  <Modal v-if="summaryOpen" :title="t('chat.summaryTitle')" @close="summaryOpen = false">
+    <div v-if="summaryLoading" class="summaryState">{{ t('chat.summaryLoading') }}</div>
+    <template v-else-if="summary">
+      <p v-if="summary.version" class="summaryMeta">
+        {{
+          t('chat.summaryMeta', {
+            version: summary.version,
+            count: summary.coveredMessageCount ?? 0,
+          })
+        }}
+      </p>
+      <div v-if="summary.summary" class="summaryBody">
+        <h4>{{ t('chat.summaryGoal') }}</h4>
+        <p>{{ summary.summary.goal || t('chat.summaryEmptyItem') }}</p>
+        <h4>{{ t('chat.summaryDecisions') }}</h4>
+        <ul>
+          <li v-for="item in summary.summary.confirmedDecisions" :key="item">{{ item }}</li>
+          <li v-if="!summary.summary.confirmedDecisions.length">
+            {{ t('chat.summaryEmptyItem') }}
+          </li>
+        </ul>
+        <h4>{{ t('chat.summaryConstraints') }}</h4>
+        <ul>
+          <li v-for="item in summary.summary.constraintsAndPreferences" :key="item">{{ item }}</li>
+          <li v-if="!summary.summary.constraintsAndPreferences.length">
+            {{ t('chat.summaryEmptyItem') }}
+          </li>
+        </ul>
+        <h4>{{ t('chat.summaryFacts') }}</h4>
+        <ul>
+          <li v-for="item in summary.summary.keyEntitiesAndFacts" :key="item">{{ item }}</li>
+          <li v-if="!summary.summary.keyEntitiesAndFacts.length">
+            {{ t('chat.summaryEmptyItem') }}
+          </li>
+        </ul>
+        <h4>{{ t('chat.summaryCompleted') }}</h4>
+        <ul>
+          <li v-for="item in summary.summary.completedItems" :key="item">{{ item }}</li>
+          <li v-if="!summary.summary.completedItems.length">{{ t('chat.summaryEmptyItem') }}</li>
+        </ul>
+        <h4>{{ t('chat.summaryOpen') }}</h4>
+        <ul>
+          <li v-for="item in summary.summary.openItems" :key="item">{{ item }}</li>
+          <li v-if="!summary.summary.openItems.length">{{ t('chat.summaryEmptyItem') }}</li>
+        </ul>
+      </div>
+      <div v-else class="summaryState">{{ summaryStateLabel() }}</div>
+    </template>
     <div class="modalBtns">
-      <button class="primary" :disabled="!applyReason.trim()" @click="submitApply">
-        {{ t('chat.submitApply') }}
-      </button>
-      <button @click="applyOpen = false">{{ t('common.cancel') }}</button>
+      <button class="primary" @click="summaryOpen = false">{{ t('common.close') }}</button>
     </div>
   </Modal>
 </template>
@@ -475,6 +716,103 @@ function submitApply(): void {
   .steps {
     margin-top: 8px;
     color: #374151;
+  }
+}
+.msgsState {
+  text-align: center;
+  color: var(--sw-faint);
+  font-size: 12.5px;
+  padding: 4px 0 14px;
+}
+.mdBody {
+  white-space: normal;
+  :deep(p) {
+    margin: 0 0 8px;
+    &:last-child {
+      margin-bottom: 0;
+    }
+  }
+  :deep(pre) {
+    overflow-x: auto;
+    background: #fff;
+    border: 1px solid #f0eee9;
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  :deep(code) {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px;
+  }
+}
+.genState,
+.routeState {
+  color: var(--sw-faint);
+  font-size: 12.5px;
+  margin-top: 8px;
+}
+.msgAttachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  .msgAttachment {
+    background: #fff;
+    border: 1px solid #e5e0d8;
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-size: 12px;
+    color: var(--sw-muted);
+  }
+}
+.confirmation {
+  margin-top: 12px;
+  .confirmationPrompt {
+    font-weight: 600;
+    margin-bottom: 8px;
+  }
+  .confirmationBtns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}
+.errBox {
+  margin-top: 10px;
+  color: #b91c1c;
+}
+.feedbackRow {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  input {
+    flex: 1;
+    min-width: 0;
+    padding: 7px 10px;
+    height: auto;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    background: #fff;
+  }
+}
+.summaryState,
+.summaryMeta {
+  color: var(--sw-muted);
+  line-height: 1.7;
+}
+.summaryBody {
+  max-height: 55vh;
+  overflow-y: auto;
+  line-height: 1.7;
+  h4 {
+    margin: 16px 0 6px;
+    font-size: 14px;
+  }
+  p,
+  ul {
+    margin: 0;
+  }
+  ul {
+    padding-left: 20px;
   }
 }
 .modalBtns {

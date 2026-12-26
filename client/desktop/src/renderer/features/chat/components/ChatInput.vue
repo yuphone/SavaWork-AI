@@ -2,12 +2,12 @@
 /**
  * 聊天输入框组件：消息流下方的输入区，含附件标签、自适应高度文本框与工具行。
  *
- * 职责：收集问题文本与本次发送选项（深度思考、智能搜索联网、附件），
- * 点发送或按 Enter 时通过 send 事件交给父组件处理，本组件不直接发消息；
+ * 职责：收集问题文本与本次发送选项（深度思考、智能搜索联网、真实附件），
+ * 点发送或按 Enter 时调用 chat store 真实发送/修改问题，成功后才清空；
  * 任务模式下工具行额外出现工作区与权限选择。
- * 模型下拉接真实接口 GET /models（经 modelStore，与设置页同一份数据），
- * 默认选中个人偏好或企业默认，深度思考可用性按所选模型 supportsDeepThinking；
- * 聊天发送本期仍是演示，只换模型数据来源。
+ * 模型下拉接真实接口 GET /models，深度思考仅所选模型支持时可用；
+ * 当前模型不是公司指定模型时常驻内部资料提示并显示在线标识，
+ * 公司指定由企业自主设置，切换到指定模型后提示消失。
  * 上传文件、语音录入属本地能力，调用前先查设置里的授权开关，未授权只提示不执行。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -17,26 +17,18 @@ import { useSettingsStore } from '@/features/settings/store'
 import { useDemoStore } from '@/lib/demo/store'
 import { apiErrorMessage } from '@/lib/api/permissions'
 import { useModelsStore } from '../modelStore'
-import { useChatStore } from '../store'
+import { useChatStore, type ChatSendOptions } from '../store'
+import { uploadChatAttachment, type ChatAttachment, type PermissionMode } from '@/lib/api/chat'
 
-/**
- * 组件事件：
- * - send：用户确认发送时触发。q 为问题文本（已去首尾空格）；
- *   opts.web 是否选中智能搜索（选中才联网，未选中只查内部资料库）；
- *   opts.deep 是否选中深度思考；opts.attachments 本次附件文件名列表。
- */
-const emit = defineEmits<{
-  send: [q: string, opts: { web: boolean; deep: boolean; attachments: string[] }]
-}>()
 /** 国际化取词函数与当前语言：界面文案经 t() 取词，语音识别语言跟随 locale。 */
 const { t, locale } = useI18n()
-/** 演示 store：本组件只用其 toast 做操作反馈（模型已接真实接口）。 */
+/** 全局 toast store：操作成功/失败反馈。 */
 const demo = useDemoStore()
 /** 可用模型 store：GET /models 列表与当前选中，默认个人偏好或企业默认。 */
 const modelsStore = useModelsStore()
 /** 设置 store：读取本地能力授权开关（选择文件、麦克风），未授权时拦截对应操作。 */
 const settingsStore = useSettingsStore()
-/** 聊天 store：读取当前模式（聊天/任务）决定工具行形态，并读取生成状态决定是否显示停止按钮。 */
+/** 聊天 store：当前模式、生成状态与真实发送/停止动作来源。 */
 const chat = useChatStore()
 /** 输入框当前文本，与文本框双向绑定；发送后清空。 */
 const text = ref('')
@@ -46,10 +38,32 @@ const deep = ref(false)
 const web = ref(false)
 /** 任务模式的工作区选择（默认工作区/选择本地文件夹），仅任务模式显示。 */
 const workspace = ref('默认工作区')
-/** 任务模式的权限选择（默认权限/完全访问/只读权限），切换时 toast 提示，仅任务模式显示。 */
-const permission = ref('默认权限')
-/** 已添加的附件文件名列表，以标签形式显示在输入框上方，可逐个移除，发送后清空。 */
-const attachments = ref<string[]>([])
+/** 任务模式权限档位（契约 permissionMode），切换时 toast 提示。 */
+const permission = ref<PermissionMode>('default')
+/**
+ * 输入框附件本地状态：上传中先占位显示真实进度，成功后保存服务端附件，
+ * 失败保留错误标签供移除；发送只带上传成功的 attachmentIds。
+ */
+interface PendingAttachment {
+  /** 本地唯一键，上传完成前无服务端标识时作渲染 key。 */
+  key: string
+  /** 文件名，标签展示。 */
+  name: string
+  /** 文件大小字节，总量校验与展示用。 */
+  size: number
+  /** 上传百分比；未知总大小或已完成时为 null。 */
+  percent: number | null
+  /** 是否仍在上传；为 true 时禁止发送。 */
+  uploading: boolean
+  /** 服务端上传成功附件；上传中或失败时缺省。 */
+  attachment?: ChatAttachment
+  /** 上传失败可展示原因；成功时缺省。 */
+  error?: string
+}
+/** 已添加附件状态列表，发送成功后清空，失败保留供重试。 */
+const attachments = ref<PendingAttachment[]>([])
+/** 正在修改的原用户消息标识；为 null 表示普通发送。 */
+const editingMessageId = ref<string | null>(null)
 /** 是否正在语音录入；为 true 时话筒按钮显示红色波纹，再点一次结束。 */
 const recording = ref(false)
 /** 隐藏的文件选择 input 的 DOM 引用，点「上传文件」时程序化触发它打开系统文件选择框。 */
@@ -78,10 +92,19 @@ watch(deepSupported, (supported) => {
   if (!supported) deep.value = false
 })
 /** 是否可发送：文本去空格后非空才允许，发送按钮据此置灰。 */
-const canSend = computed(() => text.value.trim().length > 0)
+const canSend = computed(
+  () =>
+    text.value.trim().length > 0 &&
+    Boolean(modelsStore.selectedId) &&
+    !chat.generating &&
+    !chat.sending &&
+    !attachments.value.some((a) => a.uploading || a.error),
+)
+/** 当前模型是否为公司指定模型：企业自主设置，个人模型恒为 false。 */
+const companyDesignated = computed(() => modelsStore.selected?.companyDesignated ?? false)
 /** 输入框占位文案：任务模式引导描述任务，聊天模式说明发送快捷键与拖文件提问；随当前语言取词。 */
 const placeholder = computed(() =>
-  chat.mode === '任务' ? t('chat.placeholderTask') : t('chat.placeholderChat'),
+  chat.mode === 'task' ? t('chat.placeholderTask') : t('chat.placeholderChat'),
 )
 /**
  * 把权限档位的数据值（中文枚举，逻辑与 v-model 以此为准）映射为当前语言的展示文案，
@@ -90,8 +113,8 @@ const placeholder = computed(() =>
  * @returns 当前语言下的权限档位名称。
  */
 function permLabel(v: string): string {
-  if (v === '完全访问') return t('chat.permFull')
-  if (v === '只读权限') return t('chat.permReadonly')
+  if (v === 'full') return t('chat.permFull')
+  if (v === 'readonly') return t('chat.permReadonly')
   return t('chat.permDefault')
 }
 
@@ -119,16 +142,22 @@ const workspaceOptions = computed<MenuOption[]>(() => [
 ])
 /** 权限下拉选项：数据值保持中文枚举，展示文案随语言取词。 */
 const permissionOptions = computed<MenuOption[]>(() => [
-  { value: '默认权限', label: t('chat.permDefault'), sub: '' },
-  { value: '完全访问', label: t('chat.permFull'), sub: '' },
-  { value: '只读权限', label: t('chat.permReadonly'), sub: '' },
+  { value: 'default', label: t('chat.permDefault'), sub: '' },
+  { value: 'full', label: t('chat.permFull'), sub: '' },
+  { value: 'readonly', label: t('chat.permReadonly'), sub: '' },
 ])
 /** 模型下拉选项：模型名为主，服务名称辅助，个人模型再标来源。 */
 const modelOptions = computed<MenuOption[]>(() =>
   modelsStore.items.map((md) => ({
     value: md.id,
     label: md.modelName,
-    sub: md.source === 'personal' ? `${md.name} · ${t('chat.modelSourcePersonal')}` : md.name,
+    sub: [
+      md.name,
+      md.source === 'personal' ? t('chat.modelSourcePersonal') : '',
+      md.companyDesignated ? t('chat.companyDesignatedModel') : t('chat.onlineModel'),
+    ]
+      .filter(Boolean)
+      .join(' · '),
   })),
 )
 /**
@@ -192,7 +221,7 @@ function pickOption(kind: MenuKind, value: string): void {
   } else if (kind === 'workspace') {
     workspace.value = value
   } else if (permission.value !== value) {
-    permission.value = value
+    permission.value = value as PermissionMode
     demo.toast(t('chat.permissionSwitchedToast', { permission: permLabel(value) }))
   }
 }
@@ -247,17 +276,73 @@ function autogrow(): void {
   el.style.height = `${Math.min(el.scrollHeight, 160)}px`
 }
 /**
- * 把一段文本填回输入框并聚焦，供「修改问题再发」把原问题回填后编辑。
- * 通过 defineExpose 暴露给父组件经模板引用调用。
- * @param t 要填入的文本（原问题正文）。
+ * 把文本填回输入框并聚焦：欢迎区固定推荐问题只填入不直接发送；
+ * 修改问题时同时记录原消息标识，发送走 edit 接口生成新分支。
+ * @param value 要填入的文本。
+ * @param editMessageId 修改问题原消息标识；推荐问题填入时不传并清除编辑态。
  */
-function setText(t: string): void {
-  text.value = t
+function setText(value: string, editMessageId?: string): void {
+  text.value = value
+  editingMessageId.value = editMessageId ?? null
   autogrow()
   area.value?.focus()
 }
-defineExpose({ setText })
-/** 点「上传文件」：先查「选择 / 拖入文件」本地能力授权，未授权只提示；已授权才打开系统文件选择框。 */
+/** 取消修改问题：只清编辑态，保留输入框文本供普通发送。 */
+function cancelEdit(): void {
+  editingMessageId.value = null
+}
+/**
+ * 组装当前发送选项：模型、深度思考、智能搜索、权限、工作区与已上传附件；
+ * 深度思考在模型不支持时恒为 false，服务端仍再次校验。
+ * @returns chat store 发送选项。
+ */
+function currentOptions(): ChatSendOptions {
+  return {
+    modelId: modelsStore.selectedId,
+    deepThinking: deepSupported.value && deep.value,
+    smartSearch: web.value,
+    permissionMode: permission.value,
+    workspaceName: workspace.value,
+    attachmentIds: attachments.value
+      .map((a) => a.attachment?.id)
+      .filter((id): id is string => Boolean(id)),
+    ...(editingMessageId.value ? { editMessageId: editingMessageId.value } : {}),
+  }
+}
+/**
+ * 点选待确认选项承接发送：以选项文案为新消息正文，带 replyToMessageId
+ * 与 confirmationOptionId，模型与工具行沿用当前选择；失败 toast 且不假装已选。
+ * @param replyToMessageId 待确认回答标识。
+ * @param optionId 选项标识。
+ * @param label 选项展示文案。
+ */
+async function submitConfirmation(
+  replyToMessageId: string,
+  optionId: string,
+  label: string,
+): Promise<void> {
+  if (!modelsStore.selectedId) {
+    demo.toast(t('chat.noModelSelected'))
+    return
+  }
+  if (chat.generating) {
+    demo.toast(t('chat.generatingSendBlocked'))
+    return
+  }
+  try {
+    await chat.send(label, {
+      ...currentOptions(),
+      attachmentIds: [],
+      editMessageId: undefined,
+      replyToMessageId,
+      confirmationOptionId: optionId,
+    })
+  } catch (err) {
+    demo.toast(t('chat.sendFailed', { message: apiErrorMessage(err, t) }))
+  }
+}
+defineExpose({ setText, submitConfirmation, currentOptions })
+/** 点「上传文件」：先查本地能力授权，未授权只提示；已授权打开系统文件选择框。 */
 function pickFiles(): void {
   if (settingsStore.settings && !settingsStore.settings.capabilities['pick-files']) {
     demo.toast(t('chat.pickFilesDeniedToast'))
@@ -266,36 +351,118 @@ function pickFiles(): void {
   fileInput.value?.click()
 }
 /**
- * 文件选择框选完文件后的回调：把文件名追加进附件列表并提示总数。
- * 选完即清空 input 的值，保证下次选同名文件也能再次触发 change。
- * @param e 文件 input 的 change 事件。
+ * 附件标签状态文案：上传进度、解析状态、静态解读与截断提示按服务端字段展示，
+ * 图片/Office/PDF 暂未解析不假装已看懂，可执行文件明确不执行。
+ * @param item 附件本地状态。
+ * @returns 标签辅助文案。
  */
-function onFiles(e: Event): void {
-  /** 触发事件的文件 input 元素，从它读取用户选中的文件。 */
+function attachmentStatus(item: PendingAttachment): string {
+  if (item.error) return item.error
+  if (item.uploading) {
+    return item.percent === null
+      ? t('chat.attachmentUploadingUnknown')
+      : t('chat.attachmentUploading', { percent: item.percent })
+  }
+  /** attachment：服务端上传成功附件。 */
+  const attachment = item.attachment
+  if (!attachment) return ''
+  /** parts：状态文案片段，解析状态加分析方式/截断说明。 */
+  const parts: string[] = []
+  if (attachment.parseStatus === 'ready') parts.push(t('chat.attachmentReady'))
+  else if (attachment.parseStatus === 'pending_parse') parts.push(t('chat.attachmentPendingParse'))
+  else if (attachment.parseStatus === 'not_parsed') parts.push(t('chat.attachmentNotParsed'))
+  else parts.push(t('chat.attachmentFailed'))
+  if (attachment.analysisMode === 'static_text') parts.push(t('chat.attachmentStaticText'))
+  if (attachment.extractedTextTruncated) parts.push(t('chat.attachmentTruncated'))
+  if (attachment.parseMessage) parts.push(attachment.parseMessage)
+  return parts.join(' · ')
+}
+/**
+ * 文件选择回调：先做数量与大小前端预检（服务端配置仍是最终校验），
+ * 再逐个真实上传并显示进度；成功保存服务端附件，失败保留错误标签。
+ * @param e 文件 input change 事件。
+ */
+async function onFiles(e: Event): Promise<void> {
+  /** inp：触发事件的文件 input。 */
   const inp = e.target as HTMLInputElement
-  /** 本次选中的文件名列表（只取名字展示与上报，不读文件内容）。 */
-  const names = [...(inp.files ?? [])].map((f) => f.name)
-  attachments.value.push(...names)
+  /** files：本次选中文件列表。 */
+  const files = [...(inp.files ?? [])]
   inp.value = ''
-  if (attachments.value.length)
+  if (!files.length) return
+  if (attachments.value.length + files.length > 5) {
+    demo.toast(t('chat.attachmentTooMany'))
+    return
+  }
+  if (files.some((f) => f.size > 20 * 1024 * 1024)) {
+    demo.toast(t('chat.attachmentTooLarge'))
+    return
+  }
+  /** totalSize：已有加本次附件总字节数。 */
+  const totalSize =
+    attachments.value.reduce((sum, a) => sum + a.size, 0) +
+    files.reduce((sum, f) => sum + f.size, 0)
+  if (totalSize > 50 * 1024 * 1024) {
+    demo.toast(t('chat.attachmentTotalTooLarge'))
+    return
+  }
+  for (const file of files) {
+    /** item：上传占位状态，进度回调原地更新。 */
+    const item: PendingAttachment = {
+      key: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      name: file.name,
+      size: file.size,
+      percent: 0,
+      uploading: true,
+    }
+    attachments.value.push(item)
+    try {
+      item.attachment = await uploadChatAttachment(file, (progress) => {
+        item.percent = progress.percent
+      })
+      item.percent = null
+    } catch (err) {
+      item.error = t('chat.attachmentUploadFailed', { message: apiErrorMessage(err, t) })
+    } finally {
+      item.uploading = false
+    }
+  }
+  if (attachments.value.some((a) => a.attachment)) {
     demo.toast(t('chat.filesAddedToast', { count: attachments.value.length }))
+  }
 }
-/** 停止生成：停掉当前生成并 toast 提示，供工具行停止按钮调用。 */
-function stopGenerating(): void {
-  chat.stopGen()
-  demo.toast(t('chat.stoppedToast'))
+/** 停止生成：调用服务端停止接口，成功 toast，失败显示服务端原因。 */
+async function stopGenerating(): Promise<void> {
+  try {
+    await chat.stopGen()
+    demo.toast(t('chat.stoppedToast'))
+  } catch (err) {
+    demo.toast(t('chat.stopFailed', { message: apiErrorMessage(err, t) }))
+  }
 }
-/** 确认发送：校验可发送后把文本与选项经 send 事件上报父组件，随后清空文本与附件并复位高度。 */
-function submit(): void {
+/**
+ * 确认发送：真实调用 chat store，成功后才清空文本、附件与编辑态；
+ * 失败保留全部输入供原样重试（幂等键由 store 复用）。
+ */
+async function submit(): Promise<void> {
+  if (!text.value.trim()) return
+  if (!modelsStore.selectedId) {
+    demo.toast(t('chat.noModelSelected'))
+    return
+  }
+  if (chat.generating) {
+    demo.toast(t('chat.generatingSendBlocked'))
+    return
+  }
   if (!canSend.value) return
-  emit('send', text.value.trim(), {
-    web: web.value,
-    deep: deep.value,
-    attachments: [...attachments.value],
-  })
-  text.value = ''
-  attachments.value = []
-  autogrow()
+  try {
+    await chat.send(text.value.trim(), currentOptions())
+    text.value = ''
+    attachments.value = []
+    editingMessageId.value = null
+    autogrow()
+  } catch (err) {
+    demo.toast(t('chat.sendFailed', { message: apiErrorMessage(err, t) }))
+  }
 }
 /**
  * 浏览器语音识别对象（Web Speech API）的最小类型声明：
@@ -321,8 +488,8 @@ interface Recog {
 let recog: Recog | null = null
 /**
  * 话筒按钮的开关逻辑：录入中再点为结束；开始前先查「麦克风」本地能力授权，未授权只提示。
- * 环境支持 Web Speech API 时真识别并实时回填文本；不支持时走演示兜底，
- * 延时填入一句示例问题，让评审能走通语音录入流程。
+ * 环境支持 Web Speech API 时真识别并实时回填文本；不支持时明确提示不可用，
+ * 不填入示例问题冒充识别结果。
  */
 function voiceIn(): void {
   if (
@@ -351,7 +518,7 @@ function voiceIn(): void {
     /** webkit 前缀语音识别构造器（Chromium 系提供）。 */
     webkitSpeechRecognition?: new () => Recog
   }
-  /** 实际可用的语音识别构造器，标准优先、其次 webkit 前缀；都无则走演示兜底。 */
+  /** 实际可用的语音识别构造器，标准优先、其次 webkit 前缀；都无则提示不可用。 */
   const SR = w.SpeechRecognition ?? w.webkitSpeechRecognition
   if (SR) {
     recog = new SR()
@@ -376,23 +543,30 @@ function voiceIn(): void {
       recording.value = false
     }
   } else {
-    setTimeout(() => {
-      if (recording.value) {
-        text.value = t('chat.voiceDemoText')
-        recording.value = false
-        demo.toast(t('chat.voiceDoneToast'))
-      }
-    }, 2500)
+    recording.value = false
+    demo.toast(t('chat.voiceUnavailableToast'))
   }
 }
 </script>
 
 <template>
   <div class="composer">
-    <!-- 附件标签条：已添加的文件逐个成标签，点 ✕ 移除单个 -->
+    <!-- 公司指定模型常驻提示：当前模型未被企业指定时显示，在线标识与提示同现 -->
+    <div v-if="modelsStore.selected && !companyDesignated" class="designatedHint" role="note">
+      <span class="onlineBadge">{{ t('chat.onlineModel') }}</span>
+      {{ t('chat.companyDesignatedHint') }}
+    </div>
+    <!-- 修改问题状态条：说明发送后生成新分支，可取消回到普通发送 -->
+    <div v-if="editingMessageId" class="editBar">
+      <span>{{ t('chat.editingQuestion') }}</span>
+      <button class="tbtn" @click="cancelEdit">{{ t('chat.editCancel') }}</button>
+    </div>
+    <!-- 附件标签条：真实上传进度与服务端解析状态，点 ✕ 移除单个 -->
     <div v-if="attachments.length" class="attachBar">
-      <span v-for="(n, i) in attachments" :key="i" class="attachTag">
-        {{ n }}<a href="#" @click.prevent="attachments.splice(i, 1)">✕</a>
+      <span v-for="(item, i) in attachments" :key="item.key" class="attachTag">
+        <span class="attachName">{{ item.name }}</span>
+        <span class="attachState">{{ attachmentStatus(item) }}</span>
+        <a href="#" :title="t('chat.attachmentRemove')" @click.prevent="attachments.splice(i, 1)">✕</a>
       </span>
     </div>
     <!-- 隐藏的文件选择框，由「上传文件」按钮程序化触发 -->
@@ -409,7 +583,7 @@ function voiceIn(): void {
     <div ref="toolsRef" class="tools">
       <!-- 工作区/权限/模型三处自绘下拉（按钮+向上弹出列表），不用原生 select 列表；
            数据值保持中文枚举/模型标识不变，展示文案随语言取词，选中项橙色勾选 -->
-      <div v-if="chat.mode === '任务'" class="menuWrap">
+      <div v-if="chat.mode === 'task'" class="menuWrap">
         <button
           class="tbtn menuBtn"
           :class="{ open: openMenu === 'workspace' }"
@@ -447,7 +621,7 @@ function voiceIn(): void {
           </button>
         </div>
       </div>
-      <div v-if="chat.mode === '任务'" class="menuWrap">
+      <div v-if="chat.mode === 'task'" class="menuWrap">
         <button
           class="tbtn menuBtn"
           :class="{ open: openMenu === 'permission' }"
@@ -558,14 +732,15 @@ function voiceIn(): void {
       >
         <AppIcon name="mic" />
       </button>
-      <button
-        v-if="chat.generating"
-        class="tbtn"
-        @click="stopGenerating"
-      >
+      <button v-if="chat.generating" class="tbtn" @click="stopGenerating">
         <AppIcon name="stop" /> {{ t('chat.stopGen') }}
       </button>
-      <button class="send" :title="t('chat.sendTitle')" :disabled="!canSend" @click="submit">
+      <button
+        class="send"
+        :title="chat.generating ? t('chat.generatingSendBlocked') : t('chat.sendTitle')"
+        :disabled="!canSend"
+        @click="submit"
+      >
         ↑
       </button>
     </div>
@@ -599,6 +774,53 @@ function voiceIn(): void {
       box-shadow: none;
     }
   }
+  .designatedHint {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 2px 10px;
+    padding: 8px 10px;
+    border: 1px solid #fed7aa;
+    border-radius: 10px;
+    background: #fff7ed;
+    color: #9a3412;
+    font-size: 12.5px;
+    line-height: 1.5;
+    .onlineBadge {
+      flex: none;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #ffedd5;
+      color: #9a3412;
+      font-weight: 700;
+    }
+  }
+  .editBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 0 2px 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--sw-border);
+    border-radius: 10px;
+    background: var(--sw-sidebar-bg);
+    color: var(--sw-muted);
+    font-size: 12.5px;
+    .tbtn {
+      height: 28px;
+      padding: 0 9px;
+      border: 0;
+      background: transparent;
+      color: var(--sw-muted);
+      border-radius: 8px;
+      font-size: 12.5px;
+      &:hover {
+        background: #f3f1ed;
+        color: var(--sw-text-strong);
+      }
+    }
+  }
   .attachBar {
     display: flex;
     gap: 6px;
@@ -614,6 +836,13 @@ function voiceIn(): void {
     border-radius: 8px;
     padding: 4px 8px;
     font-size: 12.5px;
+    .attachName {
+      font-weight: 600;
+    }
+    .attachState {
+      color: var(--sw-faint);
+      font-size: 11.5px;
+    }
     a {
       color: var(--sw-faint);
       text-decoration: none;

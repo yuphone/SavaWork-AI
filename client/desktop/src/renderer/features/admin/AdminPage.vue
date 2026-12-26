@@ -1680,7 +1680,7 @@ async function revokeGrantItem(g: Grant): Promise<void> {
 }
 
 // —— 企业模型子页面（真实接口 lib/api/models）：全量含停用、增删改、停用启用、设默认、测试 ——
-// 企业模型全量列表（含停用项、带 baseUrl，默认排第一）。
+// 企业模型全量列表（含停用项、chat 与 embedding、带 baseUrl，默认排第一）。
 const adminModelRows = ref<ModelEntry[]>([])
 // 企业模型列表加载进行中标记：加载时表格显示占位文案。
 const adminModelsLoading = ref(false)
@@ -1754,7 +1754,11 @@ async function saveAdminModel(input: ModelRequest): Promise<void> {
   adminModelSaveError.value = ''
   try {
     if (editingAdminModel.value) {
-      await updateAdminModel(editingAdminModel.value.id, input)
+      // patch：编辑入参副本；后端不支持修改 modelType，表单只展示类型，
+      // 提交前剥掉该字段，向量维度等可改字段仍正常发送
+      const patch = { ...input }
+      delete patch.modelType
+      await updateAdminModel(editingAdminModel.value.id, patch)
       demo.toast(t(input.apiKey ? 'admin.models.updatedWithKey' : 'admin.models.updated'))
     } else {
       await createAdminModel(input)
@@ -2290,6 +2294,27 @@ function exportReport(): void {
             <span v-if="x.isDefault" class="badgeOn" style="margin-left: 6px">
               {{ t('admin.models.defaultBadge') }}
             </span>
+            <span v-if="x.companyDesignated" class="badgeOn" style="margin-left: 6px">
+              {{ t('chat.companyDesignatedModel') }}
+            </span>
+            <!-- 类型徽标：chat 对话模型 / embedding 语义向量模型，复用既有徽标样式 -->
+            <span
+              :class="x.modelType === 'embedding' ? 'badgeOn' : 'badgeOff'"
+              style="margin-left: 6px"
+            >
+              {{
+                x.modelType === 'embedding'
+                  ? t('admin.models.modelTypeEmbedding')
+                  : t('admin.models.modelTypeChat')
+              }}
+            </span>
+            <span
+              v-if="x.modelType === 'embedding' && x.embeddingDimensions"
+              class="badgeOff"
+              style="margin-left: 6px"
+            >
+              {{ x.embeddingDimensions }}
+            </span>
             <div class="muted" style="font-size: 12px">{{ x.modelName }}</div>
           </td>
           <td class="muted">{{ x.baseUrl || '—' }}</td>
@@ -2298,11 +2323,14 @@ function exportReport(): void {
               {{ x.enabled ? t('admin.models.stateEnabled') : t('admin.models.stateDisabled') }}
             </span>
           </td>
+          <!-- 深度思考只对 chat 有意义；embedding 显示占位，避免误读为不支持深度思考的聊天模型 -->
           <td class="muted">
             {{
-              x.supportsDeepThinking
-                ? t('admin.models.deepSupported')
-                : t('admin.models.deepUnsupported')
+              x.modelType === 'embedding'
+                ? '—'
+                : x.supportsDeepThinking
+                  ? t('admin.models.deepSupported')
+                  : t('admin.models.deepUnsupported')
             }}
           </td>
           <!-- 操作收进下拉菜单：与资料库同口径，鼠标移上「操作」展开，按钮复用 ghostBtn -->
@@ -2321,10 +2349,17 @@ function exportReport(): void {
                   <el-dropdown-item command="edit">{{
                     t('admin.models.actionEdit')
                   }}</el-dropdown-item>
+                  <!-- 测试入口文案按类型区分：embedding 不误导为对话连通测试 -->
                   <el-dropdown-item command="test">{{
-                    t('admin.models.actionTest')
+                    x.modelType === 'embedding'
+                      ? t('admin.models.testEmbeddingConnection')
+                      : t('admin.models.actionTest')
                   }}</el-dropdown-item>
-                  <el-dropdown-item command="default" :disabled="x.isDefault || !x.enabled">
+                  <!-- 默认模型按类型隔离：chat 设为聊天默认，embedding 设为语义路由默认 -->
+                  <el-dropdown-item
+                    command="default"
+                    :disabled="x.isDefault || !x.enabled"
+                  >
                     {{ t('admin.models.actionSetDefault') }}
                   </el-dropdown-item>
                   <el-dropdown-item v-if="x.enabled" command="disable">

@@ -9,15 +9,18 @@
 | sql-arch.md | MySQL 架构：分域表清单、逻辑关系、索引、版本族与权限标签、派生同步 |
 | 001_init.sql | 初始化建库建表，36 张表，每表每字段 COMMENT，可重复执行 |
 | 002_permissions.sql | 权限域增量：申请/授权加 target_name 列、target_type 注释对齐契约枚举、grant_days 注释定 0=长期，可重复执行 |
+| 003_knowledge.sql | 知识库域增量：资料处理状态注释加 pending_parse 待解析，可重复执行 |
+| 004_models.sql | 模型/设置域增量：企业名称、个人模型开关与相关注释对齐，可重复执行 |
+| 005_chat.sql | 聊天/任务域增量：消息分支与路由、附件解析、上下文摘要表、公司指定模型标记，可重复执行；评审确认后执行 |
 
 ## 执行顺序与方法
 
 1. 本地 Mac 写好 SQL 并提交 Git，推送仓库。
 2. 服务器 git pull 拉取，不直接在服务器改任何文件，避免与本机不一致。
-3. 服务器执行（账号密码用服务器 .env 里的 savawork 专用账号）：
+3. 新库先执行 001，已有库按编号顺序执行尚未执行的增量文件；每个增量文件对应的执行说明在 `docs/serve/run-*-sql.md`，执行前先备份并做文件内写明的检查。服务器执行示例（账号密码用服务器 .env 里的 savawork 专用账号）：
 
 ```bash
-cd ~/savawork && mysql -u savawork -p < docs/sql/001_init.sql
+cd ~/savawork && mysql -u savawork -p savawork < docs/sql/001_init.sql
 ```
 
 4. 验证表数：

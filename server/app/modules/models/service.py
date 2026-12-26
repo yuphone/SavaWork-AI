@@ -21,7 +21,12 @@ SSRF 护栏管理员可内网但拦云元数据等危险目标、个人模型不
 走统一 Error。接口层只做参数与响应转换；EnterpriseSettings、
 User、AuditLog 复用账号域模型不重复映射。聊天域后期经本层
 get_usable_model 与 decrypt_model_key 取可用模型与解密 Key，
-不直查本域表、不自行解密。
+不直查本域表、不自行解密。companyDesignated 为企业自主设置，
+管理员可标记在线或私有化企业模型，个人模型恒 false；
+contextWindowTokens 存 params JSON 供聊天压缩预算收紧。
+modelType 与 embeddingDimensions 存 params JSON，默认模型按
+chat/embedding 分开隔离，员工列表只下发 chat，语义路由只取
+默认启用的企业 embedding；管理员配置并设为默认即表示企业选用该服务，开发期可用在线模型、正式期可换私有部署。
 """
 
 # asyncio：DNS 解析放线程池执行，不阻塞事件循环
@@ -58,6 +63,16 @@ from app.core.security import decrypt_secret, encrypt_secret
 from app.modules.auth.models import AuditLog, EnterpriseSettings, User
 # 本域数据层模型
 from app.modules.models.models import ModelConfig, PersonalMemory, UserSettings
+# 模型类型、默认隔离与连通测试纯逻辑
+from app.modules.models.model_capabilities import (
+    chat_completions_url as _chat_completions_url_pure,
+    embedding_dimensions_from_params,
+    embeddings_url as _embeddings_url_pure,
+    model_test_request as _model_test_request_pure,
+    model_test_response_ok as _model_test_response_ok_pure,
+    model_type_from_params,
+    same_type_models as _same_type_models_pure,
+)
 # 本域出入参模型
 from app.modules.models.schemas import (
     AdminSettingsIn,
@@ -268,6 +283,133 @@ def _supports_deep_thinking(
     return params.get("supportsDeepThinking") is True
 
 
+def model_type(
+    # 模型配置行，params JSON 里存 modelType
+    model: ModelConfig,
+) -> str:
+    """读模型类型，历史模型缺省 chat。
+
+    入参：model 模型配置行。返回值：chat 或 embedding。
+    """
+    # 复用纯逻辑统一口径
+    return model_type_from_params(model.params)
+
+
+def embedding_dimensions(
+    # 模型配置行，params JSON 里存 embeddingDimensions
+    model: ModelConfig,
+) -> int | None:
+    """读向量维度，未配置返回 None。
+
+    入参：model 模型配置行。返回值：正整数维度或 None。
+    """
+    # 复用纯逻辑统一口径
+    return embedding_dimensions_from_params(model.params)
+
+
+def _same_type_models(
+    # 企业模型行列表
+    models: list[ModelConfig],
+    # 目标类型 chat/embedding
+    target_type: str,
+) -> list[ModelConfig]:
+    """从模型列表筛同类型，默认隔离统一口径。
+
+    入参：models 模型行、target_type 目标类型。
+    返回值：同类型模型行，顺序保持查询顺序。
+    """
+    # 复用纯逻辑，MySQL/SQLite 行为一致
+    return _same_type_models_pure(models, target_type)
+
+
+def _context_window_tokens(
+    # 模型配置行，params JSON 里存上下文窗口
+    model: ModelConfig,
+) -> int | None:
+    """读模型可用上下文窗口 token 数。
+
+    入参：model 模型配置行。
+    返回值：params.contextWindowTokens 为不小于 1024 的整数时
+    返回该值，未配置或形态不一返回 None，聊天按默认预算处理。
+    """
+    # params 可能为空或历史数据形态不一，统一兜底为字典
+    params = model.params if isinstance(model.params, dict) else {}
+    # 取原始窗口值
+    value = params.get("contextWindowTokens")
+    # 只认合法整数，布尔是 int 子类须排除
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1024:
+        return value
+    # 未配置或不合法按未填处理
+    return None
+
+
+def model_supports_deep_thinking(
+    # 模型配置行
+    model: ModelConfig,
+) -> bool:
+    """内部接口：读模型是否支持深度思考，供聊天域校验。
+
+    入参：model 模型配置行。返回值：支持为 True，否则 False。
+    """
+    # 复用本域 params 读取口径
+    return _supports_deep_thinking(model)
+
+
+def model_context_window_tokens(
+    # 模型配置行
+    model: ModelConfig,
+) -> int | None:
+    """内部接口：读模型上下文窗口，供聊天域计算压缩预算。
+
+    入参：model 模型配置行。返回值：窗口 token 数或 None。
+    """
+    # 复用本域 params 读取口径
+    return _context_window_tokens(model)
+
+
+def model_company_designated(
+    # 模型配置行
+    model: ModelConfig,
+) -> bool:
+    """内部接口：读公司指定标记，供聊天域判断数据边界。
+
+    入参：model 模型配置行。
+    返回值：企业模型且管理员已标记时 True；个人模型恒 False。
+    说明：在线或私有化均由企业自主决定，本函数不按地址推断。
+    """
+    # 个人模型即使历史数据异常也不算公司指定
+    return model.scope == "company" and bool(model.company_designated)
+
+
+def model_chat_completions_url(
+    # 已保存的模型服务地址
+    base_url: str,
+) -> str:
+    """内部接口：拼 OpenAI 兼容对话地址，供聊天域生成调用。
+
+    入参：base_url 模型服务地址。返回值：完整对话接口地址。
+    """
+    # 与连通测试共用同一拼接规则，避免测试通而生成拼错
+    return _chat_completions_url(base_url)
+
+
+async def validate_saved_model_base_url(
+    # 已保存模型行，含 scope 与 base_url
+    model: ModelConfig,
+) -> str:
+    """内部接口：生成调用前复检已保存模型地址，供聊天域使用。
+
+    入参：model 已保存模型行。
+    返回值：归一化服务地址。异常：地址不合规抛统一 Error，
+    个人模型按公网 https 口径、企业模型按管理员口径复检，
+    防保存后 DNS 指向变化绕过 SSRF 护栏。
+    """
+    # 个人模型严格口径，企业模型管理员口径
+    return await _validate_base_url(
+        model.base_url, personal=model.scope == "personal"
+    )
+
+
 def _to_model_out(
     # 模型配置行
     model: ModelConfig,
@@ -289,7 +431,11 @@ def _to_model_out(
         source=model.scope,
         isDefault=bool(model.is_default),
         enabled=bool(model.enabled),
+        modelType=model_type(model),
+        embeddingDimensions=embedding_dimensions(model),
         supportsDeepThinking=_supports_deep_thinking(model),
+        companyDesignated=model_company_designated(model),
+        contextWindowTokens=_context_window_tokens(model),
         platform=model.created_platform,
     )
 
@@ -614,15 +760,65 @@ def _chat_completions_url(
 ) -> str:
     """拼 OpenAI 兼容对话接口地址。
 
-    入参：base_url 归一化服务地址，如 https://api.openai.com/v1。
-    返回值：对话接口完整地址；已以 /chat/completions 结尾时原样用，
-    否则在其后补 /chat/completions。
+    入参：base_url 归一化服务地址。返回值：完整对话地址。
     """
-    # 用户直接填完整对话地址时不重复拼
-    if base_url.endswith("/chat/completions"):
-        return base_url
-    # 常规填到 /v1 或根路径，补对话接口路径
-    return base_url + "/chat/completions"
+    # 复用纯逻辑拼接规则
+    return _chat_completions_url_pure(base_url)
+
+
+def _embeddings_url(
+    # 已校验归一化的模型服务地址
+    base_url: str,
+) -> str:
+    """拼 OpenAI 兼容向量接口地址。
+
+    入参：base_url 归一化服务地址。返回值：完整 embeddings 地址。
+    """
+    # 复用纯逻辑拼接规则
+    return _embeddings_url_pure(base_url)
+
+
+def model_embeddings_url(
+    # 已保存的模型服务地址
+    base_url: str,
+) -> str:
+    """内部接口：拼向量地址，供语义路由与知识检索调用。
+
+    入参：base_url 模型服务地址。返回值：完整 embeddings 地址。
+    """
+    # 与连通测试共用拼接规则
+    return _embeddings_url(base_url)
+
+
+def _model_test_request(
+    # 连通测试入参，含 modelType 与 embeddingDimensions
+    body: ModelRequestIn,
+    # 已校验归一化服务地址
+    base_url: str,
+) -> tuple[str, dict]:
+    """组装按模型类型区分的连通测试请求。
+
+    入参：body 模型配置、base_url 服务地址。
+    返回值：(完整接口地址, 请求体)。
+    """
+    # 复用纯逻辑请求形态
+    return _model_test_request_pure(
+        body.modelType, body.modelName, base_url, body.embeddingDimensions
+    )
+
+
+def _model_test_response_ok(
+    # 供应商 JSON 响应，形态未知
+    data: object,
+    # 模型类型 chat/embedding
+    target_type: str,
+) -> bool:
+    """判断连通测试响应是否符合 OpenAI 兼容形态。
+
+    入参：data 响应、target_type 类型。返回值：形态正确为 True。
+    """
+    # 复用纯逻辑响应校验
+    return _model_test_response_ok_pure(data, target_type)
 
 
 def _check_test_rate_limit(
@@ -664,17 +860,18 @@ async def test_model_connection(
     服务商原始响应不透传，可能含敏感信息。
     异常：地址校验不通过 400，测试太频繁 429。
     """
+    # 个人模型只许 chat，embedding 只能由管理员配置企业模型
+    if personal and body.modelType != "chat":
+        raise ApiError(
+            400, "invalid_argument", "个人模型只支持对话模型",
+            [{"field": "modelType", "message": "个人模型只支持 chat"}],
+        )
     # 先限流再校验地址，防借校验结果当探活预言机刷接口
     _check_test_rate_limit(user.id)
     # 地址校验与保存同口径，含 DNS 解析后 IP 检查
     base_url = await _validate_base_url(body.baseUrl, personal)
-    # 组装最小对话请求：max_tokens=1 只验通不产出内容
-    payload = {
-        "model": body.modelName,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
-        "stream": False,
-    }
+    # 按模型类型组装最小测试请求与接口地址
+    test_url, payload = _model_test_request(body, base_url)
     # 请求头：JSON 固定；有 Key 带 Bearer 鉴权，无 Key 不带
     headers = {"Content-Type": "application/json"}
     api_key = (body.apiKey or "").strip()
@@ -693,7 +890,7 @@ async def test_model_connection(
         ) as client:
             # 发最小对话请求，响应体只在本函数内分类不外传
             response = await client.post(
-                _chat_completions_url(base_url), json=payload, headers=headers
+                test_url, json=payload, headers=headers
             )
     except httpx.TimeoutException:
         # 连接或读取超时，归类提示查地址与网络
@@ -719,13 +916,8 @@ async def test_model_connection(
             data = response.json()
         except ValueError:
             data = None
-        # 响应是对象、带非空 choices 且无 error 视为连通成功
-        if (
-            isinstance(data, dict)
-            and not data.get("error")
-            and isinstance(data.get("choices"), list)
-            and data["choices"]
-        ):
+        # 按模型类型校验 OpenAI 兼容响应形态
+        if _model_test_response_ok(data, body.modelType):
             return ModelTestResultOut(
                 ok=True, latencyMs=latency_ms, message="连接成功"
             )
@@ -939,9 +1131,10 @@ async def list_models(
         )
     )
     # 企业模型出参不带 baseUrl，管理员调本接口同口径
+    # 员工模型选择器只下发 chat，embedding 是系统能力不供员工选
     items = [
         _to_model_out(model, include_base_url=False)
-        for model in company_result.scalars().all()
+        for model in _same_type_models(list(company_result.scalars().all()), "chat")
     ]
     # 个人模型开关开时才下发本人个人模型，关后已有个人模型停用下发
     if await _allow_personal_models(session):
@@ -957,7 +1150,9 @@ async def list_models(
         # 个人模型带本人 baseUrl 供编辑回填，Key 永不下发
         items.extend(
             _to_model_out(model, include_base_url=True)
-            for model in personal_result.scalars().all()
+            for model in _same_type_models(
+                list(personal_result.scalars().all()), "chat"
+            )
         )
     # 企业默认已在最前，个人模型接在其后
     return items
@@ -1017,17 +1212,17 @@ async def create_company_model(
     base_url = await _validate_base_url(body.baseUrl, personal=False)
     # 企业模型之间不许重名
     await _ensure_name_available(session, "company", None, body.name, None)
-    # 是否第一个企业模型：无未删除企业模型时自动设默认
+    # 是否同类型第一个企业模型：chat 与 embedding 默认互不影响
     existing_result = await session.execute(
-        select(ModelConfig.id)
-        .where(
+        select(ModelConfig).where(
             ModelConfig.scope == "company",
             ModelConfig.deleted_at.is_(None),
         )
-        .limit(1)
     )
-    # 首个自动默认，后续添加不抢默认由管理员手动设
-    is_first = existing_result.scalar_one_or_none() is None
+    # 首个同类型自动默认，后续添加不抢默认由管理员手动设
+    is_first = not _same_type_models(
+        list(existing_result.scalars().all()), body.modelType
+    )
     # 当前时间，各时间字段共用
     now = _now()
     # 组装企业模型行：协议恒 openai，深度思考存 params JSON
@@ -1042,7 +1237,23 @@ async def create_company_model(
         owner_user_id=None,
         is_default=1 if is_first else 0,
         enabled=1,
-        params={"supportsDeepThinking": body.supportsDeepThinking},
+        # 企业自主设置：管理员可标记在线或私有化模型，默认未指定
+        company_designated=1 if body.companyDesignated else 0,
+        params={
+            "modelType": body.modelType,
+            **(
+                {"embeddingDimensions": body.embeddingDimensions}
+                if body.embeddingDimensions is not None
+                else {}
+            ),
+            "supportsDeepThinking": body.supportsDeepThinking,
+            # 未填窗口时不写键，出参省略、聊天用默认预算
+            **(
+                {"contextWindowTokens": body.contextWindowTokens}
+                if body.contextWindowTokens is not None
+                else {}
+            ),
+        },
         created_at=now,
         updated_at=now,
         created_platform=platform_value,
@@ -1050,11 +1261,16 @@ async def create_company_model(
     )
     # 加入会话待提交
     session.add(model)
-    # 审计只记模型名称与是否自动默认，不记 Key 与完整地址
+    # 审计只记模型名称、是否自动默认与公司指定标记，不记 Key 与完整地址
     await _audit(
         session, admin.id, "models.company_create", platform_value,
         "model", model.id, ip_address,
-        {"name": model.name, "isDefault": bool(model.is_default)},
+        {
+            "name": model.name,
+            "isDefault": bool(model.is_default),
+            "modelType": body.modelType,
+            "companyDesignated": bool(model.company_designated),
+        },
     )
     # 业务与审计同一事务提交
     await session.commit()
@@ -1105,12 +1321,45 @@ async def _apply_model_patch(
     if "apiKey" in fields:
         model.api_key_encrypted = _encrypt_api_key(body.apiKey)
         changed.append("apiKey")
+    # 改模型类型与向量维度：只有企业模型入参有此字段，个人恒 chat
+    if not personal and "modelType" in fields and getattr(body, "modelType", None):
+        params = dict(model.params) if isinstance(model.params, dict) else {}
+        params["modelType"] = body.modelType
+        model.params = params
+        changed.append("modelType")
+    if (
+        not personal
+        and "embeddingDimensions" in fields
+        and getattr(body, "embeddingDimensions", None) is not None
+    ):
+        params = dict(model.params) if isinstance(model.params, dict) else {}
+        params["embeddingDimensions"] = body.embeddingDimensions
+        model.params = params
+        changed.append("embeddingDimensions")
     # 改深度思考：合并进 params JSON，不动其余键
     if "supportsDeepThinking" in fields and body.supportsDeepThinking is not None:
         params = dict(model.params) if isinstance(model.params, dict) else {}
         params["supportsDeepThinking"] = body.supportsDeepThinking
         model.params = params
         changed.append("supportsDeepThinking")
+    # 改上下文窗口：合并进 params JSON，未传保持不变
+    if (
+        "contextWindowTokens" in fields
+        and body.contextWindowTokens is not None
+    ):
+        params = dict(model.params) if isinstance(model.params, dict) else {}
+        params["contextWindowTokens"] = body.contextWindowTokens
+        model.params = params
+        changed.append("contextWindowTokens")
+    # 改公司指定标记：只有企业模型修改入参有此字段，个人入参无此字段
+    if (
+        not personal
+        and "companyDesignated" in fields
+        and getattr(body, "companyDesignated", None) is not None
+    ):
+        # 企业自主设置，在线或私有化均由管理员决定
+        model.company_designated = 1 if body.companyDesignated else 0
+        changed.append("companyDesignated")
     # 返回变更字段名供审计
     return changed
 
@@ -1140,8 +1389,44 @@ async def update_company_model(
     platform_value = _normalize_platform(platform)
     # 取企业模型，不存在 404
     model = await _get_company_model(session, model_id)
+    # 修改前类型与默认标记，改类型时维护两类默认隔离
+    old_model_type = model_type(model)
+    was_default = bool(model.is_default)
     # 应用通用字段修改并收集变更字段名
     changed = await _apply_model_patch(session, model, body, personal=False)
+    # 改类型后：旧类型默认顺延，新类型无默认且本模型启用时自动默认
+    if "modelType" in changed and model_type(model) != old_model_type:
+        # 查全部企业模型供同类型默认判定
+        all_result = await session.execute(
+            select(ModelConfig).where(
+                ModelConfig.scope == "company",
+                ModelConfig.deleted_at.is_(None),
+            ).order_by(ModelConfig.created_at.asc(), ModelConfig.id.asc())
+        )
+        all_models = list(all_result.scalars().all())
+        # 本模型先摘默认，避免两类同时占默认
+        model.is_default = 0
+        # 旧类型原默认被移走时顺延最早启用旧类型模型
+        if was_default:
+            old_successor = next(
+                (
+                    item for item in _same_type_models(all_models, old_model_type)
+                    if item.id != model.id and item.enabled
+                ),
+                None,
+            )
+            if old_successor is not None:
+                old_successor.is_default = 1
+                old_successor.updated_at = _now()
+                old_successor.updated_platform = platform_value
+        # 新类型尚无默认且本模型启用时，本模型成为新类型默认
+        new_has_default = any(
+            item.is_default
+            for item in _same_type_models(all_models, model_type(model))
+            if item.id != model.id
+        )
+        if model.enabled and not new_has_default:
+            model.is_default = 1
     # 当前时间，顺延默认与本行更新共用
     now = _now()
     # 启用状态单独处理：停用默认模型要顺延
@@ -1149,6 +1434,20 @@ async def update_company_model(
         # 新启用状态落列
         model.enabled = 1 if body.enabled else 0
         changed.append("enabled")
+        # 重新启用且同类型无默认时自动成为该类型默认
+        if body.enabled and not model.is_default:
+            defaults_result = await session.execute(
+                select(ModelConfig).where(
+                    ModelConfig.scope == "company",
+                    ModelConfig.is_default == 1,
+                    ModelConfig.deleted_at.is_(None),
+                    ModelConfig.id != model.id,
+                )
+            )
+            if not _same_type_models(
+                list(defaults_result.scalars().all()), model_type(model)
+            ):
+                model.is_default = 1
         # 停用的是当前默认：先摘默认，再顺延最早启用的其他企业模型
         if not body.enabled and model.is_default:
             model.is_default = 0
@@ -1161,10 +1460,16 @@ async def update_company_model(
                     ModelConfig.id != model.id,
                 )
                 .order_by(ModelConfig.created_at.asc(), ModelConfig.id.asc())
-                .limit(1)
             )
-            # 有其他启用模型则设为新默认，没有则暂无默认
-            successor = successor_result.scalar_one_or_none()
+            # 只顺延同类型模型，chat 停用不能把 embedding 顶成聊天默认
+            successor = next(
+                iter(
+                    _same_type_models(
+                        list(successor_result.scalars().all()), model_type(model)
+                    )
+                ),
+                None,
+            )
             if successor is not None:
                 successor.is_default = 1
                 successor.updated_at = now
@@ -1256,16 +1561,21 @@ async def set_default_company_model(
         raise ApiError(409, "conflict", "停用模型不能设为默认，请先启用")
     # 当前时间
     now = _now()
-    # 同一事务先清其他企业模型默认标记，保证同时至多一个默认
-    await session.execute(
-        update(ModelConfig)
-        .where(
+    # 同一事务只清同类型旧默认，另一类型默认保持不变
+    defaults_result = await session.execute(
+        select(ModelConfig).where(
             ModelConfig.scope == "company",
             ModelConfig.is_default == 1,
+            ModelConfig.deleted_at.is_(None),
             ModelConfig.id != model.id,
         )
-        .values(is_default=0, updated_at=now, updated_platform=platform_value)
     )
+    for old_default in _same_type_models(
+        list(defaults_result.scalars().all()), model_type(model)
+    ):
+        old_default.is_default = 0
+        old_default.updated_at = now
+        old_default.updated_platform = platform_value
     # 设本模型为默认并刷新更新标记
     model.is_default = 1
     model.updated_at = now
@@ -1302,6 +1612,19 @@ async def create_personal_model(
     """
     # 归一化来源端
     platform_value = _normalize_platform(platform)
+    # 个人模型只许 chat，embedding 由管理员统一配置
+    if body.modelType != "chat":
+        raise ApiError(
+            400, "invalid_argument", "个人模型只支持对话模型",
+            [{"field": "modelType", "message": "个人模型只支持 chat"}],
+        )
+    # 个人模型不得标记公司指定，传 true 按契约返回 400
+    if body.companyDesignated:
+        raise ApiError(
+            400, "invalid_argument", "个人模型不能标记为公司指定模型",
+            [{"field": "companyDesignated",
+              "message": "个人模型不能标记为公司指定模型"}],
+        )
     # 企业开关关闭时不能新增，已有个人模型也不再下发
     if not await _allow_personal_models(session):
         raise ApiError(403, "forbidden", "企业已关闭个人模型，不能添加")
@@ -1323,7 +1646,17 @@ async def create_personal_model(
         owner_user_id=user.id,
         is_default=0,
         enabled=1,
-        params={"supportsDeepThinking": body.supportsDeepThinking},
+        # 个人模型恒非公司指定
+        company_designated=0,
+        params={
+            "modelType": "chat",
+            "supportsDeepThinking": body.supportsDeepThinking,
+            **(
+                {"contextWindowTokens": body.contextWindowTokens}
+                if body.contextWindowTokens is not None
+                else {}
+            ),
+        },
         created_at=now,
         updated_at=now,
         created_platform=platform_value,
@@ -1905,6 +2238,41 @@ async def update_admin_settings(
     return after
 
 
+async def get_personal_memory_for_chat(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户，记忆只归本人
+    user: User,
+) -> str:
+    """内部接口：只读取本人个人记忆供聊天上下文组装。
+
+    入参：session 会话、user 当前用户。
+    返回值：记忆开关开启时的整段文本；关闭、无记录或为空时
+    返回空字符串。聊天域不得借此自动写入或改写个人记忆。
+    """
+    # 开关关闭立即不注入，即使库里仍有旧内容
+    if not await _memory_enabled(session, user.id):
+        return ""
+    # 复用记忆读取口径，只取 content
+    memory = await get_my_memory(session, user)
+    # 返回整段文本，空记录为空字符串
+    return memory.content
+
+
+async def get_low_score_threshold(
+    # 数据库会话
+    session: AsyncSession,
+) -> int:
+    """内部接口：取企业低分阈值供聊天评分复盘判定。
+
+    入参：session 会话。返回值：阈值 1 到 10，无设置行默认 6。
+    """
+    # 复用企业设置出参默认值口径
+    settings_out = await get_admin_settings(session)
+    # 返回低分阈值
+    return settings_out.lowScoreThreshold
+
+
 async def get_usable_model(
     # 数据库会话
     session: AsyncSession,
@@ -1929,8 +2297,8 @@ async def get_usable_model(
     )
     # 取行判空
     model = result.scalar_one_or_none()
-    # 不存在或已删不可用
-    if model is None:
+    # 不存在、已删或非对话模型不可用于聊天发送
+    if model is None or model_type(model) != "chat":
         return None
     # 企业模型须启用中
     if model.scope == "company":
@@ -1954,7 +2322,7 @@ async def get_company_default_model(
     返回值：启用中的企业默认模型行，无默认时 None。
     说明：只在业务层内部用，返回行含 Key 密文，绝不直接出参。
     """
-    # 查企业默认且启用未删除行
+    # 查企业默认且启用未删除行，再按类型过滤历史 JSON
     result = await session.execute(
         select(ModelConfig)
         .where(
@@ -1964,10 +2332,41 @@ async def get_company_default_model(
             ModelConfig.deleted_at.is_(None),
         )
         .order_by(ModelConfig.created_at.asc(), ModelConfig.id.asc())
-        .limit(1)
     )
-    # 默认行或 None
-    return result.scalar_one_or_none()
+    # 只返回 chat 默认，embedding 默认不能冒充聊天默认
+    return next(
+        iter(_same_type_models(list(result.scalars().all()), "chat")), None
+    )
+
+
+async def get_default_embedding_model(
+    # 数据库会话
+    session: AsyncSession,
+) -> ModelConfig | None:
+    """内部接口：取语义路由可用的默认企业 embedding 模型。
+
+    入参：session 会话。返回值：默认、启用、未删除的
+    embedding 行；未配置返回 None。管理员把模型设为默认
+    embedding 即表示企业选用该服务处理语义路由，开发期可
+    使用在线模型测试假数据，正式期可换私有部署。
+    说明：返回行含 Key 密文，只供业务层内部调用，绝不直接出参。
+    """
+    # 查默认启用企业模型，类型在业务层统一判定
+    result = await session.execute(
+        select(ModelConfig)
+        .where(
+            ModelConfig.scope == "company",
+            ModelConfig.is_default == 1,
+            ModelConfig.enabled == 1,
+            ModelConfig.deleted_at.is_(None),
+        )
+        .order_by(ModelConfig.created_at.asc(), ModelConfig.id.asc())
+    )
+    # 只认默认 embedding，未设默认视为未配置
+    return next(
+        iter(_same_type_models(list(result.scalars().all()), "embedding")),
+        None,
+    )
 
 
 def decrypt_model_key(

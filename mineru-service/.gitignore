@@ -1,0 +1,12 @@
+# 虚拟环境不进 Git
+.venv/
+# 解析结果与临时数据不进 Git
+data/
+# 样本本体不进 Git，只保留清单
+samples/*
+!samples/README.md
+# Python 缓存不进 Git
+__pycache__/
+*.pyc
+# 环境配置与密钥不进 Git
+.env

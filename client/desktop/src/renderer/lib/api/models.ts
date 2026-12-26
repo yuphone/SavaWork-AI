@@ -32,6 +32,14 @@ export interface ModelEntry {
   enabled: boolean
   /** 是否支持深度思考，决定聊天输入框深度思考开关是否可用。 */
   supportsDeepThinking: boolean
+  /**
+   * 是否公司指定模型（契约 Model.companyDesignated）：企业自主设置，
+   * true 表示企业管理员决定该模型可处理公司内部资料，在线或私有化部署均可；
+   * 个人模型恒为 false。聊天区据此显示或隐藏内部资料提示与在线标识。
+   */
+  companyDesignated: boolean
+  /** 模型可用上下文窗口 token 数，未配置时省略；聊天压缩预算据此收紧。 */
+  contextWindowTokens?: number
   /** 创建来源端：desktop 桌面端、web 网页端、mobile 手机端；服务端未下发时缺省。 */
   platform?: 'desktop' | 'web' | 'mobile'
 }
@@ -48,6 +56,13 @@ export interface ModelRequest {
   apiKey?: string
   /** 是否支持深度思考，缺省 false。 */
   supportsDeepThinking?: boolean
+  /**
+   * 是否公司指定模型：企业自主设置，仅管理员添加企业模型时可设 true；
+   * 个人模型不得传 true（服务端返回 400），个人表单不展示也不发送本字段。
+   */
+  companyDesignated?: boolean
+  /** 模型可用上下文窗口 token 数，可选且至少 1024；未填时聊天按服务端默认预算处理。 */
+  contextWindowTokens?: number
 }
 
 /** 修改企业模型入参（PATCH /admin/models/{modelId}）：未传字段不改。 */
@@ -62,6 +77,10 @@ export interface UpdateAdminModelInput {
   apiKey?: string
   /** 是否支持深度思考；不传不改。 */
   supportsDeepThinking?: boolean
+  /** 是否公司指定模型；企业自主设置，只有管理员可改，不传不改。 */
+  companyDesignated?: boolean
+  /** 模型可用上下文窗口 token 数，至少 1024；不传不改。 */
+  contextWindowTokens?: number
   /** 是否启用；停用默认模型时服务端自动顺延下一个启用模型为默认。 */
   enabled?: boolean
 }
@@ -78,6 +97,8 @@ export interface UpdatePersonalModelInput {
   apiKey?: string
   /** 是否支持深度思考；不传不改。 */
   supportsDeepThinking?: boolean
+  /** 模型可用上下文窗口 token 数，至少 1024；不传不改。个人模型无公司指定字段，恒为非公司指定。 */
+  contextWindowTokens?: number
 }
 
 /** 连通测试结果（契约 ModelTestResult）：测试不落库。 */
@@ -194,7 +215,7 @@ export async function testAdminModel(input: ModelRequest): Promise<ModelTestResu
 
 /**
  * 修改企业模型（PATCH /admin/models/{modelId}，管理员）：改名称、模型名、地址、
- * Key、深度思考、启用状态；Key 不传不改、传空字符串清除。
+ * Key、深度思考、公司指定标记、上下文窗口、启用状态；Key 不传不改、传空字符串清除。
  * 停用默认模型时服务端自动顺延下一个启用模型为默认。
  * @param modelId 企业模型标识。
  * @param patch 要改的字段，见 UpdateAdminModelInput。
@@ -264,7 +285,7 @@ export async function testPersonalModel(input: ModelRequest): Promise<ModelTestR
 
 /**
  * 修改个人模型（PATCH /me/models/{modelId}，本人）：改名称、模型名、地址、Key、
- * 深度思考；Key 不传不改、传空字符串清除。地址只许公网 https。
+ * 深度思考、上下文窗口；Key 不传不改、传空字符串清除。地址只许公网 https。
  * @param modelId 个人模型标识。
  * @param patch 要改的字段，见 UpdatePersonalModelInput。
  * @returns 修改后的个人模型。

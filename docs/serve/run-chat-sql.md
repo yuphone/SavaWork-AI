@@ -32,7 +32,7 @@ ls -l docs/sql/005_chat.sql docs/serve/run-chat-sql.md
 先备份数据库。备份文件名带日期时间，放在服务器当前用户目录下，不要提交 Git。
 
 ```bash
-mysqldump -u savawork -p --single-transaction savawork > ~/savawork-before-005-$(date +%Y%m%d%H%M%S).sql
+mysqldump -u savawork -p --single-transaction --no-tablespaces savawork > ~/savawork-before-005-$(date +%Y%m%d%H%M%S).sql
 ls -lh ~/savawork-before-005-*.sql
 ```
 

@@ -21,7 +21,9 @@ SSRF 护栏管理员可内网但拦云元数据等危险目标、个人模型不
 走统一 Error。接口层只做参数与响应转换；EnterpriseSettings、
 User、AuditLog 复用账号域模型不重复映射。聊天域后期经本层
 get_usable_model 与 decrypt_model_key 取可用模型与解密 Key，
-不直查本域表、不自行解密。
+不直查本域表、不自行解密。companyDesignated 为企业自主设置，
+管理员可标记在线或私有化企业模型，个人模型恒 false；
+contextWindowTokens 存 params JSON 供聊天压缩预算收紧。
 """
 
 # asyncio：DNS 解析放线程池执行，不阻塞事件循环
@@ -268,6 +270,94 @@ def _supports_deep_thinking(
     return params.get("supportsDeepThinking") is True
 
 
+def _context_window_tokens(
+    # 模型配置行，params JSON 里存上下文窗口
+    model: ModelConfig,
+) -> int | None:
+    """读模型可用上下文窗口 token 数。
+
+    入参：model 模型配置行。
+    返回值：params.contextWindowTokens 为不小于 1024 的整数时
+    返回该值，未配置或形态不一返回 None，聊天按默认预算处理。
+    """
+    # params 可能为空或历史数据形态不一，统一兜底为字典
+    params = model.params if isinstance(model.params, dict) else {}
+    # 取原始窗口值
+    value = params.get("contextWindowTokens")
+    # 只认合法整数，布尔是 int 子类须排除
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1024:
+        return value
+    # 未配置或不合法按未填处理
+    return None
+
+
+def model_supports_deep_thinking(
+    # 模型配置行
+    model: ModelConfig,
+) -> bool:
+    """内部接口：读模型是否支持深度思考，供聊天域校验。
+
+    入参：model 模型配置行。返回值：支持为 True，否则 False。
+    """
+    # 复用本域 params 读取口径
+    return _supports_deep_thinking(model)
+
+
+def model_context_window_tokens(
+    # 模型配置行
+    model: ModelConfig,
+) -> int | None:
+    """内部接口：读模型上下文窗口，供聊天域计算压缩预算。
+
+    入参：model 模型配置行。返回值：窗口 token 数或 None。
+    """
+    # 复用本域 params 读取口径
+    return _context_window_tokens(model)
+
+
+def model_company_designated(
+    # 模型配置行
+    model: ModelConfig,
+) -> bool:
+    """内部接口：读公司指定标记，供聊天域判断数据边界。
+
+    入参：model 模型配置行。
+    返回值：企业模型且管理员已标记时 True；个人模型恒 False。
+    说明：在线或私有化均由企业自主决定，本函数不按地址推断。
+    """
+    # 个人模型即使历史数据异常也不算公司指定
+    return model.scope == "company" and bool(model.company_designated)
+
+
+def model_chat_completions_url(
+    # 已保存的模型服务地址
+    base_url: str,
+) -> str:
+    """内部接口：拼 OpenAI 兼容对话地址，供聊天域生成调用。
+
+    入参：base_url 模型服务地址。返回值：完整对话接口地址。
+    """
+    # 与连通测试共用同一拼接规则，避免测试通而生成拼错
+    return _chat_completions_url(base_url)
+
+
+async def validate_saved_model_base_url(
+    # 已保存模型行，含 scope 与 base_url
+    model: ModelConfig,
+) -> str:
+    """内部接口：生成调用前复检已保存模型地址，供聊天域使用。
+
+    入参：model 已保存模型行。
+    返回值：归一化服务地址。异常：地址不合规抛统一 Error，
+    个人模型按公网 https 口径、企业模型按管理员口径复检，
+    防保存后 DNS 指向变化绕过 SSRF 护栏。
+    """
+    # 个人模型严格口径，企业模型管理员口径
+    return await _validate_base_url(
+        model.base_url, personal=model.scope == "personal"
+    )
+
+
 def _to_model_out(
     # 模型配置行
     model: ModelConfig,
@@ -290,6 +380,8 @@ def _to_model_out(
         isDefault=bool(model.is_default),
         enabled=bool(model.enabled),
         supportsDeepThinking=_supports_deep_thinking(model),
+        companyDesignated=model_company_designated(model),
+        contextWindowTokens=_context_window_tokens(model),
         platform=model.created_platform,
     )
 
@@ -1042,7 +1134,17 @@ async def create_company_model(
         owner_user_id=None,
         is_default=1 if is_first else 0,
         enabled=1,
-        params={"supportsDeepThinking": body.supportsDeepThinking},
+        # 企业自主设置：管理员可标记在线或私有化模型，默认未指定
+        company_designated=1 if body.companyDesignated else 0,
+        params={
+            "supportsDeepThinking": body.supportsDeepThinking,
+            # 未填窗口时不写键，出参省略、聊天用默认预算
+            **(
+                {"contextWindowTokens": body.contextWindowTokens}
+                if body.contextWindowTokens is not None
+                else {}
+            ),
+        },
         created_at=now,
         updated_at=now,
         created_platform=platform_value,
@@ -1050,11 +1152,15 @@ async def create_company_model(
     )
     # 加入会话待提交
     session.add(model)
-    # 审计只记模型名称与是否自动默认，不记 Key 与完整地址
+    # 审计只记模型名称、是否自动默认与公司指定标记，不记 Key 与完整地址
     await _audit(
         session, admin.id, "models.company_create", platform_value,
         "model", model.id, ip_address,
-        {"name": model.name, "isDefault": bool(model.is_default)},
+        {
+            "name": model.name,
+            "isDefault": bool(model.is_default),
+            "companyDesignated": bool(model.company_designated),
+        },
     )
     # 业务与审计同一事务提交
     await session.commit()
@@ -1111,6 +1217,24 @@ async def _apply_model_patch(
         params["supportsDeepThinking"] = body.supportsDeepThinking
         model.params = params
         changed.append("supportsDeepThinking")
+    # 改上下文窗口：合并进 params JSON，未传保持不变
+    if (
+        "contextWindowTokens" in fields
+        and body.contextWindowTokens is not None
+    ):
+        params = dict(model.params) if isinstance(model.params, dict) else {}
+        params["contextWindowTokens"] = body.contextWindowTokens
+        model.params = params
+        changed.append("contextWindowTokens")
+    # 改公司指定标记：只有企业模型修改入参有此字段，个人入参无此字段
+    if (
+        not personal
+        and "companyDesignated" in fields
+        and getattr(body, "companyDesignated", None) is not None
+    ):
+        # 企业自主设置，在线或私有化均由管理员决定
+        model.company_designated = 1 if body.companyDesignated else 0
+        changed.append("companyDesignated")
     # 返回变更字段名供审计
     return changed
 
@@ -1302,6 +1426,13 @@ async def create_personal_model(
     """
     # 归一化来源端
     platform_value = _normalize_platform(platform)
+    # 个人模型不得标记公司指定，传 true 按契约返回 400
+    if body.companyDesignated:
+        raise ApiError(
+            400, "invalid_argument", "个人模型不能标记为公司指定模型",
+            [{"field": "companyDesignated",
+              "message": "个人模型不能标记为公司指定模型"}],
+        )
     # 企业开关关闭时不能新增，已有个人模型也不再下发
     if not await _allow_personal_models(session):
         raise ApiError(403, "forbidden", "企业已关闭个人模型，不能添加")
@@ -1323,7 +1454,16 @@ async def create_personal_model(
         owner_user_id=user.id,
         is_default=0,
         enabled=1,
-        params={"supportsDeepThinking": body.supportsDeepThinking},
+        # 个人模型恒非公司指定
+        company_designated=0,
+        params={
+            "supportsDeepThinking": body.supportsDeepThinking,
+            **(
+                {"contextWindowTokens": body.contextWindowTokens}
+                if body.contextWindowTokens is not None
+                else {}
+            ),
+        },
         created_at=now,
         updated_at=now,
         created_platform=platform_value,
@@ -1903,6 +2043,41 @@ async def update_admin_settings(
     await session.commit()
     # 返回修改后的企业设置
     return after
+
+
+async def get_personal_memory_for_chat(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户，记忆只归本人
+    user: User,
+) -> str:
+    """内部接口：只读取本人个人记忆供聊天上下文组装。
+
+    入参：session 会话、user 当前用户。
+    返回值：记忆开关开启时的整段文本；关闭、无记录或为空时
+    返回空字符串。聊天域不得借此自动写入或改写个人记忆。
+    """
+    # 开关关闭立即不注入，即使库里仍有旧内容
+    if not await _memory_enabled(session, user.id):
+        return ""
+    # 复用记忆读取口径，只取 content
+    memory = await get_my_memory(session, user)
+    # 返回整段文本，空记录为空字符串
+    return memory.content
+
+
+async def get_low_score_threshold(
+    # 数据库会话
+    session: AsyncSession,
+) -> int:
+    """内部接口：取企业低分阈值供聊天评分复盘判定。
+
+    入参：session 会话。返回值：阈值 1 到 10，无设置行默认 6。
+    """
+    # 复用企业设置出参默认值口径
+    settings_out = await get_admin_settings(session)
+    # 返回低分阈值
+    return settings_out.lowScoreThreshold
 
 
 async def get_usable_model(

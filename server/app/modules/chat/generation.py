@@ -1,0 +1,363 @@
+"""聊天模型流式调用适配层（chat.generation）。
+
+只负责 OpenAI 兼容协议的流式请求、增量解析、超时与错误
+归类，不查库、不落事件。地址与 Key 由业务层经模型域内部
+接口取得并复检，Key 只进请求头，不进日志、审计与出参。
+深度思考不写死供应商字段：模型已配置为推理模型时按该模型
+调用，params 预留 reasoningModelName 与 providerParams
+供适配层切换模型名或传供应商参数，内部推理增量不作正文。
+"""
+
+# asyncio：首字与总时长超时控制
+import asyncio
+# json：解析供应商 SSE 数据行
+import json
+# logging：失败日志只记错误码不记 Key 与原始响应
+import logging
+# time：单调时钟计算截止时间
+import time
+# dataclasses.dataclass：流式增量结构
+from dataclasses import dataclass
+# typing.AsyncIterator：流式增量异步迭代类型
+from typing import AsyncIterator
+
+# httpx：OpenAI 兼容 HTTP 客户端，与模型连通测试一致
+import httpx
+
+# 全局配置读取模型调用超时
+from app.core.config import get_settings
+# 模型域内部接口：地址拼接
+from app.modules.models.service import model_chat_completions_url
+
+# 本模块日志器
+logger = logging.getLogger(__name__)
+
+
+class ModelCallError(Exception):
+    """模型调用失败，携带可展示错误码与人话原因。
+
+    不携带供应商原始响应、内部地址与 Key，避免透传泄露。
+    """
+
+    def __init__(
+        self,
+        # 错误码，如 MODEL_TIMEOUT
+        code: str,
+        # 可展示人话原因
+        message: str,
+        # 是否可重新生成或切换模型重试
+        retryable: bool = True,
+    ) -> None:
+        """初始化模型调用错误。
+
+        入参：code 错误码、message 人话原因、retryable 可重试。
+        返回值：无。
+        """
+        # 父类消息用可展示原因
+        super().__init__(message)
+        # 错误码
+        self.code = code
+        # 可展示原因
+        self.message = message
+        # 是否可重试
+        self.retryable = retryable
+
+
+@dataclass
+class StreamChunk:
+    """供应商流式增量归一化结果。"""
+
+    # 正文增量，推理增量时为空
+    text: str = ""
+    # 是否内部推理增量，只显示状态不保存正文
+    reasoning: bool = False
+    # 供应商用量字典，未返回时为 None
+    usage: dict | None = None
+    # 是否流结束标记
+    done: bool = False
+
+
+def parse_openai_sse_line(
+    # 供应商 SSE 单行文本
+    line: str,
+) -> StreamChunk | None:
+    """解析一行 OpenAI 兼容 SSE 数据。
+
+    入参：line 单行文本。返回值：StreamChunk；空行、注释行
+    与无法解析行返回 None；[DONE] 返回 done 增量。
+    正文取 choices[0].delta.content，推理取 reasoning_content
+    只标记状态不作正文，用量取顶层 usage。
+    """
+    # 去首尾空格
+    stripped = (line or "").strip()
+    # 空行与注释行忽略
+    if not stripped or stripped.startswith(":"):
+        return None
+    # 只处理 data 行
+    if not stripped.startswith("data:"):
+        return None
+    # 数据载荷去前缀
+    payload = stripped[5:].strip()
+    # 流结束标记
+    if payload == "[DONE]":
+        return StreamChunk(done=True)
+    try:
+        # 解析 JSON 载荷
+        data = json.loads(payload)
+    except (ValueError, TypeError):
+        # 坏行跳过不中断整流
+        return None
+    # 非对象载荷忽略
+    if not isinstance(data, dict):
+        return None
+    # 供应商用量，可能只在末帧出现
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+    # choices 列表
+    choices = data.get("choices")
+    # 无 choices 时只带用量
+    if not isinstance(choices, list) or not choices:
+        return StreamChunk(usage=usage) if usage else None
+    # 第一条 choice
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    # delta 增量对象，非流式形态回落 message
+    delta = first.get("delta")
+    if not isinstance(delta, dict):
+        delta = first.get("message") if isinstance(first.get("message"), dict) else {}
+    # 正文增量，只认字符串
+    content = delta.get("content")
+    text = content if isinstance(content, str) else ""
+    # 推理增量只标记不作正文
+    reasoning_content = delta.get("reasoning_content")
+    reasoning = isinstance(reasoning_content, str) and bool(reasoning_content)
+    # 组装归一化增量
+    return StreamChunk(text=text, reasoning=reasoning, usage=usage)
+
+
+def _payload(
+    # 模型配置行，含 model_name 与 params
+    model: object,
+    # OpenAI 兼容消息列表
+    messages: list[dict],
+    # 是否真实启用深度思考
+    deep_thinking: bool,
+) -> dict:
+    """组装模型请求体。
+
+    入参：model 模型行、messages 消息、deep_thinking 深度思考。
+    返回值：请求体字典。深度思考时优先 params.reasoningModelName
+    切换推理模型名，并合并 params.providerParams 供应商参数；
+    providerParams 不得覆盖 model、messages、stream。
+    """
+    # 模型参数 JSON，形态异常按空处理
+    params = getattr(model, "params", None)
+    params = params if isinstance(params, dict) else {}
+    # 实际调用模型名，默认配置模型名
+    model_name = str(getattr(model, "model_name", "") or "")
+    # 深度思考预留推理模型名
+    if deep_thinking:
+        # 推理模型名只认非空字符串
+        reasoning_name = params.get("reasoningModelName")
+        if isinstance(reasoning_name, str) and reasoning_name.strip():
+            model_name = reasoning_name.strip()
+    # 基础请求体，流式并请求末帧用量
+    payload: dict = {
+        "model": model_name,
+        "messages": messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    # 深度思考供应商参数合并，禁止覆盖核心字段
+    if deep_thinking:
+        # 供应商参数只认字典
+        provider_params = params.get("providerParams")
+        if isinstance(provider_params, dict):
+            for key, value in provider_params.items():
+                if key not in ("model", "messages", "stream", "api_key"):
+                    payload[str(key)] = value
+    # 返回请求体
+    return payload
+
+
+async def stream_model(
+    # 模型配置行，含 base_url、model_name、params
+    model: object,
+    # 复检后的归一化服务地址
+    validated_base_url: str,
+    # 解密后的 Key 明文，无 Key 模型为 None，只进请求头
+    api_key: str | None,
+    # OpenAI 兼容消息列表
+    messages: list[dict],
+    # 是否真实启用深度思考
+    deep_thinking: bool,
+) -> AsyncIterator[StreamChunk]:
+    """流式调用 OpenAI 兼容模型并逐增量产出。
+
+    入参：model 模型行、validated_base_url 复检地址、
+    api_key Key 明文或 None、messages 消息、deep_thinking
+    深度思考。产出：StreamChunk 增量序列。
+    异常：超时、连接失败与供应商错误抛 ModelCallError，
+    只给错误码与人话，不透传原始响应。停止由调用方取消
+    本异步生成器实现，httpx 连接随取消关闭。
+    """
+    # 全局配置
+    settings = get_settings()
+    # 连接超时秒数
+    connect_timeout = max(1, settings.chat_model_connect_timeout_seconds)
+    # 首字超时秒数
+    first_token_timeout = max(1, settings.chat_model_first_token_timeout_seconds)
+    # 总时长上限秒数
+    total_timeout = max(
+        first_token_timeout, settings.chat_model_total_timeout_seconds
+    )
+    # 完整对话接口地址，与连通测试同一拼接规则
+    url = model_chat_completions_url(validated_base_url)
+    # 请求头：JSON 固定，有 Key 才带 Bearer
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    # 请求体
+    payload = _payload(model, messages, deep_thinking)
+    # httpx 超时：连接、读、写、连接池分开设置
+    timeout = httpx.Timeout(
+        connect=connect_timeout,
+        read=total_timeout,
+        write=connect_timeout,
+        pool=connect_timeout,
+    )
+    # 开始单调时间
+    started_at = time.monotonic()
+    # 是否已收到首个增量
+    received_first = False
+    try:
+        # 不跟随重定向、不读环境代理，与连通测试一致防 SSRF 绕过
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=False, trust_env=False
+        ) as client:
+            # 流式 POST，响应体逐行读取
+            async with client.stream(
+                "POST", url, json=payload, headers=headers
+            ) as response:
+                # 非 200 按状态码归类，不透传原始响应
+                if response.status_code != 200:
+                    # 读取并丢弃响应体释放连接，不记录内容
+                    await response.aread()
+                    # 鉴权失败单独提示查 Key
+                    if response.status_code in (401, 403):
+                        raise ModelCallError(
+                            "MODEL_AUTH_FAILED",
+                            "模型鉴权失败，请管理员检查模型 Key 配置。",
+                            retryable=False,
+                        )
+                    # 限流提示稍后重试
+                    if response.status_code == 429:
+                        raise ModelCallError(
+                            "MODEL_RATE_LIMITED",
+                            "模型服务繁忙，请稍后重新生成。",
+                            retryable=True,
+                        )
+                    # 其余状态统一模型服务错误
+                    raise ModelCallError(
+                        "MODEL_SERVICE_ERROR",
+                        "模型服务暂时不可用，请稍后重新生成或切换模型。",
+                        retryable=True,
+                    )
+                # 逐行迭代器
+                line_iterator = response.aiter_lines().__aiter__()
+                # 逐行读取直至结束
+                while True:
+                    # 已用时长
+                    elapsed = time.monotonic() - started_at
+                    # 总时长超限明确失败
+                    if elapsed > total_timeout:
+                        raise ModelCallError(
+                            "MODEL_TIMEOUT",
+                            "模型生成超时，请重新生成或切换模型。",
+                            retryable=True,
+                        )
+                    # 本行等待上限：首字前用首字超时，之后用总时长剩余
+                    wait_seconds = (
+                        first_token_timeout
+                        if not received_first
+                        else total_timeout - elapsed
+                    )
+                    try:
+                        # 等待下一行，超时抛 TimeoutError
+                        line = await asyncio.wait_for(
+                            line_iterator.__anext__(),
+                            timeout=max(0.1, wait_seconds),
+                        )
+                    except StopAsyncIteration:
+                        # 供应商正常结束流
+                        break
+                    except (TimeoutError, asyncio.TimeoutError):
+                        # 首字或总时长超时统一归类
+                        raise ModelCallError(
+                            "MODEL_TIMEOUT",
+                            "模型响应超时，请重新生成或切换模型。",
+                            retryable=True,
+                        )
+                    # 解析本行增量
+                    chunk = parse_openai_sse_line(line)
+                    # 空行与坏行跳过
+                    if chunk is None:
+                        continue
+                    # 收到有效增量标记首字到达
+                    received_first = True
+                    # 产出增量给业务层落库与转发
+                    yield chunk
+                    # 结束标记后停止读取
+                    if chunk.done:
+                        break
+    except ModelCallError:
+        # 已归类错误原样上抛
+        raise
+    except asyncio.CancelledError:
+        # 停止生成取消原样上抛，由业务层落 stopped 终态
+        raise
+    except httpx.TimeoutException:
+        # httpx 层超时归类
+        raise ModelCallError(
+            "MODEL_TIMEOUT", "模型响应超时，请重新生成或切换模型。", True
+        )
+    except httpx.HTTPError:
+        # 连接层失败只记错误码，不记地址与 Key
+        logger.warning("chat model connection failed")
+        raise ModelCallError(
+            "MODEL_CONNECTION_FAILED",
+            "无法连接模型服务，请稍后重新生成或切换模型。",
+            True,
+        )
+
+
+async def collect_model_text(
+    # 模型配置行
+    model: object,
+    # 复检后的归一化服务地址
+    validated_base_url: str,
+    # 解密后的 Key 明文或 None
+    api_key: str | None,
+    # OpenAI 兼容消息列表
+    messages: list[dict],
+) -> tuple[str, dict | None]:
+    """非流式收集模型完整文本，供上下文摘要生成。
+
+    入参：model 模型行、validated_base_url 地址、api_key
+    Key、messages 消息。返回值：(完整文本, 供应商用量或 None)。
+    异常：同 stream_model 抛 ModelCallError。
+    """
+    # 文本片段列表
+    parts: list[str] = []
+    # 供应商用量
+    usage: dict | None = None
+    # 复用流式调用收集，避免第二套协议解析
+    async for chunk in stream_model(
+        model, validated_base_url, api_key, messages, deep_thinking=False
+    ):
+        # 正文片段收集
+        if chunk.text:
+            parts.append(chunk.text)
+        # 用量末帧覆盖
+        if chunk.usage:
+            usage = chunk.usage
+    # 返回完整文本与用量
+    return "".join(parts), usage

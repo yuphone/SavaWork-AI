@@ -59,6 +59,11 @@ class ModelRequestIn(_CamelModel):
     apiKey: str | None = None
     # 是否支持深度思考，决定输入框深度思考开关是否可用，默认不支持
     supportsDeepThinking: bool = False
+    # 是否公司指定模型；企业自主设置，仅管理员添加企业模型时可设 true，
+    # 个人模型传 true 由业务层返回 400，默认未指定
+    companyDesignated: bool = False
+    # 模型可用上下文窗口 token 数，可选；未填时聊天按服务端默认预算
+    contextWindowTokens: int | None = Field(default=None, ge=1024)
 
     @field_validator("name", "modelName", "baseUrl")
     @classmethod
@@ -89,6 +94,10 @@ class UpdateAdminModelIn(_CamelModel):
     apiKey: str | None = None
     # 是否支持深度思考，未传不改
     supportsDeepThinking: bool | None = None
+    # 是否公司指定模型，未传不改；企业自主设置，在线或私有化均可
+    companyDesignated: bool | None = None
+    # 模型可用上下文窗口 token 数，未传不改，聊天压缩预算据此收紧
+    contextWindowTokens: int | None = Field(default=None, ge=1024)
     # 是否启用，未传不改；停用后员工不能再选，正在生成的回答不受影响
     enabled: bool | None = None
 
@@ -124,6 +133,8 @@ class UpdatePersonalModelIn(_CamelModel):
     apiKey: str | None = None
     # 是否支持深度思考，未传不改
     supportsDeepThinking: bool | None = None
+    # 模型可用上下文窗口 token 数，未传不改
+    contextWindowTokens: int | None = Field(default=None, ge=1024)
 
     @field_validator("name", "modelName", "baseUrl")
     @classmethod
@@ -164,6 +175,11 @@ class ModelOut(_CamelModel):
     enabled: bool
     # 是否支持深度思考
     supportsDeepThinking: bool
+    # 是否公司指定模型；true 表示企业自主决定可处理公司内部资料，
+    # 个人模型恒为 false
+    companyDesignated: bool
+    # 模型可用上下文窗口 token 数，未配置时省略
+    contextWindowTokens: int | None = None
     # 创建来源端：desktop 桌面端 / web 网页端 / mobile 手机端
     platform: str
 

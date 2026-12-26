@@ -2290,6 +2290,9 @@ function exportReport(): void {
             <span v-if="x.isDefault" class="badgeOn" style="margin-left: 6px">
               {{ t('admin.models.defaultBadge') }}
             </span>
+            <span v-if="x.companyDesignated" class="badgeOn" style="margin-left: 6px">
+              {{ t('chat.companyDesignatedModel') }}
+            </span>
             <div class="muted" style="font-size: 12px">{{ x.modelName }}</div>
           </td>
           <td class="muted">{{ x.baseUrl || '—' }}</td>

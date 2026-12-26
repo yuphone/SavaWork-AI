@@ -1,6 +1,3871 @@
 """聊天任务域业务层（chat）。
 
-承载本域业务规则与权限校验落点，接口层只做参数与响应转换，
-数据访问经本域 models，跨域调用只走对方业务层接口。
-骨架阶段占位，接口实现时逐个补业务方法并写详细中文注释。
+第一版 14 接口业务：会话、本人只读上下文摘要、游标历史、
+发送、SSE 流、停止、重新生成、修改问题、评分、附件上传。
+分享、导出与动态推荐后续实现，本层不提供对应业务。
+本人隔离、逻辑删除、幂等、当前分支、五路本地意图路由、
+未开通明确提示、附件静态分析、普通聊天流式生成、上下文
+自动压缩、评分复盘、用量与审计均在本层收口；跨域只走
+auth、models、knowledge 业务层接口，不直查对方表。
+企业知识库、联网搜索、任务工具未开通时不调用模型冒充，
+内部路线内容不发送给在线模型。
 """
+
+# asyncio：生成任务调度、停止等待与 SSE 轮询
+import asyncio
+# base64：消息游标编码
+import base64
+# json：游标与事件字典序列化
+import json
+# logging：生成失败日志只记标识与错误码
+import logging
+# uuid：不透明字符串 ID 生成
+import uuid
+# datetime/timedelta/timezone：UTC 时间与过期计算
+from datetime import datetime, timedelta, timezone
+# decimal.Decimal：路由置信度落库
+from decimal import Decimal
+# pathlib.Path：附件本地文件读取
+from pathlib import Path
+# typing.AsyncIterator：SSE 事件流类型
+from typing import AsyncIterator
+
+# SQLAlchemy 查询、更新、计数与条件组合
+from sqlalchemy import and_, func, or_, select, update
+# SQLAlchemy 异步会话类型
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# 全局配置读取聊天限制与超时
+from app.core.config import get_settings
+# 数据库会话工厂，生成任务独立短事务使用
+from app.core.database import async_session_factory
+# 统一业务异常
+from app.core.errors import ApiError
+# 页码分页归一化工具
+from app.core.pagination import normalize_page_size, page_offset
+# 文件存储保存、定位与删除
+from app.core.storage import delete_file, local_path, save_upload
+# 账号域模型：用户、文件元数据、审计日志复用
+from app.modules.auth.models import AuditLog, FileRecord, User
+# 知识库域内部接口：可执行隔离判定同一口径
+from app.modules.knowledge.service import is_executable_file
+# 模型域内部接口：可用模型、解密、深度思考、窗口、公司指定、
+# 地址复检、个人记忆只读与低分阈值
+from app.modules.models.service import (
+    decrypt_model_key,
+    get_low_score_threshold,
+    get_personal_memory_for_chat,
+    get_usable_model,
+    model_company_designated,
+    model_context_window_tokens,
+    model_supports_deep_thinking,
+    validate_saved_model_base_url,
+)
+# 聊天附件分类与文本提取
+from app.modules.chat.attachments import (
+    analyze_attachment,
+    clean_filename,
+    file_extension,
+)
+# 聊天上下文预算、轮次与组装
+from app.modules.chat.context import (
+    build_model_messages,
+    build_summary_messages,
+    estimate_tokens,
+    group_rounds,
+    parse_structured_summary,
+    plan_compaction,
+    render_summary_text,
+    truncate_summary,
+)
+# SSE 事件短期保存与停止信号
+from app.modules.chat.events import (
+    clear_stop,
+    format_sse,
+    heartbeat_frame,
+    is_stop_requested,
+    publish_event,
+    read_events,
+    request_stop,
+)
+# 模型流式调用与错误归类
+from app.modules.chat.generation import (
+    ModelCallError,
+    collect_model_text,
+    stream_model,
+)
+# 聊天域表模型
+from app.modules.chat.models import (
+    ChatAttachment,
+    Conversation,
+    ConversationContextSummary,
+    LowScoreReview,
+    Message,
+    MessageSource,
+    UsageRecord,
+)
+# 五路本地意图路由
+from app.modules.chat.router_intent import route_intent, route_result_dict
+# 聊天出入参模型
+from app.modules.chat.schemas import (
+    ChatAttachmentOut,
+    ConfirmationOut,
+    ContextSummaryDetailOut,
+    ContextSummaryStatusOut,
+    ConversationListOut,
+    ConversationOut,
+    CreateConversationIn,
+    MessageListOut,
+    MessageOut,
+    RatingIn,
+    RegenerateMessageIn,
+    RegenerateMessageOut,
+    RenameConversationIn,
+    RouteResultOut,
+    SendMessageIn,
+    SendMessageOut,
+    SourceOut,
+    StructuredContextSummaryOut,
+)
+
+# 本模块日志器，只记标识与错误码不记正文密钥
+logger = logging.getLogger(__name__)
+# 全局配置单例
+settings = get_settings()
+# 本进程生成任务表：回答标识到 asyncio 任务，停止与恢复判定用
+_generation_tasks: dict[str, asyncio.Task] = {}
+
+
+def _now() -> datetime:
+    """取当前 UTC 时间并去掉时区信息落库。
+
+    返回值：naive UTC datetime，与全站库表口径一致。
+    """
+    # 带时区 UTC 转 naive 存储
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _new_id(
+    # ID 前缀，如 conv、msg、att
+    prefix: str,
+) -> str:
+    """生成不透明字符串 ID。
+
+    入参：prefix 前缀。返回值：前缀加下划线加 32 位十六进制，
+    总长不超过库表 36 字符。
+    """
+    # uuid4 十六进制拼前缀
+    return f"{prefix}_{uuid.uuid4().hex}"
+
+
+def _normalize_platform(
+    # 客户端上报来源端，可为空或非法
+    platform: str | None,
+) -> str:
+    """归一化来源端，非法回落 desktop 保证落库非空。
+
+    入参：platform 原始来源端。返回值：desktop/web/mobile。
+    """
+    # 去空格转小写后校验枚举
+    value = (platform or "").strip().lower()
+    # 合法值原样返回，非法回落桌面端
+    return value if value in ("desktop", "web", "mobile") else "desktop"
+
+
+def _iso_utc(
+    # 库内 naive UTC 时间，可为空
+    value: datetime | None,
+) -> str | None:
+    """把库内 UTC 时间转 ISO 8601 带时区字符串。
+
+    入参：value 时间或 None。返回值：如 2026-12-26T03:00:00Z，
+    空值返回 None 由接口层省略。
+    """
+    # 空值不下发
+    if value is None:
+        return None
+    # 补 UTC 时区后格式化，毫秒保留三位
+    aware = value.replace(tzinfo=timezone.utc)
+    # 去掉微秒尾零并以 Z 结尾
+    return aware.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _audit(
+    # 数据库会话，与业务同一事务
+    session: AsyncSession,
+    # 操作人用户标识
+    actor_user_id: str,
+    # 审计动作，如 chat.conversation_delete
+    action: str,
+    # 来源端
+    platform: str,
+    # 目标类型，如 conversation/message/attachment
+    target_type: str,
+    # 目标标识
+    target_id: str,
+    # 操作 IP，可为空
+    ip: str | None,
+    # 审计详情，只记标识路线模型结果，不记正文密钥记忆
+    detail: dict | None = None,
+) -> None:
+    """写一条审计日志，只 add 不提交，由调用方同事务提交。
+
+    入参：session 会话、actor_user_id 操作人、action 动作、
+    platform 来源端、target_type 目标类型、target_id 目标标识、
+    ip 操作 IP、detail 详情。返回值：无。
+    """
+    # 当前时间
+    now = _now()
+    # 审计行加入会话
+    session.add(
+        AuditLog(
+            id=_new_id("aud"),
+            actor_user_id=actor_user_id,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            platform=platform,
+            ip_address=(ip or "")[:64] or None,
+            detail=detail or {},
+            created_at=now,
+            updated_at=now,
+            created_platform=platform,
+            updated_platform=platform,
+        )
+    )
+
+
+def _ensure_can_use_chat(
+    # 当前登录用户
+    user: User,
+) -> None:
+    """校验用户可使用聊天业务接口。
+
+    入参：user 当前用户。返回值：无。
+    异常：首次强制改密未完成抛 403，不能只靠前端门禁。
+    """
+    # 首次改密标记未清时拒绝全部聊天业务
+    if getattr(user, "must_change_password", 0):
+        raise ApiError(403, "forbidden", "请先修改初始密码后再使用聊天。")
+
+
+def _not_found(
+    # 资源人话名称，如会话、消息、附件
+    resource: str,
+) -> ApiError:
+    """构造统一 404，不泄露他人资源存在性。
+
+    入参：resource 资源名称。返回值：ApiError 404。
+    """
+    # 非本人与不存在同一响应
+    return ApiError(404, "not_found", f"{resource}不存在。")
+
+
+async def _owned_conversation(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 会话标识
+    conversation_id: str,
+    # 来源端，越权审计用
+    platform: str,
+    # 操作 IP，越权审计用
+    ip: str | None,
+    # 是否行锁，写操作防并发时 True
+    for_update: bool = False,
+) -> Conversation:
+    """取本人未删除会话，非本人或不存在统一 404。
+
+    入参：session 会话、user 当前用户、conversation_id 会话标识、
+    platform 来源端、ip 操作 IP、for_update 是否行锁。
+    返回值：Conversation 行。异常：非本人或不存在抛 404；
+    他人会话存在时先写越权审计再抛，不泄露存在性。
+    """
+    # 查询语句，未删除才可见
+    statement = select(Conversation).where(
+        Conversation.id == conversation_id,
+        Conversation.deleted_at.is_(None),
+    )
+    # 写操作加行锁串行化同会话发送与删除
+    if for_update:
+        statement = statement.with_for_update()
+    # 执行查询
+    conversation = (await session.execute(statement)).scalar_one_or_none()
+    # 不存在统一 404
+    if conversation is None:
+        raise _not_found("会话")
+    # 非本人统一 404 并留越权审计，管理员也不能看员工对话
+    if conversation.owner_user_id != user.id:
+        # 回滚可能持有的行锁事务后再写审计
+        await session.rollback()
+        _audit(
+            session, user.id, "chat.access_denied", platform,
+            "conversation", conversation_id, ip, {"reason": "not_owner"},
+        )
+        await session.commit()
+        raise _not_found("会话")
+    # 返回本人会话
+    return conversation
+
+
+async def _owned_message(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 消息标识
+    message_id: str,
+    # 来源端，越权审计用
+    platform: str,
+    # 操作 IP，越权审计用
+    ip: str | None,
+) -> tuple[Message, Conversation]:
+    """取本人未删除消息及其会话，非本人统一 404。
+
+    入参：session 会话、user 当前用户、message_id 消息标识、
+    platform 来源端、ip 操作 IP。
+    返回值：(Message 行, Conversation 行)。
+    异常：消息或会话不存在、已删除或非本人抛 404。
+    """
+    # 联查消息与会话判归属
+    result = await session.execute(
+        select(Message, Conversation)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Message.id == message_id,
+            Message.deleted_at.is_(None),
+            Conversation.deleted_at.is_(None),
+        )
+    )
+    # 取唯一行
+    row = result.first()
+    # 不存在统一 404
+    if row is None:
+        raise _not_found("消息")
+    # 解包消息与会话
+    message, conversation = row
+    # 非本人统一 404 并留越权审计
+    if conversation.owner_user_id != user.id:
+        await session.rollback()
+        _audit(
+            session, user.id, "chat.access_denied", platform,
+            "message", message_id, ip, {"reason": "not_owner"},
+        )
+        await session.commit()
+        raise _not_found("消息")
+    # 返回消息与会话
+    return message, conversation
+
+
+async def _latest_summary(
+    # 数据库会话
+    session: AsyncSession,
+    # 会话标识
+    conversation_id: str,
+) -> ConversationContextSummary | None:
+    """取会话最新未删除上下文摘要行。
+
+    入参：session 会话、conversation_id 会话标识。
+    返回值：版本最高摘要行，无摘要返回 None。
+    """
+    # 按版本倒序取第一条
+    result = await session.execute(
+        select(ConversationContextSummary)
+        .where(
+            ConversationContextSummary.conversation_id == conversation_id,
+            ConversationContextSummary.deleted_at.is_(None),
+        )
+        .order_by(ConversationContextSummary.version.desc())
+        .limit(1)
+    )
+    # 返回摘要或 None
+    return result.scalar_one_or_none()
+
+
+def _summary_status_out(
+    # 最新摘要行，无摘要为 None
+    summary: ConversationContextSummary | None,
+) -> ContextSummaryStatusOut:
+    """把摘要行转会话内嵌状态出参，不含正文。
+
+    入参：summary 摘要行或 None。返回值：状态出参；
+    无摘要合成为 none。
+    """
+    # 无摘要状态 none
+    if summary is None:
+        return ContextSummaryStatusOut(status="none")
+    # 状态只认契约枚举，异常值按 failed 披露
+    status = summary.status if summary.status in (
+        "generating", "ready", "stale", "failed"
+    ) else "failed"
+    # 组装状态出参
+    return ContextSummaryStatusOut(
+        status=status,
+        version=summary.version,
+        coveredThroughMessageId=summary.covered_through_message_id,
+        updatedAt=_iso_utc(summary.updated_at),
+    )
+
+
+def _conversation_out(
+    # 会话行
+    conversation: Conversation,
+    # 最新摘要行
+    summary: ConversationContextSummary | None,
+) -> ConversationOut:
+    """把会话行转契约出参。
+
+    入参：conversation 会话行、summary 最新摘要。
+    返回值：ConversationOut；任务状态仅任务会话下发，
+    标题为空下发空字符串满足契约必填。
+    """
+    # 组装会话出参
+    return ConversationOut(
+        id=conversation.id,
+        kind=conversation.kind if conversation.kind in ("chat", "task") else "chat",
+        title=conversation.title or "",
+        taskStatus=(
+            conversation.task_status
+            if conversation.kind == "task" and conversation.task_status in (
+                "pending", "running", "waiting_confirmation",
+                "completed", "failed",
+            )
+            else None
+        ),
+        modelId=conversation.model_id,
+        generatingMessageId=conversation.generating_message_id,
+        lastMessageAt=_iso_utc(conversation.last_message_at),
+        contextSummary=_summary_status_out(summary),
+        createdAt=_iso_utc(conversation.created_at) or "",
+        updatedAt=_iso_utc(conversation.updated_at) or "",
+        createdPlatform=_normalize_platform(conversation.created_platform),
+    )
+
+
+def _attachment_out(
+    # 附件行
+    attachment: ChatAttachment,
+    # 文件元数据行
+    file_record: FileRecord,
+) -> ChatAttachmentOut:
+    """把附件与文件行转契约出参，不下发提取文本。
+
+    入参：attachment 附件行、file_record 文件行。
+    返回值：ChatAttachmentOut。
+    """
+    # 组装附件出参
+    return ChatAttachmentOut(
+        id=attachment.id,
+        name=file_record.original_name or "",
+        size=file_record.size_bytes or 0,
+        mimeType=file_record.mime_type,
+        category=attachment.category,
+        parseStatus=attachment.parse_status,
+        analysisMode=attachment.analysis_mode,
+        quarantined=bool(file_record.quarantined),
+        extractedTextAvailable=bool(
+            attachment.extracted_text and attachment.extracted_text.strip()
+        ),
+        extractedTextTruncated=bool(attachment.extracted_text_truncated),
+        expiresAt=_iso_utc(attachment.expires_at),
+        parseMessage=attachment.parse_error_message,
+        conversationId=attachment.conversation_id,
+        messageId=attachment.message_id,
+        createdAt=_iso_utc(attachment.created_at),
+    )
+
+
+def _route_out(
+    # 消息行
+    message: Message,
+) -> RouteResultOut | None:
+    """把消息路由字段转契约 RouteResult。
+
+    入参：message 消息行。返回值：路由出参；无主路线返回 None。
+    """
+    # 无主路线不下发
+    if not message.route:
+        return None
+    # 全部路线，异常形态回落主路线单项
+    routes = message.route_routes if isinstance(message.route_routes, list) else []
+    routes = [str(item) for item in routes if item in (
+        "general", "attachment", "knowledge", "web", "tool"
+    )] or [message.route]
+    # 未开通路线从组合路线推导
+    unavailable = [
+        route for route in routes if route in ("knowledge", "web", "tool")
+    ]
+    # 判断依据代码
+    reasons = message.route_reason_codes
+    reasons = (
+        [str(item) for item in reasons]
+        if isinstance(reasons, list) and reasons else None
+    )
+    # 状态文案存发送选项快照
+    options = message.send_options if isinstance(message.send_options, dict) else {}
+    # 组装路由出参，置信度钳制 0 到 1
+    return RouteResultOut(
+        primary=message.route,
+        routes=routes,
+        confidence=max(0.0, min(1.0, float(message.route_confidence or 0))),
+        availability=message.route_availability or "available",
+        unavailableRoutes=unavailable or None,
+        reasonCodes=reasons,
+        statusLabel=options.get("statusLabel"),
+    )
+
+
+def _message_out(
+    # 消息行
+    message: Message,
+    # 提问附件出参列表，用户消息才有
+    attachments: list[ChatAttachmentOut] | None = None,
+    # 回答出处出参列表，第一版通常为空
+    sources: list[SourceOut] | None = None,
+) -> MessageOut:
+    """把消息行转契约出参。
+
+    入参：message 消息行、attachments 附件出参、sources 出处。
+    返回值：MessageOut；未评分省略 rating，真实 0 分保留；
+    未调用模型省略 modelId；发送选项只下发开关状态。
+    """
+    # 发送选项快照
+    options = message.send_options if isinstance(message.send_options, dict) else {}
+    # 待确认内容，形态合法才下发
+    confirmation = None
+    if isinstance(message.confirmation, dict) and message.confirmation.get("prompt"):
+        try:
+            # 按契约结构解析，坏数据不下发
+            confirmation = ConfirmationOut.model_validate(message.confirmation)
+        except Exception:
+            confirmation = None
+    # 组装消息出参
+    return MessageOut(
+        id=message.id,
+        conversationId=message.conversation_id,
+        role=message.role if message.role in ("user", "assistant") else "assistant",
+        content=message.content or "",
+        status=(
+            message.status
+            if message.role == "assistant" and message.status in (
+                "generating", "completed", "stopped", "failed"
+            )
+            else None
+        ),
+        parentMessageId=message.parent_message_id,
+        isSuperseded=message.superseded_at is not None,
+        modelId=message.model_id,
+        deepThinking=(
+            bool(options.get("deepThinking"))
+            if message.role == "assistant" and "deepThinking" in options
+            else None
+        ),
+        smartSearch=(
+            bool(options.get("smartSearch"))
+            if message.role == "assistant" and "smartSearch" in options
+            else None
+        ),
+        route=_route_out(message) if message.role == "assistant" else None,
+        confirmation=confirmation,
+        sources=sources or None,
+        attachments=attachments or None,
+        rating=message.score if message.role == "assistant" else None,
+        feedback=message.feedback if message.role == "assistant" else None,
+        errorCode=message.error_code if message.status == "failed" else None,
+        errorMessage=(
+            message.error_message if message.status == "failed" else None
+        ),
+        createdAt=_iso_utc(message.created_at) or "",
+        platform=_normalize_platform(message.created_platform),
+    )
+
+
+async def _message_out_full(
+    # 数据库会话
+    session: AsyncSession,
+    # 消息行
+    message: Message,
+) -> MessageOut:
+    """组装含附件与出处的完整消息出参。
+
+    入参：session 会话、message 消息行。
+    返回值：MessageOut；用户消息带附件，回答带真实出处。
+    """
+    # 附件出参列表
+    attachment_outs: list[ChatAttachmentOut] = []
+    # 用户消息查绑定附件
+    if message.role == "user":
+        # 联查附件与文件元数据，按展示顺序
+        result = await session.execute(
+            select(ChatAttachment, FileRecord)
+            .join(FileRecord, FileRecord.id == ChatAttachment.file_id)
+            .where(
+                ChatAttachment.message_id == message.id,
+                ChatAttachment.deleted_at.is_(None),
+                FileRecord.deleted_at.is_(None),
+            )
+            .order_by(ChatAttachment.sort_order, ChatAttachment.created_at)
+        )
+        # 逐条转出参
+        attachment_outs = [
+            _attachment_out(attachment, file_record)
+            for attachment, file_record in result.all()
+        ]
+    # 出处出参列表，第一版无真实出处时为空
+    source_outs: list[SourceOut] = []
+    # 回答查出处表，后续知识库联网接入自动下发
+    if message.role == "assistant":
+        # 按展示顺序查未删除出处
+        result = await session.execute(
+            select(MessageSource)
+            .where(
+                MessageSource.message_id == message.id,
+                MessageSource.deleted_at.is_(None),
+            )
+            .order_by(MessageSource.sort_order, MessageSource.created_at)
+        )
+        # 逐条转契约出处
+        for source in result.scalars().all():
+            source_outs.append(
+                SourceOut(
+                    kind=source.source_type if source.source_type in (
+                        "document", "web"
+                    ) else "document",
+                    title=source.title or "",
+                    documentId=source.document_id,
+                    page=source.page_no,
+                    url=source.url,
+                    snippet=source.snippet,
+                )
+            )
+    # 组装完整出参
+    return _message_out(message, attachment_outs, source_outs)
+
+
+async def _messages_out_full(
+    # 数据库会话
+    session: AsyncSession,
+    # 消息行列表
+    messages: list[Message],
+) -> list[MessageOut]:
+    """批量组装消息出参，附件与出处各查一次防 N+1。
+
+    入参：session 会话、messages 消息列表。
+    返回值：与输入同序 MessageOut 列表。
+    """
+    # 空列表直接返回
+    if not messages:
+        return []
+    # 消息标识列表
+    message_ids = [message.id for message in messages]
+    # 附件按消息分组
+    attachments_by_message: dict[str, list[ChatAttachmentOut]] = {}
+    # 批量查绑定附件
+    result = await session.execute(
+        select(ChatAttachment, FileRecord)
+        .join(FileRecord, FileRecord.id == ChatAttachment.file_id)
+        .where(
+            ChatAttachment.message_id.in_(message_ids),
+            ChatAttachment.deleted_at.is_(None),
+            FileRecord.deleted_at.is_(None),
+        )
+        .order_by(ChatAttachment.sort_order, ChatAttachment.created_at)
+    )
+    # 逐条分组
+    for attachment, file_record in result.all():
+        if attachment.message_id:
+            attachments_by_message.setdefault(attachment.message_id, []).append(
+                _attachment_out(attachment, file_record)
+            )
+    # 出处按消息分组
+    sources_by_message: dict[str, list[SourceOut]] = {}
+    # 批量查出处
+    result = await session.execute(
+        select(MessageSource)
+        .where(
+            MessageSource.message_id.in_(message_ids),
+            MessageSource.deleted_at.is_(None),
+        )
+        .order_by(MessageSource.sort_order, MessageSource.created_at)
+    )
+    # 逐条分组
+    for source in result.scalars().all():
+        sources_by_message.setdefault(source.message_id, []).append(
+            SourceOut(
+                kind=source.source_type if source.source_type in (
+                    "document", "web"
+                ) else "document",
+                title=source.title or "",
+                documentId=source.document_id,
+                page=source.page_no,
+                url=source.url,
+                snippet=source.snippet,
+            )
+        )
+    # 按输入顺序组装
+    return [
+        _message_out(
+            message,
+            attachments_by_message.get(message.id),
+            sources_by_message.get(message.id),
+        )
+        for message in messages
+    ]
+
+
+async def _recover_stale_generation(
+    # 数据库会话
+    session: AsyncSession,
+    # 会话行
+    conversation: Conversation,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> bool:
+    """恢复长时间生成中但任务已丢失的回答。
+
+    入参：session 会话、conversation 会话行、platform 来源端、
+    ip 操作 IP。返回值：是否发生了恢复落库。
+    服务重启后生成任务丢失时，超过陈旧阈值且本进程无任务的
+    回答明确失败可重新生成，不能永久卡住；终态指针残留一并清理。
+    """
+    # 无生成中指针无需恢复
+    if not conversation.generating_message_id:
+        return False
+    # 本进程仍有任务说明正在生成
+    if conversation.generating_message_id in _generation_tasks:
+        return False
+    # 查生成中回答行
+    message = (
+        await session.execute(
+            select(Message).where(
+                Message.id == conversation.generating_message_id,
+                Message.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    # 当前时间
+    now = _now()
+    # 回答不存在或已终态：清理残留指针
+    if message is None or message.status != "generating":
+        conversation.generating_message_id = None
+        conversation.updated_at = now
+        conversation.updated_platform = platform
+        await session.commit()
+        return True
+    # 生成开始时间，缺失按创建时间
+    started_at = message.generation_started_at or message.created_at
+    # 陈旧阈值秒数
+    stale_seconds = max(60, settings.chat_generation_stale_seconds)
+    # 未超阈值可能是其他进程生成，不误杀
+    if (now - started_at).total_seconds() < stale_seconds:
+        return False
+    # 条件更新终态，防与迟到生成并发改写
+    result = await session.execute(
+        update(Message)
+        .where(
+            Message.id == message.id,
+            Message.status == "generating",
+            Message.deleted_at.is_(None),
+        )
+        .values(
+            status="failed",
+            error_code="GENERATION_INTERRUPTED",
+            error_message="生成已中断，请重新生成。",
+            generation_finished_at=now,
+            updated_at=now,
+            updated_platform=platform,
+        )
+    )
+    # 清理会话生成指针，任务会话标记失败
+    conversation.generating_message_id = None
+    if conversation.kind == "task":
+        conversation.task_status = "failed"
+    conversation.updated_at = now
+    conversation.updated_platform = platform
+    # 恢复审计只记标识与错误码
+    if result.rowcount:
+        _audit(
+            session, conversation.owner_user_id,
+            "chat.generation_recovered", platform, "message", message.id, ip,
+            {"conversationId": conversation.id, "errorCode": "GENERATION_INTERRUPTED"},
+        )
+    # 提交恢复结果
+    await session.commit()
+    # 已恢复
+    return True
+
+
+async def _cleanup_expired_attachments(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户，只清理本人未绑定附件
+    user: User,
+    # 来源端
+    platform: str,
+) -> None:
+    """清理本人已过期未绑定附件。
+
+    入参：session 会话、user 当前用户、platform 来源端。
+    返回值：无。过期附件与文件逻辑删除，本地文件尽力删除；
+    已绑定附件 expires_at 为空不受影响。
+    """
+    # 当前时间
+    now = _now()
+    # 查本人过期未绑定附件
+    result = await session.execute(
+        select(ChatAttachment, FileRecord)
+        .join(FileRecord, FileRecord.id == ChatAttachment.file_id)
+        .where(
+            ChatAttachment.uploader_user_id == user.id,
+            ChatAttachment.message_id.is_(None),
+            ChatAttachment.expires_at.is_not(None),
+            ChatAttachment.expires_at <= now,
+            ChatAttachment.deleted_at.is_(None),
+        )
+        .limit(100)
+    )
+    # 过期行列表
+    rows = result.all()
+    # 无过期直接返回
+    if not rows:
+        return
+    # 待删本地存储键列表
+    storage_keys: list[str] = []
+    # 逐条逻辑删除附件与文件
+    for attachment, file_record in rows:
+        attachment.deleted_at = now
+        attachment.updated_at = now
+        attachment.updated_platform = platform
+        file_record.deleted_at = now
+        file_record.updated_at = now
+        file_record.updated_platform = platform
+        storage_keys.append(file_record.storage_key)
+    # 提交逻辑删除
+    await session.commit()
+    # 本地文件尽力删除，失败靠后续清理
+    for storage_key in storage_keys:
+        delete_file(storage_key)
+
+
+async def list_conversations(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 会话类型筛选，可为空
+    kind: str | None,
+    # 标题关键词，可为空
+    keyword: str | None,
+    # 页码，从 1 开始
+    page: int,
+    # 每页条数，五档之一
+    page_size: int,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> ConversationListOut:
+    """查询本人会话列表，页码分页按最近消息倒序。
+
+    入参：session 会话、user 当前用户、kind 类型筛选、
+    keyword 标题关键词、page 页码、page_size 每页条数、
+    platform 来源端、ip 操作 IP。
+    返回值：ConversationListOut。逻辑删除不出现，
+    无消息会话按创建时间参与排序。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 机会性清理过期附件
+    await _cleanup_expired_attachments(session, user, platform)
+    # 基础条件：本人未删除
+    conditions = [
+        Conversation.owner_user_id == user.id,
+        Conversation.deleted_at.is_(None),
+    ]
+    # 类型筛选只认 chat/task，非法值按无结果处理由接口层校验
+    if kind in ("chat", "task"):
+        conditions.append(Conversation.kind == kind)
+    # 标题关键词模糊匹配，转义通配符防注入式匹配
+    cleaned_keyword = (keyword or "").strip()
+    if cleaned_keyword:
+        # 转义 LIKE 通配符
+        escaped = (
+            cleaned_keyword.replace("\\", "\\\\")
+            .replace("%", "\\%").replace("_", "\\_")
+        )
+        conditions.append(Conversation.title.like(f"%{escaped}%", escape="\\"))
+    # 总条数
+    total = (
+        await session.execute(
+            select(func.count(Conversation.id)).where(*conditions)
+        )
+    ).scalar_one()
+    # 归一化页大小与页码
+    normalized_size = normalize_page_size(page_size)
+    normalized_page = max(1, page)
+    # 排序时间：最近消息优先，无消息用创建时间
+    sort_time = func.coalesce(
+        Conversation.last_message_at, Conversation.created_at
+    )
+    # 本页会话
+    result = await session.execute(
+        select(Conversation)
+        .where(*conditions)
+        .order_by(sort_time.desc(), Conversation.created_at.desc(), Conversation.id.desc())
+        .offset(page_offset(normalized_page, normalized_size))
+        .limit(normalized_size)
+    )
+    # 会话行列表
+    conversations = list(result.scalars().all())
+    # 逐条恢复陈旧生成指针，避免列表长期显示生成中
+    for conversation in conversations:
+        await _recover_stale_generation(session, conversation, platform, ip)
+    # 批量取最新摘要状态
+    summaries: dict[str, ConversationContextSummary] = {}
+    if conversations:
+        # 会话标识列表
+        conversation_ids = [item.id for item in conversations]
+        # 查全部摘要后按版本取最新
+        summary_result = await session.execute(
+            select(ConversationContextSummary)
+            .where(
+                ConversationContextSummary.conversation_id.in_(conversation_ids),
+                ConversationContextSummary.deleted_at.is_(None),
+            )
+            .order_by(ConversationContextSummary.version.desc())
+        )
+        # 每会话保留第一条即最新版
+        for summary in summary_result.scalars().all():
+            summaries.setdefault(summary.conversation_id, summary)
+    # 组装分页出参
+    return ConversationListOut(
+        items=[
+            _conversation_out(item, summaries.get(item.id))
+            for item in conversations
+        ],
+        total=int(total or 0),
+        page=normalized_page,
+        pageSize=normalized_size,
+    )
+
+
+async def create_conversation(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 新建入参
+    body: CreateConversationIn,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> ConversationOut:
+    """新建聊天或任务会话。
+
+    入参：session 会话、user 当前用户、body 入参、
+    platform 来源端、ip 操作 IP。
+    返回值：ConversationOut，标题可空待首条提问自动生成。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 当前时间
+    now = _now()
+    # 组装会话行，任务会话初始 pending
+    conversation = Conversation(
+        id=_new_id("conv"),
+        owner_user_id=user.id,
+        kind=body.kind,
+        task_status="pending" if body.kind == "task" else None,
+        title=body.title,
+        model_id=None,
+        generating_message_id=None,
+        last_message_at=None,
+        automation_id=None,
+        created_at=now,
+        updated_at=now,
+        deleted_at=None,
+        created_platform=platform,
+        updated_platform=platform,
+    )
+    # 落库提交
+    session.add(conversation)
+    await session.commit()
+    # 返回会话出参，摘要状态 none
+    return _conversation_out(conversation, None)
+
+
+async def get_conversation(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 会话标识
+    conversation_id: str,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> ConversationOut:
+    """查询本人会话详情。
+
+    入参：session 会话、user 当前用户、conversation_id 会话标识、
+    platform 来源端、ip 操作 IP。
+    返回值：ConversationOut。异常：非本人或不存在 404。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 取本人会话
+    conversation = await _owned_conversation(
+        session, user, conversation_id, platform, ip
+    )
+    # 恢复陈旧生成
+    await _recover_stale_generation(session, conversation, platform, ip)
+    # 最新摘要状态
+    summary = await _latest_summary(session, conversation.id)
+    # 返回详情
+    return _conversation_out(conversation, summary)
+
+
+async def rename_conversation(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 会话标识
+    conversation_id: str,
+    # 重命名入参
+    body: RenameConversationIn,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> ConversationOut:
+    """重命名本人会话。
+
+    入参：session 会话、user 当前用户、conversation_id 会话标识、
+    body 新标题、platform 来源端、ip 操作 IP。
+    返回值：更新后 ConversationOut。异常：非本人 404。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 行锁取本人会话
+    conversation = await _owned_conversation(
+        session, user, conversation_id, platform, ip, for_update=True
+    )
+    # 更新标题与时间
+    conversation.title = body.title
+    conversation.updated_at = _now()
+    conversation.updated_platform = platform
+    # 提交并返回
+    await session.commit()
+    summary = await _latest_summary(session, conversation.id)
+    return _conversation_out(conversation, summary)
+
+
+async def delete_conversation(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 会话标识
+    conversation_id: str,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> None:
+    """逻辑删除本人会话，有生成中回答先停止再删。
+
+    入参：session 会话、user 当前用户、conversation_id 会话标识、
+    platform 来源端、ip 操作 IP。返回值：无，接口返回 204。
+    原始消息保留追溯但打删除标记，后续不可见不可检索；
+    迟到生成增量因条件更新不复活已删会话。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 取本人会话
+    conversation = await _owned_conversation(
+        session, user, conversation_id, platform, ip
+    )
+    # 生成中回答先请求停止并取消本进程任务
+    generating_id = conversation.generating_message_id
+    if generating_id:
+        # 写入停止信号
+        await request_stop(generating_id)
+        # 本进程任务取消
+        task = _generation_tasks.get(generating_id)
+        if task and not task.done():
+            task.cancel()
+    # 当前时间
+    now = _now()
+    # 行锁重取会话防并发发送
+    conversation = await _owned_conversation(
+        session, user, conversation_id, platform, ip, for_update=True
+    )
+    # 会话逻辑删除并清生成指针
+    conversation.deleted_at = now
+    conversation.generating_message_id = None
+    conversation.updated_at = now
+    conversation.updated_platform = platform
+    # 消息批量逻辑删除，生成中回答转 stopped 防迟到复活
+    await session.execute(
+        update(Message)
+        .where(
+            Message.conversation_id == conversation_id,
+            Message.deleted_at.is_(None),
+        )
+        .values(deleted_at=now, updated_at=now, updated_platform=platform)
+    )
+    await session.execute(
+        update(Message)
+        .where(
+            Message.conversation_id == conversation_id,
+            Message.status == "generating",
+        )
+        .values(
+            status="stopped",
+            stop_requested_at=now,
+            generation_finished_at=now,
+        )
+    )
+    # 附件与摘要逻辑删除
+    await session.execute(
+        update(ChatAttachment)
+        .where(
+            ChatAttachment.conversation_id == conversation_id,
+            ChatAttachment.deleted_at.is_(None),
+        )
+        .values(deleted_at=now, updated_at=now, updated_platform=platform)
+    )
+    await session.execute(
+        update(ConversationContextSummary)
+        .where(
+            ConversationContextSummary.conversation_id == conversation_id,
+            ConversationContextSummary.deleted_at.is_(None),
+        )
+        .values(deleted_at=now, updated_at=now, updated_platform=platform)
+    )
+    # 删除审计同事务
+    _audit(
+        session, user.id, "chat.conversation_delete", platform,
+        "conversation", conversation_id, ip, {"kind": conversation.kind},
+    )
+    # 提交删除
+    await session.commit()
+
+
+async def get_context_summary(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 会话标识
+    conversation_id: str,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> ContextSummaryDetailOut:
+    """本人只读查看会话上下文摘要正文。
+
+    入参：session 会话、user 当前用户、conversation_id 会话标识、
+    platform 来源端、ip 操作 IP。
+    返回值：ContextSummaryDetailOut；未压缩、生成中、失效或
+    失败仍返回状态，正文省略；可用时返回结构化正文。
+    异常：非本人或不存在统一 404，不提供直接编辑。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 取本人会话，他人统一 404
+    conversation = await _owned_conversation(
+        session, user, conversation_id, platform, ip
+    )
+    # 最新摘要行
+    summary = await _latest_summary(session, conversation.id)
+    # 无摘要返回 none 状态
+    if summary is None:
+        return ContextSummaryDetailOut(
+            conversationId=conversation.id, status="none"
+        )
+    # 状态归一化
+    status = summary.status if summary.status in (
+        "generating", "ready", "stale", "failed"
+    ) else "failed"
+    # 结构化正文仅 ready 时下发
+    structured = None
+    if status == "ready" and isinstance(summary.structured_summary, dict):
+        # 按契约结构解析，坏数据省略正文不报错
+        try:
+            structured = StructuredContextSummaryOut.model_validate(
+                summary.structured_summary
+            )
+        except Exception:
+            structured = None
+    # 组装详情出参
+    return ContextSummaryDetailOut(
+        conversationId=conversation.id,
+        status=status,
+        version=summary.version,
+        summary=structured,
+        coveredFromMessageId=summary.covered_from_message_id,
+        coveredThroughMessageId=summary.covered_through_message_id,
+        coveredMessageCount=summary.covered_message_count,
+        modelId=summary.model_id,
+        generatedAt=_iso_utc(summary.generated_at),
+        updatedAt=_iso_utc(summary.updated_at),
+    )
+
+
+def _encode_cursor(
+    # 页内最旧消息
+    message: Message,
+) -> str:
+    """编码消息游标。
+
+    入参：message 最旧消息。返回值：不透明游标字符串，
+    内含创建时间与标识防同毫秒漏重。
+    """
+    # 游标载荷
+    payload = json.dumps(
+        [_iso_utc(message.created_at), message.id], separators=(",", ":")
+    )
+    # URL 安全 base64 编码
+    return base64.urlsafe_b64encode(payload.encode()).decode()
+
+
+def _decode_cursor(
+    # 客户端游标
+    cursor: str,
+) -> tuple[datetime, str]:
+    """解码消息游标。
+
+    入参：cursor 游标字符串。返回值：(创建时间, 消息标识)。
+    异常：格式非法抛 400 字段明细。
+    """
+    try:
+        # base64 解码并解析 JSON
+        payload = json.loads(
+            base64.urlsafe_b64decode(cursor.encode()).decode()
+        )
+        # 载荷须为两项列表
+        created_raw, message_id = payload
+        # ISO 时间转 naive UTC
+        created_at = datetime.fromisoformat(
+            str(created_raw).replace("Z", "+00:00")
+        ).replace(tzinfo=None)
+        # 消息标识转字符串
+        return created_at, str(message_id)
+    except Exception:
+        # 非法游标明确 400，不静默回落第一页
+        raise ApiError(
+            400, "invalid_argument", "游标不合法，请刷新后重试。",
+            [{"field": "cursor", "message": "游标不合法"}],
+        )
+
+
+async def list_messages(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 会话标识
+    conversation_id: str,
+    # 游标，首次为空取最新一页
+    cursor: str | None,
+    # 每页条数，1 到 200
+    limit: int,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> MessageListOut:
+    """查询本人会话当前分支消息历史，游标分页。
+
+    入参：session 会话、user 当前用户、conversation_id 会话标识、
+    cursor 游标、limit 条数、platform 来源端、ip 操作 IP。
+    返回值：MessageListOut，页内正序，nextCursor 取更早消息；
+    被替代旧分支与系统消息不返回。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 取本人会话
+    conversation = await _owned_conversation(
+        session, user, conversation_id, platform, ip
+    )
+    # 恢复陈旧生成
+    await _recover_stale_generation(session, conversation, platform, ip)
+    # 条数钳制契约范围
+    normalized_limit = max(1, min(200, limit or 50))
+    # 基础条件：本会话当前分支用户与助手消息
+    conditions = [
+        Message.conversation_id == conversation_id,
+        Message.deleted_at.is_(None),
+        Message.superseded_at.is_(None),
+        Message.role.in_(("user", "assistant")),
+    ]
+    # 游标条件：严格早于游标位置
+    if cursor:
+        # 解码游标时间与标识
+        cursor_time, cursor_id = _decode_cursor(cursor)
+        conditions.append(
+            or_(
+                Message.created_at < cursor_time,
+                and_(
+                    Message.created_at == cursor_time,
+                    Message.id < cursor_id,
+                ),
+            )
+        )
+    # 倒序多取一条判 hasMore
+    result = await session.execute(
+        select(Message)
+        .where(*conditions)
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(normalized_limit + 1)
+    )
+    # 倒序消息列表
+    rows = list(result.scalars().all())
+    # 是否还有更早消息
+    has_more = len(rows) > normalized_limit
+    # 本页倒序截断
+    page_rows = rows[:normalized_limit]
+    # 页内恢复正序
+    page_rows.reverse()
+    # 下一页游标取本页最旧消息
+    next_cursor = (
+        _encode_cursor(page_rows[0]) if has_more and page_rows else None
+    )
+    # 批量组装出参
+    items = await _messages_out_full(session, page_rows)
+    # 返回游标分页
+    return MessageListOut(items=items, nextCursor=next_cursor, hasMore=has_more)
+
+
+async def upload_attachment(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 上传文件对象，满足 storage.UploadLike 结构
+    upload: object,
+    # 原始文件名
+    original_name: str | None,
+    # 客户端上报 MIME 类型
+    client_mime_type: str | None,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> ChatAttachmentOut:
+    """上传单个聊天附件，先上传后绑定。
+
+    入参：session 会话、user 当前用户、upload 上传对象、
+    original_name 文件名、client_mime_type 客户端 MIME、
+    platform 来源端、ip 操作 IP。
+    返回值：ChatAttachmentOut，未绑定 24 小时过期。
+    文本代码脚本提取文本，图片 Office PDF 暂未解析，
+    可执行隔离只静态解读绝不执行。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 清理过期附件
+    await _cleanup_expired_attachments(session, user, platform)
+    # 清洗文件名，去路径段
+    filename = clean_filename(original_name)
+    # 文件名为空明确 400
+    if not filename:
+        raise ApiError(
+            400, "invalid_argument", "文件名不能为空。",
+            [{"field": "file", "message": "文件名不能为空"}],
+        )
+    # 单文件上限字节，配置默认 20MB
+    max_bytes = max(1, settings.chat_attachment_max_mb) * 1024 * 1024
+    # 文件与附件标识
+    file_id = _new_id("fil")
+    attachment_id = _new_id("att")
+    # 扩展名只进存储键后缀，原始文件名不进路径
+    extension = file_extension(filename)
+    # 存储键形如 attachments/fil_xxx.txt
+    storage_key = f"attachments/{file_id}" + (f".{extension}" if extension else "")
+    # 流式保存并算哈希，空文件与超限由存储层抛 400
+    saved = await save_upload(upload, storage_key, max_bytes)
+    try:
+        # 读取已保存字节做分类提取，单文件上限内可全量读
+        data = Path(local_path(saved.storage_key)).read_bytes()
+        # 隔离判定复用知识库口径，扩展名加魔数防改后缀
+        quarantined = is_executable_file(filename, saved.head)
+        # 分类与提取，提取上限配置默认 500000 字
+        analysis = analyze_attachment(
+            filename,
+            client_mime_type,
+            data,
+            max(1, settings.chat_attachment_extracted_text_max_chars),
+            quarantined,
+        )
+        # 可执行类别必隔离，脚本隔离但归 code 静态分析
+        if analysis.category == "executable":
+            quarantined = True
+        # 当前时间与过期时间
+        now = _now()
+        expires_at = now + timedelta(
+            hours=max(1, settings.chat_attachment_expire_hours)
+        )
+        # 文件元数据行，类别 attachment
+        file_record = FileRecord(
+            id=file_id,
+            storage_type=saved.storage_type,
+            storage_key=saved.storage_key,
+            original_name=filename,
+            mime_type=analysis.mime_type,
+            size_bytes=saved.size_bytes,
+            sha256=saved.sha256,
+            category="attachment",
+            owner_user_id=user.id,
+            quarantined=1 if quarantined else 0,
+            created_at=now,
+            updated_at=now,
+            deleted_at=None,
+            created_platform=platform,
+            updated_platform=platform,
+        )
+        # 附件行，未绑定会话与消息为空
+        attachment = ChatAttachment(
+            id=attachment_id,
+            conversation_id=None,
+            message_id=None,
+            file_id=file_id,
+            uploader_user_id=user.id,
+            category=analysis.category,
+            parse_status=analysis.parse_status,
+            analysis_mode=analysis.analysis_mode,
+            extracted_text=analysis.extracted_text or None,
+            extracted_text_chars=len(analysis.extracted_text),
+            extracted_text_truncated=1 if analysis.truncated else 0,
+            parse_error_code=analysis.parse_error_code or None,
+            parse_error_message=analysis.parse_error_message or None,
+            sort_order=0,
+            bound_at=None,
+            expires_at=expires_at,
+            created_at=now,
+            updated_at=now,
+            deleted_at=None,
+            created_platform=platform,
+            updated_platform=platform,
+        )
+        # 落库并审计，审计不记附件正文
+        session.add(file_record)
+        session.add(attachment)
+        _audit(
+            session, user.id, "chat.attachment_upload", platform,
+            "attachment", attachment_id, ip,
+            {
+                "category": analysis.category,
+                "parseStatus": analysis.parse_status,
+                "quarantined": quarantined,
+                "size": saved.size_bytes,
+            },
+        )
+        # 提交上传结果
+        await session.commit()
+    except Exception:
+        # 写库失败回滚并删已保存文件
+        await session.rollback()
+        delete_file(saved.storage_key)
+        raise
+    # 返回附件出参
+    return _attachment_out(attachment, file_record)
+
+
+async def _validate_model_for_send(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 选用模型标识
+    model_id: str,
+    # 是否深度思考
+    deep_thinking: bool,
+    # 来源端，拒绝审计用
+    platform: str,
+    # 操作 IP，拒绝审计用
+    ip: str | None,
+    # 会话标识，拒绝审计用
+    conversation_id: str,
+) -> object:
+    """校验发送选用模型可用性与深度思考支持。
+
+    入参：session 会话、user 当前用户、model_id 模型标识、
+    deep_thinking 深度思考、platform 来源端、ip 操作 IP、
+    conversation_id 会话标识。
+    返回值：可用模型行。异常：不可用 400 不静默换模型；
+    普通模型传深度思考 400，不用提示词冒充。
+    """
+    # 经模型域内部接口取可用模型
+    model = await get_usable_model(session, user, model_id)
+    # 不可用明确错误并留审计
+    if model is None:
+        await session.rollback()
+        _audit(
+            session, user.id, "chat.model_unavailable", platform,
+            "conversation", conversation_id, ip, {"modelId": model_id},
+        )
+        await session.commit()
+        raise ApiError(
+            400, "invalid_argument",
+            "所选模型不可用，请切换模型后重试。",
+            [{"field": "modelId", "message": "所选模型不可用"}],
+        )
+    # 深度思考仅推理模型真实开启
+    if deep_thinking and not model_supports_deep_thinking(model):
+        raise ApiError(
+            400, "invalid_argument",
+            "所选模型不支持深度思考，请关闭深度思考或切换推理模型。",
+            [{"field": "deepThinking", "message": "所选模型不支持深度思考"}],
+        )
+    # 返回可用模型
+    return model
+
+
+async def _validate_attachments_for_send(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 附件标识列表
+    attachment_ids: list[str],
+) -> list[tuple[ChatAttachment, FileRecord]]:
+    """校验发送附件归属、状态与总量限制。
+
+    入参：session 会话、user 当前用户、attachment_ids 标识列表。
+    返回值：按入参顺序的附件与文件行列表。
+    异常：超条数、超总大小、他人、已绑定、已过期统一 400，
+    不泄露他人附件存在性。
+    """
+    # 无附件直接返回
+    if not attachment_ids:
+        return []
+    # 条数上限配置默认 5
+    max_count = max(1, settings.chat_attachment_max_count)
+    if len(attachment_ids) > max_count:
+        raise ApiError(
+            400, "invalid_argument",
+            f"一条消息最多带 {max_count} 个附件。",
+            [{"field": "attachmentIds", "message": "附件数量超过上限"}],
+        )
+    # 批量查本人未删除附件
+    result = await session.execute(
+        select(ChatAttachment, FileRecord)
+        .join(FileRecord, FileRecord.id == ChatAttachment.file_id)
+        .where(
+            ChatAttachment.id.in_(attachment_ids),
+            ChatAttachment.uploader_user_id == user.id,
+            ChatAttachment.deleted_at.is_(None),
+            FileRecord.deleted_at.is_(None),
+        )
+        .with_for_update()
+    )
+    # 按标识索引
+    rows_by_id = {
+        attachment.id: (attachment, file_record)
+        for attachment, file_record in result.all()
+    }
+    # 当前时间判过期
+    now = _now()
+    # 按入参顺序组装并逐个校验
+    ordered: list[tuple[ChatAttachment, FileRecord]] = []
+    for attachment_id in attachment_ids:
+        # 本人附件行，不存在或他人统一错误
+        row = rows_by_id.get(attachment_id)
+        if row is None:
+            raise ApiError(
+                400, "invalid_argument", "附件不存在或已过期，请重新上传。",
+                [{"field": "attachmentIds", "message": "附件不存在或已过期"}],
+            )
+        # 解包附件与文件
+        attachment, file_record = row
+        # 已绑定其他消息不可重复引用
+        if attachment.message_id:
+            raise ApiError(
+                400, "invalid_argument", "附件已发送过，请重新上传。",
+                [{"field": "attachmentIds", "message": "附件已绑定其他消息"}],
+            )
+        # 未绑定过期不可引用
+        if attachment.expires_at and attachment.expires_at <= now:
+            raise ApiError(
+                400, "invalid_argument", "附件已过期，请重新上传。",
+                [{"field": "attachmentIds", "message": "附件已过期"}],
+            )
+        # 加入有序列表
+        ordered.append(row)
+    # 总大小上限配置默认 50MB
+    total_bytes = sum(file_record.size_bytes or 0 for _, file_record in ordered)
+    max_total = max(1, settings.chat_attachment_total_max_mb) * 1024 * 1024
+    if total_bytes > max_total:
+        raise ApiError(
+            400, "invalid_argument",
+            f"附件总大小不能超过 {settings.chat_attachment_total_max_mb}MB。",
+            [{"field": "attachmentIds", "message": "附件总大小超过上限"}],
+        )
+    # 返回有序附件
+    return ordered
+
+
+async def _find_idempotent_answer(
+    # 数据库会话
+    session: AsyncSession,
+    # 会话标识
+    conversation_id: str,
+    # 幂等作用域 send/regenerate/edit
+    scope: str,
+    # 客户端幂等键
+    client_request_id: str,
+) -> Message | None:
+    """按幂等键查找已创建回答。
+
+    入参：session 会话、conversation_id 会话标识、scope 作用域、
+    client_request_id 幂等键。返回值：已创建回答或 None。
+    重复提交返回第一次结果，不重复落库不重复调用模型。
+    """
+    # 按唯一键口径查询回答行
+    result = await session.execute(
+        select(Message).where(
+            Message.conversation_id == conversation_id,
+            Message.client_request_scope == scope,
+            Message.client_request_id == client_request_id,
+            Message.role == "assistant",
+            Message.deleted_at.is_(None),
+        )
+    )
+    # 返回回答或 None
+    return result.scalar_one_or_none()
+
+
+async def _ensure_not_generating(
+    # 数据库会话
+    session: AsyncSession,
+    # 会话行，已行锁
+    conversation: Conversation,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> None:
+    """校验会话无生成中回答，同会话只允许一条生成。
+
+    入参：session 会话、conversation 会话行、platform 来源端、
+    ip 操作 IP。返回值：无。异常：已有生成中回答抛 409。
+    """
+    # 先恢复陈旧生成，避免重启后永久阻塞
+    if conversation.generating_message_id:
+        # 恢复需要提交事务，调用方已持行锁时先释放再重查由上层处理；
+        # 此处只判本进程任务与状态，状态查询在行锁事务内完成
+        generating = (
+            await session.execute(
+                select(Message).where(
+                    Message.id == conversation.generating_message_id,
+                    Message.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        # 回答已终态或不存在时清指针放行
+        if generating is None or generating.status != "generating":
+            conversation.generating_message_id = None
+            return
+        # 本进程无任务且超陈旧阈值时明确失败放行
+        started_at = generating.generation_started_at or generating.created_at
+        stale_seconds = max(60, settings.chat_generation_stale_seconds)
+        if (
+            generating.id not in _generation_tasks
+            and (_now() - started_at).total_seconds() >= stale_seconds
+        ):
+            generating.status = "failed"
+            generating.error_code = "GENERATION_INTERRUPTED"
+            generating.error_message = "生成已中断，请重新生成。"
+            generating.generation_finished_at = _now()
+            generating.updated_at = _now()
+            generating.updated_platform = platform
+            conversation.generating_message_id = None
+            if conversation.kind == "task":
+                conversation.task_status = "failed"
+            return
+        # 仍在生成明确 409
+        raise ApiError(
+            409, "conflict", "当前会话已有回答正在生成，请等待完成或先停止。"
+        )
+
+
+def _auto_title(
+    # 首条问题正文
+    content: str,
+) -> str:
+    """由首条问题截断生成会话标题，不额外调用模型。
+
+    入参：content 问题正文。返回值：最长 30 字标题。
+    """
+    # 压缩空白
+    cleaned = " ".join((content or "").split())
+    # 截断并加省略号
+    return cleaned[:30] + ("…" if len(cleaned) > 30 else "")
+
+
+def _send_options(
+    # 选用模型标识
+    model_id: str,
+    # 深度思考开关
+    deep_thinking: bool,
+    # 智能搜索开关
+    smart_search: bool,
+    # 本地权限档位
+    permission_mode: str,
+    # 工作区名称
+    workspace_name: str | None,
+    # 路由状态文案
+    status_label: str,
+    # 原始用户消息标识，重新生成时定位问题
+    source_user_message_id: str | None = None,
+) -> dict:
+    """组装发送选项快照，不含密钥与本地路径。
+
+    入参：model_id 模型、deep_thinking 深度思考、
+    smart_search 智能搜索、permission_mode 权限档位、
+    workspace_name 工作区名、status_label 状态文案、
+    source_user_message_id 原始问题标识。
+    返回值：选项字典。权限档位与工作区只记状态审计，
+    不授予服务端本地执行权。
+    """
+    # 基础选项
+    options: dict = {
+        "modelId": model_id,
+        "deepThinking": bool(deep_thinking),
+        "smartSearch": bool(smart_search),
+        "permissionMode": permission_mode,
+        "workspaceName": workspace_name,
+        "statusLabel": status_label,
+    }
+    # 重新生成定位原始问题
+    if source_user_message_id:
+        options["sourceUserMessageId"] = source_user_message_id
+    # 返回快照
+    return options
+
+
+async def _publish_terminal_events(
+    # 回答消息行，已落库终态或待确认
+    message: Message,
+    # 路由决定对象
+    decision: object,
+) -> None:
+    """为未调用模型的回答发布开始与终态事件。
+
+    入参：message 回答行、decision 路由决定。返回值：无。
+    事件序号 1 为 started，2 为 waiting_confirmation 或
+    completed，与落库 last_event_id 一致供重连补发。
+    """
+    # 路由契约字典
+    route_dict = route_result_dict(decision)
+    # 开始事件
+    await publish_event(
+        message.id,
+        {
+            "eventId": 1,
+            "messageId": message.id,
+            "type": "started",
+            "route": route_dict,
+            "stage": "routing",
+            "progressLabel": decision.status_label,
+        },
+    )
+    # 待确认事件带确认内容
+    if decision.action == "waiting_confirmation":
+        await publish_event(
+            message.id,
+            {
+                "eventId": 2,
+                "messageId": message.id,
+                "type": "waiting_confirmation",
+                "route": route_dict,
+                "stage": "unavailable",
+                "progressLabel": decision.status_label,
+                "confirmation": decision.confirmation,
+                "snapshotText": message.content or "",
+                "message": _message_out(message).model_dump(exclude_none=True),
+            },
+        )
+        return
+    # 未开通完成事件带完整消息快照文本
+    await publish_event(
+        message.id,
+        {
+            "eventId": 2,
+            "messageId": message.id,
+            "type": "completed",
+            "route": route_dict,
+            "stage": "unavailable",
+            "progressLabel": decision.status_label,
+            "snapshotText": message.content or "",
+            "message": _message_out(message).model_dump(exclude_none=True),
+        },
+    )
+
+
+def _schedule_generation(
+    # 生成上下文，含用户会话消息模型路线附件等标识
+    context: dict,
+) -> None:
+    """调度后台生成任务，不依赖 SSE 连接存活。
+
+    入参：context 生成上下文。返回值：无。
+    任务完成自动从注册表移除，停止接口可取消。
+    """
+    # 创建异步任务
+    task = asyncio.create_task(_run_generation(context))
+    # 注册任务供停止与陈旧判定
+    _generation_tasks[context["assistantMessageId"]] = task
+
+    def _cleanup(
+        # 已完成任务
+        finished: asyncio.Task,
+    ) -> None:
+        """生成任务结束清理注册表，入参 finished，出参无。"""
+        # 只移除本任务，避免误删新任务
+        if _generation_tasks.get(context["assistantMessageId"]) is finished:
+            _generation_tasks.pop(context["assistantMessageId"], None)
+
+    # 注册完成回调
+    task.add_done_callback(_cleanup)
+
+
+async def send_message(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 会话标识
+    conversation_id: str,
+    # 发送入参
+    body: SendMessageIn,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> SendMessageOut:
+    """发送消息并创建生成中或未开通说明回答。
+
+    入参：session 会话、user 当前用户、conversation_id 会话标识、
+    body 发送入参、platform 来源端、ip 操作 IP。
+    返回值：SendMessageOut，接口返回 202。
+    幂等键重复返回第一次问答；同会话生成中返回 409；
+    未开通路线不调用模型，明确提示或等待确认。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 清理过期附件
+    await _cleanup_expired_attachments(session, user, platform)
+    # 行锁取本人会话串行化发送
+    conversation = await _owned_conversation(
+        session, user, conversation_id, platform, ip, for_update=True
+    )
+    # 幂等优先：重复提交返回第一次问答
+    existing = await _find_idempotent_answer(
+        session, conversation_id, "send", body.clientRequestId
+    )
+    if existing is not None:
+        # 原始用户消息经父标识定位
+        existing_user = (
+            await session.execute(
+                select(Message).where(Message.id == existing.parent_message_id)
+            )
+        ).scalar_one_or_none()
+        # 提交空事务释放行锁，对象不过期
+        await session.commit()
+        # 组装幂等返回
+        return SendMessageOut(
+            userMessage=await _message_out_full(session, existing_user),
+            assistantMessage=await _message_out_full(session, existing),
+            assistantMessageId=existing.id,
+        )
+    # 同会话生成中冲突
+    await _ensure_not_generating(session, conversation, platform, ip)
+    # 校验模型与深度思考，不静默换模型
+    model = await _validate_model_for_send(
+        session, user, body.modelId, body.deepThinking,
+        platform, ip, conversation_id,
+    )
+    # 校验附件归属与限制
+    attachment_ids = body.attachmentIds or []
+    attachment_rows = await _validate_attachments_for_send(
+        session, user, attachment_ids
+    )
+    # 待确认承接校验与原附件复用
+    reused_attachment_ids: list[str] = []
+    if body.replyToMessageId or body.confirmationOptionId:
+        # 两者须同时提供
+        if not body.replyToMessageId or not body.confirmationOptionId:
+            raise ApiError(
+                400, "invalid_argument", "待确认承接参数不完整。",
+                [{"field": "confirmationOptionId", "message": "请同时提供待确认回答与选项"}],
+            )
+        # 查待确认回答，须属本会话
+        reply_message = (
+            await session.execute(
+                select(Message).where(
+                    Message.id == body.replyToMessageId,
+                    Message.conversation_id == conversation_id,
+                    Message.role == "assistant",
+                    Message.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        # 待确认内容与选项校验
+        confirmation = (
+            reply_message.confirmation
+            if reply_message and isinstance(reply_message.confirmation, dict)
+            else None
+        )
+        # 选项标识集合
+        option_ids = {
+            str(option.get("id"))
+            for option in (confirmation or {}).get("options", [])
+            if isinstance(option, dict)
+        }
+        if reply_message is None or body.confirmationOptionId not in option_ids:
+            raise ApiError(
+                400, "invalid_argument", "待确认选项不合法，请重新选择。",
+                [{"field": "confirmationOptionId", "message": "待确认选项不合法"}],
+            )
+        # 只分析附件时复用原问题附件文本，不重复绑定
+        if body.confirmationOptionId == "attachment_only" and not attachment_ids:
+            # 原用户消息标识
+            original_user_id = reply_message.parent_message_id
+            # 查原问题绑定附件标识
+            reused_result = await session.execute(
+                select(ChatAttachment.id).where(
+                    ChatAttachment.message_id == original_user_id,
+                    ChatAttachment.deleted_at.is_(None),
+                )
+            )
+            reused_attachment_ids = list(reused_result.scalars().all())
+    # 上一轮路线供上下文延续
+    previous = (
+        await session.execute(
+            select(Message)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+                Message.deleted_at.is_(None),
+                Message.superseded_at.is_(None),
+            )
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    # 附件可分析判定：任一附件有提取文本
+    has_analyzable = any(
+        attachment.extracted_text and attachment.extracted_text.strip()
+        for attachment, _ in attachment_rows
+    ) or bool(reused_attachment_ids)
+    # 五路本地意图路由，不为分类外发问题
+    decision = route_intent(
+        content=body.content,
+        has_attachment=bool(attachment_rows or reused_attachment_ids),
+        has_analyzable_attachment=has_analyzable,
+        smart_search=body.smartSearch,
+        conversation_kind=conversation.kind,
+        previous_route=previous.route if previous else None,
+        confirmation_option_id=body.confirmationOptionId,
+    )
+    # 附件全不可分析时不调用模型假装看懂
+    attachment_unparsed_only = bool(attachment_rows) and not has_analyzable
+    # 当前时间与新消息标识
+    now = _now()
+    user_message_id = _new_id("msg")
+    assistant_message_id = _new_id("msg")
+    # 发送选项快照
+    options = _send_options(
+        body.modelId, body.deepThinking, body.smartSearch,
+        body.permissionMode, body.workspaceName, decision.status_label,
+    )
+    # 用户消息行
+    user_message = Message(
+        id=user_message_id,
+        conversation_id=conversation_id,
+        role="user",
+        content=body.content,
+        status="completed",
+        parent_message_id=None,
+        score=None,
+        feedback=None,
+        model_id=None,
+        route=None,
+        route_routes=None,
+        route_confidence=None,
+        route_availability=None,
+        route_reason_codes=None,
+        confirmation=None,
+        send_options=None,
+        client_request_id=None,
+        reply_to_message_id=body.replyToMessageId,
+        confirmation_option_id=body.confirmationOptionId,
+        client_request_scope=None,
+        input_tokens=0,
+        output_tokens=0,
+        cache_hit=0,
+        error_code=None,
+        error_message=None,
+        superseded_at=None,
+        superseded_by_message_id=None,
+        generation_started_at=None,
+        generation_finished_at=None,
+        stop_requested_at=None,
+        last_event_id=0,
+        created_at=now,
+        updated_at=now,
+        deleted_at=None,
+        created_platform=platform,
+        updated_platform=platform,
+    )
+    # 是否调用模型生成
+    will_call_model = decision.action == "model" and not attachment_unparsed_only
+    # 未调用模型时回答正文：待确认提示或未开通说明或附件未解析说明
+    unavailable_content = ""
+    if decision.action == "waiting_confirmation":
+        unavailable_content = (
+            (decision.confirmation or {}).get("prompt") or decision.notice
+        )
+    elif decision.action == "unavailable":
+        unavailable_content = decision.notice
+    elif attachment_unparsed_only:
+        # 汇总附件暂未解析原因
+        reasons = "；".join(
+            attachment.parse_error_message or "附件暂未解析"
+            for attachment, _ in attachment_rows
+        )
+        unavailable_content = (
+            f"{reasons}。本次没有分析附件内容，也不会假装已经看懂。"
+        )
+    # 回答行：调用模型为 generating，否则 completed 说明
+    assistant_message = Message(
+        id=assistant_message_id,
+        conversation_id=conversation_id,
+        role="assistant",
+        content="" if will_call_model else unavailable_content,
+        status="generating" if will_call_model else "completed",
+        parent_message_id=user_message_id,
+        score=None,
+        feedback=None,
+        model_id=body.modelId if will_call_model else None,
+        route=decision.primary,
+        route_routes=list(decision.routes),
+        route_confidence=Decimal(str(decision.confidence)),
+        route_availability=decision.availability,
+        route_reason_codes=list(decision.reason_codes),
+        confirmation=decision.confirmation,
+        send_options=options,
+        client_request_id=body.clientRequestId,
+        reply_to_message_id=body.replyToMessageId,
+        confirmation_option_id=body.confirmationOptionId,
+        client_request_scope="send",
+        input_tokens=0,
+        output_tokens=0,
+        cache_hit=0,
+        error_code=None,
+        error_message=None,
+        superseded_at=None,
+        superseded_by_message_id=None,
+        generation_started_at=now if will_call_model else None,
+        generation_finished_at=None if will_call_model else now,
+        stop_requested_at=None,
+        last_event_id=0 if will_call_model else 2,
+        created_at=now + timedelta(milliseconds=1),
+        updated_at=now,
+        deleted_at=None,
+        created_platform=platform,
+        updated_platform=platform,
+    )
+    # 问答落库
+    session.add(user_message)
+    session.add(assistant_message)
+    # 附件同事务绑定会话与用户消息
+    for index, (attachment, _file_record) in enumerate(attachment_rows):
+        attachment.conversation_id = conversation_id
+        attachment.message_id = user_message_id
+        attachment.sort_order = index
+        attachment.bound_at = now
+        attachment.expires_at = None
+        attachment.updated_at = now
+        attachment.updated_platform = platform
+    # 会话最近模型、消息时间、标题与任务状态
+    conversation.model_id = body.modelId
+    conversation.last_message_at = now
+    conversation.updated_at = now
+    conversation.updated_platform = platform
+    if not (conversation.title or "").strip():
+        conversation.title = _auto_title(body.content)
+    if will_call_model:
+        conversation.generating_message_id = assistant_message_id
+        if conversation.kind == "task":
+            conversation.task_status = "running"
+    else:
+        conversation.generating_message_id = None
+        if conversation.kind == "task":
+            conversation.task_status = (
+                "waiting_confirmation"
+                if decision.action == "waiting_confirmation"
+                else "completed"
+            )
+    # 审计：附件引用与未开通拦截，不记问题正文
+    if attachment_rows:
+        _audit(
+            session, user.id, "chat.attachment_reference", platform,
+            "message", user_message_id, ip,
+            {"conversationId": conversation_id, "count": len(attachment_rows)},
+        )
+    if decision.unavailable_routes:
+        _audit(
+            session, user.id, "chat.route_unavailable", platform,
+            "message", assistant_message_id, ip,
+            {
+                "conversationId": conversation_id,
+                "route": decision.primary,
+                "unavailableRoutes": decision.unavailable_routes,
+                "availability": decision.availability,
+            },
+        )
+    # 提交问答与绑定
+    await session.commit()
+    # 未调用模型发布终态事件供订阅补发
+    if not will_call_model:
+        await _publish_terminal_events(assistant_message, decision)
+    else:
+        # 调度后台生成，不依赖 SSE 连接
+        _schedule_generation(
+            {
+                "userId": user.id,
+                "conversationId": conversation_id,
+                "userMessageId": user_message_id,
+                "assistantMessageId": assistant_message_id,
+                "modelId": body.modelId,
+                "deepThinking": body.deepThinking,
+                "platform": platform,
+                "ip": ip,
+                "decision": decision,
+                "attachmentIds": attachment_ids,
+                "reusedAttachmentIds": reused_attachment_ids,
+                "content": body.content,
+                "historyBeforeMessageId": None,
+            }
+        )
+    # 组装出参，附件已绑定可完整下发
+    return SendMessageOut(
+        userMessage=await _message_out_full(session, user_message),
+        assistantMessage=await _message_out_full(session, assistant_message),
+        assistantMessageId=assistant_message_id,
+    )
+
+
+async def _emit_event(
+    # 回答消息标识
+    message_id: str,
+    # 事件序号，调用方递增分配
+    event_id: int,
+    # 事件类型
+    event_type: str,
+    # 路由决定对象
+    decision: object,
+    # 阶段代码，可为空
+    stage: str | None = None,
+    # 阶段文案，可为空
+    progress_label: str | None = None,
+    # 正文增量，可为空
+    text: str | None = None,
+    # 正文快照，可为空
+    snapshot_text: str | None = None,
+    # 完整消息出参字典，终态事件带
+    message_dict: dict | None = None,
+    # 错误码，error 事件带
+    code: str | None = None,
+    # 错误人话，error 事件带
+    error_message: str | None = None,
+    # 是否可重试，error 事件带
+    retryable: bool | None = None,
+) -> None:
+    """发布一条 SSE 事件到短期保存。
+
+    入参：message_id 回答标识、event_id 序号、event_type 类型、
+    decision 路由决定、stage 阶段、progress_label 文案、
+    text 增量、snapshot_text 快照、message_dict 完整消息、
+    code 错误码、error_message 错误人话、retryable 可重试。
+    返回值：无。空字段省略，与契约 StreamEvent 一致。
+    """
+    # 基础事件字段
+    event: dict = {
+        "eventId": event_id,
+        "messageId": message_id,
+        "type": event_type,
+        "route": route_result_dict(decision),
+    }
+    # 可选字段非空才下发
+    if stage:
+        event["stage"] = stage
+    if progress_label:
+        event["progressLabel"] = progress_label
+    if text is not None:
+        event["text"] = text
+    if snapshot_text is not None:
+        event["snapshotText"] = snapshot_text
+    if message_dict is not None:
+        event["message"] = message_dict
+    if code:
+        event["code"] = code
+    if error_message:
+        event["errorMessage"] = error_message
+    if retryable is not None:
+        event["retryable"] = retryable
+    # 短期保存供订阅与重连
+    await publish_event(message_id, event)
+
+
+async def _finalize_generation(
+    # 生成上下文
+    context: dict,
+    # 终态 completed/stopped/failed
+    status: str,
+    # 最终正文
+    content: str,
+    # 下一个事件序号
+    next_event_id: int,
+    # 输入 token 数
+    input_tokens: int,
+    # 输出 token 数
+    output_tokens: int,
+    # token 是否估算
+    token_estimated: bool,
+    # 是否真实调用过模型，决定用量落库
+    model_called: bool,
+    # 错误码，失败时有
+    error_code: str | None = None,
+    # 错误人话，失败时有
+    error_message: str | None = None,
+    # 是否可重试，失败时有
+    retryable: bool = True,
+) -> None:
+    """落库生成终态、用量与审计，并发布终态事件。
+
+    入参：context 生成上下文、status 终态、content 正文、
+    next_event_id 终态事件序号、input_tokens 输入 token、
+    output_tokens 输出 token、token_estimated 是否估算、
+    model_called 是否调用模型、error_code 错误码、
+    error_message 错误人话、retryable 可重试。
+    返回值：无。终态条件更新防迟到增量改写终态与已删消息；
+    会话生成指针只清自己，任务状态只反映回答进度。
+    """
+    # 上下文标识
+    assistant_id = context["assistantMessageId"]
+    conversation_id = context["conversationId"]
+    platform = context["platform"]
+    decision = context["decision"]
+    # 当前时间
+    now = _now()
+    # 独立短事务落终态
+    async with async_session_factory() as session:
+        # 条件更新：仍 generating 且未删除才写终态
+        result = await session.execute(
+            update(Message)
+            .where(
+                Message.id == assistant_id,
+                Message.status == "generating",
+                Message.deleted_at.is_(None),
+            )
+            .values(
+                content=content,
+                status=status,
+                input_tokens=max(0, input_tokens),
+                output_tokens=max(0, output_tokens),
+                error_code=error_code,
+                error_message=error_message,
+                generation_finished_at=now,
+                last_event_id=next_event_id,
+                updated_at=now,
+                updated_platform=platform,
+            )
+        )
+        # 未更新说明已删或已终态，不复活不发终态事件
+        if not result.rowcount:
+            await session.rollback()
+            return
+        # 会话指针与任务状态更新
+        conversation = (
+            await session.execute(
+                select(Conversation).where(
+                    Conversation.id == conversation_id,
+                    Conversation.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if conversation is not None:
+            # 只清自己的生成指针
+            if conversation.generating_message_id == assistant_id:
+                conversation.generating_message_id = None
+            # 任务状态映射回答终态
+            if conversation.kind == "task":
+                conversation.task_status = (
+                    "completed" if status in ("completed", "stopped")
+                    else "failed"
+                )
+            conversation.last_message_at = now
+            conversation.updated_at = now
+            conversation.updated_platform = platform
+        # 真实调用模型才写用量，停止失败也记已确认用量
+        if model_called:
+            session.add(
+                UsageRecord(
+                    id=_new_id("use"),
+                    user_id=context["userId"],
+                    model_id=context["modelId"],
+                    conversation_id=conversation_id,
+                    message_id=assistant_id,
+                    summary_id=None,
+                    platform=platform,
+                    input_tokens=max(0, input_tokens),
+                    output_tokens=max(0, output_tokens),
+                    cost_amount=Decimal("0"),
+                    cache_hit=0,
+                    token_estimated=1 if token_estimated else 0,
+                    call_type="chat",
+                    created_at=now,
+                    updated_at=now,
+                    deleted_at=None,
+                    created_platform=platform,
+                    updated_platform=platform,
+                )
+            )
+        # 停止与失败审计，不记正文密钥
+        if status == "stopped":
+            _audit(
+                session, context["userId"], "chat.generation_stop", platform,
+                "message", assistant_id, context.get("ip"),
+                {"conversationId": conversation_id},
+            )
+        if status == "failed":
+            _audit(
+                session, context["userId"], "chat.generation_failed", platform,
+                "message", assistant_id, context.get("ip"),
+                {"conversationId": conversation_id, "errorCode": error_code},
+            )
+        # 提交终态
+        await session.commit()
+        # 重读回答组装完整消息事件
+        message = (
+            await session.execute(
+                select(Message).where(Message.id == assistant_id)
+            )
+        ).scalar_one()
+        message_out = await _message_out_full(session, message)
+    # 发布终态事件：停止也走 completed，失败走 error
+    if status == "failed":
+        await _emit_event(
+            assistant_id, next_event_id, "error", decision,
+            stage="generating", snapshot_text=content,
+            message_dict=message_out.model_dump(exclude_none=True),
+            code=error_code or "GENERATION_FAILED",
+            error_message=error_message or "生成失败，请重新生成。",
+            retryable=retryable,
+        )
+    else:
+        await _emit_event(
+            assistant_id, next_event_id, "completed", decision,
+            stage="generating",
+            progress_label="已停止" if status == "stopped" else "已完成",
+            snapshot_text=content,
+            message_dict=message_out.model_dump(exclude_none=True),
+        )
+    # 清理停止信号
+    await clear_stop(assistant_id)
+
+
+async def _run_generation(
+    # 生成上下文，含标识、模型、路线、附件与问题
+    context: dict,
+) -> None:
+    """后台执行一次模型生成：上下文、压缩、流式、落库。
+
+    入参：context 生成上下文。返回值：无。
+    普通聊天与附件分析才进入本函数；知识库、联网、工具路线
+    已在发送层拦截不调用模型。个人记忆只读不自动写，
+    摘要只服务当前会话，附件不自动入库。
+    """
+    # 上下文常用标识
+    assistant_id = context["assistantMessageId"]
+    conversation_id = context["conversationId"]
+    user_id = context["userId"]
+    platform = context["platform"]
+    decision = context["decision"]
+    # 事件序号从 1 递增
+    event_id = 0
+    # 已生成正文
+    content_parts: list[str] = []
+    # 供应商用量
+    usage: dict | None = None
+    # 是否真实调用模型
+    model_called = False
+    # 输入估算 token，供应商无用量时兜底
+    estimated_input_tokens = 0
+    try:
+        # 开始事件
+        event_id += 1
+        await _emit_event(
+            assistant_id, event_id, "started", decision,
+            stage="routing", progress_label=decision.status_label,
+        )
+        # 独立会话加载生成所需数据
+        async with async_session_factory() as session:
+            # 回答仍生成中才继续，已删或已终态直接退出
+            assistant = (
+                await session.execute(
+                    select(Message).where(
+                        Message.id == assistant_id,
+                        Message.deleted_at.is_(None),
+                    )
+                )
+            ).scalar_one_or_none()
+            if assistant is None or assistant.status != "generating":
+                return
+            # 会话与用户
+            conversation = (
+                await session.execute(
+                    select(Conversation).where(
+                        Conversation.id == conversation_id,
+                        Conversation.deleted_at.is_(None),
+                    )
+                )
+            ).scalar_one_or_none()
+            user = (
+                await session.execute(
+                    select(User).where(User.id == user_id)
+                )
+            ).scalar_one_or_none()
+            if conversation is None or user is None:
+                return
+            # 模型再次校验可用性，发送后停用明确失败不换模型
+            model = await get_usable_model(session, user, context["modelId"])
+            if model is None:
+                raise ModelCallError(
+                    "MODEL_UNAVAILABLE",
+                    "所选模型已不可用，请切换模型后重新生成。",
+                    retryable=True,
+                )
+            # 地址复检防 DNS 变化绕过 SSRF
+            validated_url = await validate_saved_model_base_url(model)
+            # 解密 Key，只进请求头
+            api_key = decrypt_model_key(model)
+            # 个人记忆只读注入，关闭或为空返回空
+            personal_memory = await get_personal_memory_for_chat(session, user)
+            # 最新摘要行
+            summary = await _latest_summary(session, conversation_id)
+            # 历史当前分支消息，排除本次问答
+            history_conditions = [
+                Message.conversation_id == conversation_id,
+                Message.deleted_at.is_(None),
+                Message.superseded_at.is_(None),
+                Message.role.in_(("user", "assistant")),
+                Message.id.notin_([context["userMessageId"], assistant_id]),
+            ]
+            # 重新生成只带原回答之前的历史
+            history_before_id = context.get("historyBeforeMessageId")
+            if history_before_id:
+                # 原回答创建时间作截止
+                before_message = (
+                    await session.execute(
+                        select(Message).where(Message.id == history_before_id)
+                    )
+                ).scalar_one_or_none()
+                if before_message is not None:
+                    history_conditions.append(
+                        or_(
+                            Message.created_at < before_message.created_at,
+                            and_(
+                                Message.created_at == before_message.created_at,
+                                Message.id < before_message.id,
+                            ),
+                        )
+                    )
+            # 历史按时间正序
+            history_result = await session.execute(
+                select(Message)
+                .where(*history_conditions)
+                .order_by(Message.created_at, Message.id)
+            )
+            history_messages = list(history_result.scalars().all())
+            # 附件文本组装：绑定附件加复用原附件
+            attachment_ids = list(context.get("attachmentIds") or []) + list(
+                context.get("reusedAttachmentIds") or []
+            )
+            # 附件文本片段
+            attachment_parts: list[str] = []
+            if attachment_ids:
+                # 附件分析进度事件
+                event_id += 1
+                await _emit_event(
+                    assistant_id, event_id, "tool_progress", decision,
+                    stage="analyzing_attachment",
+                    progress_label="正在分析附件",
+                )
+                # 查附件与文件名
+                attachment_result = await session.execute(
+                    select(ChatAttachment, FileRecord)
+                    .join(FileRecord, FileRecord.id == ChatAttachment.file_id)
+                    .where(
+                        ChatAttachment.id.in_(attachment_ids),
+                        ChatAttachment.deleted_at.is_(None),
+                    )
+                    .order_by(ChatAttachment.sort_order, ChatAttachment.created_at)
+                )
+                # 逐个拼附件数据段，截断与未解析明确标注
+                for attachment, file_record in attachment_result.all():
+                    # 文件名与类别
+                    header = (
+                        f"附件《{file_record.original_name or ''}》"
+                        f"（类别 {attachment.category}）"
+                    )
+                    if attachment.extracted_text and attachment.extracted_text.strip():
+                        # 截断提示
+                        truncated_note = (
+                            "\n[提取文本已截断，只分析前一部分]"
+                            if attachment.extracted_text_truncated else ""
+                        )
+                        attachment_parts.append(
+                            header + truncated_note + "\n"
+                            + attachment.extracted_text
+                        )
+                    else:
+                        # 未解析明确标注，不假装看懂
+                        attachment_parts.append(
+                            header + "\n[暂未解析出可分析文本："
+                            + (attachment.parse_error_message or "暂未解析")
+                            + "]"
+                        )
+            # 附件合并文本
+            attachment_text = "\n\n".join(attachment_parts)
+            # 历史轮次组装
+            rounds = group_rounds(
+                [
+                    {
+                        "id": item.id,
+                        "role": item.role,
+                        "content": item.content or "",
+                        "status": item.status,
+                    }
+                    for item in history_messages
+                ]
+            )
+            # 可用摘要文本与覆盖轮次剔除
+            summary_text = ""
+            summary_contains_internal = False
+            if summary is not None and summary.status == "ready":
+                # 摘要渲染文本
+                if isinstance(summary.structured_summary, dict):
+                    summary_text = render_summary_text(summary.structured_summary)
+                elif summary.summary_text:
+                    summary_text = summary.summary_text
+                summary_contains_internal = bool(summary.contains_internal_data)
+                # 已覆盖轮次不再原文注入，避免重复
+                if summary.covered_through_message_id:
+                    # 覆盖截止轮次下标
+                    covered_index = next(
+                        (
+                            index for index, item in enumerate(rounds)
+                            if item.assistant_message_id
+                            == summary.covered_through_message_id
+                        ),
+                        None,
+                    )
+                    if covered_index is not None:
+                        rounds = rounds[covered_index + 1:]
+                    else:
+                        # 分支变化找不到覆盖点，摘要失效不用
+                        summary_text = ""
+                        summary_contains_internal = False
+            # 固定部分 token 估算
+            fixed_tokens = (
+                estimate_tokens(personal_memory)
+                + estimate_tokens(summary_text)
+                + estimate_tokens(context["content"])
+                + estimate_tokens(attachment_text)
+                + 500
+            )
+            # 压缩计划
+            plan = plan_compaction(
+                rounds=rounds,
+                fixed_tokens=fixed_tokens,
+                configured_budget=settings.chat_context_budget_tokens,
+                trigger_percent=settings.chat_context_compact_trigger_percent,
+                model_context_window=model_context_window_tokens(model),
+                recent_round_count=settings.chat_context_recent_rounds,
+                recent_max_tokens=settings.chat_context_recent_max_tokens,
+            )
+            # 路由说明，压缩失败时追加披露
+            route_notice = decision.notice or ""
+            # 最近轮次默认计划结果
+            recent_rounds = plan.recent_rounds
+            # 达到触发阈值先压缩较早轮次
+            if plan.should_compact:
+                # 含内部资料摘要只能公司指定模型生成
+                older_has_internal = summary_contains_internal or any(
+                    item.route == "knowledge"
+                    for item in history_messages
+                    if item.id in {
+                        round_item.assistant_message_id
+                        for round_item in plan.older_rounds
+                    }
+                )
+                if older_has_internal and not model_company_designated(model):
+                    # 不发在线模型凑数，保守只带最近轮次并披露
+                    route_notice = (
+                        (route_notice + " " if route_notice else "")
+                        + "较早上下文含内部资料且当前不是公司指定模型，"
+                        "本次只带最近轮次；需要完整上下文请切换公司指定模型或新建会话。"
+                    )
+                else:
+                    # 压缩进度事件
+                    event_id += 1
+                    await _emit_event(
+                        assistant_id, event_id, "tool_progress", decision,
+                        stage="compacting_context",
+                        progress_label="正在整理较早对话",
+                    )
+                    try:
+                        # 新摘要版本
+                        new_version = (summary.version + 1) if summary else 1
+                        # 摘要行先落 generating
+                        summary_row = ConversationContextSummary(
+                            id=_new_id("ccs"),
+                            conversation_id=conversation_id,
+                            owner_user_id=user_id,
+                            version=new_version,
+                            status="generating",
+                            summary_text=None,
+                            structured_summary=None,
+                            covered_from_message_id=(
+                                summary.covered_from_message_id
+                                if summary and summary_text
+                                else plan.older_rounds[0].user_message_id
+                            ),
+                            covered_through_message_id=(
+                                plan.older_rounds[-1].assistant_message_id
+                            ),
+                            covered_message_count=(
+                                (summary.covered_message_count if summary and summary_text else 0)
+                                + len(plan.older_rounds) * 2
+                            ),
+                            source_token_estimate=sum(
+                                item.token_estimate for item in plan.older_rounds
+                            ),
+                            summary_token_estimate=0,
+                            model_id=context["modelId"],
+                            contains_internal_data=1 if older_has_internal else 0,
+                            generated_at=None,
+                            invalidated_at=None,
+                            error_code=None,
+                            created_at=_now(),
+                            updated_at=_now(),
+                            deleted_at=None,
+                            created_platform=platform,
+                            updated_platform=platform,
+                        )
+                        session.add(summary_row)
+                        await session.commit()
+                        # 调用模型生成结构化摘要
+                        model_called = True
+                        summary_raw, summary_usage = await collect_model_text(
+                            model, validated_url, api_key,
+                            build_summary_messages(
+                                summary_text, plan.older_rounds,
+                                settings.chat_context_summary_max_tokens,
+                            ),
+                        )
+                        # 解析并截断到摘要上限
+                        structured, rendered = truncate_summary(
+                            parse_structured_summary(summary_raw),
+                            settings.chat_context_summary_max_tokens,
+                        )
+                        # 摘要用量 token
+                        summary_input = int(
+                            (summary_usage or {}).get("prompt_tokens") or 0
+                        )
+                        summary_output = int(
+                            (summary_usage or {}).get("completion_tokens") or 0
+                        )
+                        # 摘要落 ready 并写用量
+                        async with async_session_factory() as summary_session:
+                            # 重读摘要行更新
+                            row = (
+                                await summary_session.execute(
+                                    select(ConversationContextSummary).where(
+                                        ConversationContextSummary.id == summary_row.id
+                                    )
+                                )
+                            ).scalar_one()
+                            row.status = "ready"
+                            row.summary_text = rendered
+                            row.structured_summary = structured
+                            row.summary_token_estimate = estimate_tokens(rendered)
+                            row.generated_at = _now()
+                            row.updated_at = _now()
+                            row.updated_platform = platform
+                            # 摘要调用用量单独记 context_summary
+                            summary_session.add(
+                                UsageRecord(
+                                    id=_new_id("use"),
+                                    user_id=user_id,
+                                    model_id=context["modelId"],
+                                    conversation_id=conversation_id,
+                                    message_id=assistant_id,
+                                    summary_id=summary_row.id,
+                                    platform=platform,
+                                    input_tokens=summary_input,
+                                    output_tokens=summary_output,
+                                    cost_amount=Decimal("0"),
+                                    cache_hit=0,
+                                    token_estimated=0 if summary_usage else 1,
+                                    call_type="context_summary",
+                                    created_at=_now(),
+                                    updated_at=_now(),
+                                    deleted_at=None,
+                                    created_platform=platform,
+                                    updated_platform=platform,
+                                )
+                            )
+                            await summary_session.commit()
+                        # 新摘要供本次上下文使用
+                        summary_text = rendered
+                    except Exception:
+                        # 摘要失败不阻断回答，保守只带最近轮次并披露
+                        logger.warning(
+                            "chat context summary failed conversation_id=%s",
+                            conversation_id,
+                        )
+                        route_notice = (
+                            (route_notice + " " if route_notice else "")
+                            + "较早对话整理失败，本次只带最近轮次回答。"
+                        )
+                        # 摘要行标记失败
+                        try:
+                            async with async_session_factory() as fail_session:
+                                await fail_session.execute(
+                                    update(ConversationContextSummary)
+                                    .where(
+                                        ConversationContextSummary.conversation_id == conversation_id,
+                                        ConversationContextSummary.status == "generating",
+                                    )
+                                    .values(
+                                        status="failed",
+                                        error_code="SUMMARY_FAILED",
+                                        updated_at=_now(),
+                                        updated_platform=platform,
+                                    )
+                                )
+                                await fail_session.commit()
+                        except Exception:
+                            # 标记失败静默，不影响回答
+                            pass
+            # 附件文本超预算时截断并披露，只分析前一部分
+            attachment_budget_tokens = max(
+                1000, plan.budget_tokens - estimate_tokens(context["content"]) - 4000
+            )
+            if estimate_tokens(attachment_text) > attachment_budget_tokens:
+                # 按字符保守截断
+                attachment_text = attachment_text[:attachment_budget_tokens] + (
+                    "\n[附件文本过长，本次只分析前一部分]"
+                )
+            # 组装模型消息
+            model_messages = build_model_messages(
+                personal_memory=personal_memory,
+                summary_text=summary_text,
+                recent_rounds=recent_rounds,
+                current_content=context["content"],
+                attachment_text=attachment_text,
+                route_notice=route_notice,
+                general_disclaimer=decision.general_disclaimer,
+            )
+            # 输入 token 估算兜底
+            estimated_input_tokens = sum(
+                estimate_tokens(str(item.get("content") or ""))
+                for item in model_messages
+            )
+        # 等待模型事件
+        event_id += 1
+        await _emit_event(
+            assistant_id, event_id, "tool_progress", decision,
+            stage="waiting_model",
+            progress_label="正在深度思考" if context["deepThinking"] else "正在等待模型",
+        )
+        # 流式调用模型
+        model_called = True
+        # 上次分批落库时间与长度
+        last_saved_at = asyncio.get_event_loop().time()
+        last_saved_length = 0
+        # 是否已发首个正文增量
+        sent_first_delta = False
+        async for chunk in stream_model(
+            model, validated_url, api_key, model_messages,
+            deep_thinking=bool(context["deepThinking"]),
+        ):
+            # 停止信号检查，Redis 与数据库双兜底
+            if await is_stop_requested(assistant_id):
+                raise asyncio.CancelledError()
+            # 用量末帧记录
+            if chunk.usage:
+                usage = chunk.usage
+            # 推理增量只发状态不作正文
+            if chunk.reasoning and not chunk.text:
+                event_id += 1
+                await _emit_event(
+                    assistant_id, event_id, "tool_progress", decision,
+                    stage="generating", progress_label="正在深度思考",
+                )
+                continue
+            # 无正文增量跳过
+            if not chunk.text:
+                continue
+            # 正文拼接
+            content_parts.append(chunk.text)
+            # 增量事件发布
+            event_id += 1
+            await _emit_event(
+                assistant_id, event_id, "delta", decision,
+                stage="generating", progress_label="正在生成",
+                text=chunk.text,
+                snapshot_text="".join(content_parts) if not sent_first_delta else None,
+            )
+            sent_first_delta = True
+            # 分批落库：间隔 1 秒或新增 500 字
+            now_loop = asyncio.get_event_loop().time()
+            current_length = sum(len(part) for part in content_parts)
+            if now_loop - last_saved_at >= 1 or current_length - last_saved_length >= 500:
+                # 条件更新正文与最后事件序号，防改写终态
+                async with async_session_factory() as save_session:
+                    await save_session.execute(
+                        update(Message)
+                        .where(
+                            Message.id == assistant_id,
+                            Message.status == "generating",
+                            Message.deleted_at.is_(None),
+                        )
+                        .values(
+                            content="".join(content_parts),
+                            last_event_id=event_id,
+                            updated_at=_now(),
+                            updated_platform=platform,
+                        )
+                    )
+                    await save_session.commit()
+                last_saved_at = now_loop
+                last_saved_length = current_length
+                # 数据库停止时间兜底检查
+                async with async_session_factory() as stop_session:
+                    stop_row = (
+                        await stop_session.execute(
+                            select(Message.stop_requested_at, Message.status)
+                            .where(Message.id == assistant_id)
+                        )
+                    ).first()
+                    if stop_row and (stop_row[0] is not None or stop_row[1] != "generating"):
+                        raise asyncio.CancelledError()
+        # 最终正文
+        final_content = "".join(content_parts)
+        # 空正文视为模型异常明确失败
+        if not final_content.strip():
+            raise ModelCallError(
+                "MODEL_EMPTY_RESPONSE",
+                "模型没有返回内容，请重新生成或切换模型。",
+                retryable=True,
+            )
+        # 用量：供应商优先，无用量估算标记
+        input_tokens = int((usage or {}).get("prompt_tokens") or estimated_input_tokens)
+        output_tokens = int(
+            (usage or {}).get("completion_tokens") or estimate_tokens(final_content)
+        )
+        # 完成终态落库与事件
+        event_id += 1
+        await _finalize_generation(
+            context, "completed", final_content, event_id,
+            input_tokens, output_tokens,
+            token_estimated=usage is None,
+            model_called=model_called,
+        )
+    except asyncio.CancelledError:
+        # 停止终态保留已生成部分
+        event_id += 1
+        await _finalize_generation(
+            context, "stopped", "".join(content_parts), event_id,
+            int((usage or {}).get("prompt_tokens") or estimated_input_tokens),
+            int(
+                (usage or {}).get("completion_tokens")
+                or estimate_tokens("".join(content_parts))
+            ),
+            token_estimated=usage is None,
+            model_called=model_called,
+        )
+    except ModelCallError as error:
+        # 模型失败终态保留已生成部分并明确错误
+        event_id += 1
+        await _finalize_generation(
+            context, "failed", "".join(content_parts), event_id,
+            int((usage or {}).get("prompt_tokens") or estimated_input_tokens),
+            int(
+                (usage or {}).get("completion_tokens")
+                or estimate_tokens("".join(content_parts))
+            ),
+            token_estimated=usage is None,
+            model_called=model_called,
+            error_code=error.code,
+            error_message=error.message,
+            retryable=error.retryable,
+        )
+    except ApiError as error:
+        # 地址复检等业务错误转生成失败，不透传内部细节
+        event_id += 1
+        await _finalize_generation(
+            context, "failed", "".join(content_parts), event_id,
+            estimated_input_tokens,
+            estimate_tokens("".join(content_parts)),
+            token_estimated=True,
+            model_called=model_called,
+            error_code="MODEL_UNAVAILABLE",
+            error_message="所选模型配置不可用，请管理员检查后重新生成。",
+            retryable=True,
+        )
+    except Exception:
+        # 未知异常只记标识，终态明确失败不卡生成中
+        logger.exception("chat generation failed message_id=%s", assistant_id)
+        event_id += 1
+        await _finalize_generation(
+            context, "failed", "".join(content_parts), event_id,
+            estimated_input_tokens,
+            estimate_tokens("".join(content_parts)),
+            token_estimated=True,
+            model_called=model_called,
+            error_code="GENERATION_FAILED",
+            error_message="生成失败，请重新生成。",
+            retryable=True,
+        )
+
+
+async def _invalidate_summary(
+    # 数据库会话，与业务同一事务
+    session: AsyncSession,
+    # 会话标识
+    conversation_id: str,
+    # 来源端
+    platform: str,
+) -> None:
+    """分支变化时失效可用摘要，原始消息保留。
+
+    入参：session 会话、conversation_id 会话标识、platform 来源端。
+    返回值：无。ready/generating 摘要转 stale 并记失效时间，
+    下次长会话重新生成，不直接编辑摘要。
+    """
+    # 当前时间
+    now = _now()
+    # 批量失效未删除可用摘要
+    await session.execute(
+        update(ConversationContextSummary)
+        .where(
+            ConversationContextSummary.conversation_id == conversation_id,
+            ConversationContextSummary.status.in_(("ready", "generating")),
+            ConversationContextSummary.deleted_at.is_(None),
+        )
+        .values(
+            status="stale",
+            invalidated_at=now,
+            updated_at=now,
+            updated_platform=platform,
+        )
+    )
+
+
+async def validate_stream_access(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 回答消息标识
+    message_id: str,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> None:
+    """订阅前校验 SSE 访问权，响应头前明确 404。
+
+    入参：session 会话、user 当前用户、message_id 回答标识、
+    platform 来源端、ip 操作 IP。返回值：无。
+    异常：首次改密 403，非本人或非回答 404。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 取本人消息判归属
+    message, _conversation = await _owned_message(
+        session, user, message_id, _normalize_platform(platform), ip
+    )
+    # 只订阅回答流
+    if message.role != "assistant":
+        raise _not_found("消息")
+
+
+async def stream_message_events(
+    # 数据库会话，只用于订阅前判权与状态检查
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 回答消息标识
+    message_id: str,
+    # 客户端已收到最大事件序号，Last-Event-ID
+    last_event_id: int,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> AsyncIterator[str]:
+    """订阅回答 SSE 事件流，支持断点续推与心跳。
+
+    入参：session 会话、user 当前用户、message_id 回答标识、
+    last_event_id 已收到序号、platform 来源端、ip 操作 IP。
+    产出：SSE 文本帧。断开连接不等于停止生成；事件过期时
+    以 MySQL 正文快照校正，终态必达 completed 或 error。
+    异常：非本人或不存在在响应头前抛 404。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 判权取本人消息
+    message, conversation = await _owned_message(
+        session, user, message_id, platform, ip
+    )
+    # 只订阅回答流
+    if message.role != "assistant":
+        raise _not_found("消息")
+    # 恢复陈旧生成
+    await _recover_stale_generation(session, conversation, platform, ip)
+    # 已发送最大序号
+    sent_event_id = max(0, last_event_id or 0)
+    # 心跳间隔秒数
+    heartbeat_seconds = max(1.0, settings.chat_sse_heartbeat_seconds)
+    # 上次发送时间
+    last_sent_at = asyncio.get_event_loop().time()
+    # 是否已发终态
+    sent_terminal = False
+    # 轮询短期事件与数据库终态
+    while not sent_terminal:
+        # 补发序号更大的短期事件
+        events = await read_events(message_id, sent_event_id)
+        for event in events:
+            # 更新已发送序号
+            sent_event_id = max(sent_event_id, int(event.get("eventId") or 0))
+            # 产出 SSE 帧
+            yield format_sse(event)
+            last_sent_at = asyncio.get_event_loop().time()
+            # 终态事件后结束流
+            if event.get("type") in ("completed", "error", "waiting_confirmation"):
+                sent_terminal = True
+        if sent_terminal:
+            break
+        # 查数据库当前状态，正文快照与终态兜底
+        async with async_session_factory() as check_session:
+            # 当前回答行
+            current = (
+                await check_session.execute(
+                    select(Message).where(
+                        Message.id == message_id,
+                        Message.deleted_at.is_(None),
+                    )
+                )
+            ).scalar_one_or_none()
+            # 消息已删结束流
+            if current is None:
+                break
+            # 终态且未收到终态事件时快照补发
+            if current.status in ("completed", "stopped", "failed"):
+                # 完整消息出参
+                message_out = await _message_out_full(check_session, current)
+                # 终态事件序号取落库值，至少 1
+                terminal_event_id = max(1, int(current.last_event_id or 0))
+                # 路由字典
+                route_out = _route_out(current)
+                # 终态事件字典
+                terminal_event: dict = {
+                    "eventId": terminal_event_id,
+                    "messageId": message_id,
+                    "type": "error" if current.status == "failed" else "completed",
+                    "snapshotText": current.content or "",
+                    "message": message_out.model_dump(exclude_none=True),
+                }
+                if route_out is not None:
+                    terminal_event["route"] = route_out.model_dump(exclude_none=True)
+                if current.confirmation:
+                    terminal_event["type"] = "waiting_confirmation"
+                    terminal_event["confirmation"] = current.confirmation
+                if current.status == "failed":
+                    terminal_event["code"] = current.error_code or "GENERATION_FAILED"
+                    terminal_event["errorMessage"] = (
+                        current.error_message or "生成失败，请重新生成。"
+                    )
+                    terminal_event["retryable"] = True
+                # 产出终态帧并结束
+                yield format_sse(terminal_event)
+                break
+            # 生成中但事件已过期：正文快照校正
+            if (
+                current.last_event_id
+                and int(current.last_event_id) > sent_event_id
+                and not events
+            ):
+                # 快照增量事件，序号用落库最后序号
+                snapshot_event = {
+                    "eventId": int(current.last_event_id),
+                    "messageId": message_id,
+                    "type": "delta",
+                    "stage": "generating",
+                    "progressLabel": "正在生成",
+                    "snapshotText": current.content or "",
+                }
+                sent_event_id = int(current.last_event_id)
+                yield format_sse(snapshot_event)
+                last_sent_at = asyncio.get_event_loop().time()
+        # 心跳注释行不占序号
+        if asyncio.get_event_loop().time() - last_sent_at >= heartbeat_seconds:
+            yield heartbeat_frame()
+            last_sent_at = asyncio.get_event_loop().time()
+        # 短轮询等待新事件
+        await asyncio.sleep(0.5)
+
+
+async def stop_message(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 回答消息标识
+    message_id: str,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> MessageOut:
+    """停止生成，幂等且保留已生成部分。
+
+    入参：session 会话、user 当前用户、message_id 回答标识、
+    platform 来源端、ip 操作 IP。
+    返回值：当前 MessageOut；已终态直接返回不改终态。
+    真正取消服务端生成任务，断开 SSE 不等于停止。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 取本人消息
+    message, conversation = await _owned_message(
+        session, user, message_id, platform, ip
+    )
+    # 只停止回答
+    if message.role != "assistant":
+        raise _not_found("消息")
+    # 恢复陈旧生成
+    await _recover_stale_generation(session, conversation, platform, ip)
+    # 重读消息状态
+    await session.refresh(message)
+    # 已终态幂等返回
+    if message.status != "generating":
+        return await _message_out_full(session, message)
+    # 落库停止请求时间并审计
+    now = _now()
+    message.stop_requested_at = now
+    message.updated_at = now
+    message.updated_platform = platform
+    _audit(
+        session, user.id, "chat.generation_stop_request", platform,
+        "message", message_id, ip, {"conversationId": conversation.id},
+    )
+    await session.commit()
+    # Redis 停止信号
+    await request_stop(message_id)
+    # 取消本进程生成任务并短等终态落库
+    task = _generation_tasks.get(message_id)
+    if task and not task.done():
+        task.cancel()
+        try:
+            # 最多等 3 秒终态落库
+            await asyncio.wait_for(asyncio.shield(task), timeout=3)
+        except (asyncio.CancelledError, TimeoutError):
+            # 任务取消或超时后重读状态
+            pass
+    # 重读最终消息
+    async with async_session_factory() as read_session:
+        current = (
+            await read_session.execute(
+                select(Message).where(Message.id == message_id)
+            )
+        ).scalar_one()
+        # 返回当前形态，可能仍 generating 等待其他进程感知
+        return await _message_out_full(read_session, current)
+
+
+async def regenerate_message(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 原回答消息标识
+    message_id: str,
+    # 重新生成入参
+    body: RegenerateMessageIn,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> RegenerateMessageOut:
+    """重新生成终态回答，新旧分支保留追溯。
+
+    入参：session 会话、user 当前用户、message_id 原回答标识、
+    body 入参、platform 来源端、ip 操作 IP。
+    返回值：RegenerateMessageOut，接口返回 202。
+    任意已完成、已停止、已失败回答可重新生成，生成中 409；
+    评分不复制，附件沿用原问题，选项不传沿用原回答。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 取本人原回答与会话
+    original, conversation = await _owned_message(
+        session, user, message_id, platform, ip
+    )
+    # 只重新生成回答
+    if original.role != "assistant":
+        raise _not_found("消息")
+    # 行锁会话串行化
+    conversation = await _owned_conversation(
+        session, user, conversation.id, platform, ip, for_update=True
+    )
+    # 幂等优先
+    existing = await _find_idempotent_answer(
+        session, conversation.id, "regenerate", body.clientRequestId
+    )
+    if existing is not None:
+        await session.commit()
+        return RegenerateMessageOut(
+            assistantMessage=await _message_out_full(session, existing),
+            assistantMessageId=existing.id,
+        )
+    # 生成中原回答不可重新生成，同会话生成中也冲突
+    if original.status == "generating":
+        raise ApiError(409, "conflict", "回答正在生成，请先停止后再重新生成。")
+    await _ensure_not_generating(session, conversation, platform, ip)
+    # 原发送选项
+    original_options = (
+        original.send_options if isinstance(original.send_options, dict) else {}
+    )
+    # 合并选项：入参传了覆盖，不传沿用
+    model_id = body.modelId or original.model_id or original_options.get("modelId")
+    if not model_id:
+        raise ApiError(
+            400, "invalid_argument", "请选择模型后重新生成。",
+            [{"field": "modelId", "message": "请选择模型"}],
+        )
+    deep_thinking = (
+        body.deepThinking if body.deepThinking is not None
+        else bool(original_options.get("deepThinking"))
+    )
+    smart_search = (
+        body.smartSearch if body.smartSearch is not None
+        else bool(original_options.get("smartSearch"))
+    )
+    permission_mode = body.permissionMode or original_options.get(
+        "permissionMode", "default"
+    )
+    workspace_name = (
+        body.workspaceName if body.workspaceName is not None
+        else original_options.get("workspaceName")
+    )
+    # 校验模型
+    await _validate_model_for_send(
+        session, user, str(model_id), deep_thinking,
+        platform, ip, conversation.id,
+    )
+    # 原始用户问题：发送选项定位或父标识定位
+    source_user_id = original_options.get("sourceUserMessageId") or original.parent_message_id
+    source_user = (
+        await session.execute(
+            select(Message).where(
+                Message.id == source_user_id,
+                Message.conversation_id == conversation.id,
+                Message.role == "user",
+                Message.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if source_user is None:
+        raise _not_found("消息")
+    # 原问题附件标识沿用，不重复绑定
+    attachment_result = await session.execute(
+        select(ChatAttachment).where(
+            ChatAttachment.message_id == source_user.id,
+            ChatAttachment.deleted_at.is_(None),
+        )
+    )
+    original_attachments = list(attachment_result.scalars().all())
+    attachment_ids = [item.id for item in original_attachments]
+    has_analyzable = any(
+        item.extracted_text and item.extracted_text.strip()
+        for item in original_attachments
+    )
+    # 重新路由原问题，确认承接沿用原选项
+    decision = route_intent(
+        content=source_user.content or "",
+        has_attachment=bool(original_attachments),
+        has_analyzable_attachment=has_analyzable,
+        smart_search=smart_search,
+        conversation_kind=conversation.kind,
+        previous_route=None,
+        confirmation_option_id=original.confirmation_option_id,
+    )
+    # 附件全不可分析不调用模型
+    attachment_unparsed_only = bool(original_attachments) and not has_analyzable
+    will_call_model = decision.action == "model" and not attachment_unparsed_only
+    # 当前时间与新回答标识
+    now = _now()
+    new_assistant_id = _new_id("msg")
+    # 未调用模型正文
+    unavailable_content = ""
+    if decision.action == "waiting_confirmation":
+        unavailable_content = (
+            (decision.confirmation or {}).get("prompt") or decision.notice
+        )
+    elif decision.action == "unavailable":
+        unavailable_content = decision.notice
+    elif attachment_unparsed_only:
+        unavailable_content = "附件暂未解析出可分析文本，本次没有分析附件内容。"
+    # 新回答行，父标识指向原回答，评分不复制
+    new_assistant = Message(
+        id=new_assistant_id,
+        conversation_id=conversation.id,
+        role="assistant",
+        content="" if will_call_model else unavailable_content,
+        status="generating" if will_call_model else "completed",
+        parent_message_id=original.id,
+        score=None,
+        feedback=None,
+        model_id=str(model_id) if will_call_model else None,
+        route=decision.primary,
+        route_routes=list(decision.routes),
+        route_confidence=Decimal(str(decision.confidence)),
+        route_availability=decision.availability,
+        route_reason_codes=list(decision.reason_codes),
+        confirmation=decision.confirmation,
+        send_options=_send_options(
+            str(model_id), deep_thinking, smart_search,
+            permission_mode, workspace_name, decision.status_label,
+            source_user_message_id=source_user.id,
+        ),
+        client_request_id=body.clientRequestId,
+        reply_to_message_id=original.reply_to_message_id,
+        confirmation_option_id=original.confirmation_option_id,
+        client_request_scope="regenerate",
+        input_tokens=0,
+        output_tokens=0,
+        cache_hit=0,
+        error_code=None,
+        error_message=None,
+        superseded_at=None,
+        superseded_by_message_id=None,
+        generation_started_at=now if will_call_model else None,
+        generation_finished_at=None if will_call_model else now,
+        stop_requested_at=None,
+        last_event_id=0 if will_call_model else 2,
+        created_at=now + timedelta(milliseconds=1),
+        updated_at=now,
+        deleted_at=None,
+        created_platform=platform,
+        updated_platform=platform,
+    )
+    # 原回答标替代保留追溯
+    original.superseded_at = now
+    original.superseded_by_message_id = new_assistant_id
+    original.updated_at = now
+    original.updated_platform = platform
+    session.add(new_assistant)
+    # 分支变化摘要失效
+    await _invalidate_summary(session, conversation.id, platform)
+    # 会话状态更新
+    conversation.model_id = str(model_id)
+    conversation.last_message_at = now
+    conversation.updated_at = now
+    conversation.updated_platform = platform
+    if will_call_model:
+        conversation.generating_message_id = new_assistant_id
+        if conversation.kind == "task":
+            conversation.task_status = "running"
+    else:
+        conversation.generating_message_id = None
+        if conversation.kind == "task":
+            conversation.task_status = (
+                "waiting_confirmation"
+                if decision.action == "waiting_confirmation" else "completed"
+            )
+    # 重新生成审计
+    _audit(
+        session, user.id, "chat.message_regenerate", platform,
+        "message", new_assistant_id, ip,
+        {"conversationId": conversation.id, "originalMessageId": original.id},
+    )
+    if decision.unavailable_routes:
+        _audit(
+            session, user.id, "chat.route_unavailable", platform,
+            "message", new_assistant_id, ip,
+            {
+                "conversationId": conversation.id,
+                "route": decision.primary,
+                "unavailableRoutes": decision.unavailable_routes,
+            },
+        )
+    # 提交新分支
+    await session.commit()
+    # 未调用模型发终态事件，调用模型调度生成
+    if not will_call_model:
+        await _publish_terminal_events(new_assistant, decision)
+    else:
+        _schedule_generation(
+            {
+                "userId": user.id,
+                "conversationId": conversation.id,
+                "userMessageId": source_user.id,
+                "assistantMessageId": new_assistant_id,
+                "modelId": str(model_id),
+                "deepThinking": deep_thinking,
+                "platform": platform,
+                "ip": ip,
+                "decision": decision,
+                "attachmentIds": [],
+                "reusedAttachmentIds": attachment_ids,
+                "content": source_user.content or "",
+                "historyBeforeMessageId": original.id,
+            }
+        )
+    # 返回新回答
+    return RegenerateMessageOut(
+        assistantMessage=await _message_out_full(session, new_assistant),
+        assistantMessageId=new_assistant_id,
+    )
+
+
+async def edit_message(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 原用户消息标识
+    message_id: str,
+    # 修改后发送入参，与发送同结构
+    body: SendMessageIn,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> SendMessageOut:
+    """修改用户问题再发，新旧问答保留追溯只显示新分支。
+
+    入参：session 会话、user 当前用户、message_id 原提问标识、
+    body 修改入参、platform 来源端、ip 操作 IP。
+    返回值：SendMessageOut，接口返回 202。
+    原提问及其后旧分支标替代，摘要失效，幂等与生成冲突同发送。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 取本人原提问与会话
+    original_user, conversation = await _owned_message(
+        session, user, message_id, platform, ip
+    )
+    # 只修改用户问题
+    if original_user.role != "user":
+        raise _not_found("消息")
+    # 行锁会话
+    conversation = await _owned_conversation(
+        session, user, conversation.id, platform, ip, for_update=True
+    )
+    # 幂等优先
+    existing = await _find_idempotent_answer(
+        session, conversation.id, "edit", body.clientRequestId
+    )
+    if existing is not None:
+        # 新用户消息经发送选项定位
+        options = existing.send_options if isinstance(existing.send_options, dict) else {}
+        existing_user = (
+            await session.execute(
+                select(Message).where(
+                    Message.id == options.get("sourceUserMessageId")
+                )
+            )
+        ).scalar_one_or_none()
+        await session.commit()
+        return SendMessageOut(
+            userMessage=await _message_out_full(session, existing_user),
+            assistantMessage=await _message_out_full(session, existing),
+            assistantMessageId=existing.id,
+        )
+    # 同会话生成中冲突
+    await _ensure_not_generating(session, conversation, platform, ip)
+    # 校验模型与附件
+    await _validate_model_for_send(
+        session, user, body.modelId, body.deepThinking,
+        platform, ip, conversation.id,
+    )
+    attachment_ids = body.attachmentIds or []
+    attachment_rows = await _validate_attachments_for_send(
+        session, user, attachment_ids
+    )
+    # 路由修改后问题
+    has_analyzable = any(
+        attachment.extracted_text and attachment.extracted_text.strip()
+        for attachment, _ in attachment_rows
+    )
+    decision = route_intent(
+        content=body.content,
+        has_attachment=bool(attachment_rows),
+        has_analyzable_attachment=has_analyzable,
+        smart_search=body.smartSearch,
+        conversation_kind=conversation.kind,
+        previous_route=None,
+        confirmation_option_id=body.confirmationOptionId,
+    )
+    attachment_unparsed_only = bool(attachment_rows) and not has_analyzable
+    will_call_model = decision.action == "model" and not attachment_unparsed_only
+    # 当前时间与新消息标识
+    now = _now()
+    new_user_id = _new_id("msg")
+    new_assistant_id = _new_id("msg")
+    # 新用户消息，父标识指向原提问
+    new_user = Message(
+        id=new_user_id,
+        conversation_id=conversation.id,
+        role="user",
+        content=body.content,
+        status="completed",
+        parent_message_id=original_user.id,
+        score=None,
+        feedback=None,
+        model_id=None,
+        route=None,
+        route_routes=None,
+        route_confidence=None,
+        route_availability=None,
+        route_reason_codes=None,
+        confirmation=None,
+        send_options=None,
+        client_request_id=None,
+        reply_to_message_id=body.replyToMessageId,
+        confirmation_option_id=body.confirmationOptionId,
+        client_request_scope=None,
+        input_tokens=0,
+        output_tokens=0,
+        cache_hit=0,
+        error_code=None,
+        error_message=None,
+        superseded_at=None,
+        superseded_by_message_id=None,
+        generation_started_at=None,
+        generation_finished_at=None,
+        stop_requested_at=None,
+        last_event_id=0,
+        created_at=now,
+        updated_at=now,
+        deleted_at=None,
+        created_platform=platform,
+        updated_platform=platform,
+    )
+    # 未调用模型正文
+    unavailable_content = ""
+    if decision.action == "waiting_confirmation":
+        unavailable_content = (
+            (decision.confirmation or {}).get("prompt") or decision.notice
+        )
+    elif decision.action == "unavailable":
+        unavailable_content = decision.notice
+    elif attachment_unparsed_only:
+        unavailable_content = "附件暂未解析出可分析文本，本次没有分析附件内容。"
+    # 新回答行
+    new_assistant = Message(
+        id=new_assistant_id,
+        conversation_id=conversation.id,
+        role="assistant",
+        content="" if will_call_model else unavailable_content,
+        status="generating" if will_call_model else "completed",
+        parent_message_id=new_user_id,
+        score=None,
+        feedback=None,
+        model_id=body.modelId if will_call_model else None,
+        route=decision.primary,
+        route_routes=list(decision.routes),
+        route_confidence=Decimal(str(decision.confidence)),
+        route_availability=decision.availability,
+        route_reason_codes=list(decision.reason_codes),
+        confirmation=decision.confirmation,
+        send_options=_send_options(
+            body.modelId, body.deepThinking, body.smartSearch,
+            body.permissionMode, body.workspaceName, decision.status_label,
+            source_user_message_id=new_user_id,
+        ),
+        client_request_id=body.clientRequestId,
+        reply_to_message_id=body.replyToMessageId,
+        confirmation_option_id=body.confirmationOptionId,
+        client_request_scope="edit",
+        input_tokens=0,
+        output_tokens=0,
+        cache_hit=0,
+        error_code=None,
+        error_message=None,
+        superseded_at=None,
+        superseded_by_message_id=None,
+        generation_started_at=now if will_call_model else None,
+        generation_finished_at=None if will_call_model else now,
+        stop_requested_at=None,
+        last_event_id=0 if will_call_model else 2,
+        created_at=now + timedelta(milliseconds=1),
+        updated_at=now,
+        deleted_at=None,
+        created_platform=platform,
+        updated_platform=platform,
+    )
+    # 原提问及其后当前分支标替代
+    await session.execute(
+        update(Message)
+        .where(
+            Message.conversation_id == conversation.id,
+            Message.deleted_at.is_(None),
+            Message.superseded_at.is_(None),
+            or_(
+                Message.created_at > original_user.created_at,
+                and_(
+                    Message.created_at == original_user.created_at,
+                    Message.id >= original_user.id,
+                ),
+            ),
+        )
+        .values(
+            superseded_at=now,
+            superseded_by_message_id=new_user_id,
+            updated_at=now,
+            updated_platform=platform,
+        )
+    )
+    # 新问答落库
+    session.add(new_user)
+    session.add(new_assistant)
+    # 附件绑定新问题
+    for index, (attachment, _file_record) in enumerate(attachment_rows):
+        attachment.conversation_id = conversation.id
+        attachment.message_id = new_user_id
+        attachment.sort_order = index
+        attachment.bound_at = now
+        attachment.expires_at = None
+        attachment.updated_at = now
+        attachment.updated_platform = platform
+    # 分支变化摘要失效
+    await _invalidate_summary(session, conversation.id, platform)
+    # 会话状态更新
+    conversation.model_id = body.modelId
+    conversation.last_message_at = now
+    conversation.updated_at = now
+    conversation.updated_platform = platform
+    if will_call_model:
+        conversation.generating_message_id = new_assistant_id
+        if conversation.kind == "task":
+            conversation.task_status = "running"
+    else:
+        conversation.generating_message_id = None
+        if conversation.kind == "task":
+            conversation.task_status = (
+                "waiting_confirmation"
+                if decision.action == "waiting_confirmation" else "completed"
+            )
+    # 修改问题审计
+    _audit(
+        session, user.id, "chat.message_edit", platform,
+        "message", new_user_id, ip,
+        {"conversationId": conversation.id, "originalMessageId": original_user.id},
+    )
+    if decision.unavailable_routes:
+        _audit(
+            session, user.id, "chat.route_unavailable", platform,
+            "message", new_assistant_id, ip,
+            {
+                "conversationId": conversation.id,
+                "route": decision.primary,
+                "unavailableRoutes": decision.unavailable_routes,
+            },
+        )
+    # 提交新分支
+    await session.commit()
+    # 未调用模型发事件，调用模型调度生成
+    if not will_call_model:
+        await _publish_terminal_events(new_assistant, decision)
+    else:
+        _schedule_generation(
+            {
+                "userId": user.id,
+                "conversationId": conversation.id,
+                "userMessageId": new_user_id,
+                "assistantMessageId": new_assistant_id,
+                "modelId": body.modelId,
+                "deepThinking": body.deepThinking,
+                "platform": platform,
+                "ip": ip,
+                "decision": decision,
+                "attachmentIds": attachment_ids,
+                "reusedAttachmentIds": [],
+                "content": body.content,
+                "historyBeforeMessageId": original_user.id,
+            }
+        )
+    # 返回新问答
+    return SendMessageOut(
+        userMessage=await _message_out_full(session, new_user),
+        assistantMessage=await _message_out_full(session, new_assistant),
+        assistantMessageId=new_assistant_id,
+    )
+
+
+async def rate_message(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 回答消息标识
+    message_id: str,
+    # 评分入参
+    body: RatingIn,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> MessageOut:
+    """给回答评分并维护低分复盘。
+
+    入参：session 会话、user 当前用户、message_id 回答标识、
+    body 评分入参、platform 来源端、ip 操作 IP。
+    返回值：更新后 MessageOut。已完成或已停止有正文可评分，
+    生成中、失败、无正文返回 409；重复评分最后一次为准；
+    低于阈值进复盘，改高退出保留痕迹。
+    """
+    # 首次改密门禁
+    _ensure_can_use_chat(user)
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 取本人回答
+    message, conversation = await _owned_message(
+        session, user, message_id, platform, ip
+    )
+    # 只评分回答
+    if message.role != "assistant":
+        raise _not_found("消息")
+    # 可评分状态校验
+    if message.status == "generating" or message.status == "failed" or not (
+        message.content or ""
+    ).strip():
+        raise ApiError(409, "conflict", "当前回答暂不能评分。")
+    # 企业低分阈值
+    threshold = await get_low_score_threshold(session)
+    # 当前时间
+    now = _now()
+    # 更新评分与反馈，0 分真实保存
+    message.score = body.score
+    message.feedback = body.feedback
+    message.updated_at = now
+    message.updated_platform = platform
+    # 查已有复盘行
+    review = (
+        await session.execute(
+            select(LowScoreReview).where(
+                LowScoreReview.message_id == message_id,
+                LowScoreReview.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    # 是否低分
+    is_low = body.score < threshold
+    if is_low:
+        # 低分进或更新待复盘
+        if review is None:
+            review = LowScoreReview(
+                id=_new_id("lsr"),
+                message_id=message_id,
+                status="pending",
+                score_snapshot=body.score,
+                feedback_snapshot=body.feedback,
+                last_score_at=now,
+                resolved_at=None,
+                reviewer_user_id=None,
+                review_note=None,
+                reviewed_at=None,
+                created_at=now,
+                updated_at=now,
+                deleted_at=None,
+                created_platform=platform,
+                updated_platform=platform,
+            )
+            session.add(review)
+        else:
+            review.status = "pending"
+            review.score_snapshot = body.score
+            review.feedback_snapshot = body.feedback
+            review.last_score_at = now
+            review.resolved_at = None
+            review.updated_at = now
+            review.updated_platform = platform
+        # 低分评分审计，不记反馈全文
+        _audit(
+            session, user.id, "chat.message_low_score", platform,
+            "message", message_id, ip,
+            {
+                "conversationId": conversation.id,
+                "score": body.score,
+                "threshold": threshold,
+            },
+        )
+    elif review is not None and review.status == "pending":
+        # 改到阈值以上退出待复盘保留痕迹
+        review.status = "resolved"
+        review.score_snapshot = body.score
+        review.feedback_snapshot = body.feedback
+        review.last_score_at = now
+        review.resolved_at = now
+        review.updated_at = now
+        review.updated_platform = platform
+    # 提交评分
+    await session.commit()
+    # 返回更新后消息
+    return await _message_out_full(session, message)

@@ -2,7 +2,7 @@
  * 数据层入口：渲染进程与企业服务端之间的 REST + JSON 通道。
  * 令牌放请求头（Bearer），不用 Cookie 会话，避免桌面端跨源时依赖浏览器 Cookie 策略；
  * 服务端地址由设置（登录页/通用设置共用同一配置）注入，页面与业务代码只调用
- * apiFetch，不各自拼地址、加请求头。每请求带 X-Client-Platform: desktop 来源端标记，
+ * apiFetch/apiFetchStream，不各自拼地址、加请求头。每请求带 X-Client-Platform: desktop 来源端标记，
  * 服务端据此记注册来源、登录设备与审计（契约通用约定）。
  */
 import { DEFAULT_SETTINGS } from '@shared/settings'
@@ -179,6 +179,26 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   // 204 无内容（如退出登录）：没有响应体可解析
   if (res.status === 204) return undefined as T
   return (await res.json()) as T
+}
+
+/**
+ * 发出带鉴权的流式 API 请求（SSE）：与 apiFetch 共用 apiRequest 的地址、
+ * Bearer 令牌、来源端标记与契约错误解析口径，只把已校验 2xx 的原始响应
+ * 交给调用方逐块读取，避免用 EventSource 时无法携带 Authorization 头。
+ * @param path 接口路径，以 / 开头、相对于 /api/v1（如 /messages/{id}/stream）。
+ * @param init 原生 fetch 选项，可带 signal 主动断开订阅、Last-Event-ID 断点续推头。
+ * @returns 状态为 2xx 的原始响应，调用方负责读取并关闭响应体。
+ * @throws ApiError：非 2xx 或网络不可达时同 apiRequest；主动 abort 时也可能抛错，调用方按 signal 状态区分。
+ */
+export async function apiFetchStream(path: string, init: RequestInit = {}): Promise<Response> {
+  return apiRequest(path, {
+    ...init,
+    headers: {
+      // SSE 明确声明只接受事件流；调用方传入的 Last-Event-ID 等头随后合并覆盖默认值
+      Accept: 'text/event-stream',
+      ...init.headers,
+    },
+  })
 }
 
 /**

@@ -50,6 +50,7 @@ function model(id: string, isDefault = false): ModelEntry {
     isDefault,
     enabled: true,
     supportsDeepThinking: false,
+    companyDesignated: false,
   }
 }
 

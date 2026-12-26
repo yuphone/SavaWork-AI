@@ -1,15 +1,566 @@
 """聊天任务域接口层（chat）。
 
-对应契约 docs/api/paths/chat.yaml，接口范围：会话列表、新建、详情、重命名、逻辑删除、消息游标分页、发消息、SSE 流式、停止、重新生成、评分、附件、分享、导出、推荐问题。
-本批骨架仅挂空路由占位，后续按契约逐个填接口：
-成功直接返回数据，出错抛 ApiError 走统一 Error，
-每请求来源端由中间件记入请求上下文，删除均为逻辑删除。
+对应契约 docs/api/paths/chat.yaml 第一版 14 接口：会话列表、
+新建、详情、重命名、删除、本人只读上下文摘要、消息游标历史、
+发送、SSE 流、停止、重新生成、修改问题、评分、附件上传。
+分享、导出与动态推荐后续实现，本层不挂对应路由。
+接口层只做参数与响应转换，业务在 service；成功直接返回数据，
+出错抛 ApiError 走统一 Error；本人隔离，非本人统一 404。
 """
 
-# FastAPI 路由器
-from fastapi import APIRouter
+# typing.Annotated：依赖注入标注
+from typing import Annotated
+
+# FastAPI 路由、依赖、文件、请求头、查询参数、请求与响应
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Header,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
+# FastAPI 流式响应，SSE 使用
+from fastapi.responses import StreamingResponse
+# SQLAlchemy 异步会话类型
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# 数据库会话依赖
+from app.core.database import get_db_session
+# 账号域用户模型，当前用户类型
+from app.modules.auth.models import User
+# 账号域当前用户依赖，校验 access 令牌与账号状态
+from app.modules.auth.router import get_current_user
+# 本域业务层
+from app.modules.chat import service
+# 本域出入参模型
+from app.modules.chat.schemas import (
+    ChatAttachmentOut,
+    ContextSummaryDetailOut,
+    ConversationListOut,
+    ConversationOut,
+    CreateConversationIn,
+    MessageListOut,
+    MessageOut,
+    RatingIn,
+    RegenerateMessageIn,
+    RegenerateMessageOut,
+    RenameConversationIn,
+    SendMessageIn,
+    SendMessageOut,
+)
 
 # 本域路由器，前缀与标签在 main 挂载时统一指定
 router = APIRouter()
 
-# TODO: 按契约 chat.yaml 逐个实现接口，路径统一挂在 /api/v1 下
+
+def _client_ip(
+    # 当前 HTTP 请求对象
+    request: Request,
+) -> str | None:
+    """取请求来源 IP，供审计记录。
+
+    入参：request 请求对象。返回值：客户端 IP 或 None。
+    """
+    # 反向代理场景优先取 X-Forwarded-For 首段
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    # 直连场景取连接对端地址
+    return request.client.host if request.client else None
+
+
+# 当前登录用户依赖别名
+CurrentUser = Annotated[tuple[User, str | None], Depends(get_current_user)]
+# 数据库会话依赖别名
+DbSession = Annotated[AsyncSession, Depends(get_db_session)]
+# 来源端请求头别名，缺失时业务层回落默认端
+ClientPlatform = Annotated[str | None, Header(alias="X-Client-Platform")]
+
+
+@router.get(
+    "/conversations",
+    response_model=ConversationListOut,
+    response_model_exclude_none=True,
+)
+async def list_conversations(
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求，取来源 IP
+    request: Request,
+    # 会话类型筛选 chat/task
+    kind: str | None = Query(default=None),
+    # 标题关键词
+    keyword: str | None = Query(default=None, max_length=100),
+    # 页码，从 1 开始
+    page: int = Query(default=1, ge=1),
+    # 每页条数，五档之一
+    pageSize: int = Query(default=10),
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> ConversationListOut:
+    """本人会话列表，页码分页按最近消息倒序。
+
+    入参：session 会话、current 当前用户、request 请求、
+    kind 类型、keyword 关键词、page 页码、pageSize 每页条数、
+    platform 来源端。返回值：ConversationListOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层查询
+    return await service.list_conversations(
+        session, user, kind, keyword, page, pageSize,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.post(
+    "/conversations",
+    response_model=ConversationOut,
+    response_model_exclude_none=True,
+    status_code=201,
+)
+async def create_conversation(
+    # 请求体：类型与可选标题
+    body: CreateConversationIn,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> ConversationOut:
+    """新建聊天或任务会话，返回 201。
+
+    入参：body 入参、session 会话、current 当前用户、
+    request 请求、platform 来源端。返回值：ConversationOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层新建
+    return await service.create_conversation(
+        session, user, body, platform or "desktop", _client_ip(request)
+    )
+
+
+@router.get(
+    "/conversations/{conversationId}",
+    response_model=ConversationOut,
+    response_model_exclude_none=True,
+)
+async def get_conversation(
+    # 会话标识路径参数
+    conversationId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> ConversationOut:
+    """本人会话详情，非本人统一 404。
+
+    入参：conversationId 会话标识、session 会话、
+    current 当前用户、request 请求、platform 来源端。
+    返回值：ConversationOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层查询
+    return await service.get_conversation(
+        session, user, conversationId,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.patch(
+    "/conversations/{conversationId}",
+    response_model=ConversationOut,
+    response_model_exclude_none=True,
+)
+async def rename_conversation(
+    # 会话标识路径参数
+    conversationId: str,
+    # 请求体：新标题
+    body: RenameConversationIn,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> ConversationOut:
+    """重命名本人会话。
+
+    入参：conversationId 会话标识、body 新标题、session 会话、
+    current 当前用户、request 请求、platform 来源端。
+    返回值：ConversationOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层重命名
+    return await service.rename_conversation(
+        session, user, conversationId, body,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.delete("/conversations/{conversationId}", status_code=204)
+async def delete_conversation(
+    # 会话标识路径参数
+    conversationId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> Response:
+    """逻辑删除本人会话，返回 204 无响应体。
+
+    入参：conversationId 会话标识、session 会话、
+    current 当前用户、request 请求、platform 来源端。
+    返回值：204 Response。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层删除
+    await service.delete_conversation(
+        session, user, conversationId,
+        platform or "desktop", _client_ip(request),
+    )
+    # 204 无响应体
+    return Response(status_code=204)
+
+
+@router.get(
+    "/conversations/{conversationId}/context-summary",
+    response_model=ContextSummaryDetailOut,
+    response_model_exclude_none=True,
+)
+async def get_context_summary(
+    # 会话标识路径参数
+    conversationId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> ContextSummaryDetailOut:
+    """本人只读查看上下文摘要正文，他人统一 404。
+
+    入参：conversationId 会话标识、session 会话、
+    current 当前用户、request 请求、platform 来源端。
+    返回值：ContextSummaryDetailOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层查询
+    return await service.get_context_summary(
+        session, user, conversationId,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.get(
+    "/conversations/{conversationId}/messages",
+    response_model=MessageListOut,
+    response_model_exclude_none=True,
+)
+async def list_messages(
+    # 会话标识路径参数
+    conversationId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 游标，首次不传取最新一页
+    cursor: str | None = Query(default=None),
+    # 每页条数，1 到 200 默认 50
+    limit: int = Query(default=50, ge=1, le=200),
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> MessageListOut:
+    """本人会话消息游标历史，页内正序只含当前分支。
+
+    入参：conversationId 会话标识、session 会话、
+    current 当前用户、request 请求、cursor 游标、
+    limit 条数、platform 来源端。返回值：MessageListOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层查询
+    return await service.list_messages(
+        session, user, conversationId, cursor, limit,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.post(
+    "/conversations/{conversationId}/messages",
+    response_model=SendMessageOut,
+    response_model_exclude_none=True,
+    status_code=202,
+)
+async def send_message(
+    # 会话标识路径参数
+    conversationId: str,
+    # 请求体：问题、模型、幂等键与发送选项
+    body: SendMessageIn,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> SendMessageOut:
+    """发送消息，返回 202 与已落库问答。
+
+    入参：conversationId 会话标识、body 发送入参、
+    session 会话、current 当前用户、request 请求、
+    platform 来源端。返回值：SendMessageOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层发送
+    return await service.send_message(
+        session, user, conversationId, body,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.get("/messages/{messageId}/stream")
+async def stream_message(
+    # 回答消息标识路径参数
+    messageId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+    # 断点续推事件序号请求头
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+) -> StreamingResponse:
+    """订阅回答 SSE 流，Last-Event-ID 断点续推。
+
+    入参：messageId 回答标识、session 会话、current 当前用户、
+    request 请求、platform 来源端、last_event_id 已收到序号。
+    返回值：text/event-stream 流式响应；非本人响应头前 404。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 来源 IP
+    ip = _client_ip(request)
+    # 响应头前先判权，404 走统一 Error
+    await service.validate_stream_access(
+        session, user, messageId, platform or "desktop", ip
+    )
+    # 解析已收到序号，非法按 0 从头补发
+    try:
+        parsed_last_event_id = max(0, int(last_event_id or 0))
+    except ValueError:
+        parsed_last_event_id = 0
+    # 事件流生成器
+    event_stream = service.stream_message_events(
+        session, user, messageId, parsed_last_event_id,
+        platform or "desktop", ip,
+    )
+    # SSE 响应，禁缓存与代理缓冲
+    return StreamingResponse(
+        event_stream,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@router.post(
+    "/messages/{messageId}/stop",
+    response_model=MessageOut,
+    response_model_exclude_none=True,
+)
+async def stop_message(
+    # 回答消息标识路径参数
+    messageId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> MessageOut:
+    """停止生成，幂等返回当前消息。
+
+    入参：messageId 回答标识、session 会话、current 当前用户、
+    request 请求、platform 来源端。返回值：MessageOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层停止
+    return await service.stop_message(
+        session, user, messageId, platform or "desktop", _client_ip(request)
+    )
+
+
+@router.post(
+    "/messages/{messageId}/regenerate",
+    response_model=RegenerateMessageOut,
+    response_model_exclude_none=True,
+    status_code=202,
+)
+async def regenerate_message(
+    # 原回答消息标识路径参数
+    messageId: str,
+    # 请求体：幂等键与可选覆盖选项
+    body: RegenerateMessageIn,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> RegenerateMessageOut:
+    """重新生成终态回答，返回 202 与新回答。
+
+    入参：messageId 原回答标识、body 入参、session 会话、
+    current 当前用户、request 请求、platform 来源端。
+    返回值：RegenerateMessageOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层重新生成
+    return await service.regenerate_message(
+        session, user, messageId, body,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.post(
+    "/messages/{messageId}/edit",
+    response_model=SendMessageOut,
+    response_model_exclude_none=True,
+    status_code=202,
+)
+async def edit_message(
+    # 原用户消息标识路径参数
+    messageId: str,
+    # 请求体：修改后问题与发送选项
+    body: SendMessageIn,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> SendMessageOut:
+    """修改用户问题再发，返回 202 与新问答。
+
+    入参：messageId 原提问标识、body 入参、session 会话、
+    current 当前用户、request 请求、platform 来源端。
+    返回值：SendMessageOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层修改
+    return await service.edit_message(
+        session, user, messageId, body,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.put(
+    "/messages/{messageId}/rating",
+    response_model=MessageOut,
+    response_model_exclude_none=True,
+)
+async def rate_message(
+    # 回答消息标识路径参数
+    messageId: str,
+    # 请求体：0 到 10 分与可选反馈
+    body: RatingIn,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> MessageOut:
+    """给回答评分，低分进复盘。
+
+    入参：messageId 回答标识、body 评分入参、session 会话、
+    current 当前用户、request 请求、platform 来源端。
+    返回值：更新后 MessageOut。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层评分
+    return await service.rate_message(
+        session, user, messageId, body,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.post(
+    "/chat/attachments",
+    response_model=ChatAttachmentOut,
+    response_model_exclude_none=True,
+    status_code=201,
+)
+async def upload_attachment(
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 上传文件，multipart 字段名 file
+    file: UploadFile = File(...),
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> ChatAttachmentOut:
+    """上传单个聊天附件，先上传后绑定返回 201。
+
+    入参：session 会话、current 当前用户、request 请求、
+    file 上传文件、platform 来源端。
+    返回值：ChatAttachmentOut，未绑定 24 小时过期。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层上传
+    return await service.upload_attachment(
+        session, user, file, file.filename, file.content_type,
+        platform or "desktop", _client_ip(request),
+    )

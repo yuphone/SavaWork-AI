@@ -916,6 +916,9 @@ async function toggleNotify(field: 'notifyTaskDone' | 'notifyApproval'): Promise
                   <span v-if="md.isDefault" class="badgeOn" style="margin-left: 6px">
                     {{ t('settings.model.defaultBadge') }}
                   </span>
+                  <span v-if="md.companyDesignated" class="badgeOn" style="margin-left: 6px">
+                    {{ t('chat.companyDesignatedModel') }}
+                  </span>
                   <div class="muted" style="font-size: 12px">{{ md.modelName }}</div>
                 </td>
                 <!-- 来源列：企业模型灰色徽标明示「企业模型 · 只读」，个人模型普通文案可编辑 -->

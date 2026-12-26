@@ -1,120 +1,181 @@
 <script setup lang="ts">
 /**
- * 会话列表组件：聊天页左侧栏，按「聊天 / 任务」分组展示全部会话。
+ * 会话列表组件：聊天页左侧栏，按「聊天 / 任务」分组展示服务端会话。
  *
- * 职责：新建聊天/任务、按标题搜索过滤、点击打开会话、双击重命名、删除会话。
- * 数据全部来自 chat store，本组件只维护搜索词与重命名编辑态两个局部状态；
- * 操作结果通过 demo store 的 toast 给用户反馈。
+ * 职责：新建聊天/任务、标题搜索（防抖后服务端 keyword 查询）、打开会话、
+ * 双击重命名、删除确认；数据与接口动作都在 chat store，本组件只维护
+ * 搜索词、重命名编辑态与防抖定时器。切语言不重拉列表，标题与时间
+ * 按当前语言格式化展示，列表本身不丢。
  */
-import { ref } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useChatStore, type Conv } from '../store'
 import { useDemoStore } from '@/lib/demo/store'
 import { confirmDialog } from '@/components/confirm'
+import { apiErrorMessage } from '@/lib/api/permissions'
+import { formatListTime } from '@/lib/format'
+import type { ConversationKind } from '@/lib/api/chat'
 
-/** 国际化取词函数：本组件全部界面文案经 t() 按当前语言取词。 */
+/** 国际化取词函数：界面文案经 t() 按当前语言取词。 */
 const { t } = useI18n()
-/** 聊天 store：会话列表数据与打开/新建会话的 action 都来自这里。 */
+/** 聊天 store：服务端会话列表与全部会话动作来源。 */
 const chat = useChatStore()
-/** 演示 store：仅用它的 toast 做操作反馈提示。 */
+/** 全局 toast store：操作成功/失败反馈。 */
 const demo = useDemoStore()
-/** 搜索框输入的关键词，按标题包含关系过滤列表；为空时不过滤。 */
+/** 搜索框关键词：输入防抖后传服务端 keyword，只按标题匹配。 */
 const query = ref('')
-/** 正在重命名的会话 id；为 null 表示没有会话处于编辑态，同一时刻最多编辑一条。 */
+/** 正在重命名的会话标识；为 null 表示无编辑态。 */
 const editingId = ref<string | null>(null)
-/** 重命名输入框的编辑文本，进入编辑时以原标题填充，失焦保存。 */
+/** 重命名编辑文本，进入编辑时以原标题填充。 */
 const editText = ref('')
+/** 搜索防抖定时器句柄；连续输入只发最后一次查询。 */
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+
+// 搜索词变化防抖 300ms 后服务端查询；清空恢复完整列表，当前会话不被清空
+watch(query, (value) => {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    void chat.search(value).catch((err: unknown) => {
+      demo.toast(t('chat.loadFailed', { message: apiErrorMessage(err, t) }))
+    })
+  }, 300)
+})
+onBeforeUnmount(() => {
+  if (searchTimer) clearTimeout(searchTimer)
+})
 
 /**
- * 打开一条会话：切换 chat store 的当前会话并载入其消息，同时 toast 提示。
- * @param c 被点击的会话对象。
+ * 打开一条会话：拉详情与消息并恢复生成订阅，失败 toast 服务端原因。
+ * @param c 被点击的会话。
  */
-function open(c: Conv): void {
-  chat.openConv(c)
-  // kind 为中文枚举数据值，据此选对应句式；会话标题为演示/用户数据原样插值
-  demo.toast(
-    t(c.kind === '任务' ? 'chat.openedTaskToast' : 'chat.openedChatToast', { title: c.title }),
-  )
+async function open(c: Conv): Promise<void> {
+  if (c.id === chat.currentId) return
+  try {
+    await chat.openConv(c)
+  } catch (err) {
+    demo.toast(t('chat.openFailed', { message: apiErrorMessage(err, t) }))
+  }
 }
 /**
- * 新建并打开一条空会话。
- * @param kind 新会话类型：「聊天」或「任务」，由顶部两个新建按钮分别传入。
+ * 新建并打开空会话：服务端创建，创建中按钮禁用防重复。
+ * @param kind 会话类型 chat/task。
  */
-function newConv(kind: '聊天' | '任务'): void {
-  chat.newConv(kind)
-  demo.toast(t(kind === '任务' ? 'chat.createdTaskToast' : 'chat.createdChatToast'))
+async function newConv(kind: ConversationKind): Promise<void> {
+  try {
+    await chat.newConv(kind)
+    query.value = ''
+    demo.toast(t(kind === 'task' ? 'chat.createdTaskToast' : 'chat.createdChatToast'))
+  } catch (err) {
+    demo.toast(t('chat.createFailed', { message: apiErrorMessage(err, t) }))
+  }
 }
 /**
- * 进入重命名编辑态：记录目标会话并把原标题填入输入框。
- * @param c 被双击标题的会话对象。
+ * 进入重命名编辑态。
+ * @param c 被双击标题的会话。
  */
 function startRename(c: Conv): void {
   editingId.value = c.id
   editText.value = c.title
 }
 /**
- * 保存重命名（输入框失焦时触发）：非空才写回标题，随后退出编辑态。
- * 先校验 editingId 仍指向该会话，避免按 Esc 取消后失焦又误保存。
- * @param c 正在编辑的会话对象。
+ * 保存重命名：非空且有变化才调服务端，失败保留原标题并提示；Esc 取消不保存。
+ * @param c 正在编辑的会话。
  */
-function saveRename(c: Conv): void {
+async function saveRename(c: Conv): Promise<void> {
   if (editingId.value !== c.id) return
-  /** 去首尾空格后的新标题；为空表示用户清空了输入，此时保留原标题。 */
-  const n = editText.value.trim()
-  if (n) {
-    c.title = n
-    demo.toast(t('chat.renamedToast'))
-  }
   editingId.value = null
+  /** title：去首尾空格后的新标题，截到契约 100 字上限。 */
+  const title = editText.value.trim().slice(0, 100)
+  if (!title || title === c.title) return
+  try {
+    await chat.renameConv(c, title)
+    demo.toast(t('chat.renamedToast'))
+  } catch (err) {
+    demo.toast(t('chat.renameFailed', { message: apiErrorMessage(err, t) }))
+  }
 }
 /**
- * 删除一条会话：先弹应用内确认框，用户确认后从 chat store 列表中移除。
- * @param c 点了删除叉号的会话对象。
- * @returns 无返回值；确认框等待期间以 Promise 挂起。
+ * 删除会话：应用内确认后服务端逻辑删除，删当前会话由 store 打开下一条。
+ * @param c 点了删除叉号的会话。
  */
 async function del(c: Conv): Promise<void> {
-  if (await confirmDialog({ message: t('chat.deleteConfirm', { title: c.title }), danger: true })) {
-    chat.convs = chat.convs.filter((x) => x.id !== c.id)
+  if (
+    !(await confirmDialog({ message: t('chat.deleteConfirm', { title: c.title }), danger: true }))
+  ) {
+    return
+  }
+  try {
+    await chat.deleteConv(c)
     demo.toast(t('chat.deletedToast'))
+  } catch (err) {
+    demo.toast(t('chat.deleteFailed', { message: apiErrorMessage(err, t) }))
   }
 }
 /**
- * 判断会话标题是否命中当前搜索词，供模板按分组过滤时叠加使用。
- * @param c 待判断的会话对象。
- * @returns 标题包含搜索词（去空格后）为 true；搜索词为空时恒为 true。
+ * 会话列表时间文案：最近消息时间优先，无消息用创建时间，按当前语言相对日格式化。
+ * @param c 会话条目。
+ * @returns 列表时间文本；时间解析失败回落原始字符串。
  */
-const visible = (c: Conv) => c.title.includes(query.value.trim())
+function convTime(c: Conv): string {
+  /** iso：参与排序与展示的时间。 */
+  const iso = c.lastMessageAt ?? c.createdAt
+  /** date：解析后的本地时刻。 */
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? iso : formatListTime(date)
+}
+/**
+ * 任务状态文案：只反映回答进度，不冒充外部工具交付。
+ * @param c 会话条目。
+ * @returns 任务状态文案；聊天或无状态为空串。
+ */
+function taskStatusLabel(c: Conv): string {
+  if (c.kind !== 'task' || !c.taskStatus) return ''
+  if (c.taskStatus === 'running') return t('chat.taskRunning')
+  if (c.taskStatus === 'waiting_confirmation') return t('chat.taskWaiting')
+  if (c.taskStatus === 'completed') return t('chat.taskCompleted')
+  if (c.taskStatus === 'failed') return t('chat.taskFailed')
+  return t('chat.taskPendingState')
+}
 </script>
 
 <template>
   <div class="convList">
-    <!-- 列表头部：标题、新建聊天/任务按钮与搜索框 -->
+    <!-- 列表头部：标题、新建聊天/任务按钮与服务端标题搜索框 -->
     <div class="clHead">
       <b>{{ t('chat.convListTitle') }}</b>
       <div class="clBtns">
-        <button @click="newConv('聊天')">{{ t('chat.newChatBtn') }}</button>
-        <button @click="newConv('任务')">{{ t('chat.newTaskBtn') }}</button>
+        <button :disabled="chat.creating" @click="newConv('chat')">
+          {{ t('chat.newChatBtn') }}
+        </button>
+        <button :disabled="chat.creating" @click="newConv('task')">
+          {{ t('chat.newTaskBtn') }}
+        </button>
       </div>
       <input v-model="query" :placeholder="t('chat.searchPlaceholder')">
     </div>
-    <!-- 会话分组列表：先「聊天」后「任务」，组内再按搜索词过滤 -->
+    <!-- 会话分组列表：先聊天后任务，数据为服务端列表/搜索结果 -->
     <div class="convItems">
-      <template v-for="g in ['聊天', '任务'] as const" :key="g">
-        <!-- 分组名按枚举值映射取词，g 本身仍是中文数据值供过滤比较 -->
-        <div class="group">{{ g === '聊天' ? t('chat.groupChat') : t('chat.groupTask') }}</div>
+      <div v-if="chat.listLoading && !chat.convs.length" class="listState">
+        {{ t('chat.listLoading') }}
+      </div>
+      <div v-else-if="!chat.convs.length" class="listState">
+        {{ query.trim() ? t('chat.searchEmpty') : t('chat.listEmpty') }}
+      </div>
+      <template v-for="g in ['chat', 'task'] as const" :key="g">
+        <div class="group">{{ g === 'chat' ? t('chat.groupChat') : t('chat.groupTask') }}</div>
         <div
-          v-for="c in chat.convs.filter((x) => x.kind === g && visible(x))"
+          v-for="c in chat.convs.filter((x) => x.kind === g)"
           :key="c.id"
           class="conv"
           :class="{ on: c.id === chat.currentId }"
           @click="open(c)"
         >
           <div class="t">
-            <!-- 重命名编辑态：输入框替代标题，回车失焦保存、Esc 取消，点击不触发打开会话 -->
             <input
               v-if="editingId === c.id"
               v-model="editText"
               class="renameInput"
+              maxlength="100"
               @click.stop
               @blur="saveRename(c)"
               @keydown.enter="($event.target as HTMLInputElement).blur()"
@@ -129,7 +190,9 @@ const visible = (c: Conv) => c.title.includes(query.value.trim())
             <span class="del" :title="t('common.delete')" @click.stop="del(c)">✕</span>
           </div>
           <div class="m">
-            <span>{{ c.time }}</span>
+            <span>{{ convTime(c) }}</span>
+            <span v-if="c.generatingMessageId" class="genDot">{{ t('chat.generating') }}</span>
+            <span v-else-if="taskStatusLabel(c)">{{ taskStatusLabel(c) }}</span>
           </div>
         </div>
       </template>
@@ -175,6 +238,12 @@ const visible = (c: Conv) => c.title.includes(query.value.trim())
       font-weight: 700;
       height: auto;
     }
+  }
+  .listState {
+    padding: 18px 14px;
+    color: var(--sw-faint);
+    font-size: 13px;
+    line-height: 1.6;
   }
   .convItems {
     flex: 1;
@@ -223,6 +292,10 @@ const visible = (c: Conv) => c.title.includes(query.value.trim())
       margin-top: 3px;
       display: flex;
       justify-content: space-between;
+    }
+    .genDot {
+      color: var(--sw-accent);
+      font-weight: 700;
     }
     .renameInput {
       width: 150px;

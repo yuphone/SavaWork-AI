@@ -1,8 +1,9 @@
 """模型设置域数据层（models）。
 
 表模型与 docs/sql/001_init.sql 及增量 004_models.sql 一一对应：
-models 模型配置（企业与个人一表两用）、personal_memories 个人记忆
-单文本框、user_settings 个人设置。enterprise_settings 企业设置
+models 模型配置（企业与个人一表两用，含 005 的公司指定模型
+标记）、personal_memories 个人记忆单文本框、user_settings
+个人设置。enterprise_settings 企业设置
 已在账号域 models.py 定义，本域 import 复用不重复映射同一表
 （与知识库域复用 AuditLog 的口径一致），004 新增的 company_name
 与 allow_personal_model 两列已补进账号域 EnterpriseSettings 映射。
@@ -32,7 +33,10 @@ class ModelConfig(Base):
     本人，仅本人可用）。is_default 只对企业模型有意义，个人模型
     恒 0；enabled 只对企业模型开放修改，个人模型恒 1（不用就删）。
     只支持 OpenAI 兼容协议，provider 恒为 openai。
-    supportsDeepThinking 无专列，存 params JSON 的同名键。
+    supportsDeepThinking 与 contextWindowTokens 无专列，存
+    params JSON 同名键。company_designated 是企业自主设置：
+    管理员可把在线或私有化部署的企业模型标记为可处理公司
+    内部资料，系统不按厂商、地址或部署方式写死；个人模型恒 0。
     """
 
     # 数据库表名
@@ -59,8 +63,13 @@ class ModelConfig(Base):
     is_default: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # 是否启用：1 启用 0 停用；停用后员工列表不再出现，个人模型恒 1
     enabled: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    # 模型参数 JSON，本期只存 supportsDeepThinking 是否支持深度思考，
-    # 其余键（如温度、上下文长度）不开放编辑
+    # 公司指定模型企业自主设置：1 企业决定可处理公司内部资料，
+    # 0 未指定；在线或私有化均由企业决定，个人模型恒 0（005 加列）
+    company_designated: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    # 模型参数 JSON，存 supportsDeepThinking 是否支持深度思考与
+    # contextWindowTokens 可用上下文窗口，其余键不开放编辑
     params: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # 连通测试状态：ok/failed/untested；测试接口不带模型 ID 无从落库，
     # 本期留空不写，界面不展示上次状态避免显示过期结论

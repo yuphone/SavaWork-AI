@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
  * 模型添加/编辑弹框（设置页个人模型与管理页企业模型共用）：
- * 服务名称、模型名、API 地址、API Key（密码框）、深度思考开关与测试连通。
+ * 服务名称、模型名、API 地址、API Key（密码框）、深度思考开关、上下文窗口与测试连通；
+ * 企业模型另有公司指定模型开关（企业自主设置），个人模型不展示且恒为非公司指定。
  * 只支持 OpenAI 兼容协议，不设协议选择。Key 编辑时留空表示不修改，
  * 勾选「清除已保存的 Key」才传空字符串清除；新增时留空为无 Key 模型。
  * 组件只收集表单并经 submit 事件交回父级调接口（个人/企业接口不同），
@@ -60,6 +61,12 @@ const apiKey = ref('')
 const clearKey = ref(false)
 /** 表单：是否支持深度思考，决定聊天输入框深度思考开关可用性。 */
 const deepThinking = ref(props.initial?.supportsDeepThinking ?? false)
+/** 表单：是否公司指定模型，仅企业口径展示；企业自主决定在线或私有化模型均可标记。 */
+const companyDesignated = ref(props.initial?.companyDesignated ?? false)
+/** 表单：上下文窗口 token 文本，留空不传按服务端默认预算；填写须为至少 1024 的整数。 */
+const contextWindowTokens = ref(
+  props.initial?.contextWindowTokens ? String(props.initial.contextWindowTokens) : '',
+)
 /** 测试连通进行中标记：禁用测试按钮防重复发最小对话请求。 */
 const testing = ref(false)
 /** 测试结果文案：成功带耗时、失败带服务端归类原因，常驻显示在弹框内；为空不显示。 */
@@ -107,12 +114,26 @@ function buildInput(): ModelRequest | null {
       return null
     }
   }
+  // trimmedContextWindow：去空格后的上下文窗口文本，留空表示不传
+  const trimmedContextWindow = contextWindowTokens.value.trim()
+  // parsedContextWindow：解析后的整数 token 数；留空为 undefined
+  const parsedContextWindow = trimmedContextWindow ? Number(trimmedContextWindow) : undefined
+  if (
+    parsedContextWindow !== undefined &&
+    (!Number.isInteger(parsedContextWindow) || parsedContextWindow < 1024)
+  ) {
+    formError.value = t(`${props.labelPrefix}.enterContextWindow`)
+    return null
+  }
   return {
     name: trimmedName,
     modelName: trimmedModelName,
     baseUrl: trimmedBaseUrl,
     ...(clearKey.value ? { apiKey: '' } : apiKey.value ? { apiKey: apiKey.value } : {}),
     supportsDeepThinking: deepThinking.value,
+    // 公司指定只在企业口径发送；个人模型不展示、不发送，服务端恒定为 false
+    ...(props.labelPrefix === 'admin.models' ? { companyDesignated: companyDesignated.value } : {}),
+    ...(parsedContextWindow !== undefined ? { contextWindowTokens: parsedContextWindow } : {}),
   }
 }
 
@@ -197,6 +218,26 @@ function submit(): void {
         @toggle="deepThinking = !deepThinking"
       />
     </div>
+    <!-- 公司指定模型开关：仅企业模型展示，复用 CapSwitch；企业自主决定，在线或私有化均可 -->
+    <div v-if="labelPrefix === 'admin.models'" class="deepRow">
+      <span>
+        <span class="deepName">{{ t(`${labelPrefix}.formCompanyDesignated`) }}</span>
+        <span class="muted formHint">{{ t(`${labelPrefix}.formCompanyDesignatedDesc`) }}</span>
+      </span>
+      <CapSwitch
+        :on="companyDesignated"
+        :label="t(`${labelPrefix}.formCompanyDesignated`)"
+        @toggle="companyDesignated = !companyDesignated"
+      />
+    </div>
+    <!-- 上下文窗口：企业与个人模型都可填，留空按服务端默认预算 -->
+    <label class="flab">{{ t(`${labelPrefix}.formContextWindow`) }}</label>
+    <input
+      v-model="contextWindowTokens"
+      inputmode="numeric"
+      :placeholder="t(`${labelPrefix}.formContextWindowPlaceholder`)"
+    >
+    <p class="muted formHint">{{ t(`${labelPrefix}.formContextWindowHint`) }}</p>
     <!-- 编辑时测试 Key 口径提醒：留空按无 Key 测，已保存 Key 需重新填写 -->
     <p v-if="initial" class="muted formHint">{{ t(`${labelPrefix}.testEditKeyHint`) }}</p>
     <!-- 本地校验错误常驻提示 -->

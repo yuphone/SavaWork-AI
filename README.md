@@ -39,6 +39,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [验证模型/设置域接口](docs/serve/test-models.md) | 企业/个人模型、连通测试、记忆文本框、个人/企业设置 curl 逐条验证与客户端页面清单 |
 | [聊天/任务域第一版实现说明](docs/serve/chat-plan.md) | 会话与消息、五路意图路由、SSE 流式、停止重连、评分、权限护栏与待拍板清单 |
 | [执行聊天/任务域增量 SQL](docs/serve/run-chat-sql.md) | 服务器拉代码、备份检查、执行 005 增量、验证分支路由附件摘要与公司指定模型字段 |
+| [验证聊天/任务域第一版](docs/serve/test-chat.md) | 服务器重启、桌面端启动、会话流式评分附件路由与公司指定模型页面逐项验证 |
 
 ## 目录结构
 

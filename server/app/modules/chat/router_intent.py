@@ -350,15 +350,11 @@ def route_intent(
         )
 
     # 用户提到附件但本条消息没有附件：明确请上传，不能假装已看到
-    if (
-        not has_attachment
-        and "attachment_reference" in label_set
-        and "knowledge" in routes
-    ):
+    if not has_attachment and "attachment_reference" in label_set:
         return RouteDecision(
-            primary="attachment", routes=["attachment", "knowledge"],
+            primary="attachment", routes=["attachment"] + (["knowledge"] if "knowledge" in routes else []),
             confidence=confidence, availability="needs_confirmation",
-            action="waiting_confirmation", unavailable_routes=["knowledge"],
+            action="waiting_confirmation", unavailable_routes=["knowledge"] if "knowledge" in routes else [],
             reason_codes=reasons + ["attachment_referenced_but_missing"],
             status_label="等待上传附件",
             confirmation=_confirmation(

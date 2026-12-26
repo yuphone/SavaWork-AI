@@ -25,6 +25,8 @@ from app.modules.chat.context import (
 )
 # 五路意图路由
 from app.modules.chat.router_intent import route_intent
+# 深度思考供应商参数适配
+from app.modules.chat.thinking import thinking_params
 
 
 class IntentRouteTest(unittest.TestCase):
@@ -115,6 +117,28 @@ class IntentRouteTest(unittest.TestCase):
         )
         self.assertEqual(decision.primary, "general")
         self.assertTrue(decision.general_disclaimer)
+
+
+class ThinkingParamsTest(unittest.TestCase):
+    """深度思考供应商参数测试。"""
+
+    def test_deepseek_flash_explicit_switch(self) -> None:
+        """DeepSeek Flash 默认思考，开启关闭都显式传参。"""
+        enabled = thinking_params("deepseek-flash", {}, True)
+        self.assertEqual(enabled["thinking"]["type"], "enabled")
+        disabled = thinking_params("deepseek-flash", {}, False)
+        self.assertEqual(disabled["thinking"]["type"], "disabled")
+        self.assertEqual(disabled["reasoning_effort"], "none")
+
+    def test_qwen_max_enable_thinking(self) -> None:
+        """已确认支持的 Qwen Max 用 enable_thinking 开关。"""
+        params = {"supportsDeepThinking": True}
+        self.assertTrue(
+            thinking_params("qwen4-max", params, True)["enable_thinking"]
+        )
+        self.assertFalse(
+            thinking_params("qwen4-max", params, False)["enable_thinking"]
+        )
 
 
 class ContextTest(unittest.TestCase):

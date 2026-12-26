@@ -3,9 +3,10 @@
 只负责 OpenAI 兼容协议的流式请求、增量解析、超时与错误
 归类，不查库、不落事件。地址与 Key 由业务层经模型域内部
 接口取得并复检，Key 只进请求头，不进日志、审计与出参。
-深度思考不写死供应商字段：模型已配置为推理模型时按该模型
-调用，params 预留 reasoningModelName 与 providerParams
-供适配层切换模型名或传供应商参数，内部推理增量不作正文。
+深度思考按供应商官方参数显式开启或关闭：已知混合思考模型
+由 thinking 模块适配字段，params 预留 reasoningModelName
+与 providerParams 供切换模型名或覆盖供应商参数，内部推理
+增量不作正文。
 """
 
 # asyncio：首字与总时长超时控制
@@ -28,6 +29,8 @@ import httpx
 from app.core.config import get_settings
 # 模型域内部接口：地址拼接
 from app.modules.models.service import model_chat_completions_url
+# 深度思考供应商参数适配
+from app.modules.chat.thinking import thinking_params
 
 # 本模块日志器
 logger = logging.getLogger(__name__)
@@ -145,8 +148,9 @@ def _payload(
 
     入参：model 模型行、messages 消息、deep_thinking 深度思考。
     返回值：请求体字典。深度思考时优先 params.reasoningModelName
-    切换推理模型名，并合并 params.providerParams 供应商参数；
-    providerParams 不得覆盖 model、messages、stream。
+    切换推理模型名；已知混合思考模型显式传开启或关闭参数，
+    params.providerParams 可覆盖供应商参数，但不得覆盖
+    model、messages、stream。
     """
     # 模型参数 JSON，形态异常按空处理
     params = getattr(model, "params", None)
@@ -166,14 +170,11 @@ def _payload(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    # 深度思考供应商参数合并，禁止覆盖核心字段
-    if deep_thinking:
-        # 供应商参数只认字典
-        provider_params = params.get("providerParams")
-        if isinstance(provider_params, dict):
-            for key, value in provider_params.items():
-                if key not in ("model", "messages", "stream", "api_key"):
-                    payload[str(key)] = value
+    # 深度思考供应商参数合并，开启与关闭都显式传已知字段，
+    # 避免模型默认开启思考时界面关闭却仍在深度思考
+    for key, value in thinking_params(model_name, params, deep_thinking).items():
+        if key not in ("model", "messages", "stream", "api_key"):
+            payload[str(key)] = value
     # 返回请求体
     return payload
 

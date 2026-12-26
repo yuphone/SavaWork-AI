@@ -33,6 +33,10 @@ DEMO_HTML: str = """<!DOCTYPE html>
   .status { margin-top:14px; line-height:1.7; white-space:pre-wrap; }
   /* 结果 Markdown 区 */
   pre.md { background:#fbf8f3; border:1px solid #eadfce; border-radius:10px; padding:16px; max-height:520px; overflow:auto; white-space:pre-wrap; word-break:break-word; line-height:1.65; }
+  /* 进度条外框 */
+  .barWrap { margin-top:14px; background:#f3ead9; border-radius:999px; height:14px; overflow:hidden; }
+  /* 进度条填充：原型橙色，宽度按阶段百分比过渡 */
+  .barFill { height:100%; width:0; background:#e8762d; border-radius:999px; transition:width .6s ease; }
   /* 隐藏工具类 */
   .hidden { display:none; }
 </style>
@@ -54,6 +58,7 @@ DEMO_HTML: str = """<!DOCTYPE html>
       <button class="primary" id="parseBtn" type="button">开始解析</button>
       <button class="ghostBtn" id="healthBtn" type="button">检查 MinerU 健康</button>
     </div>
+    <div class="barWrap hidden" id="barWrap"><div class="barFill" id="barFill"></div></div>
     <div class="status" id="statusBox">还没开始。先选文件，再点开始解析。</div>
   </div>
   <div class="card hidden" id="resultCard">
@@ -74,6 +79,8 @@ DEMO_HTML: str = """<!DOCTYPE html>
   const resultCard = document.getElementById('resultCard');
   const markdownBox = document.getElementById('markdownBox');
   const zipLink = document.getElementById('zipLink');
+  const barWrap = document.getElementById('barWrap');
+  const barFill = document.getElementById('barFill');
 
   // 健康检查：调适配层健康接口，显示 MinerU 本体状态
   healthBtn.addEventListener('click', async () => {
@@ -97,12 +104,32 @@ DEMO_HTML: str = """<!DOCTYPE html>
     const form = new FormData();
     form.append('file', file);
     form.append('tier', tierSelect.value);
+    barWrap.classList.remove('hidden');
+    barFill.style.width = '5%';
     try {
+      // 提交任务拿 jobId，再每秒轮询进度
       const resp = await fetch('/api/parse', { method: 'POST', body: form });
-      const data = await resp.json();
+      const submitted = await resp.json();
       if (!resp.ok) {
-        statusBox.textContent = '解析失败：' + (data.message || JSON.stringify(data));
+        statusBox.textContent = '提交失败：' + (submitted.message || JSON.stringify(submitted));
+        barWrap.classList.add('hidden');
         return;
+      }
+      let data = null;
+      while (true) {
+        await new Promise(r => setTimeout(r, 1000));
+        const jobResp = await fetch('/api/jobs/' + submitted.jobId);
+        const job = await jobResp.json();
+        barFill.style.width = job.percent + '%';
+        statusBox.textContent = '正在解析 ' + file.name + '：' + job.stageLabel + '（' + job.percent + '%），已等待 ' + job.elapsedSeconds + ' 秒，不要关页面……';
+        if (job.done) {
+          if (job.error) {
+            statusBox.textContent = '解析失败：' + job.error.message + '（已等待 ' + job.elapsedSeconds + ' 秒）';
+            return;
+          }
+          data = job.result;
+          break;
+        }
       }
       const lines = [
         '文件：' + data.fileName,

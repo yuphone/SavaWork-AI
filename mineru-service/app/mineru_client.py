@@ -5,6 +5,7 @@ import hashlib
 import io
 import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
@@ -209,10 +210,10 @@ class MineruClient:
         payload = response.json()
         return payload if isinstance(payload, dict) else {"raw": payload}
 
-    def parse_file(self, file_name: str, data: bytes, tier: str) -> ParseOutcome:
+    def parse_file(self, file_name: str, data: bytes, tier: str, on_stage: Callable[[str], None] | None = None) -> ParseOutcome:
         """解析单个文件并等到终态。
 
-        入参 file_name: 逻辑文件名，只取 basename；data: 文件字节；tier: 请求档位。
+        入参 file_name: 逻辑文件名，只取 basename；data: 文件字节；tier: 请求档位；on_stage: 可选进度回调，阶段变化时调用，传阶段名。
         出参: ParseOutcome，成功含 Markdown 与结果 ZIP，失败含错误码与说明。
         异常：连接、创建、上传、下载失败抛 MineruError；任务内失败不抛，写进结果。
         """
@@ -236,6 +237,8 @@ class MineruClient:
                 )
                 self._raise_for_error(create_response, "创建解析任务")
                 created = create_response.json()
+                if on_stage:
+                    on_stage("created")
                 # 父任务号
                 task_id = str(created.get("task_id", ""))
                 # 创建回执文件列表，单文件取第一项
@@ -253,6 +256,8 @@ class MineruClient:
                     upload_headers.update(self._headers())
                     upload_response = client.put(str(upload["url"]), content=data, headers=upload_headers)
                     self._raise_for_error(upload_response, "上传文件到 MinerU")
+                    if on_stage:
+                        on_stage("uploaded")
                 # 第三步：轮询任务详情直到文件终态或超时
                 while True:
                     detail_response = client.get(
@@ -269,6 +274,8 @@ class MineruClient:
                     )
                     # 文件当前状态
                     status = str(current.get("status", ""))
+                    if on_stage and status:
+                        on_stage(status)
                     if status in TERMINAL_STATUSES or str(detail.get("status", "")) in TERMINAL_STATUSES:
                         break
                     if time.monotonic() >= deadline:
@@ -294,6 +301,8 @@ class MineruClient:
                 result_url = str(current.get("result_url", ""))
                 if not result_url:
                     raise MineruError("result_url_missing", "解析完成但 MinerU 未返回 result_url")
+                if on_stage:
+                    on_stage("downloading")
                 download_response = client.get(result_url, headers=self._headers())
                 self._raise_for_error(download_response, "下载解析结果")
                 outcome.result_zip = download_response.content

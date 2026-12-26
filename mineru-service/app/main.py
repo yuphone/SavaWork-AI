@@ -1,6 +1,8 @@
 # 适配层入口：FastAPI 应用，提供 demo 页面、健康检查、单文件解析与结果下载
 # demo 阶段只测解析功能本身，不接主服务队列与权限；对接阶段再加任务契约接口
 import secrets
+import threading
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, UploadFile
@@ -9,7 +11,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from app.config import Settings, load_settings
 from app.demo_page import DEMO_HTML
 from app.mineru_client import MineruClient, MineruError
-from app.preflight import TIER_ORDER, cap_tier, preflight
+from app.preflight import PreflightResult, TIER_ORDER, cap_tier, preflight
 from app.text_native import parse_plain_text
 
 # 纯文本扩展名：MinerU 不支持 txt，适配层原生转 Markdown，不进 MinerU
@@ -20,6 +22,24 @@ SETTINGS: Settings = load_settings()
 
 # FastAPI 应用：标题写明独立解析服务 demo
 app = FastAPI(title="随应AI MinerU 独立解析服务 demo")
+
+# 解析任务表：job_id 到任务状态，demo 阶段放内存，进程重启即清
+JOBS: dict[str, dict[str, object]] = {}
+# 任务表锁：后台线程写、查询接口读，防并发读写冲突
+JOBS_LOCK = threading.Lock()
+
+# 阶段到进度百分比与中文说明：MinerU 单文件不报百分比，按阶段给诚实进度，不编造精确值
+STAGE_PROGRESS: dict[str, tuple[int, str]] = {
+    "preflight": (5, "预检选档"),
+    "created": (15, "已提交 MinerU"),
+    "uploaded": (25, "文件已送达 MinerU"),
+    "waiting-file": (30, "MinerU 接收文件"),
+    "pending": (40, "排队等待解析"),
+    "running": (65, "MinerU 正在解析"),
+    "downloading": (90, "下载解析结果"),
+    "completed": (100, "解析完成"),
+    "failed": (100, "解析失败"),
+}
 
 
 def _client() -> MineruClient:
@@ -70,17 +90,100 @@ def health() -> JSONResponse:
     return JSONResponse(payload)
 
 
+def _set_stage(job_id: str, stage: str) -> None:
+    """更新任务阶段与进度。
+
+    入参 job_id: 任务号；stage: 阶段名，见 STAGE_PROGRESS。
+    出参：无。
+    """
+    # 阶段对应百分比与中文说明，未知阶段按解析中处理
+    percent, label = STAGE_PROGRESS.get(stage, (65, "MinerU 正在解析"))
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if job is not None:
+            job["stage"] = stage
+            job["percent"] = percent
+            job["stageLabel"] = label
+
+
+def _finish_job(job_id: str, result: dict[str, object] | None, error: dict[str, object] | None) -> None:
+    """把任务置为终态。
+
+    入参 job_id: 任务号；result: 成功结果字典；error: 失败字典，二选一。
+    出参：无。
+    """
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            return
+        job["done"] = True
+        job["result"] = result
+        job["error"] = error
+        job["percent"] = 100
+        job["stageLabel"] = "解析完成" if result else "解析失败"
+
+
+def _run_job(job_id: str, file_name: str, data: bytes, pre: PreflightResult, requested_tier: str) -> None:
+    """后台线程执行解析，阶段变化实时写任务表供页面轮询。
+
+    入参 job_id: 任务号；file_name: 文件名；data: 文件字节；pre: 预检结果；requested_tier: 请求档位。
+    出参：无，结果或错误写进任务表。
+    """
+    try:
+        # 纯文本走适配层原生解析，MinerU 不支持 txt
+        if pre.extension in PLAIN_TEXT_EXTENSIONS:
+            _set_stage(job_id, "running")
+            text_outcome = parse_plain_text(file_name, data)
+            SETTINGS.result_dir.mkdir(parents=True, exist_ok=True)
+            result_name = f"{secrets.token_hex(16)}.zip"
+            (SETTINGS.result_dir / result_name).write_bytes(text_outcome.result_zip)
+            _finish_job(job_id, {
+                "fileName": file_name,
+                "preflight": {"documentKind": pre.document_kind, "suggestedTier": pre.suggested_tier,
+                              "signals": pre.signals,
+                              "reasons": pre.reasons + [f"纯文本由适配层原生解析，编码 {text_outcome.encoding}，不进 MinerU"]},
+                "requestedTier": requested_tier, "actualTier": "flash", "status": "completed",
+                "durationMs": 0, "parserVersion": "savawork-text-native",
+                "markdown": text_outcome.markdown, "zipEntries": text_outcome.zip_entries,
+                "resultZipUrl": f"/api/results/{result_name}",
+            }, None)
+            return
+        # 调用 MinerU 本体解析，阶段回调写进度
+        outcome = _client().parse_file(file_name, data, requested_tier,
+                                       on_stage=lambda stage: _set_stage(job_id, stage))
+        if outcome.status != "completed":
+            _finish_job(job_id, None, {"code": outcome.error_code or "parse_failed",
+                                       "message": outcome.error_message})
+            return
+        # 结果 ZIP 落临时目录供下载核对
+        SETTINGS.result_dir.mkdir(parents=True, exist_ok=True)
+        result_name = f"{secrets.token_hex(16)}.zip"
+        result_path: Path = SETTINGS.result_dir / result_name
+        result_path.write_bytes(outcome.result_zip)
+        _finish_job(job_id, {
+            "fileName": file_name,
+            "preflight": {"documentKind": pre.document_kind, "suggestedTier": pre.suggested_tier,
+                          "signals": pre.signals, "reasons": pre.reasons},
+            "requestedTier": requested_tier, "actualTier": outcome.actual_tier,
+            "status": outcome.status, "durationMs": outcome.duration_ms,
+            "parserVersion": outcome.parser_version, "markdown": outcome.markdown,
+            "zipEntries": outcome.zip_entries, "resultZipUrl": f"/api/results/{result_name}",
+        }, None)
+    except MineruError as exc:
+        _finish_job(job_id, None, {"code": exc.code, "message": exc.message})
+    except Exception as exc:  # 后台线程兜底，错误写回页面不静默丢失
+        _finish_job(job_id, None, {"code": "adapter_error", "message": f"适配层内部错误：{exc}"})
+
+
 @app.post("/api/parse")
 def parse(file: UploadFile = File(...), tier: str = Form("auto")) -> JSONResponse:
-    """单文件解析：预检选档后调用 MinerU，返回 Markdown 与结果包下载地址。
+    """提交单文件解析任务，立即返回任务号，页面轮询进度。
 
     入参 file: 上传文件；tier: auto 或 flash/basic/standard/advanced。
-    出参: JSON，含预检、请求与实际档位、耗时、Markdown、结果包清单与下载地址。
-    错误：文件过大、类型不支持、MinerU 失败分别返回 413、400、502，带 code 与 message。
+    出参: JSON 含 jobId；文件过大、类型不支持、档位非法分别返回 413、400、400。
     """
     # 读入文件字节，demo 阶段整文件进内存，大小由上限控制
     data = file.file.read()
-    # 大小上限检查，防大文件打满开发机
     if len(data) > SETTINGS.max_upload_bytes:
         return JSONResponse(
             {"code": "file_too_large", "message": f"文件超过 demo 上限 {SETTINGS.max_upload_bytes} 字节"},
@@ -100,66 +203,32 @@ def parse(file: UploadFile = File(...), tier: str = Form("auto")) -> JSONRespons
         requested_tier = cap_tier(tier, SETTINGS.tier_ceiling)
     else:
         return JSONResponse({"code": "invalid_tier", "message": f"未知档位：{tier}"}, status_code=400)
-    # 纯文本走适配层原生解析，MinerU 不支持 txt，硬送会报 Unsupported file type
-    if pre.extension in PLAIN_TEXT_EXTENSIONS:
-        text_outcome = parse_plain_text(file_name, data)
-        SETTINGS.result_dir.mkdir(parents=True, exist_ok=True)
-        result_name = f"{secrets.token_hex(16)}.zip"
-        (SETTINGS.result_dir / result_name).write_bytes(text_outcome.result_zip)
-        return JSONResponse(
-            {
-                "fileName": file_name,
-                "preflight": {
-                    "documentKind": pre.document_kind,
-                    "suggestedTier": pre.suggested_tier,
-                    "signals": pre.signals,
-                    "reasons": pre.reasons + [f"纯文本由适配层原生解析，编码 {text_outcome.encoding}，不进 MinerU"],
-                },
-                "requestedTier": requested_tier,
-                "actualTier": "flash",
-                "status": "completed",
-                "durationMs": 0,
-                "parserVersion": "savawork-text-native",
-                "markdown": text_outcome.markdown,
-                "zipEntries": text_outcome.zip_entries,
-                "resultZipUrl": f"/api/results/{result_name}",
-            }
-        )
-    try:
-        # 调用 MinerU 本体解析并等终态
-        outcome = _client().parse_file(file_name, data, requested_tier)
-    except MineruError as exc:
-        return JSONResponse({"code": exc.code, "message": exc.message}, status_code=502)
-    # 任务内失败：返回 502 带 MinerU 错误码，页面直接展示
-    if outcome.status != "completed":
-        return JSONResponse(
-            {"code": outcome.error_code or "parse_failed", "message": outcome.error_message},
-            status_code=502,
-        )
-    # 结果 ZIP 落临时目录供下载核对，文件名用随机串防猜测
-    SETTINGS.result_dir.mkdir(parents=True, exist_ok=True)
-    result_name = f"{secrets.token_hex(16)}.zip"
-    result_path: Path = SETTINGS.result_dir / result_name
-    result_path.write_bytes(outcome.result_zip)
-    return JSONResponse(
-        {
-            "fileName": file_name,
-            "preflight": {
-                "documentKind": pre.document_kind,
-                "suggestedTier": pre.suggested_tier,
-                "signals": pre.signals,
-                "reasons": pre.reasons,
-            },
-            "requestedTier": requested_tier,
-            "actualTier": outcome.actual_tier,
-            "status": outcome.status,
-            "durationMs": outcome.duration_ms,
-            "parserVersion": outcome.parser_version,
-            "markdown": outcome.markdown,
-            "zipEntries": outcome.zip_entries,
-            "resultZipUrl": f"/api/results/{result_name}",
-        }
-    )
+    # 建任务记录并起后台线程，页面靠 jobId 轮询进度条
+    job_id = secrets.token_hex(16)
+    with JOBS_LOCK:
+        JOBS[job_id] = {"done": False, "stage": "preflight", "percent": 5,
+                        "stageLabel": "预检选档", "startedAt": time.time(),
+                        "result": None, "error": None}
+    threading.Thread(target=_run_job, args=(job_id, file_name, data, pre, requested_tier),
+                     daemon=True).start()
+    return JSONResponse({"jobId": job_id})
+
+
+@app.get("/api/jobs/{job_id}")
+def job_status(job_id: str) -> JSONResponse:
+    """查解析任务进度。
+
+    入参 job_id: 提交时返回的任务号。
+    出参: JSON 含 done、percent、stageLabel、elapsedSeconds，终态带 result 或 error。
+    """
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        snapshot = dict(job) if job is not None else None
+    if snapshot is None:
+        return JSONResponse({"code": "not_found", "message": "任务不存在"}, status_code=404)
+    # 已等待秒数，页面计时显示
+    snapshot["elapsedSeconds"] = round(time.time() - float(snapshot.pop("startedAt")), 1)
+    return JSONResponse(snapshot)
 
 
 @app.get("/api/results/{result_name}", response_model=None)

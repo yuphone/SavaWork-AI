@@ -249,7 +249,15 @@ export const useChatStore = defineStore('chat', () => {
         if (!result.items.length) break
         page += 1
       }
-      convs.value = sortConversations(all)
+      // 空会话前端兜底去重：同类型只显示最新一条，防旧列表残留
+      const seenEmptyKinds = new Set<ConversationKind>()
+      const deduped = sortConversations(all).filter((conversation) => {
+        if (conversation.lastMessageAt) return true
+        if (seenEmptyKinds.has(conversation.kind)) return false
+        seenEmptyKinds.add(conversation.kind)
+        return true
+      })
+      convs.value = deduped
       /** currentInList：结果中当前会话最新条目。 */
       const currentInList = convs.value.find((c) => c.id === currentId.value)
       if (currentInList) currentConversation.value = currentInList
@@ -355,7 +363,8 @@ export const useChatStore = defineStore('chat', () => {
     try {
       /** conversation：服务端创建的空会话。 */
       const conversation = await createConversation(kind)
-      keyword.value = ''
+      // 重新拉完整列表，清掉服务端已逻辑删除的历史多余空会话残影
+      await loadConversations('')
       upsertConversation(conversation)
       disconnectStream()
       openSeq += 1

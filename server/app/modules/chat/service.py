@@ -855,6 +855,56 @@ async def _cleanup_expired_attachments(
         delete_file(storage_key)
 
 
+async def _cleanup_duplicate_empty_conversations(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 来源端
+    platform: str,
+) -> None:
+    """清理历史多余空会话：每种类型只保留最新一条。
+
+    入参：session 会话、user 当前用户、platform 来源端。
+    返回值：无；多余空会话逻辑删除并提交。
+    """
+    now = _now()
+    changed = False
+    for kind, default_title in (("chat", "新对话"), ("task", "新任务")):
+        result = await session.execute(
+            select(Conversation)
+            .where(
+                Conversation.owner_user_id == user.id,
+                Conversation.kind == kind,
+                Conversation.deleted_at.is_(None),
+                Conversation.last_message_at.is_(None),
+                ~select(Message.id)
+                .where(
+                    Message.conversation_id == Conversation.id,
+                    Message.deleted_at.is_(None),
+                )
+                .exists(),
+            )
+            .order_by(Conversation.created_at.desc(), Conversation.id.desc())
+        )
+        empty_conversations = list(result.scalars().all())
+        if not empty_conversations:
+            continue
+        keeper = empty_conversations[0]
+        if not (keeper.title or "").strip():
+            keeper.title = default_title
+            keeper.updated_at = now
+            keeper.updated_platform = platform
+            changed = True
+        for duplicate in empty_conversations[1:]:
+            duplicate.deleted_at = now
+            duplicate.updated_at = now
+            duplicate.updated_platform = platform
+            changed = True
+    if changed:
+        await session.commit()
+
+
 async def list_conversations(
     # 数据库会话
     session: AsyncSession,
@@ -885,8 +935,9 @@ async def list_conversations(
     _ensure_can_use_chat(user)
     # 归一化来源端
     platform = _normalize_platform(platform)
-    # 机会性清理过期附件
+    # 机会性清理过期附件与历史多余空会话
     await _cleanup_expired_attachments(session, user, platform)
+    await _cleanup_duplicate_empty_conversations(session, user, platform)
     # 基础条件：本人未删除
     conditions = [
         Conversation.owner_user_id == user.id,
@@ -975,7 +1026,9 @@ async def create_conversation(
 
     入参：session 会话、user 当前用户、body 入参、
     platform 来源端、ip 操作 IP。
-    返回值：ConversationOut，标题可空待首条提问自动生成。
+    返回值：ConversationOut。未传标题时先复用本人同类型唯一
+    空会话；没有空会话才新建，默认标题为新对话/新任务，首条
+    提问后自动替换。历史多余空会话在复用时逻辑删除，只保留一条。
     """
     # 首次改密门禁
     _ensure_can_use_chat(user)
@@ -983,13 +1036,49 @@ async def create_conversation(
     platform = _normalize_platform(platform)
     # 当前时间
     now = _now()
+    # 默认占位标题：首条提问生成正式标题后替换
+    default_title = "新任务" if body.kind == "task" else "新对话"
+    requested_title = (body.title or "").strip()
+    if not requested_title:
+        # 查本人同类型未删除且从未发消息的空会话，最新一条复用
+        empty_result = await session.execute(
+            select(Conversation)
+            .where(
+                Conversation.owner_user_id == user.id,
+                Conversation.kind == body.kind,
+                Conversation.deleted_at.is_(None),
+                Conversation.last_message_at.is_(None),
+                ~select(Message.id)
+                .where(
+                    Message.conversation_id == Conversation.id,
+                    Message.deleted_at.is_(None),
+                )
+                .exists(),
+            )
+            .order_by(Conversation.created_at.desc(), Conversation.id.desc())
+        )
+        empty_conversations = list(empty_result.scalars().all())
+        if empty_conversations:
+            # 保留最新空会话，历史多余空会话逻辑删除
+            conversation = empty_conversations[0]
+            for duplicate in empty_conversations[1:]:
+                duplicate.deleted_at = now
+                duplicate.updated_at = now
+                duplicate.updated_platform = platform
+            if not (conversation.title or "").strip():
+                conversation.title = default_title
+            conversation.updated_at = now
+            conversation.updated_platform = platform
+            await session.commit()
+            summary = await _latest_summary(session, conversation.id)
+            return _conversation_out(conversation, summary)
     # 组装会话行，任务会话初始 pending
     conversation = Conversation(
         id=_new_id("conv"),
         owner_user_id=user.id,
         kind=body.kind,
         task_status="pending" if body.kind == "task" else None,
-        title=body.title,
+        title=requested_title or default_title,
         model_id=None,
         generating_message_id=None,
         last_message_at=None,
@@ -2217,7 +2306,7 @@ async def send_message(
     conversation.last_message_at = now
     conversation.updated_at = now
     conversation.updated_platform = platform
-    if not (conversation.title or "").strip():
+    if (conversation.title or "").strip() in ("", "新对话", "新任务"):
         conversation.title = _auto_title(body.content)
     if will_call_model:
         conversation.generating_message_id = assistant_message_id

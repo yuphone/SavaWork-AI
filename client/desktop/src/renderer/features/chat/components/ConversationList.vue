@@ -100,7 +100,7 @@ async function saveRename(c: Conv): Promise<void> {
  */
 async function del(c: Conv): Promise<void> {
   if (
-    !(await confirmDialog({ message: t('chat.deleteConfirm', { title: c.title }), danger: true }))
+    !(await confirmDialog({ message: t('chat.deleteConfirm', { title: displayTitle(c) }), danger: true }))
   ) {
     return
   }
@@ -111,6 +111,15 @@ async function del(c: Conv): Promise<void> {
     demo.toast(t('chat.deleteFailed', { message: apiErrorMessage(err, t) }))
   }
 }
+/**
+ * 会话显示标题：服务端新会话默认新对话/新任务，历史空标题前端兜底。
+ * @param c 会话条目。
+ * @returns 可见标题，不出现空白行。
+ */
+function displayTitle(c: Conv): string {
+  return c.title.trim() || t(c.kind === 'task' ? 'chat.newTaskTitle' : 'chat.newChatTitle')
+}
+
 /**
  * 会话列表时间文案：最近消息时间优先，无消息用创建时间，按当前语言相对日格式化。
  * @param c 会话条目。
@@ -186,7 +195,7 @@ function taskStatusLabel(c: Conv): string {
               class="title"
               :title="t('chat.renameTip')"
               @dblclick.stop="startRename(c)"
-            >{{ c.title }}</span>
+            >{{ displayTitle(c) }}</span>
             <span class="del" :title="t('common.delete')" @click.stop="del(c)">✕</span>
           </div>
           <div class="m">

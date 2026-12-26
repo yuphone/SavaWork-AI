@@ -124,8 +124,8 @@ export default {
       voiceDoneToast: '语音录入完成（原型演示）',
       voiceDemoText: '帮我查一下公司报销流程',
       // 聊天 store 界面生成文案：默认会话标题、相对时间、发送方显示名与附件后缀
-      newChatTitle: '新的聊天',
-      newTaskTitle: '未命名任务',
+      newChatTitle: '新对话',
+      newTaskTitle: '新任务',
       justNow: '刚刚',
       meName: '我',
       aiName: '随应AI',
@@ -349,8 +349,8 @@ export default {
       voiceDoneToast: 'Voice input complete (prototype demo)',
       voiceDemoText: 'Please look up the company reimbursement process',
       // Chat store generated copy: default titles, relative time, sender names and attachment suffix
-      newChatTitle: 'New chat',
-      newTaskTitle: 'Untitled task',
+      newChatTitle: 'New conversation',
+      newTaskTitle: 'New task',
       justNow: 'Just now',
       meName: 'Me',
       aiName: 'SavaWork',

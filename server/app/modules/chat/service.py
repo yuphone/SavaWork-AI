@@ -51,6 +51,7 @@ from app.modules.auth.models import AuditLog, FileRecord, User
 from app.modules.knowledge.service import is_executable_file
 # 知识库检索：双路召回精排、引用校验与数字型号防编造校验
 from app.modules.knowledge.retrieval import (
+    salvage_grounded_answer,
     search_knowledge,
     validate_answer_claims,
     validate_citations,
@@ -3228,15 +3229,18 @@ async def _run_generation(
             final_content, _invalid = validate_citations(
                 final_content, len(context.get("knowledgeHits") or [])
             )
+            # 证据原文列表：标题、页码、章节与正文，和模型
+            # 实际看到的出处口径一致，校验与挽救共用一份
+            evidence_texts = [
+                (hit.get("title") or "")
+                + f"第{hit.get('page') or '-'}页"
+                + (hit.get("sectionPath") or "")
+                + (hit.get("content") or hit.get("summary") or "")
+                for hit in context.get("knowledgeHits") or []
+            ]
             # 防编造校验：数字与型号须在证据原文或问题中出现
             invalid_claims = validate_answer_claims(
-                final_content,
-                [
-                    (hit.get("title") or "") + (hit.get("sectionPath") or "")
-                    + (hit.get("content") or hit.get("summary") or "")
-                    for hit in context.get("knowledgeHits") or []
-                ],
-                context["content"],
+                final_content, evidence_texts, context["content"],
             )
             if invalid_claims:
                 # 只记无依据声明个数，不记正文与资料内容
@@ -3255,9 +3259,10 @@ async def _run_generation(
                                 "上一回答中的以下数字或型号在企业资料证据中"
                                 "没有依据：" + "、".join(invalid_claims)
                                 + "。请重新回答：只能使用证据原文中出现的"
-                                "数字与型号并标注引用编号；证据没有写明的"
-                                "直接说明企业资料中未找到依据、不知道，"
-                                "不要推测或补全。"
+                                "数字与型号并标注引用编号；只回答证据"
+                                "能支撑的部分，证据没有写明的直接说明"
+                                "企业资料中未找到依据、不知道，不要"
+                                "推测或补全。"
                             )},
                         ],
                     )
@@ -3274,14 +3279,7 @@ async def _run_generation(
                     )
                     # 重答仍含无依据声明则不用重答正文
                     if not validate_answer_claims(
-                        retry_text,
-                        [
-                            (hit.get("title") or "")
-                            + (hit.get("sectionPath") or "")
-                            + (hit.get("content") or hit.get("summary") or "")
-                            for hit in context.get("knowledgeHits") or []
-                        ],
-                        context["content"],
+                        retry_text, evidence_texts, context["content"],
                     ):
                         final_content = retry_text
                         invalid_claims = []
@@ -3289,7 +3287,23 @@ async def _run_generation(
                     # 重答失败不放行原回答，走下方明示分支
                     logger.warning("knowledge answer retry failed")
                 if invalid_claims:
-                    # 重答后仍无依据：确定性明示不知道，不给结论，
+                    # 先逐句挽救有依据部分：规格表式回答常
+                    # 一句合法一句越界，整答全弃会把有资料
+                    # 的问题答成不知道；挽救成功明示省略，
+                    # 出处只挂保留部分
+                    salvaged = salvage_grounded_answer(
+                        final_content, evidence_texts,
+                        context["content"],
+                    )
+                    if salvaged:
+                        final_content = (
+                            salvaged
+                            + "（部分内容因企业资料中无足够依据"
+                            "已省略。）"
+                        )
+                        invalid_claims = []
+                if invalid_claims:
+                    # 挽救后仍无依据：确定性明示不知道，不给结论，
                     # 出处不落库，避免无依据回答挂企业资料出处
                     final_content = (
                         "企业资料中未找到足够依据支撑回答中的数字或型号，"

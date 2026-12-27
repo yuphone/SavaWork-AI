@@ -9,6 +9,7 @@ from app.modules.knowledge.retrieval import (
     fuse_rankings,
     milvus_search_ef,
     prefilter_candidates,
+    salvage_grounded_answer,
     split_index_chunks,
     tokenize,
     validate_answer_claims,
@@ -79,7 +80,9 @@ class RetrievalPureTest(unittest.TestCase):
             strong, True, 0.30, 0.10, 0.60, 8
         )
         self.assertEqual((status, level), ("ok", "strong"))
-        self.assertEqual(len(hits), 1)
+        # 已有强证据时 0.2 的支持片段一并进上下文补齐
+        # 规格表行，0.02 的无关片段仍被滤掉
+        self.assertEqual(len(hits), 2)
         status, hits, level, _top = evidence_gate(
             [{"score": 0.2}], True, 0.30, 0.10, 0.60, 8
         )
@@ -98,6 +101,7 @@ class RetrievalPureTest(unittest.TestCase):
             candidates, False, 0.30, 0.10, 0.60, 8
         )
         self.assertEqual((status, level), ("ok", "strong"))
+        # 降级同样纳入下限减 0.10 内的支持片段
         self.assertEqual(len(hits), 1)
         status, hits, level, _top = evidence_gate(
             [{"vectorScore": 0.5}], False, 0.30, 0.10, 0.60, 8
@@ -140,6 +144,39 @@ class RetrievalPureTest(unittest.TestCase):
             "1. Q06HCPU 为 4096 点[1]。", evidence, "Q06HCPU 多少点？"
         )
         self.assertEqual(invalid, [])
+
+
+    def test_validate_claims_spec_table_list_not_cross_paired(self):
+        """规格表式多型号多数字按最近型号配对，不交叉误拦。"""
+        # 证据按 CPU 型号拆成两个片段，回答一句列两型号
+        evidence = [
+            "S7-1200入门手册 CPU 1211C 工作存储器 50 KB",
+            "S7-1200入门手册 CPU 1214C 工作存储器 100 KB",
+        ]
+        invalid = validate_answer_claims(
+            "CPU 1211C工作存储器50KB，CPU 1214C工作存储器100KB[1]。",
+            evidence, "S7-1200 CPU 的工作存储器有多大？",
+        )
+        self.assertEqual(invalid, [])
+        # 页码定位不是数值声明，不误拦
+        invalid = validate_answer_claims(
+            "CPU 1211C工作存储器50KB，见第139页[1]。",
+            evidence, "S7-1200 CPU 的工作存储器有多大？",
+        )
+        self.assertEqual(invalid, [])
+        # 单位换算等价：50KB 写成 51200 字节放行
+        invalid = validate_answer_claims(
+            "CPU 1211C工作存储器51200字节。",
+            evidence, "工作存储器有多大？",
+        )
+        self.assertEqual(invalid, [])
+        # 挽救只保留有依据句，编造句被剔除
+        salvaged = salvage_grounded_answer(
+            "CPU 1211C工作存储器50KB。CPU 1217C工作存储器999KB。",
+            evidence, "工作存储器有多大？",
+        )
+        self.assertIn("50KB", salvaged)
+        self.assertNotIn("999", salvaged)
 
     def test_reranker_type_and_test_request(self):
         """重排序类型判定、地址与连通形态。"""

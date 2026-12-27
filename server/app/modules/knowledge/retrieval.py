@@ -293,6 +293,81 @@ def _extract_claim_numbers(
     return numbers
 
 
+
+def _number_unit_variants(
+    # 待抽取文本，可含 KB/MB/GB/字节等容量单位
+    text: str,
+) -> set[str]:
+    """生成容量数字的单位等价变体集合供证据比对。
+
+    入参：text 文本。返回值：归一化数字文本集合。证据写
+    50KB、回答换算成 51200 字节是合法表达，不应误拦；
+    故对带容量单位的数字同时生成字节、KB、MB 三种口径
+    （1024 与 1000 两种进制都生成），比对时任一命中即
+    视为同一数值。无单位数字不生成变体，防数值本身被
+    放宽。
+    """
+    # 容量单位到字节的倍率，1024 进制为主
+    factors = {"b": 1, "字节": 1, "kb": 1024, "k": 1024,
+               "mb": 1024 ** 2, "m": 1024 ** 2,
+               "gb": 1024 ** 3, "g": 1024 ** 3}
+    # 变体集合
+    variants: set[str] = set()
+    for raw, unit in re.findall(
+        r"(\d+(?:\.\d+)?)\s*(KB|MB|GB|字节|B|K|M|G)\b",
+        text, flags=re.IGNORECASE,
+    ):
+        # 当前数值与单位倍率
+        value = float(raw)
+        factor = factors[unit.lower()]
+        # 字节口径与 KB、MB 口径，两种进制各一份
+        for base in (1024, 1000):
+            scale = factor if base == 1024 else {
+                "b": 1, "字节": 1, "kb": 1000, "k": 1000,
+                "mb": 1000 ** 2, "m": 1000 ** 2,
+                "gb": 1000 ** 3, "g": 1000 ** 3,
+            }[unit.lower()]
+            byte_value = value * scale
+            for divisor in (1, base, base ** 2):
+                converted = byte_value / divisor
+                if converted == int(converted):
+                    variants.add(str(int(converted)))
+                else:
+                    variants.add(
+                        _normalize_claim_number(str(converted))
+                    )
+    return variants
+
+
+def salvage_grounded_answer(
+    # 模型回答正文，校验未通过的原文
+    content: str,
+    # 本次证据原文列表
+    evidence_texts: list[str],
+    # 用户问题原文
+    question_text: str = "",
+) -> str:
+    """挽救回答中有依据的句子，整答不因一句无依据全弃。
+
+    入参：content 回答、evidence_texts 证据、question_text
+    问题。返回值：只保留逐句校验通过句子的文本，无可
+    保留句子返回空串。规格表式回答常一句合法一句越界，
+    全弃会把有资料的问题答成不知道；逐句挽救后由调用
+    方明示部分内容已省略，出处只挂保留部分。
+    """
+    # 按句末标点切分并保留标点，逐句校验
+    parts = re.split(r"(?<=[。；;])", content)
+    # 保留句收集
+    kept = [
+        part.strip() for part in parts
+        if part.strip()
+        and not validate_answer_claims(
+            part, evidence_texts, question_text
+        )
+    ]
+    return "".join(kept)
+
+
 def validate_answer_claims(
     # 模型回答正文
     content: str,
@@ -315,8 +390,11 @@ def validate_answer_claims(
     """
     # 允许来源：问题加全部证据原文
     allowed_text = question_text + "\n" + "\n".join(evidence_texts)
-    # 回答先去掉引用编号与行首列表序号，不算数值声明
+    # 回答先去掉引用编号与行首列表序号，不算数值声明；
+    # 「第N页」是出处定位不是资料数值声明，同样去掉，
+    # 否则模型标注页码会被误拦（2026-12-28 实测）
     cleaned = re.sub(r"\[\d+\]", "", content)
+    cleaned = re.sub(r"第\s*\d+\s*页", "", cleaned)
     cleaned = re.sub(r"(?m)^\s*\d+[.、)]\s*", "", cleaned)
     # 型号串正则：字母开头、含字母数字与连字符斜杠
     model_pattern = r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
@@ -340,37 +418,73 @@ def validate_answer_claims(
     # 证据侧同样移除，防拿型号内数字冒充数值依据
     answer_numeric = re.sub(model_pattern, " ", cleaned)
     allowed_numeric = re.sub(model_pattern, " ", allowed_text)
-    # 允许数字集合
+    # 允许数字集合，含单位等价变体：证据写 50KB、回答写
+    # 51200 字节或 0.05MB 是同一数值，不误拦；变体只做
+    # 1024 与 1000 两种进制换算，不放宽数值本身
     allowed_numbers = set(_extract_claim_numbers(allowed_numeric))
+    allowed_numbers |= _number_unit_variants(allowed_numeric)
     for number in _extract_claim_numbers(answer_numeric):
-        if number not in allowed_numbers and number not in invalid:
+        variants = {number} | _number_unit_variants(answer_numeric)
+        if not variants & allowed_numbers and number not in invalid:
             invalid.append(number)
     # 同句共现校验：型号与数字各自在证据里出现还不够，
-    # 防把 I/O 模块的 64 点安到 CPU 型号上；同句声明的
-    # 型号加数字须在同一证据片段中共现才算有据
+    # 防把 I/O 模块的 64 点安到 CPU 型号上。配对按最近
+    # 型号原则：每个数字只与同句中离它最近的前置型号
+    # 配对（无前置型号时与最近的后置型号配对），不再把
+    # 一句里多个型号与多个数字交叉配对——规格表式回答
+    # 「1211C 为 50KB，1214C 为 100KB」交叉配对会把
+    # 1211C+100、1214C+50 误判无依据（2026-12-28 实测
+    # S7-1200 工作存储器有资料却被整答拦截）
     for sentence in re.split(r"[。；;\n]", cleaned):
-        # 本句型号串与数字（数字抽取前移除型号串）
-        sentence_models = [
-            token for token in re.findall(model_pattern, sentence)
-            if any(char.isdigit() for char in token) and len(token) >= 3
+        # 本句型号串位置表：(起始位置, 型号原文)
+        model_spans = [
+            (match.start(), match.group())
+            for match in re.finditer(model_pattern, sentence)
+            if any(char.isdigit() for char in match.group())
+            and len(match.group()) >= 3
         ]
-        sentence_numbers = _extract_claim_numbers(
-            re.sub(model_pattern, " ", sentence)
+        if not model_spans:
+            continue
+        # 数字位置表：型号串先以等长空格遮蔽再抽数字，
+        # 型号内数字不单独成声明，位置保持不变
+        masked = re.sub(
+            model_pattern,
+            lambda match: " " * len(match.group()),
+            sentence,
         )
-        for token in sentence_models:
+        for match in re.finditer(
+            r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?",
+            masked,
+        ):
+            # 当前数字归一化文本与位置
+            number = _normalize_claim_number(match.group())
+            # 最近前置型号优先，无前置取最近后置型号
+            preceding = [
+                item for item in model_spans if item[0] < match.start()
+            ]
+            token = (
+                preceding[-1][1] if preceding else model_spans[0][1]
+            )
             compact = re.sub(r"[\s\-/_ ,，]", "", token.lower())
-            for number in sentence_numbers:
-                # 任一证据片段同时含该型号与该数字才放行
-                grounded = any(
-                    compact in re.sub(r"[\s\-/_ ,，]", "", text.lower())
-                    and number in set(_extract_claim_numbers(
+            # 任一证据片段同时含该型号与该数字（含单位
+            # 等价变体）才放行；型号与数字分属不同片段的
+            # 合法跨片段综合靠上方最近配对加下方整答挽救
+            # 兜底，不在此放宽到同文档共现，防沾边数字安
+            # 到别型号上
+            grounded = any(
+                compact in re.sub(r"[\s\-/_ ,，]", "", text.lower())
+                and (
+                    {number} | _number_unit_variants(sentence)
+                ) & (
+                    set(_extract_claim_numbers(
                         re.sub(model_pattern, " ", text)
-                    ))
-                    for text in evidence_texts
+                    )) | _number_unit_variants(text)
                 )
-                claim = token + "+" + number
-                if not grounded and claim not in invalid:
-                    invalid.append(claim)
+                for text in evidence_texts
+            )
+            claim = token + "+" + number
+            if not grounded and claim not in invalid:
+                invalid.append(claim)
     return invalid
 
 
@@ -473,9 +587,22 @@ def evidence_gate(
         strong = [
             item for item in candidates
             if float(item.get("score") or 0.0) >= relevance_threshold
-        ][:final_top_k]
+        ]
         if strong:
-            return "ok", strong, "strong", top_score
+            # 已有强证据时纳入略低于使用阈值的支持片段
+            # （下限为使用阈值减 0.15 且不低于弱阈值）：
+            # 规格表常拆成多个元素，关键行精排分可能只
+            # 到 0.2，只取强片段会缺数值行、模型答完又被
+            # 数字校验整答拦截。弱证据单独出现仍不用，
+            # 门槛裁决不变，数字型号校验继续兜底防编造
+            support_floor = max(
+                weak_threshold, relevance_threshold - 0.15
+            )
+            hits = [
+                item for item in candidates
+                if float(item.get("score") or 0.0) >= support_floor
+            ][:final_top_k]
+            return "ok", hits, "strong", top_score
         # 弱相关：有点关系但不足以作答依据，明示不用
         if top_score >= weak_threshold:
             return "no_evidence", [], "weak", top_score
@@ -488,9 +615,16 @@ def evidence_gate(
         item for item in candidates
         if float(item.get("vectorScore") or 0.0)
         >= degraded_vector_min_score
-    ][:final_top_k]
+    ]
     if strong:
-        return "ok", strong, "strong", top_score
+        # 降级同理：已有强片段时纳入下限减 0.10 的支持
+        # 片段补齐规格表行，单独弱片段仍判无足够依据
+        hits = [
+            item for item in candidates
+            if float(item.get("vectorScore") or 0.0)
+            >= degraded_vector_min_score - 0.10
+        ][:final_top_k]
+        return "ok", hits, "strong", top_score
     if top_score >= degraded_vector_min_score - 0.15:
         return "no_evidence", [], "weak", top_score
     return "no_evidence", [], "none", top_score
@@ -1225,6 +1359,16 @@ async def search_knowledge(
         candidates, settings.retrieval_vector_min_score
     )
     if not filtered:
+        # 分数日志供阈值校准：只记分数不记资料正文
+        logger.info(
+            "knowledge probe prefiltered topVector=%.3f "
+            "topBm25Norm=%.3f candidates=%s",
+            max((item["vectorScore"] for item in candidates),
+                default=0.0),
+            max((item["bm25Norm"] for item in candidates),
+                default=0.0),
+            len(candidates),
+        )
         # 最高向量分接近下限判弱相关，其余判无相关
         top_vector = max(
             (item["vectorScore"] for item in candidates), default=0.0
@@ -1246,6 +1390,16 @@ async def search_knowledge(
         settings.retrieval_weak_threshold,
         settings.retrieval_degraded_vector_min_score,
         settings.retrieval_final_top_k,
+    )
+    # 分数日志供阈值校准：等级、最高分与命中分数，
+    # 只记分数不记问题与资料正文
+    logger.info(
+        "knowledge probe level=%s reranked=%s topScore=%.3f "
+        "hitScores=%s hitVectorScores=%s",
+        level, reranked, top_score,
+        [round(float(hit.get("score") or 0.0), 3) for hit in hits],
+        [round(float(hit.get("vectorScore") or 0.0), 3)
+         for hit in hits],
     )
     if status != "ok":
         return {"status": "no_evidence", "hits": [], "reranked": reranked,

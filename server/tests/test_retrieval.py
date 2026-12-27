@@ -6,6 +6,7 @@ import unittest
 # 被测纯逻辑，导入路径在服务器项目内
 from app.modules.knowledge.retrieval import (
     cited_source_hits,
+    ensure_answer_citations,
     element_index_text,
     evidence_gate,
     fuse_rankings,
@@ -20,6 +21,7 @@ from app.modules.knowledge.retrieval import (
     validate_answer_claims,
     validate_citations,
 )
+from app.modules.chat.context import build_model_messages
 from app.modules.models.model_capabilities import (
     model_test_request,
     model_test_response_ok,
@@ -365,6 +367,36 @@ class RetrievalPureTest(unittest.TestCase):
             "reranker",
         ))
 
+
+    def test_ensure_citations_fills_missing(self):
+        """漏标引用时按句匹配证据补编号，出处可落库。"""
+        hits = [
+            {"elementId": "a", "title": "三菱手册",
+             "content": "工作RAM 128M字节"},
+            {"elementId": "b", "title": "S7-1200入门手册",
+             "content": "1211C 工作存储器 25KB，1214C 50KB"},
+        ]
+        answer = ensure_answer_citations(
+            "S7-1200 工作存储器 1211C 为 25KB。", hits)
+        self.assertIn("[2]", answer)
+        self.assertEqual(
+            [h["elementId"] for h in cited_source_hits(answer, hits)],
+            ["b"])
+        # 已有引用不重复补
+        kept = ensure_answer_citations("结论 25KB[2]。", hits)
+        self.assertEqual(kept.count("[2]"), 1)
+
+    def test_knowledge_prompt_lists_all_and_cites(self):
+        """提示词要求分型号列全、逐行标注引用。"""
+        messages = build_model_messages(
+            personal_memory="", summary_text="", recent_rounds=[],
+            current_content="工作存储器多大", attachment_text="",
+            route_notice="", general_disclaimer=False,
+            knowledge_text="[1] 证据")
+        text = messages[-1]["content"]
+        self.assertIn("逐行列全", text)
+        self.assertIn("不得只取第一个", text)
+        self.assertIn("标注出处编号", text)
 
 if __name__ == "__main__":
     unittest.main()

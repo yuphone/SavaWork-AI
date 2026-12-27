@@ -174,6 +174,76 @@ def cited_source_hits(
     return cited
 
 
+def ensure_answer_citations(
+    # 回答正文，可能漏标引用编号
+    content: str,
+    # 本次进上下文的命中列表，编号从 1 起
+    hits: list[dict],
+) -> str:
+    """强证据回答兜底补引用编号，保证出处可落库显示。
+
+    入参：content 回答、hits 进上下文命中。返回值：补齐
+    [n] 引用后的正文。提示词已要求逐句标注，但小模型常
+    漏标，漏标时 cited_source_hits 返回空、出处不显示，
+    用户无从核对。兜底按句/行与证据片段做词面匹配：
+    型号数字串精确命中权重最高，中文二元组重叠为辅，
+    把最匹配片段编号补到该句末尾；整答仍无引用时补
+    全文最匹配片段。只补编号不改结论，匹配不到任何
+    片段的句子不硬挂；无依据明示类回答不调用本函数。
+    """
+    # 无命中或空正文原样返回
+    if not hits or not (content or "").strip():
+        return content
+    # 证据片段文本：标题、章节与正文/摘要合并供匹配
+    hit_texts = [
+        ((hit.get("title") or "") + (hit.get("sectionPath") or "")
+         + (hit.get("content") or hit.get("summary") or "")).lower()
+        for hit in hits
+    ]
+
+    def _best_hit(
+        # 待匹配的句子或全文
+        text: str,
+    ) -> int:
+        """找与文本最匹配的证据下标，无匹配返回 -1。"""
+        # 型号数字串：字母数字连字符组合，精确命中强信号
+        tokens = re.findall(r"[a-z0-9][a-z0-9\-./]*", text.lower())
+        # 中文二元组：无分词依赖的粗粒度重叠信号
+        han = re.findall(r"[\u4e00-\u9fff]+", text)
+        bigrams = {
+            run[i:i + 2] for run in han for i in range(len(run) - 1)
+        }
+        # 逐片段计分：型号数字命中 3 分、二元组命中 1 分
+        best_index, best_score = -1, 0
+        for index, hit_text in enumerate(hit_texts):
+            score = sum(3 for token in tokens if token in hit_text)
+            score += sum(1 for gram in bigrams if gram in hit_text)
+            if score > best_score:
+                best_index, best_score = index, score
+        return best_index
+
+    # 逐行处理：已有引用的行、空行、省略披露行不补
+    lines = []
+    for line in content.split("\n"):
+        stripped = line.strip()
+        if (not stripped or re.search(r"\[\d+\]", line)
+                or "已省略" in line):
+            lines.append(line)
+            continue
+        # 该行最匹配片段编号补到行末（句号前不强求）
+        best = _best_hit(line)
+        lines.append(
+            line.rstrip() + f"[{best + 1}]" if best >= 0 else line
+        )
+    result = "\n".join(lines)
+    # 整答仍无引用：补全文最匹配片段，仍无匹配才原样
+    if not re.search(r"\[\d+\]", result):
+        best = _best_hit(result)
+        if best >= 0:
+            result = result.rstrip() + f"[{best + 1}]"
+    return result
+
+
 def element_index_text(
     # 解析元素行
     element: DocumentElement,

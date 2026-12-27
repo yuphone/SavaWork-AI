@@ -52,6 +52,7 @@ from app.modules.knowledge.service import is_executable_file
 # 知识库检索：双路召回精排、引用校验与数字型号防编造校验
 from app.modules.knowledge.retrieval import (
     cited_source_hits,
+    ensure_answer_citations,
     salvage_grounded_answer,
     search_knowledge,
     validate_answer_claims,
@@ -3273,8 +3274,11 @@ async def _run_generation(
                                 "上一回答中的以下数字或型号在企业资料证据中"
                                 "没有依据：" + "、".join(invalid_claims)
                                 + "。请重新回答：只能使用证据原文中出现的"
-                                "数字与型号并标注引用编号；只回答证据"
-                                "能支撑的部分，证据没有写明的直接说明"
+                                "数字与型号；证据中相关型号、版本、"
+                                "类别逐行列全，不得只取一行代表全部；"
+                                "每一句每一行末尾标注引用编号如[1]；"
+                                "只回答证据能支撑的部分，证据没有"
+                                "写明的直接说明"
                                 "企业资料中未找到依据、不知道，不要"
                                 "推测或补全。"
                             )},
@@ -3338,6 +3342,13 @@ async def _run_generation(
         # 时出处随之收窄，不挂一堆未用资料冒充依据；
         # 路线与历史判权由 knowledgeUsed 标记保持不变
         if context.get("knowledgeHits"):
+            # 强证据回答必须带引用：小模型漏标编号时按句
+            # 匹配证据兜底补齐，否则出处收窄为空不显示，
+            # 用户无从核对；无依据明示分支已清空命中，
+            # 不会走到这里硬挂出处
+            final_content = ensure_answer_citations(
+                final_content, context["knowledgeHits"]
+            )
             context["knowledgeHits"] = cited_source_hits(
                 final_content, context["knowledgeHits"]
             )

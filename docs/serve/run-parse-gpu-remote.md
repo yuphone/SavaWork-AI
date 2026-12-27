@@ -89,10 +89,16 @@ echo '<上一步复制的公钥整行>' >> ~/.ssh/authorized_keys
 chmod 600 ~/.ssh/authorized_keys
 ```
 
-回到腾讯云验证免密登录（首次会问是否信任主机指纹，核对后输 yes）：
+回到腾讯云验证免密登录（首次会问是否信任主机指纹，核对后输 yes）。
+命令里两个算法参数不能省：腾讯云到 muliao GPU 机这条链路用默认
+`curve25519-sha256` + `chacha20-poly1305` 会卡在密钥交换
+（`expecting SSH2_MSG_KEX_ECDH_REPLY` 后无响应），真机实测改用
+`ecdh-sha2-nistp256` + `aes128-ctr` 后免密登录成功；下文隧道命令与
+常驻服务同理。占位符替换：`<GPU_SSH端口>`、`<GPU用户名>`、
+`<GPU机地址>` 换成 muliao 控制台给的实际值，其余原样复制：
 
 ```bash
-ssh -i ~/.ssh/savawork_gpu_tunnel -p <GPU_SSH端口> <GPU用户名>@<GPU机地址> 'hostname; nvidia-smi --query-gpu=name --format=csv,noheader'
+ssh -o KexAlgorithms=ecdh-sha2-nistp256 -c aes128-ctr -i ~/.ssh/savawork_gpu_tunnel -p <GPU_SSH端口> <GPU用户名>@<GPU机地址> 'hostname; nvidia-smi --query-gpu=name --format=csv,noheader'
 ```
 
 预期：直接输出 GPU 机主机名与 `NVIDIA GeForce RTX 4090`，不问密码。
@@ -158,24 +164,29 @@ export MINERU_TELEMETRY_DISABLED=1
 （结果包有效期 1800 秒、保留 86400 秒、单文件上限 200MB、超时口径等）：
 
 ```bash
-# 本体在本机，只监听回环口
+# 作用：适配层调用 MinerU 本体的地址。本体与适配层同在 GPU 机，只监听回环口 8100、不开公网；填公网地址会绕出去且可能被安全组拦，填错端口则健康检查显示本体不可用、任务全部失败。
 SAVA_MINERU_API_URL=http://127.0.0.1:8100
+# 作用：适配层调用 MinerU 本体时带的本体 API 密钥，本体未启用鉴权时留空。这不是两端共享密钥，别把共享密钥填这里；本体启用鉴权而这里为空或不一致会返回 401、解析失败。
 SAVA_MINERU_API_KEY=
-# GPU 机放宽：封顶 standard、页数护栏 1000、并发 2
+# 作用：本机解析档位封顶。GPU 机算力足，封顶 standard 保结构与表格质量；填 basic 扫描件表格大量丢失。须与主服务 PARSE_TIER_CEILING 一致，以低的一方为准。
 SAVA_MINERU_TIER_CEILING=standard
+# 作用：模型档单文件页数护栏，超过直接判 PAGE_LIMIT_EXCEEDED 不解析。GPU 机内存足放宽到 1000 页；填太小（如小机用的 60/120）大手册被误拦，填过大超大文件可能耗尽显存/内存拖死本体。
 SAVA_MINERU_MAX_MODEL_PAGES=1000
+# 作用：是否开启适配层后台 worker 去 Redis 领解析任务，1 开 0 关。必须为 1；填 0 适配层只剩健康检查，任务永远 queued 没人领。
 SAVA_MINERU_WORKER_ENABLED=1
+# 作用：适配层同时领几个解析任务，设 2 最多同时处理 2 份资料；本体启动脚本当前并发 1，两个任务到本体处排队串行、不报错。填太大多个大文件同时进本体可能显存/内存不足被系统杀。
 SAVA_MINERU_WORKER_CONCURRENCY=2
-# 主服务与 Redis 经 SSH 隧道回环口到达（见第一节端口对照）
+# 作用：适配层访问腾讯云主服务的地址（换任务详情、回调、签名下载）。写 GPU 机本机 18000 是因反向隧道把本机 18000 转发到腾讯云主服务 8000（见第一节端口对照）；填腾讯云公网 IP 内部接口走公网 http 明文，填 8000 则连 GPU 机本机、那里没有主服务。
 SAVA_MINERU_MAIN_SERVICE_URL=http://127.0.0.1:18000
+# 作用：适配层领任务用的 Redis 地址。写本机 16379 同理，经反向隧道转发到腾讯云 Redis 6379，末尾 /0 是 0 号库；填错端口连不上，填错库号领不到任务（派单队列不在那个库）。
 SAVA_MINERU_REDIS_URL=redis://127.0.0.1:16379/0
+# 作用：解析任务队列名，适配层从这个队列领任务。必须与主服务派单队列名逐字一致；改名或打错字任务只进不出、永远待解析。
 SAVA_MINERU_PARSE_QUEUE=savawork:parse:queue
-# 与腾讯云主服务 PARSE_SERVICE_KEY 同值
+# 作用：适配层与主服务互认的共享密钥（请求头 X-Parse-Service-Key）。必须与腾讯云主服务 PARSE_SERVICE_KEY 同值，沿用现有值不要新生成；不一致内部接口一律 401，换详情、回调、巡检全失败。
 SAVA_MINERU_PARSE_SERVICE_KEY=<与主服务一致的共享密钥>
-# 结果包地址拼给主服务下载：主服务经隧道 -L 从本机 8200 取，
-# 所以这里写 127.0.0.1:8200（主服务视角的地址，不是 GPU 机公网地址）
+# 作用：结果包下载地址前缀，拼给主服务下载用，写主服务视角地址：主服务经隧道 -L 从其本机 8200 取。填 GPU 机公网地址会被主服务防 SSRF 校验拦下（主机须与 PARSE_SERVICE_URL 一致）。
 SAVA_MINERU_PUBLIC_BASE_URL=http://127.0.0.1:8200
-# 远程机关闭 demo 页面
+# 作用：是否开放 demo 测试页面，1 开 0 关。远程 GPU 机关闭，避免多一个可上传文件入口；填 1 不影响解析，但多一分暴露面。
 SAVA_MINERU_DEMO_ENABLED=0
 ```
 
@@ -187,19 +198,18 @@ SAVA_MINERU_DEMO_ENABLED=0
 
 ### 6.2 腾讯云主服务 `~/savawork/server/.env`
 
-改下面四项，其余 PARSE_*（下载有效期、重试、超时、巡检）保持现状：
+改下面五项，其余 PARSE_*（下载有效期、重试、超时、巡检）保持现状：
 
 ```bash
-# 适配层经隧道 -L 到达本机 8200（与同机跑法同值，不用改）
+# 作用：主服务调用适配层的地址（健康检查、巡检、取结果包）。适配层在 GPU 机，经隧道 -L 映射到腾讯云本机 8200，与同机跑法同值不用改；填 GPU 机公网地址既连不进（8200 不开公网）也不安全。
 PARSE_SERVICE_URL=http://127.0.0.1:8200
-# 共享密钥保持现有值，与 GPU 机适配层同值
+# 作用：主服务与适配层互认的共享密钥。保持现有值不动，GPU 机适配层 SAVA_MINERU_PARSE_SERVICE_KEY 填同一个值；两端不一致内部接口一律 401，解析链路全断。
 PARSE_SERVICE_KEY=<现有共享密钥，不动>
-# 签名下载与回调地址拼给适配层用：适配层在 GPU 机经反向隧道
-# 从其本机 18000 访问，所以这里写 127.0.0.1:18000
-# （适配层视角的地址，不是腾讯云公网 IP）
+# 作用：原文件签名下载与结果回调地址前缀，拼给适配层访问用，写适配层视角地址：适配层在 GPU 机经反向隧道从其本机 18000 访问。填腾讯云公网 IP 虽能通，但内部接口绕公网 http 明文。
 PARSE_PUBLIC_BASE_URL=http://127.0.0.1:18000
-# GPU 机算力放宽，全公司封顶升 standard
+# 作用：全公司解析档位封顶，派单时告诉适配层最高可用档位。GPU 机算力足升 standard；仍填 basic 扫描件表格质量明显下降。须与适配层 SAVA_MINERU_TIER_CEILING 一致，以低的一方为准。
 PARSE_TIER_CEILING=standard
+# 作用：是否开启主服务侧解析巡检与摘要 worker（巡检兜底取结果、超时重试、图片/表格摘要生成），true 开 false 关。必须为 true；关掉回调丢失时没人兜底、摘要永远 pending。
 PARSE_WORKER_ENABLED=true
 ```
 
@@ -212,10 +222,15 @@ PARSE_WORKER_ENABLED=true
 
 ## 七、建 SSH 隧道（腾讯云执行，先手动验证）
 
-在腾讯云新开一个终端执行，终端保持开启（Ctrl+C 即断隧道）：
+在腾讯云新开一个终端执行，终端保持开启（Ctrl+C 即断隧道）。
+算法参数同第三节：默认算法在此链路卡密钥交换，必须指定
+`ecdh-sha2-nistp256` + `aes128-ctr`。占位符替换：
+`<GPU_SSH端口>`、`<GPU用户名>`、`<GPU机地址>` 换成实际值：
 
 ```bash
 ssh -N \
+  -o KexAlgorithms=ecdh-sha2-nistp256 \
+  -c aes128-ctr \
   -o ExitOnForwardFailure=yes \
   -o ServerAliveInterval=30 \
   -o ServerAliveCountMax=3 \
@@ -226,7 +241,7 @@ ssh -N \
   -p <GPU_SSH端口> <GPU用户名>@<GPU机地址>
 ```
 
-参数说明：`-N` 只转发不执行远程命令；`ExitOnForwardFailure=yes`
+参数说明：`-o KexAlgorithms=ecdh-sha2-nistp256 -c aes128-ctr` 避开默认算法在此链路卡密钥交换的问题（见第三节）；`-N` 只转发不执行远程命令；`ExitOnForwardFailure=yes`
 任一转发建不起来就直接报错退出，不带病运行；`ServerAlive*`
 每 30 秒探活、连续 3 次无响应断开，避免半死连接占着端口。
 
@@ -246,7 +261,9 @@ redis-cli -p 16379 ping
 健康检查里的 queueDepth 能侧面证明 Redis 通）。
 
 手动验证跑通后，把隧道做成常驻：装 autossh 并用 systemd 托管
-（腾讯云执行，`User` 改成实际运行账号，路径按实际填）：
+（腾讯云执行；占位符 `<腾讯云运行账号>`、`<GPU_SSH端口>`、
+`<GPU用户名>`、`<GPU机地址>` 全部换成实际值，`ExecStart` 里的
+算法参数同第三节不能省，默认算法在此链路卡密钥交换）：
 
 ```bash
 sudo apt-get install -y autossh
@@ -258,7 +275,7 @@ Wants=network-online.target
 
 [Service]
 User=<腾讯云运行账号>
-ExecStart=/usr/bin/autossh -M 0 -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -i /home/<腾讯云运行账号>/.ssh/savawork_gpu_tunnel -L 127.0.0.1:8200:127.0.0.1:8200 -R 127.0.0.1:18000:127.0.0.1:8000 -R 127.0.0.1:16379:127.0.0.1:6379 -p <GPU_SSH端口> <GPU用户名>@<GPU机地址>
+ExecStart=/usr/bin/autossh -M 0 -N -o KexAlgorithms=ecdh-sha2-nistp256 -c aes128-ctr -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -i /home/<腾讯云运行账号>/.ssh/savawork_gpu_tunnel -L 127.0.0.1:8200:127.0.0.1:8200 -R 127.0.0.1:18000:127.0.0.1:8000 -R 127.0.0.1:16379:127.0.0.1:6379 -p <GPU_SSH端口> <GPU用户名>@<GPU机地址>
 Restart=always
 RestartSec=10
 

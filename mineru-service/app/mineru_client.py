@@ -219,8 +219,8 @@ class MineruClient:
         出参: ParseOutcome，成功含 Markdown 与结果 ZIP，失败含错误码与说明。
         异常：连接、创建、上传、下载失败抛 MineruError；任务内失败不抛，写进结果。
         """
-        # 逻辑文件名只取 basename，MinerU 拒绝带路径的名称
-        logical_name = PurePosixPath(file_name.replace("\\", "/")).name
+        # 逻辑文件名只取 basename 并替换 MinerU 拒绝的字符（冒号等，2026-12-27 三菱手册文件名带冒号实测被拒）
+        logical_name = PurePosixPath(file_name.replace("\\", "/")).name.replace(":", "_") or "document"
         # 文件 SHA-256，供 MinerU 缓存预检与完整性校验
         sha256sum = hashlib.sha256(data).hexdigest()
         # 创建任务请求体：单文件清单加档位，输出只要 default ZIP

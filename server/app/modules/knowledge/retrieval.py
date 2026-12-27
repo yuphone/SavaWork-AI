@@ -416,8 +416,8 @@ async def embed_texts(
     入参：model 模型行、texts 文本。返回值：向量列表与
     输入同序。异常：服务不可达或形态不对抛 RuntimeError。
     """
-    # 地址复检与 Key 解密
-    base_url = await validate_saved_model_base_url(model.base_url)
+    # 地址复检与 Key 解密：复检函数入参为模型行，内部按 scope 分口径
+    base_url = await validate_saved_model_base_url(model)
     api_key = decrypt_model_key(model)
     # 请求头，有 Key 才带鉴权
     headers = {"Content-Type": "application/json"}
@@ -776,7 +776,8 @@ async def _rerank(
     if model is None or not candidates:
         return candidates, False
     try:
-        base_url = await validate_saved_model_base_url(model.base_url)
+        # 地址复检入参为模型行，内部按 scope 分口径
+        base_url = await validate_saved_model_base_url(model)
         api_key = decrypt_model_key(model)
         headers = {"Content-Type": "application/json"}
         if api_key:

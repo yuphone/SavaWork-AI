@@ -108,13 +108,16 @@ def model_test_request(
     """组装按模型类型区分的连通测试请求。
 
     入参：类型、模型名、地址、维度。返回值：(接口地址, 请求体)。
-    chat 发最小对话；embedding 发单条 ping 并按需传 dimensions。
+    chat 发最小对话；embedding 发单条 ping。维度只作本地校验，
+    绝不传 dimensions：vLLM 部署的 Qwen3-Embedding 不支持
+    matryoshka 裁剪维度，带 dimensions 会被 400 拒绝；在线
+    供应商默认维度与配置一致时同样无需传。
     """
-    # 向量模型走 embeddings
+    # 向量模型走 embeddings，请求体不带 dimensions
     if target_type == "embedding":
+        # dimensions 参数保留入参兼容，本地校验在响应侧做
+        _ = dimensions
         payload: dict = {"model": model_name, "input": ["ping"]}
-        if dimensions is not None:
-            payload["dimensions"] = dimensions
         return embeddings_url(base_url), payload
     # 对话模型最小请求
     return chat_completions_url(base_url), {
@@ -130,11 +133,14 @@ def model_test_response_ok(
     data: object,
     # 模型类型 chat/embedding
     target_type: str,
+    # 配置向量维度，未配置为 None，只本地校验返回长度
+    dimensions: int | None = None,
 ) -> bool:
     """判断连通测试响应是否符合 OpenAI 兼容形态。
 
-    入参：data 响应、target_type 类型。返回值：chat 有 choices、
-    embedding 有非空数字向量时 True；带 error 恒 False。
+    入参：data 响应、target_type 类型、dimensions 配置维度。
+    返回值：chat 有 choices、embedding 有非空数字向量且
+    （配置维度时）长度与配置一致时 True；带 error 恒 False。
     """
     # 非对象或带 error 不算连通
     if not isinstance(data, dict) or data.get("error"):
@@ -147,6 +153,11 @@ def model_test_response_ok(
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
         return False
     vector = items[0].get("embedding")
+    # 配置维度只本地校验：返回长度不一致说明维度填错
+    if dimensions is not None and (
+        not isinstance(vector, list) or len(vector) != dimensions
+    ):
+        return False
     return (
         isinstance(vector, list)
         and bool(vector)

@@ -253,13 +253,14 @@ class ModelCapabilityPureTest(unittest.TestCase):
         self.assertEqual(len(same_type_models(rows, "embedding")), 1)
 
     def test_embedding_test_request_shape(self) -> None:
-        """embedding 测试走 /embeddings 且传 dimensions。"""
+        """embedding 测试走 /embeddings 且不传 dimensions。"""
         url, payload = model_test_request(
             "embedding", "text-embedding-v4",
             "https://example.com/v1/embeddings", 1024,
         )
         self.assertEqual(url, "https://example.com/v1/embeddings")
-        self.assertEqual(payload["dimensions"], 1024)
+        # 维度只本地校验，请求体绝不带 dimensions
+        self.assertNotIn("dimensions", payload)
         self.assertTrue(model_test_response_ok(
             {"data": [{"embedding": [0.1, 0.2]}]}, "embedding"
         ))

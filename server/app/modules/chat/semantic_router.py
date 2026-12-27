@@ -214,10 +214,13 @@ def _validate_vectors(
     vectors: object,
     # 期望条数
     expected_count: int,
+    # 配置维度，未配置为 None，只本地校验返回长度
+    expected_dimensions: int | None = None,
 ) -> list[list[float]]:
     """校验 embeddings 响应向量形态。
 
-    入参：vectors 原始值、expected_count 期望条数。
+    入参：vectors 原始值、expected_count 期望条数、
+    expected_dimensions 配置维度。
     返回值：有限数字向量列表。异常：形态不合规抛 ValueError，
     调用方归类为 invalid_response，不透传供应商响应。
     """
@@ -230,6 +233,9 @@ def _validate_vectors(
     for vector in vectors:
         if not isinstance(vector, list) or not vector:
             raise ValueError("embedding vector invalid")
+        # 配置维度只本地校验，不传 dimensions 给供应商
+        if expected_dimensions is not None and len(vector) != expected_dimensions:
+            raise ValueError("embedding dimension mismatch")
         if dimension is None:
             dimension = len(vector)
         elif len(vector) != dimension:
@@ -262,7 +268,9 @@ async def _embed_texts(
     """批量调用 OpenAI 兼容 embeddings 接口。
 
     入参：url 地址、model_name 模型名、api_key Key、texts 文本、
-    dimensions 维度。返回值：(向量列表, 输入 token 数)。
+    dimensions 配置维度，只本地校验返回长度、绝不传给
+    供应商（vLLM Qwen3-Embedding 带 dimensions 会 400）。
+    返回值：(向量列表, 输入 token 数)。
     每批最多 10 条；不跟随跳转、不读环境代理；异常只抛
     RuntimeError/ValueError 类别，不带问题、Key 或响应正文。
     """
@@ -281,10 +289,8 @@ async def _embed_texts(
         for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
             # 本批文本
             batch = texts[start : start + EMBEDDING_BATCH_SIZE]
-            # 请求体：配置维度时显式传 dimensions
+            # 请求体不带 dimensions：维度只本地校验返回长度
             payload: dict = {"model": model_name, "input": batch}
-            if dimensions is not None:
-                payload["dimensions"] = dimensions
             # 调用供应商，响应只在本函数内解析
             response = await client.post(url, json=payload, headers=headers)
             if response.status_code != 200:
@@ -306,7 +312,8 @@ async def _embed_texts(
                 else 0,
             )
             vectors = _validate_vectors(
-                [item.get("embedding") for item in ordered], len(batch)
+                [item.get("embedding") for item in ordered], len(batch),
+                dimensions,
             )
             all_vectors.extend(vectors)
             # 用量只取 token 数，不记文本

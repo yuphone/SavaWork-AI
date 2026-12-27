@@ -79,6 +79,8 @@ from app.modules.knowledge.models import (
 from app.modules.knowledge.parse_schemas import ParseTaskResultIn
 # 模型域数据层：公司指定模型查询
 from app.modules.models.models import ModelConfig
+# 模型类型判定：摘要只用对话模型，排除向量模型
+from app.modules.models.model_capabilities import model_type_from_params
 # 模型域地址拼接与复检，与聊天生成共用同一口径
 from app.modules.models.service import (
     model_chat_completions_url,
@@ -1754,11 +1756,14 @@ async def pick_company_designated_model(
     """取公司指定模型，摘要生成专用。
 
     入参：session 会话。
-    返回值：启用的企业模型中被标记可处理公司内部资料的一个，
-    默认模型优先、其余按创建时间最早；无则 None，
+    返回值：启用的企业对话模型中被标记可处理公司内部资料的
+    一个，默认模型优先、其余按创建时间最早；无则 None，
     摘要保持 pending 不冒充、不拿普通模型凑数。
+    说明：向量模型即使标记公司指定也绝不选，摘要走
+    chat/completions，向量服务无此接口会 404。
     """
-    # 查启用且未删除的公司指定企业模型
+    # 查启用且未删除的公司指定企业模型（类型在 params 里，
+    # 查回后按对话类型过滤）
     result = await session.execute(
         select(ModelConfig)
         .where(
@@ -1769,8 +1774,13 @@ async def pick_company_designated_model(
         )
         .order_by(ModelConfig.is_default.desc(), ModelConfig.created_at.asc())
     )
-    # 取第一个，无则 None
-    return result.scalars().first()
+    # 只留对话模型：排除向量模型，历史缺省类型按 chat
+    for candidate in result.scalars().all():
+        # 候选模型类型，params.modelType 判定
+        if model_type_from_params(candidate.params) == "chat":
+            return candidate
+    # 无公司指定对话模型，摘要保持 pending
+    return None
 
 
 async def generate_element_summary(

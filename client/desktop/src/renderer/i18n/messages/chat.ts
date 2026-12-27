@@ -208,6 +208,10 @@ export default {
       routeWeb: '联网搜索',
       routeTool: '任务工具',
       sourcesTitle: '出处',
+      // 摘要未完成不完整提示：回答用到摘要生成中资料时明示，不冒充完整
+      summaryIncompleteNotice: '该资料图片/表格摘要生成中，回答可能不完整',
+      sourceSeparator: '、',
+      summaryIncompleteNoticeNamed: '《{names}》图片/表格摘要生成中，回答可能不完整',
       // 操作失败统一提示
       loadFailed: '加载失败：{message}',
       createFailed: '新建失败：{message}',
@@ -435,6 +439,12 @@ export default {
       routeWeb: 'Web search',
       routeTool: 'Task tools',
       sourcesTitle: 'Sources',
+      // Incomplete-answer notice when a cited document's summaries are still generating
+      summaryIncompleteNotice:
+        'Image/table summaries for a cited document are still generating; this answer may be incomplete',
+      summaryIncompleteNoticeNamed:
+        'Image/table summaries for "{names}" are still generating; this answer may be incomplete',
+      sourceSeparator: ', ',
       // Operation failure messages
       loadFailed: 'Failed to load: {message}',
       createFailed: 'Failed to create: {message}',

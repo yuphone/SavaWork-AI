@@ -5,8 +5,12 @@
 启动：uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 """
 
+# asyncio：解析巡检与摘要后台 worker 任务管理
+import asyncio
 # contextvars：请求级上下文，存来源端与请求编号，异步安全
 import contextvars
+# contextlib.asynccontextmanager：应用生命周期管理
+from contextlib import asynccontextmanager
 # logging：入口日志
 import logging
 # typing.Any：健康检查响应字典类型
@@ -42,6 +46,11 @@ from app.modules.auth.router import router as auth_router
 from app.modules.automation.router import router as automation_router
 from app.modules.chat.router import router as chat_router
 from app.modules.knowledge.router import router as knowledge_router
+# 知识库业务层：回收站自动清理后台 worker
+from app.modules.knowledge import service as knowledge_service
+# MinerU 解析内部接口路由与后台 worker
+from app.modules.knowledge import parse_service
+from app.modules.knowledge.parse_router import router as parse_internal_router
 from app.modules.models.router import router as models_router
 from app.modules.notifications.router import router as notifications_router
 from app.modules.permissions.router import router as permissions_router
@@ -77,8 +86,54 @@ request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
 # 允许的来源端取值集合，契约固定三端
 ALLOWED_PLATFORMS = {"desktop", "web", "mobile"}
 
-# FastAPI 应用实例，标题与版本供接口文档展示
-app = FastAPI(title="随应AI SavaWork 服务端", version="0.1.0")
+@asynccontextmanager
+async def lifespan(
+    # FastAPI 应用实例
+    _app: FastAPI,
+):
+    """应用生命周期：启动后台 worker，关闭时取消。
+
+    入参：_app 应用实例。出参：异步上下文，yield 前启动
+    后台任务、yield 后取消。PARSE_WORKER_ENABLED 关闭时
+    不启动解析巡检与摘要 worker，DOCUMENT_RECYCLE_WORKER_
+    ENABLED 关闭时不启动回收站自动清理（多实例只开一台）；
+    worker 异常不阻断主服务，存量 queued 任务由巡检启动
+    恢复派发，到期回收站资料由清理 worker 物理删除。
+    """
+    # 后台任务列表，关闭时逐个取消
+    tasks: list[asyncio.Task] = []
+    if settings.parse_worker_enabled:
+        # 巡检循环含启动恢复派发存量任务
+        tasks.append(asyncio.create_task(parse_service.run_patrol_loop()))
+        # 摘要循环后台补图片表格摘要
+        tasks.append(asyncio.create_task(parse_service.run_summary_loop()))
+        logger.info("解析巡检与摘要 worker 已启动")
+    if settings.document_recycle_worker_enabled:
+        # 回收站清理循环：启动先跑一轮，之后按间隔巡检到期资料
+        tasks.append(
+            asyncio.create_task(
+                knowledge_service.run_recycle_cleanup_loop()
+            )
+        )
+        logger.info("回收站自动清理 worker 已启动")
+    try:
+        # 应用运行期间挂起
+        yield
+    finally:
+        # 关闭时取消后台任务并等待收尾
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
+# FastAPI 应用实例，标题与版本供接口文档展示，带生命周期 worker
+app = FastAPI(
+    title="随应AI SavaWork 服务端", version="0.1.0", lifespan=lifespan
+)
 
 # 跨域配置：联调期允许全部来源，正式部署收紧为企业域名
 # 允许请求头含 Authorization、Content-Type、X-Client-Platform 来源端标记
@@ -230,6 +285,8 @@ async def health_check() -> dict[str, Any]:
     # 分别探活两个基础依赖
     mysql_ok = await check_mysql()
     redis_ok = await check_redis()
+    # 解析服务健康：连不上只标注不拖垮主服务健康口径
+    parse_health = await parse_service.fetch_parse_service_health()
     # 两者都通才算 ok，否则 degraded
     overall = "ok" if (mysql_ok and redis_ok) else "degraded"
     # 组装健康状态响应，字段小驼峰与契约风格一致
@@ -237,6 +294,7 @@ async def health_check() -> dict[str, Any]:
         "status": overall,
         "mysql": "ok" if mysql_ok else "unavailable",
         "redis": "ok" if redis_ok else "unavailable",
+        "parseService": "ok" if parse_health.get("ok") else "unavailable",
         "appName": settings.app_name,
         "env": settings.app_env,
     }
@@ -252,3 +310,5 @@ app.include_router(plugins_router, prefix="/api/v1", tags=["插件"])
 app.include_router(automation_router, prefix="/api/v1", tags=["自动化"])
 app.include_router(models_router, prefix="/api/v1", tags=["模型设置"])
 app.include_router(notifications_router, prefix="/api/v1", tags=["通知流式"])
+# 解析内部接口挂 /internal，不进对外契约，只走内网加共享密钥
+app.include_router(parse_internal_router, prefix="/internal", tags=["解析内部接口"])

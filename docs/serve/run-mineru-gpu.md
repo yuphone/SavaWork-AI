@@ -68,9 +68,12 @@ cd /data/savawork/mineru-service
 export MINERU_MODEL_SOURCE=modelscope
 export MINERU_TELEMETRY_DISABLED=1
 .venv/bin/mineru-kit models download --tier standard
-.venv/bin/mineru-kit api-server --host 127.0.0.1 --port 8100 --tier standard
+bash scripts/start-mineru.sh
 ```
 
+GPU 机同样用兼容启动脚本 `scripts/start-mineru.sh` 自动判定：
+检测到 GPU 且 libvulkan 存在走 GPU 模式（默认 standard + 1000 页护栏），
+缺 libvulkan 时打印安装命令并降级 CPU，不写死。
 本体只监听本机 8100，不开公网。启动日志出现 torch CUDA 驱动过旧警告可忽略，
 那是 full 包残留的 torch，基础包走 Vulkan 不受影响。
 另开窗口验证档位（`/health` 路径不存在，用 `/v1/tiers`）：

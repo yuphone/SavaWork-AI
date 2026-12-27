@@ -1,12 +1,9 @@
-# 虚拟环境不进 Git
-.venv/
-# 解析结果与临时数据不进 Git
-data/
-# 样本本体不进 Git，只保留清单
-samples/*
-!samples/README.md
-# Python 缓存不进 Git
-__pycache__/
-*.pyc
-# 环境配置与密钥不进 Git
+# MinerU 解析服务本地忽略规则
+# 配置与密钥：.env 只放服务器，模板 .env.example 入库
 .env
+# 运行数据：demo 结果、正式任务临时文件/结果包/任务记录都不入库
+data/
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+.venv/

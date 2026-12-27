@@ -33,6 +33,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [知识库/资料域实现说明](docs/serve/knowledge-plan.md) | 资料上传、可见范围四档、版本、下载的接口、规则与联调清单 |
 | [执行知识库域增量 SQL](docs/serve/run-knowledge-sql.md) | 服务器拉代码、执行 003 增量、验证 status 注释含 pending_parse |
 | [验证知识库/资料域接口](docs/serve/test-knowledge.md) | 上传、四档判权、版本、下载 curl 逐条验证与客户端页面清单 |
+| [企业资料库回收站实现说明](docs/serve/recycle-bin-plan.md) | 删除进回收站保留 30 天、恢复、手动/到期自动物理删除、审计与部署验证 |
 | [模型/设置域实现说明](docs/serve/models-plan.md) | 企业/个人模型、Key 加密、个人记忆、个人/企业设置的接口、规则与联调清单 |
 | [执行模型/设置域增量 SQL](docs/serve/run-models-sql.md) | 服务器拉代码、执行 004 增量、验证 company_name 与 allow_personal_model 列 |
 | [配置加密主密钥](docs/serve/config-encryption-key.md) | ENCRYPTION_KEY 生成、填 .env、备份与丢失后果，先配再重启 |
@@ -44,6 +45,11 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [MinerU 解析服务实现说明](docs/serve/mineru-plan.md) | 架构、任务契约、状态重试、部署档位、版本锁定与待拍板清单 |
 | [MinerU 解析 demo 运行说明](docs/serve/run-mineru-demo.md) | 开发机安装锁定依赖、下载 basic 模型、启动本体与 demo 页面、页面测试步骤 |
 | [MinerU GPU 测试机部署说明](docs/serve/run-mineru-gpu.md) | GPU 测试机装锁定版 MinerU、下载 standard 模型、SSH 隧道开 demo 页面、494 页与扫描件测试记录 |
+| [MinerU 主服务对接实现说明](docs/serve/mineru-integration-plan.md) | 派任务、签名下载、结果回推、元素落库、摘要异步补、同机与独立 GPU 机两种部署配置 |
+| [执行 MinerU 解析对接增量 SQL](docs/serve/run-parse-sql.md) | 服务器拉代码、备份、执行 006 增量、验证摘要状态与元素任务字段 |
+| [MinerU 主服务对接部署联调](docs/serve/run-parse-integration.md) | 两端 .env 配置、启动顺序、健康检查、开发机 CPU 小文件页面五步验证与回报清单 |
+| [MinerU 解析改走远程 GPU 机](docs/serve/run-parse-gpu-remote.md) | 腾讯云主服务经 WireGuard 内网连 muliao GPU 机解析，密钥与 wg0.conf、两端 .env、启动顺序、健康检查与失败对照 |
+| [主应用与 MinerU 交互说明](docs/serve/mineru-interaction.md) | 架构图、四条链路、派单领任务/签名下载/结果回推/元素落库/摘要异步、失败重试、安全与全部服务端口表 |
 
 ## 目录结构
 

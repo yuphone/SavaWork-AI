@@ -1,0 +1,530 @@
+# MinerU 解析服务内部接口契约（主服务 <-> mineru-service 适配层）。
+# 本文件不进对外契约 docs/api/openapi.yaml：内部接口只走内网、共享密钥鉴权，
+# 不带员工令牌与 X-Client-Platform，前端类型不由它生成。两端实现以本文件为准，
+# 协议版本 protocolVersion 任一侧升级先核对兼容（见
+# docs/serve/mineru-integration-plan.md 第三节）。
+# 通用规则与对外契约一致：小驼峰、ID 不透明字符串、ISO 8601 带时区、
+# 成功直接返回数据、出错统一 Error 结构（code/message/requestId）。
+openapi: 3.0.3
+info:
+  title: 随应AI SavaWork 解析服务内部接口
+  version: 1.0.0
+  description: |
+    主服务派解析任务、解析服务领任务解析并回推结果的内部协议，版本 1。
+    流程：主服务把 taskId 推入 Redis 队列 savawork:parse:queue，适配层领任务后
+    调主服务内部接口换任务详情与原文件短期签名下载地址（默认 30 分钟、支持
+    Range 断点续传），下载到临时目录预检自动选档、调 MinerU 本体解析，
+    打包结果后回调主服务；结果包由解析服务提供短期下载地址（默认 30 分钟、
+    支持 Range 断点续传），主服务自取，地址过期巡检时重新换取。
+    幂等：同一 taskId 重复回推只认第一次成功结果；documentId、
+    documentVersion、contentHash 对不上拒绝；旧版本迟到回推与已逻辑删除
+    资料的回推直接丢弃，不覆盖新版、不复活已删资料。
+servers:
+  # 主服务内部接口与解析服务接口分属两台进程，地址由部署配置决定：
+  # 同机跑法全走 127.0.0.1，独立 GPU 机走内网地址（见对接说明八点五节）。
+  - url: /internal
+    description: 主服务内部接口前缀（解析服务调用）
+  - url: /
+    description: 解析服务适配层接口（主服务调用）
+tags:
+  - name: 主服务内部接口
+    description: 解析服务换任务详情、报开始、回推结果
+  - name: 解析服务接口
+    description: 主服务健康检查与巡检查询
+paths:
+  /internal/parse-tasks/{taskId}:
+    get:
+      tags: [主服务内部接口]
+      summary: 换解析任务详情（解析服务调用）
+      description: |
+        适配层从 Redis 队列领到 taskId 后调用，换取资料信息与原文件
+        短期签名下载地址。任务不存在、已取消或资料已逻辑删除返回 404，
+        适配层丢弃该任务不解析。downloadUrl 默认 30 分钟有效、支持
+        Range 断点续传，过期可重新调用本接口换新地址。
+      operationId: getParseTaskDetail
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/ParseServiceKey'
+      responses:
+        '200':
+          description: 任务详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParseTaskDetail'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /internal/parse-tasks/{taskId}/started:
+    post:
+      tags: [主服务内部接口]
+      summary: 报解析开始（解析服务调用）
+      description: |
+        适配层下载并预检选档后、调 MinerU 本体前调用，主服务把资料与
+        任务状态改 processing 并记开始时间与实际档位。重复报开始幂等，
+        返回当前任务状态不报错。
+      operationId: reportParseTaskStarted
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/ParseServiceKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ParseTaskStarted'
+      responses:
+        '200':
+          description: 已记录开始
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParseTaskAck'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 任务已结束或已被新版本替代，本次解析结果将被丢弃，适配层应停止
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /internal/parse-tasks/{taskId}/result:
+    post:
+      tags: [主服务内部接口]
+      summary: 回推解析结果（解析服务调用）
+      description: |
+        解析完成或失败后回调。成功时带结果包短期下载地址与清单哈希，
+        主服务自取结果包（支持 Range 断点续传）、校验哈希后落元素与
+        文件、状态转 ready 并排图片表格摘要任务；失败时带 failureCode
+        与 failureReason，主服务按可重试与否决定自动重试（共 3 次、
+        退避 1/5 分钟）或标 failed。同一 taskId 重复回推只认第一次
+        成功结果，后续返回已处理；版本或哈希对不上返回 409 并记审计；
+        资料已逻辑删除或已被新版本替代时返回 200 且 discarded 为
+        true，适配层清理临时文件即可。
+      operationId: reportParseTaskResult
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/ParseServiceKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ParseTaskResult'
+      responses:
+        '200':
+          description: 已接收（含重复回推与丢弃两种幂等情形，看出参标记）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParseTaskAck'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: documentId、documentVersion 或 contentHash 与任务不一致，拒绝入库
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /health:
+    get:
+      tags: [解析服务接口]
+      summary: 解析服务健康检查（主服务调用）
+      description: 适配层与 MinerU 本体健康、队列积压与最近失败；本体不可用时 ok 为 false 并写明原因，主服务聊天与资料管理不受影响。
+      operationId: getParseServiceHealth
+      parameters:
+        - $ref: '#/components/parameters/ParseServiceKey'
+      responses:
+        '200':
+          description: 健康状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParseServiceHealth'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /tasks/{taskId}:
+    get:
+      tags: [解析服务接口]
+      summary: 巡检查询任务状态与结果（主服务调用）
+      description: |
+        主服务巡检超时未收到回调的任务时主动查询。查到 succeeded 且
+        带结果包地址时，按回推同一路径下载入库；查不到或仍在解析时
+        按重试规则处理，不让资料卡死在解析中。结果包地址过期时本接口
+        返回新地址（默认 30 分钟、支持 Range 断点续传）。
+      operationId: getParseServiceTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/ParseServiceKey'
+      responses:
+        '200':
+          description: 任务状态与结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParseServiceTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 解析服务无此任务（未领到或已清理），主服务按重试规则重新排队
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  parameters:
+    # 解析任务标识路径参数，内部接口共用；与主服务 ingestion_tasks.id 一致。
+    TaskId:
+      name: taskId
+      in: path
+      required: true
+      description: 解析任务标识
+      schema:
+        type: string
+        example: ing_01JXYZABCDEF
+    # 内部共享密钥：只放两端服务器环境配置，不进 Git、不贴聊天；不对公网开放。
+    ParseServiceKey:
+      name: X-Parse-Service-Key
+      in: header
+      required: true
+      description: 内部共享密钥，校验失败返回 401
+      schema:
+        type: string
+  responses:
+    # 400 参数不合法。
+    BadRequest:
+      description: 请求参数不合法
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    # 401 共享密钥缺失或错误。
+    Unauthorized:
+      description: 内部共享密钥缺失或错误
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    # 404 任务不存在、已取消或资料已逻辑删除。
+    NotFound:
+      description: 任务不存在
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    # 统一错误结构，与对外契约同口径。
+    Error:
+      type: object
+      required: [code, message, requestId]
+      properties:
+        # 机器可读错误码，全大写下划线命名。
+        code:
+          type: string
+          example: TASK_NOT_FOUND
+        # 提示文案，只给内部排查用，不透传密钥与堆栈。
+        message:
+          type: string
+          example: 解析任务不存在
+        # 本次请求唯一编号，日志与审计按它串联。
+        requestId:
+          type: string
+          example: req_01JXYZABCDEF
+    # 解析任务详情：适配层领任务后换取，含原文件短期签名下载地址。
+    ParseTaskDetail:
+      type: object
+      required: [protocolVersion, taskId, documentId, documentVersion, contentHash, fileName, fileSize, tierCeiling, downloadUrl, downloadExpiresAt, callbackUrl]
+      properties:
+        # 任务协议版本，当前为 1；适配层不认识的版本应拒绝并报错，不猜。
+        protocolVersion:
+          type: integer
+          example: 1
+        # 解析任务标识，与 ingestion_tasks.id 一致。
+        taskId:
+          type: string
+          example: ing_01JXYZABCDEF
+        # 资料唯一标识，回推时逐项核对防串包。
+        documentId:
+          type: string
+          example: doc_01JXYZABCDEF
+        # 资料版本号，从 1 起；旧版本任务迟到回推会被丢弃。
+        documentVersion:
+          type: integer
+          minimum: 1
+          example: 2
+        # 原文件内容哈希（SHA-256 十六进制），回推时核对防串包。
+        contentHash:
+          type: string
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        # 原文件名，含扩展名，预检按扩展名与文件结构选档。
+        fileName:
+          type: string
+          example: 液压挖掘机使用说明书.pdf
+        # 文件类型标识，如 pdf、docx、xlsx、pptx、txt、md。
+        fileType:
+          type: string
+          example: pdf
+        # 原文件大小，字节。
+        fileSize:
+          type: integer
+          minimum: 0
+          example: 20971520
+        # 管理员设定的全公司最高档位封顶，预检选档不得超过。
+        tierCeiling:
+          type: string
+          enum: [flash, basic, standard]
+          example: standard
+        # 原文件短期签名下载地址，默认 30 分钟有效、支持 Range 断点续传。
+        downloadUrl:
+          type: string
+          format: uri
+        # 下载地址过期时间，ISO 8601 带时区；过期重新换任务详情取新地址。
+        downloadExpiresAt:
+          type: string
+          format: date-time
+          example: '2026-12-26T20:10:00+08:00'
+        # 结果回推地址，适配层解析完 POST 到这里。
+        callbackUrl:
+          type: string
+          format: uri
+    # 报开始入参：实际档位与升档原因。
+    ParseTaskStarted:
+      type: object
+      required: [protocolVersion, tier]
+      properties:
+        # 任务协议版本，当前为 1。
+        protocolVersion:
+          type: integer
+          example: 1
+        # 预检自动选定的实际档位，不超过 tierCeiling。
+        tier:
+          type: string
+          enum: [flash, basic, standard]
+          example: standard
+        # 选档或升档原因，记审计，如「扫描件未检出文字层」「图片占比高」。
+        tierReason:
+          type: string
+          example: 扫描件未检出文字层且含页面图片
+        # MinerU 本体版本，精确锁定版本，如 4.5.4；原生解析填 savawork-text-native。
+        mineruVersion:
+          type: string
+          example: 4.5.4
+    # 回推结果入参：成功带结果包地址与清单，失败带失败代码与原因。
+    ParseTaskResult:
+      type: object
+      required: [protocolVersion, documentId, documentVersion, contentHash, status, tier, durationMs]
+      properties:
+        # 任务协议版本，当前为 1。
+        protocolVersion:
+          type: integer
+          example: 1
+        # 资料唯一标识，与任务详情核对防串包。
+        documentId:
+          type: string
+          example: doc_01JXYZABCDEF
+        # 资料版本号，与任务详情核对防串包。
+        documentVersion:
+          type: integer
+          minimum: 1
+          example: 2
+        # 原文件内容哈希，与任务详情核对防串包。
+        contentHash:
+          type: string
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        # 结果状态：succeeded 解析成功、failed 解析失败。
+        status:
+          type: string
+          enum: [succeeded, failed]
+          example: succeeded
+        # 实际解析档位；质量检查升档重解析后为升档后的档位。
+        tier:
+          type: string
+          enum: [flash, basic, standard]
+          example: standard
+        # MinerU 本体版本；原生解析填 savawork-text-native。
+        mineruVersion:
+          type: string
+          example: 4.5.4
+        # 解析出页数，成功时有；无分页格式为 0。
+        pageCount:
+          type: integer
+          minimum: 0
+          example: 494
+        # 解析元素总数，成功时有，与结果包清单一致。
+        elementCount:
+          type: integer
+          minimum: 0
+          example: 10240
+        # 本次解析耗时，毫秒。
+        durationMs:
+          type: integer
+          minimum: 0
+          example: 263151
+        # 失败代码，failed 时必填：FILE_CORRUPTED 文件损坏、FILE_ENCRYPTED
+        # 文件加密、FORMAT_UNSUPPORTED 格式不支持、FILE_TOO_LARGE 超大小、
+        # PAGE_LIMIT_EXCEEDED 超页数护栏（以上不可重试）；PARSE_TIMEOUT
+        # 超时、PARSE_SERVICE_UNAVAILABLE 本体不可用、DOWNLOAD_FAILED
+        # 原文件下载失败、RESOURCE_EXHAUSTED 资源不足（如内存被杀，
+        # 重试须降并发或换大机器）、UNKNOWN_INTERNAL 未知内部错误
+        # （以上可重试）。共十项。
+        failureCode:
+          type: string
+          example: FILE_ENCRYPTED
+        # 失败原因，failed 时必填，给管理员看，不带堆栈与密钥。
+        failureReason:
+          type: string
+          example: 文件已加密，无法解析
+        # 是否可重试，failed 时必填；与 failureCode 口径一致，主服务以此决定重试或标失败。
+        retryable:
+          type: boolean
+          example: false
+        # 结果包短期下载地址，succeeded 时必填，默认 30 分钟有效、支持 Range 断点续传。
+        resultPackageUrl:
+          type: string
+          format: uri
+        # 结果包地址过期时间，ISO 8601 带时区；过期经巡检查询换新地址。
+        resultPackageExpiresAt:
+          type: string
+          format: date-time
+          example: '2026-12-26T20:40:00+08:00'
+        # 结果包清单，succeeded 时必填，主服务下载后逐项校验大小与哈希。
+        resultManifest:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResultManifestItem'
+    # 结果包清单条目：包内每个文件的名称、大小与哈希。
+    ResultManifestItem:
+      type: object
+      required: [fileName, size, sha256]
+      properties:
+        # 包内相对路径，如 markdown.md、structured_content.json、images/img_001.png。
+        fileName:
+          type: string
+          example: markdown.md
+        # 文件大小，字节。
+        size:
+          type: integer
+          minimum: 0
+          example: 749953
+        # 文件内容哈希（SHA-256 十六进制），下载后校验完整性。
+        sha256:
+          type: string
+          example: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    # 主服务回执：开始与回推共用，标明是否已处理或被丢弃。
+    ParseTaskAck:
+      type: object
+      required: [taskId, accepted]
+      properties:
+        # 解析任务标识。
+        taskId:
+          type: string
+          example: ing_01JXYZABCDEF
+        # 是否已接收处理；重复回推也为 true，看 alreadyProcessed 区分。
+        accepted:
+          type: boolean
+          example: true
+        # 是否为重复回推：true 表示第一次结果已入库、本次未重复处理。
+        alreadyProcessed:
+          type: boolean
+          example: false
+        # 是否被丢弃：true 表示资料已逻辑删除或已被新版本替代，结果未入库。
+        discarded:
+          type: boolean
+          example: false
+        # 丢弃或重复原因，记审计用。
+        reason:
+          type: string
+    # 解析服务健康状态。
+    ParseServiceHealth:
+      type: object
+      required: [ok, adapterVersion, mineruVersion, mineruOk, queueDepth]
+      properties:
+        # 适配层与本体是否都可用。
+        ok:
+          type: boolean
+          example: true
+        # 适配层版本。
+        adapterVersion:
+          type: string
+          example: 1.0.0
+        # MinerU 本体版本，精确锁定版本。
+        mineruVersion:
+          type: string
+          example: 4.5.4
+        # MinerU 本体是否可用；不可用时 ok 为 false、reason 写明。
+        mineruOk:
+          type: boolean
+          example: true
+        # 本体当前档位上限。
+        tierCeiling:
+          type: string
+          enum: [flash, basic, standard]
+          example: standard
+        # 队列积压任务数。
+        queueDepth:
+          type: integer
+          minimum: 0
+          example: 0
+        # 正在解析的任务数。
+        runningCount:
+          type: integer
+          minimum: 0
+          example: 1
+        # 最近一次失败原因，无失败时省略。
+        lastFailureReason:
+          type: string
+        # 不健康原因，ok 为 false 时有。
+        reason:
+          type: string
+    # 巡检查询出参：任务在解析服务侧的状态与结果。
+    ParseServiceTask:
+      type: object
+      required: [taskId, status]
+      properties:
+        # 解析任务标识。
+        taskId:
+          type: string
+          example: ing_01JXYZABCDEF
+        # 任务状态：queued 排队、running 解析中、succeeded 成功、failed 失败。
+        status:
+          type: string
+          enum: [queued, running, succeeded, failed]
+          example: succeeded
+        # 实际解析档位，开始后有。
+        tier:
+          type: string
+          enum: [flash, basic, standard]
+          example: standard
+        # 解析耗时毫秒，结束后有。
+        durationMs:
+          type: integer
+          minimum: 0
+          example: 263151
+        # 失败代码，failed 时有，口径同回推 failureCode。
+        failureCode:
+          type: string
+        # 失败原因，failed 时有。
+        failureReason:
+          type: string
+        # 结果包短期下载地址，succeeded 时有，默认 30 分钟、支持 Range 断点续传；
+        # 地址过期后再次巡检查询返回新地址。
+        resultPackageUrl:
+          type: string
+          format: uri
+        # 结果包地址过期时间，ISO 8601 带时区。
+        resultPackageExpiresAt:
+          type: string
+          format: date-time
+          example: '2026-12-26T20:40:00+08:00'
+        # 结果包清单，succeeded 时有，口径同回推 resultManifest。
+        resultManifest:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResultManifestItem'

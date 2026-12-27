@@ -76,14 +76,25 @@ export MINERU_TELEMETRY_DISABLED=1
 
 ## 五、启动 MinerU 本体（终端一）
 
+用兼容启动脚本，不要写死命令：脚本自动检测 GPU 与 libvulkan，
+有 GPU 用 GPU、无 GPU 降级 CPU，并按可用内存给页数护栏建议
+（内存 <4Gi 默认 basic + 60 页并警告大文件可能 OOM 被 Killed，
+超过护栏的文件拆分或换 GPU/大内存机器）。先只检测看判定：
+
 ```bash
 cd ~/savawork/mineru-service
-export MINERU_MODEL_SOURCE=modelscope
-export MINERU_TELEMETRY_DISABLED=1
-.venv/bin/mineru-kit api-server --host 127.0.0.1 --port 8100 --tier basic
+bash scripts/start-mineru.sh --check
 ```
 
-预期：终端显示服务在 127.0.0.1:8100 启动。这个终端不要关。
+判定无误后正式启动（参数可经 SAVA_MINERU_TIER、
+SAVA_MINERU_MAX_MODEL_PAGES、SAVA_MINERU_HOST、SAVA_MINERU_PORT 覆盖）：
+
+```bash
+bash scripts/start-mineru.sh
+```
+
+预期：先打印运行模式（gpu/cpu 及原因）、可用内存、档位与护栏建议，
+再显示服务在 127.0.0.1:8100 启动。这个终端不要关。
 
 另开终端二验证健康：
 

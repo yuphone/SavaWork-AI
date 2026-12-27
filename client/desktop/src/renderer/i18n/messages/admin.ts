@@ -182,7 +182,9 @@ export default {
         setScope: '设置范围',
         download: '下载',
         updateVersion: '更新版本',
-        retry: '重新处理',
+        // 重新处理两项（reprocess 的 scope）：整份重新解析 / 只补图片表格摘要
+        retryParse: '整份重新解析',
+        retrySummary: '只补摘要',
         empty: '没有找到资料',
         loading: '加载中…',
         unit: '份',
@@ -196,16 +198,44 @@ export default {
         stateProcessing: '处理中',
         stateReady: '已入库可引用',
         stateFailed: '处理失败',
+        // 摘要徽标：就绪后图片表格摘要后台异步补，生成完徽标消失
+        summaryGenerating: '摘要生成中 {done}/{total}',
+        summaryFailed: '摘要生成失败',
+        // 解析详情小字：实际档位、页数、元素数（解析完成后展示）
+        parseMeta: '{tier}档 · {pages} 页 · {elements} 个元素',
+        parseMetaNoPages: '{tier}档 · {elements} 个元素',
+        tierFlash: '快速',
+        tierBasic: '基础',
+        tierStandard: '标准',
+        // 失败代码文案（契约 failureCode 十项，前五项不可重试、后五项可重试）
+        failureFileCorrupted: '文件已损坏，无法解析，请换一份完好的文件更新版本',
+        failureFileEncrypted: '文件已加密，无法解析，请解除密码后更新版本',
+        failureFormatUnsupported: '文件格式不支持解析，请换成 TXT、Word、PPT、PDF、Excel 或 Markdown',
+        failureFileTooLarge: '文件超过解析大小上限，请拆分或压缩后更新版本',
+        failurePageLimitExceeded: '文件页数超过解析上限，请拆分后更新版本',
+        failureParseTimeout: '解析超时，可整份重新解析再试',
+        failureParseServiceUnavailable: '解析服务暂时不可用，可稍后整份重新解析',
+        failureDownloadFailed: '解析服务取原文件失败，可整份重新解析再试',
+        failureResourceExhausted: '解析资源不足（内存或显存不够），可稍后整份重新解析',
+        failureUnknownInternal: '解析出现未知内部错误，可整份重新解析再试一次',
+        failureRetryableHint: '这类失败可以重新处理',
+        failureNotRetryableHint: '这类失败重新处理多半仍失败，建议更新版本换文件',
         // 隔离标记与影响说明：可执行等文件隔离存放时状态列展示
         quarantinedTag: '已隔离',
         quarantinedHint:
           '可执行文件已隔离：不解析、不进 AI 上下文，仅管理员可下载查看，重新处理不可用。',
-        delConfirm: '确定删除《{name}》吗？删除后 AI 将无法再检索这份资料，操作会留痕。',
-        delToast: '《{name}》已删除',
+        delConfirm:
+          '确定删除《{name}》吗？删除后 AI 将无法再检索这份资料，资料将进入回收站保留 30 天，期间可恢复，30 天后自动物理删除；操作会留痕。',
+        delToast: '《{name}》已移入回收站，30 天后自动物理删除',
         updateToast: '《{name}》已更新为 v{version}，待解析，旧版本保留可追溯',
         updateQuarantinedToast:
           '《{name}》已更新为 v{version}，新文件已隔离：不解析、不进 AI 上下文，仅管理员可下载查看',
-        retryToast: '《{name}》已排队，解析服务接入后处理',
+        retryParseConfirm:
+          '确定整份重新解析《{name}》吗？资料会回到待解析重新排队，解析完成前问答继续引用当前版本。',
+        retrySummaryConfirm:
+          '确定只为《{name}》重新生成图片与表格摘要吗？不重新解析正文，资料保持可引用，摘要生成中回答可能不完整。',
+        retryParseToast: '《{name}》已排队整份重新解析，状态会自动刷新',
+        retrySummaryToast: '《{name}》已开始只补摘要，进度会自动刷新',
         downloadToast: '《{name}》已开始下载',
         editModalTitle: '编辑资料：{name}',
         editNameLabel: '资料名称',
@@ -247,6 +277,24 @@ export default {
         userSearchPlaceholder: '搜索员工姓名或邮箱…',
         noRolesYet: '暂无部门角色，请先在管人页新建',
         noUsersYet: '暂无员工可选',
+        // 回收站：删除保留 30 天自动物理删除，每行倒计时（剩余天数 + 到期时间），可恢复或立即物理删除
+        recycleBtn: '回收站',
+        recycleTitle: '资料回收站',
+        recycleHint:
+          '删除的资料在回收站保留 30 天，期间可恢复；到期未恢复将自动物理删除，也可手动立即物理删除（不可恢复）。',
+        recycleBack: '返回资料库',
+        colDeletedAt: '删除时间',
+        colCountdown: '自动删除倒计时',
+        restore: '恢复',
+        purge: '立即删除',
+        purgeConfirm:
+          '确定立即物理删除《{name}》吗？此操作不可恢复，资料及全部版本将被彻底删除，并释放 {size} 空间。',
+        purgeToast: '《{name}》已立即物理删除，释放 {size} 空间',
+        restoreToast: '《{name}》已从回收站恢复',
+        recycleEmpty: '回收站是空的',
+        recycleCountdown: '剩余 {days} 天 · {expires} 自动物理删除',
+        recycleCountdownOne: '剩余 {days} 天 · {expires} 自动物理删除',
+        recycleDueToday: '今日到期 · {expires} 即将自动物理删除',
       },
       // 低分回答：筛选、表格与处理提示
       low: {
@@ -660,7 +708,9 @@ export default {
         setScope: 'Visibility',
         download: 'Download',
         updateVersion: 'New version',
-        retry: 'Reprocess',
+        // Reprocess scopes: full re-parse / summaries only
+        retryParse: 'Re-parse whole document',
+        retrySummary: 'Regenerate summaries only',
         empty: 'No documents found',
         loading: 'Loading…',
         unit: 'documents',
@@ -674,17 +724,44 @@ export default {
         stateProcessing: 'Processing',
         stateReady: 'Indexed',
         stateFailed: 'Failed',
+        // Summary badge: image/table summaries are filled in after ready; badge disappears when done
+        summaryGenerating: 'Summaries {done}/{total}',
+        summaryFailed: 'Summary generation failed',
+        // Parse detail line: actual tier, page count, element count (after parsing)
+        parseMeta: '{tier} tier · {pages} pages · {elements} elements',
+        parseMetaNoPages: '{tier} tier · {elements} elements',
+        tierFlash: 'Flash',
+        tierBasic: 'Basic',
+        tierStandard: 'Standard',
+        // Failure code messages (contract failureCode, ten codes; first five not retryable)
+        failureFileCorrupted: 'File is corrupted and cannot be parsed; upload a good copy as a new version',
+        failureFileEncrypted: 'File is encrypted and cannot be parsed; remove the password and upload a new version',
+        failureFormatUnsupported: 'File format is not supported for parsing; use TXT, Word, PPT, PDF, Excel or Markdown',
+        failureFileTooLarge: 'File exceeds the parsing size limit; split or compress it and upload a new version',
+        failurePageLimitExceeded: 'File exceeds the parsing page limit; split it and upload a new version',
+        failureParseTimeout: 'Parsing timed out; re-parsing the whole document may succeed',
+        failureParseServiceUnavailable: 'Parsing service is temporarily unavailable; re-parse later',
+        failureDownloadFailed: 'Parsing service could not fetch the original file; re-parsing may succeed',
+        failureResourceExhausted: 'Not enough parsing resources (memory/VRAM); re-parse later',
+        failureUnknownInternal: 'Unknown internal parsing error; re-parsing may succeed',
+        failureRetryableHint: 'This kind of failure can be reprocessed',
+        failureNotRetryableHint: 'Reprocessing will likely fail again; upload a new version instead',
         // Quarantine tag and impact note shown in the status column
         quarantinedTag: 'Quarantined',
         quarantinedHint:
           'Executable file quarantined: not parsed, never enters the AI context, admins only can download it, reprocessing is unavailable.',
         delConfirm:
-          'Delete "{name}"? The AI will no longer be able to search this document, and the action will be logged.',
-        delToast: '"{name}" deleted',
+          'Delete "{name}"? The AI will no longer be able to search this document. It will stay in the recycle bin for 30 days, can be restored during that time, and will be permanently deleted automatically after 30 days. The action will be logged.',
+        delToast: '"{name}" moved to the recycle bin; permanently deleted automatically in 30 days',
         updateToast: '"{name}" updated to v{version}, pending parse; old version kept',
         updateQuarantinedToast:
           '"{name}" updated to v{version}; the new file is quarantined: not parsed, never enters the AI context, admins only can download it',
-        retryToast: '"{name}" queued; it will be processed once the parsing service is connected',
+        retryParseConfirm:
+          'Re-parse the whole document "{name}"? It goes back to pending parse; Q&A keeps citing the current version until parsing finishes.',
+        retrySummaryConfirm:
+          'Regenerate only the image and table summaries for "{name}"? The body is not re-parsed and the document stays citable; answers may be incomplete while summaries generate.',
+        retryParseToast: '"{name}" queued for a full re-parse; status refreshes automatically',
+        retrySummaryToast: '"{name}" summary regeneration started; progress refreshes automatically',
         downloadToast: 'Downloading "{name}"',
         editModalTitle: 'Edit document: {name}',
         editNameLabel: 'Document name',
@@ -728,6 +805,24 @@ export default {
         userSearchPlaceholder: 'Search employee name or email…',
         noRolesYet: 'No roles yet; create one in People management first',
         noUsersYet: 'No employees to select',
+        // Recycle bin: deleted documents are kept 30 days, then auto-deleted; each row shows a countdown (days left + expiry)
+        recycleBtn: 'Recycle bin',
+        recycleTitle: 'Document recycle bin',
+        recycleHint:
+          'Deleted documents stay in the recycle bin for 30 days and can be restored; after that they are permanently deleted automatically, or you can delete them permanently now (cannot be undone).',
+        recycleBack: 'Back to library',
+        colDeletedAt: 'Deleted at',
+        colCountdown: 'Auto-delete countdown',
+        restore: 'Restore',
+        purge: 'Delete permanently',
+        purgeConfirm:
+          'Permanently delete "{name}" now? This cannot be undone: the document and all its versions will be erased, freeing {size}.',
+        purgeToast: '"{name}" permanently deleted, {size} freed',
+        restoreToast: '"{name}" restored from the recycle bin',
+        recycleEmpty: 'The recycle bin is empty',
+        recycleCountdown: '{days} days left · auto-deleted on {expires}',
+        recycleCountdownOne: '{days} day left · auto-deleted on {expires}',
+        recycleDueToday: 'Expires today · auto-deleted soon on {expires}',
       },
       // Low-rated answers: filters, table and handling toasts
       low: {

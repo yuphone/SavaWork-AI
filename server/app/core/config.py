@@ -116,6 +116,50 @@ class Settings(BaseSettings):
     # 生成中消息超过该秒数且无进程内任务时，恢复检查标记失败
     chat_generation_stale_seconds: int = 600
 
+    # 解析服务适配层地址：同机 http://127.0.0.1:8200，独立 GPU 机改内网地址
+    parse_service_url: str = "http://127.0.0.1:8200"
+    # 解析服务内部共享密钥，只放服务器 .env，两端一致；为空时内部接口一律 401
+    parse_service_key: str = ""
+    # 主服务对解析服务可达的基址：签名下载与回调地址以此拼装，
+    # 同机 http://127.0.0.1:8000，独立 GPU 机改主服务内网地址
+    parse_public_base_url: str = "http://127.0.0.1:8000"
+    # 管理员全公司解析档位封顶：flash/basic/standard，预检选档不得超过
+    parse_tier_ceiling: str = "standard"
+    # 原文件签名下载地址有效分钟数，契约默认 30
+    parse_download_expire_minutes: int = 30
+    # 解析任务总尝试次数上限，含首次：默认 3（自动重试 2 次）
+    parse_max_attempts: int = 3
+    # 自动重试退避秒数，逗号分隔，依次用于第 1、2 次重试，默认 1 分钟与 5 分钟
+    parse_retry_backoff_seconds: str = "60,300"
+    # 解析超时动态计算：基础秒数加每 MB 秒数（或每页秒数），封顶秒数兜底
+    parse_timeout_base_seconds: int = 900
+    # 超时按原文件大小追加的每 MB 秒数，页数未知时用
+    parse_timeout_per_mb_seconds: int = 30
+    # 超时按页数追加的每页秒数，上次尝试已知页数时用
+    parse_timeout_per_page_seconds: int = 20
+    # 单任务超时封顶秒数，默认 2 小时
+    parse_timeout_cap_seconds: int = 7200
+    # 主服务巡检间隔秒数：捞超时、待重试与未派发任务，默认每分钟
+    parse_patrol_interval_seconds: int = 60
+    # 摘要后台 worker 轮询间隔秒数与单轮最多处理元素数
+    parse_summary_interval_seconds: int = 5
+    # 摘要单轮最多处理元素数，防一轮占满 worker
+    parse_summary_batch_size: int = 20
+    # 摘要模型单次调用超时秒数
+    parse_summary_model_timeout_seconds: float = 120.0
+    # 结果包下载大小上限 MB，防异常大包打满磁盘
+    parse_result_max_mb: int = 500
+    # 是否启用主服务内解析巡检与摘要后台 worker；多实例部署只开一台
+    parse_worker_enabled: bool = True
+
+    # 企业资料库回收站保留天数：删除进回收站，期满自动物理删除，默认 30 天；
+    # 改小会使一批存量回收站资料下一轮巡检即被物理删除，调整前须确认
+    document_recycle_retention_days: int = 30
+    # 回收站自动清理巡检间隔秒数，默认每小时一轮
+    document_recycle_cleanup_interval_seconds: int = 3600
+    # 是否启用回收站自动清理 worker；多实例部署只开一台，防多台同时清理
+    document_recycle_worker_enabled: bool = True
+
     # Milvus 向量库主机，后续检索阶段启用
     milvus_host: str = "127.0.0.1"
     # Milvus 端口

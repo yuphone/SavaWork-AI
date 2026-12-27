@@ -236,3 +236,124 @@ def delete_file(
     except Exception:
         # 清理失败不抛错，孤儿文件由后期巡检处理
         pass
+
+
+def delete_file_strict(
+    # 存储键：相对路径如 documents/fil_xxx.docx
+    storage_key: str,
+) -> None:
+    """严格删除已存文件本体，回收站物理删除用，失败必须抛错。
+
+    入参：storage_key 存储键。
+    出参：无。文件不存在视为已删（上次尝试已删掉一部分后
+    重试、或文件本就丢失时保证重试能推进）；权限、磁盘、
+    路径穿越、存储未接入等失败抛 ApiError 500，调用方据此
+    中止物理删除、不删库记录，修好后可重试。与 delete_file
+    的静默回滚清理口径分开：物理删除绝不静默吞失败，否则
+    库记录删了、文件本体留作孤儿且无从追溯。
+    """
+    # 先校验存储可用，s3 未接入明确报错不假装已清理
+    storage_type()
+    # 拼安全路径，穿越根目录抛 500
+    target = _local_target(storage_key)
+    try:
+        # 删除文件本体，missing_ok 容忍文件已不在
+        target.unlink(missing_ok=True)
+    except OSError as exc:
+        # 权限或磁盘异常转统一 Error，不泄露服务器路径细节
+        raise ApiError(
+            500, "storage_error", "文件物理删除失败，资料仍保留在回收站，请稍后重试"
+        ) from exc
+
+
+def save_bytes(
+    # 目标存储键：相对路径如 documents/doc_xxx/1/parse/images/img_001.png
+    storage_key: str,
+    # 待保存的完整字节内容，结果包内文件逐个落存储用
+    data: bytes,
+) -> SavedFile:
+    """保存内存中的字节内容到存储，解析结果文件落库用。
+
+    入参：storage_key 存储键、data 完整字节。
+    返回值：SavedFile，含大小与 sha256，head 为文件头采样。
+    异常：存储未接入或路径穿越抛 500 统一 Error。
+    说明：先写同目录临时文件再改名，避免半截文件被读到；
+    空内容允许保存（结果包内可有空文件），与上传口径不同。
+    """
+    # 先校验存储可用，s3 未接入明确报错不静默降级
+    current_type = storage_type()
+    # 正式目标路径，含穿越校验
+    target = _local_target(storage_key)
+    # 确保目标目录存在
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # 临时文件与正式文件同目录，改名原子完成
+    tmp_path = target.parent / f".{uuid.uuid4().hex}.part"
+    try:
+        # 写入临时文件后改名落正式存储键
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, target)
+    except BaseException:
+        # 失败清临时文件不留残留
+        tmp_path.unlink(missing_ok=True)
+        raise
+    # 组装保存结果，哈希与大小供 files 表落库
+    return SavedFile(
+        storage_type=current_type,
+        storage_key=storage_key,
+        size_bytes=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        head=data[:HEAD_BYTES],
+    )
+
+
+def save_local_file(
+    # 目标存储键：相对路径如 documents/doc_xxx/1/parse/images/img_001.png
+    storage_key: str,
+    # 本地源文件路径，解析结果包解包文件
+    source_path: Path,
+) -> SavedFile:
+    """流式保存本地文件到存储，大图片不全量进内存。
+
+    入参：storage_key 存储键、source_path 源文件路径。
+    返回值：SavedFile，含大小与 sha256。
+    异常：存储未接入或路径穿越抛 500 统一 Error。
+    """
+    # 先校验存储可用
+    current_type = storage_type()
+    # 正式目标路径，含穿越校验
+    target = _local_target(storage_key)
+    # 确保目标目录存在
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # 临时文件同目录改名原子落键
+    tmp_path = target.parent / f".{uuid.uuid4().hex}.part"
+    # 已写字节数与哈希计算器
+    size_bytes = 0
+    hasher = hashlib.sha256()
+    # 文件头采样
+    head = bytearray()
+    try:
+        # 流式拷贝边算哈希
+        with source_path.open("rb") as source, tmp_path.open("wb") as sink:
+            while True:
+                chunk = source.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                size_bytes += len(chunk)
+                hasher.update(chunk)
+                if len(head) < HEAD_BYTES:
+                    head.extend(chunk[: HEAD_BYTES - len(head)])
+                sink.write(chunk)
+        # 改名落正式存储键
+        os.replace(tmp_path, target)
+    except BaseException:
+        # 失败清临时文件
+        tmp_path.unlink(missing_ok=True)
+        raise
+    # 组装保存结果
+    return SavedFile(
+        storage_type=current_type,
+        storage_key=storage_key,
+        size_bytes=size_bytes,
+        sha256=hasher.hexdigest(),
+        head=bytes(head),
+    )

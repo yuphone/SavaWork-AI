@@ -812,13 +812,16 @@ def _model_test_response_ok(
     data: object,
     # 模型类型 chat/embedding
     target_type: str,
+    # 配置向量维度，未配置为 None，只本地校验返回长度
+    dimensions: int | None = None,
 ) -> bool:
     """判断连通测试响应是否符合 OpenAI 兼容形态。
 
-    入参：data 响应、target_type 类型。返回值：形态正确为 True。
+    入参：data 响应、target_type 类型、dimensions 配置维度。
+    返回值：形态正确且维度一致为 True。
     """
-    # 复用纯逻辑响应校验
-    return _model_test_response_ok_pure(data, target_type)
+    # 复用纯逻辑响应校验，维度只本地校验不传供应商
+    return _model_test_response_ok_pure(data, target_type, dimensions)
 
 
 def _check_test_rate_limit(
@@ -917,7 +920,9 @@ async def test_model_connection(
         except ValueError:
             data = None
         # 按模型类型校验 OpenAI 兼容响应形态
-        if _model_test_response_ok(data, body.modelType):
+        if _model_test_response_ok(
+            data, body.modelType, body.embeddingDimensions
+        ):
             return ModelTestResultOut(
                 ok=True, latencyMs=latency_ms, message="连接成功"
             )

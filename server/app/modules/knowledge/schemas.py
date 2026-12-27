@@ -163,3 +163,35 @@ class DocumentParseStatusOut(_CamelModel):
     finishedAt: str | None = None
     # 最近更新时间 ISO 8601
     updatedAt: str | None = None
+
+
+class RecycleBinDocumentOut(_CamelModel):
+    """回收站资料出参，对应契约 RecycleBinDocument。
+
+    删除进回收站保留 30 天（可配置），期满自动物理删除；
+    管理员可恢复或手动立即物理删除。口径见
+    docs/serve/recycle-bin-plan.md。
+    """
+
+    # 资料唯一标识
+    id: str
+    # 资料名称，含扩展名
+    name: str
+    # 当前版本原文件大小，字节
+    size: int
+    # 全部版本原文件加解析产物文件合计字节，物理删除预计释放空间
+    totalSize: int
+    # 分类，如制度、产品、财务，未分类省略
+    category: str | None = None
+    # 删除时的处理状态：pending_parse/processing/ready/failed
+    status: str
+    # 当前版本号，从 1 起
+    version: int
+    # 上传人
+    uploadedBy: UploadedByOut
+    # 删除（进回收站）时间，ISO 8601 带时区字符串
+    deletedAt: str
+    # 到期自动物理删除时间，删除时间加保留天数
+    expiresAt: str
+    # 剩余保留天数，向上取整且不小于 0
+    remainingDays: int

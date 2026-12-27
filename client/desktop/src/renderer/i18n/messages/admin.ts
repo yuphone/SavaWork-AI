@@ -224,8 +224,9 @@ export default {
         quarantinedTag: '已隔离',
         quarantinedHint:
           '可执行文件已隔离：不解析、不进 AI 上下文，仅管理员可下载查看，重新处理不可用。',
-        delConfirm: '确定删除《{name}》吗？删除后 AI 将无法再检索这份资料，操作会留痕。',
-        delToast: '《{name}》已删除',
+        delConfirm:
+          '确定删除《{name}》吗？删除后 AI 将无法再检索这份资料，资料将进入回收站保留 30 天，期间可恢复，30 天后自动物理删除；操作会留痕。',
+        delToast: '《{name}》已移入回收站，30 天后自动物理删除',
         updateToast: '《{name}》已更新为 v{version}，待解析，旧版本保留可追溯',
         updateQuarantinedToast:
           '《{name}》已更新为 v{version}，新文件已隔离：不解析、不进 AI 上下文，仅管理员可下载查看',
@@ -276,6 +277,24 @@ export default {
         userSearchPlaceholder: '搜索员工姓名或邮箱…',
         noRolesYet: '暂无部门角色，请先在管人页新建',
         noUsersYet: '暂无员工可选',
+        // 回收站：删除保留 30 天自动物理删除，每行倒计时（剩余天数 + 到期时间），可恢复或立即物理删除
+        recycleBtn: '回收站',
+        recycleTitle: '资料回收站',
+        recycleHint:
+          '删除的资料在回收站保留 30 天，期间可恢复；到期未恢复将自动物理删除，也可手动立即物理删除（不可恢复）。',
+        recycleBack: '返回资料库',
+        colDeletedAt: '删除时间',
+        colCountdown: '自动删除倒计时',
+        restore: '恢复',
+        purge: '立即删除',
+        purgeConfirm:
+          '确定立即物理删除《{name}》吗？此操作不可恢复，资料及全部版本将被彻底删除，并释放 {size} 空间。',
+        purgeToast: '《{name}》已立即物理删除，释放 {size} 空间',
+        restoreToast: '《{name}》已从回收站恢复',
+        recycleEmpty: '回收站是空的',
+        recycleCountdown: '剩余 {days} 天 · {expires} 自动物理删除',
+        recycleCountdownOne: '剩余 {days} 天 · {expires} 自动物理删除',
+        recycleDueToday: '今日到期 · {expires} 即将自动物理删除',
       },
       // 低分回答：筛选、表格与处理提示
       low: {
@@ -732,8 +751,8 @@ export default {
         quarantinedHint:
           'Executable file quarantined: not parsed, never enters the AI context, admins only can download it, reprocessing is unavailable.',
         delConfirm:
-          'Delete "{name}"? The AI will no longer be able to search this document, and the action will be logged.',
-        delToast: '"{name}" deleted',
+          'Delete "{name}"? The AI will no longer be able to search this document. It will stay in the recycle bin for 30 days, can be restored during that time, and will be permanently deleted automatically after 30 days. The action will be logged.',
+        delToast: '"{name}" moved to the recycle bin; permanently deleted automatically in 30 days',
         updateToast: '"{name}" updated to v{version}, pending parse; old version kept',
         updateQuarantinedToast:
           '"{name}" updated to v{version}; the new file is quarantined: not parsed, never enters the AI context, admins only can download it',
@@ -786,6 +805,24 @@ export default {
         userSearchPlaceholder: 'Search employee name or email…',
         noRolesYet: 'No roles yet; create one in People management first',
         noUsersYet: 'No employees to select',
+        // Recycle bin: deleted documents are kept 30 days, then auto-deleted; each row shows a countdown (days left + expiry)
+        recycleBtn: 'Recycle bin',
+        recycleTitle: 'Document recycle bin',
+        recycleHint:
+          'Deleted documents stay in the recycle bin for 30 days and can be restored; after that they are permanently deleted automatically, or you can delete them permanently now (cannot be undone).',
+        recycleBack: 'Back to library',
+        colDeletedAt: 'Deleted at',
+        colCountdown: 'Auto-delete countdown',
+        restore: 'Restore',
+        purge: 'Delete permanently',
+        purgeConfirm:
+          'Permanently delete "{name}" now? This cannot be undone: the document and all its versions will be erased, freeing {size}.',
+        purgeToast: '"{name}" permanently deleted, {size} freed',
+        restoreToast: '"{name}" restored from the recycle bin',
+        recycleEmpty: 'The recycle bin is empty',
+        recycleCountdown: '{days} days left · auto-deleted on {expires}',
+        recycleCountdownOne: '{days} day left · auto-deleted on {expires}',
+        recycleDueToday: 'Expires today · auto-deleted soon on {expires}',
       },
       // Low-rated answers: filters, table and handling toasts
       low: {

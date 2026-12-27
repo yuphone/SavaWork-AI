@@ -152,6 +152,14 @@ class Settings(BaseSettings):
     # 是否启用主服务内解析巡检与摘要后台 worker；多实例部署只开一台
     parse_worker_enabled: bool = True
 
+    # 企业资料库回收站保留天数：删除进回收站，期满自动物理删除，默认 30 天；
+    # 改小会使一批存量回收站资料下一轮巡检即被物理删除，调整前须确认
+    document_recycle_retention_days: int = 30
+    # 回收站自动清理巡检间隔秒数，默认每小时一轮
+    document_recycle_cleanup_interval_seconds: int = 3600
+    # 是否启用回收站自动清理 worker；多实例部署只开一台，防多台同时清理
+    document_recycle_worker_enabled: bool = True
+
     # Milvus 向量库主机，后续检索阶段启用
     milvus_host: str = "127.0.0.1"
     # Milvus 端口

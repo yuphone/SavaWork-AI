@@ -6,6 +6,9 @@
 # 在 ready 后后台异步补，资料出参带摘要状态与进度，客户端显示「摘要生成中 x/y」
 # 徽标，问答用到摘要未完成资料时明示回答可能不完整。解析服务与主服务之间的
 # 内部接口不进本对外契约，单独写在 docs/api/internal/parse-service.yaml。
+# 回收站（见 docs/serve/recycle-bin-plan.md）：删除进回收站保留 30 天
+# （DOCUMENT_RECYCLE_RETENTION_DAYS 可配置），期满自动物理删除；
+# 保留期内管理员可恢复或手动立即物理删除，三接口仅管理员。
 paths:
   /documents:
     get:
@@ -133,6 +136,40 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '403':
           $ref: '../openapi.yaml#/components/responses/Forbidden'
+  /documents/recycle-bin:
+    get:
+      tags: [知识库资料]
+      summary: 回收站列表（管理员）
+      description: |
+        已删除资料列表，删除后保留 30 天（可配置），期满自动
+        物理删除；保留期内可恢复或手动立即物理删除。仅管理员
+        可调用，按删除时间倒序，页码分页。totalSize 为全部
+        版本原文件加解析产物文件合计字节，即物理删除预计
+        释放空间；remainingDays 向上取整且不小于 0。
+      operationId: listRecycleBinDocuments
+      parameters:
+        - $ref: '../openapi.yaml#/components/parameters/Page'
+        - $ref: '../openapi.yaml#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 回收站资料列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '../openapi.yaml#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      # 本页回收站资料条目。
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/RecycleBinDocument'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
   /documents/{documentId}:
     get:
       tags: [知识库资料]
@@ -195,7 +232,7 @@ paths:
     delete:
       tags: [知识库资料]
       summary: 删除资料（管理员）
-      description: 逻辑删除，只打标记；删除后问答不再引用、用户与 AI 不可见，审计保留追溯。
+      description: 逻辑删除进回收站，保留 30 天（可配置）；删除后问答不再引用、用户与 AI 不可见，保留期内可恢复或手动立即物理删除，期满自动物理删除，审计保留追溯。
       operationId: deleteDocument
       parameters:
         - $ref: '#/components/parameters/DocumentId'
@@ -208,6 +245,66 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Forbidden'
         '404':
           $ref: '../openapi.yaml#/components/responses/NotFound'
+  /documents/{documentId}/restore:
+    post:
+      tags: [知识库资料]
+      summary: 恢复回收站资料（管理员）
+      description: |
+        把回收站资料恢复回资料库：可见名单随删除一并逻辑删除的
+        行一并恢复，删除前已移出的名单不复活；入库任务不复活，
+        删除时处理中的状态回待解析，管理员可手动重新处理。
+        仅管理员可调用。
+      operationId: restoreDocument
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '200':
+          description: 恢复后的资料
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 资料未删除，不在回收站，不能恢复
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+  /documents/{documentId}/purge:
+    delete:
+      tags: [知识库资料]
+      summary: 手动立即物理删除回收站资料（管理员）
+      description: |
+        不等保留期满，立即物理删除回收站资料，不可恢复：全部
+        版本原文件与解析产物磁盘文件、元素、版本、可见名单、
+        入库任务、文件记录与资料本行一并删净，审计保留。
+        仅回收站内资料可物理删，未删除资料返回 409（须先删除
+        进回收站）。磁盘文件删失败返回 500 且资料仍在回收站
+        可重试。仅管理员可调用。
+      operationId: purgeDocument
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '204':
+          description: 已物理删除
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: '../openapi.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 资料未删除，不在回收站，不能物理删除
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
   /documents/{documentId}/content:
     put:
       tags: [知识库资料]
@@ -498,6 +595,69 @@ components:
           type: string
           enum: [desktop, web, mobile]
           example: desktop
+    # 回收站资料条目：删除保留期内信息与到期剩余天数。
+    RecycleBinDocument:
+      type: object
+      required: [id, name, size, totalSize, status, version, uploadedBy, deletedAt, expiresAt, remainingDays]
+      properties:
+        # 资料唯一标识。
+        id:
+          type: string
+          example: doc_01JXYZABCDEF
+        # 资料名称，含扩展名。
+        name:
+          type: string
+          example: 报销制度.docx
+        # 当前版本原文件大小，字节。
+        size:
+          type: integer
+          minimum: 0
+          example: 102400
+        # 全部版本原文件加解析产物文件合计字节，物理删除预计释放空间。
+        totalSize:
+          type: integer
+          minimum: 0
+          example: 204800
+        # 分类，如制度、产品、财务，未分类省略。
+        category:
+          type: string
+          example: 制度
+        # 删除时的处理状态：pending_parse 待解析、processing 处理中、ready 可引用、failed 处理失败。
+        status:
+          type: string
+          enum: [pending_parse, processing, ready, failed]
+          example: ready
+        # 当前版本号，从 1 起。
+        version:
+          type: integer
+          minimum: 1
+          example: 2
+        # 上传人。
+        uploadedBy:
+          type: object
+          required: [id, name]
+          properties:
+            # 上传人标识。
+            id:
+              type: string
+            # 上传人姓名。
+            name:
+              type: string
+        # 删除（进回收站）时间，ISO 8601 带时区。
+        deletedAt:
+          type: string
+          format: date-time
+          example: '2026-12-27T10:00:00+08:00'
+        # 到期自动物理删除时间，删除时间加保留天数，ISO 8601 带时区。
+        expiresAt:
+          type: string
+          format: date-time
+          example: '2027-01-26T10:00:00+08:00'
+        # 剩余保留天数，向上取整且不小于 0。
+        remainingDays:
+          type: integer
+          minimum: 0
+          example: 30
     # 资料解析与摘要进度：当前版本的解析任务与摘要生成状态汇总。
     DocumentParseStatus:
       type: object

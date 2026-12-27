@@ -1,8 +1,9 @@
 """知识库资料域接口层（knowledge）。
 
-对应契约 docs/api/paths/knowledge.yaml 全部 9 个接口，路径挂在
-/api/v1 下：资料列表、上传、分类列表、详情、修改、删除、
-更新版本、重新处理、下载。接口层只做参数与响应转换，
+对应契约 docs/api/paths/knowledge.yaml 全部接口，路径挂在
+/api/v1 下：资料列表、上传、分类列表、回收站列表、详情、
+修改、删除进回收站、恢复、手动物理删除、更新版本、
+重新处理、解析进度、下载。接口层只做参数与响应转换，
 业务规则在 service，成功直接返回数据，出错抛 ApiError
 走统一 Error。管理员接口复用权限域管理员校验依赖（403，
 以数据库当前 role 判权），详情与下载登录后走判权无权 404，
@@ -44,6 +45,7 @@ from app.modules.knowledge.schemas import (
     CategoryListOut,
     DocumentOut,
     DocumentParseStatusOut,
+    RecycleBinDocumentOut,
     ReprocessIn,
     UpdateDocumentIn,
 )
@@ -162,6 +164,31 @@ async def list_document_categories(
     return await service.list_categories(session)
 
 
+@router.get(
+    "/documents/recycle-bin", response_model=PageResult[RecycleBinDocumentOut]
+)
+async def list_recycle_bin(
+    # 数据库会话
+    session: DbSession,
+    # 当前管理员
+    admin: CurrentAdmin,
+    # 页码，从 1 开始
+    page: PageQuery = 1,
+    # 每页条数，10/20/30/50/100
+    pageSize: PageSizeQuery = 10,
+) -> PageResult[RecycleBinDocumentOut]:
+    """回收站列表（管理员），删除保留 30 天期满自动物理删除。
+
+    入参：session 会话、admin 管理员、page/pageSize 分页。
+    返回值：分页 RecycleBinDocument 列表，按删除时间倒序，
+    带到期时间与剩余天数。
+    说明：本路由须在 /documents/{documentId} 之前声明，
+    否则 recycle-bin 会被当作资料 ID 匹配。
+    """
+    # 业务层查回收站列表
+    return await service.list_recycle_bin(session, page, pageSize)
+
+
 @router.get("/documents/{documentId}", response_model=DocumentOut)
 async def get_document(
     # 路径参数：资料标识
@@ -222,14 +249,72 @@ async def delete_document(
     # 来源端请求头
     platform: ClientPlatform = None,
 ) -> Response:
-    """删除资料（管理员），逻辑删除只打标记。
+    """删除资料（管理员），逻辑删除进回收站保留 30 天。
 
     入参：documentId 资料标识、session 会话、admin 管理员、
     request 请求、platform 来源端。
-    返回值：204 无内容，不存在 404。
+    返回值：204 无内容，不存在 404。保留期内可恢复或手动
+    物理删除，期满自动物理删除。
     """
     # 业务层逻辑删除
     await service.delete_document(
+        session, admin, documentId, platform, _client_ip(request)
+    )
+    # 返回 204
+    return Response(status_code=204)
+
+
+@router.post(
+    "/documents/{documentId}/restore", response_model=DocumentOut
+)
+async def restore_document(
+    # 路径参数：资料标识
+    documentId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前管理员
+    admin: CurrentAdmin,
+    # 当前请求，取来源 IP
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> DocumentOut:
+    """恢复回收站资料（管理员），可见名单一并恢复、任务不复活。
+
+    入参：documentId 资料标识、session 会话、admin 管理员、
+    request 请求、platform 来源端。
+    返回值：恢复后的 Document；不存在 404，未删除（不在
+    回收站）409。
+    """
+    # 业务层恢复资料
+    return await service.restore_document(
+        session, admin, documentId, platform, _client_ip(request)
+    )
+
+
+@router.delete("/documents/{documentId}/purge", status_code=204)
+async def purge_document(
+    # 路径参数：资料标识
+    documentId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前管理员
+    admin: CurrentAdmin,
+    # 当前请求，取来源 IP
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> Response:
+    """手动立即物理删除回收站资料（管理员），不可恢复。
+
+    入参：documentId 资料标识、session 会话、admin 管理员、
+    request 请求、platform 来源端。
+    返回值：204 无内容；不存在 404，未删除资料 409（须先
+    删除进回收站）；磁盘文件删失败 500 且资料仍在回收站
+    可重试。
+    """
+    # 业务层物理删除
+    await service.purge_document(
         session, admin, documentId, platform, _client_ip(request)
     )
     # 返回 204

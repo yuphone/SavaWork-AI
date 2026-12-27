@@ -102,8 +102,14 @@ paths:
     $ref: './paths/knowledge.yaml#/paths/~1documents'
   /documents/categories:
     $ref: './paths/knowledge.yaml#/paths/~1documents~1categories'
+  /documents/recycle-bin:
+    $ref: './paths/knowledge.yaml#/paths/~1documents~1recycle-bin'
   /documents/{documentId}:
     $ref: './paths/knowledge.yaml#/paths/~1documents~1{documentId}'
+  /documents/{documentId}/restore:
+    $ref: './paths/knowledge.yaml#/paths/~1documents~1{documentId}~1restore'
+  /documents/{documentId}/purge:
+    $ref: './paths/knowledge.yaml#/paths/~1documents~1{documentId}~1purge'
   /documents/{documentId}/content:
     $ref: './paths/knowledge.yaml#/paths/~1documents~1{documentId}~1content'
   /documents/{documentId}/reprocess:

@@ -1,5 +1,5 @@
 /**
- * 知识库/资料域 API 封装：企业资料上传、可见范围、版本、重新处理与下载。
+ * 知识库/资料域 API 封装：企业资料上传、可见范围、版本、重新处理、下载与回收站。
  *
  * 接口与字段按契约 docs/api/paths/knowledge.yaml，统一经 apiFetch 发出
  * （自动带 access 令牌与 X-Client-Platform 来源端标记）；上传走 apiUpload 报真实进度，下载走 apiFetchBlob
@@ -253,8 +253,10 @@ export async function updateDocument(
 }
 
 /**
- * 删除资料（DELETE /documents/{documentId}，管理员）：逻辑删除只打标记，
- * 删除后用户与 AI 不可见不可检索，审计与原文件保留追溯；重复删除返回 404。
+ * 删除资料（DELETE /documents/{documentId}，管理员）：删除进回收站，
+ * 删除后用户与 AI 不可见不可检索；回收站保留 30 天，期间可恢复，
+ * 到期自动物理删除，也可手动立即物理删除（见 listRecycleBin/restoreDocument/purgeDocument）；
+ * 重复删除返回 404。
  * @param documentId 资料标识。
  * @throws ApiError：404 资料不存在或已删除、403 非管理员。
  */
@@ -376,4 +378,81 @@ export async function downloadDocument(
   onProgress?: TransferProgressCallback,
 ): Promise<Blob> {
   return apiFetchBlob(`/documents/${encodeURIComponent(documentId)}/download`, {}, onProgress)
+}
+
+/** 回收站条目（契约 RecycleBinDocument）：已删除进回收站的资料，
+ * 保留 30 天后自动物理删除，期间管理员可恢复或手动立即物理删除。 */
+export interface RecycleBinDocument {
+  /** 资料唯一标识，doc_ 前缀；恢复/立即物理删除以此定位。 */
+  id: string
+  /** 资料名称，含扩展名（删除时当前版本的名称）。 */
+  name: string
+  /** 当前版本文件大小，字节。 */
+  size: number
+  /** 全部版本合计大小，字节；立即物理删除后释放的空间以此为准，界面大小列展示此值。 */
+  totalSize: number
+  /** 分类，如制度、产品、财务；未分类时为 null 或缺省。 */
+  category?: string | null
+  /** 删除前的处理状态：pending_parse 待解析、processing 处理中、ready 可引用、failed 处理失败。 */
+  status: DocumentStatus
+  /** 当前版本号，从 1 起。 */
+  version: number
+  /** 上传人引用。 */
+  uploadedBy: {
+    /** 上传人标识。 */
+    id: string
+    /** 上传人当前姓名（改名后展示新名）。 */
+    name: string
+  }
+  /** 删除进回收站的时间，ISO 8601 带时区。 */
+  deletedAt: string
+  /** 到期自动物理删除的时间（删除后 30 天），ISO 8601 带时区；倒计时展示此时间。 */
+  expiresAt: string
+  /** 距自动物理删除的剩余天数，服务端计算；0 表示今日到期、即将自动删除。 */
+  remainingDays: number
+}
+
+/** 回收站列表查询参数（GET /documents/recycle-bin，管理员）。 */
+export interface RecycleBinQuery {
+  /** 页码，从 1 开始。 */
+  page: number
+  /** 每页条数，可选 10/20/30/50/100。 */
+  pageSize: number
+}
+
+/**
+ * 回收站列表（GET /documents/recycle-bin，管理员）：已删除资料页码分页，
+ * 每条带删除时间、到期自动物理删除时间与剩余天数（倒计时）；
+ * 没手动立即删除的，保留 30 天到期后由服务端自动物理删除。
+ * @param params 查询参数，见 RecycleBinQuery。
+ * @returns 本页回收站条目与分页信息。
+ * @throws ApiError：401 登录失效、403 非管理员、status 0 服务端不可达。
+ */
+export async function listRecycleBin(
+  params: RecycleBinQuery,
+): Promise<PageResult<RecycleBinDocument>> {
+  return apiFetch<PageResult<RecycleBinDocument>>(`/documents/recycle-bin${query({ ...params })}`)
+}
+
+/**
+ * 从回收站恢复资料（POST /documents/{documentId}/restore，管理员）：
+ * 恢复后资料回到资料库、按原可见范围重新可检索，倒计时取消。
+ * @param documentId 资料标识。
+ * @returns 恢复后的资料（状态与版本以服务端为准）。
+ * @throws ApiError：404 资料不在回收站（已恢复/已物理删除/不存在）、403 非管理员。
+ */
+export async function restoreDocument(documentId: string): Promise<KnowledgeDocument> {
+  return apiFetch<KnowledgeDocument>(`/documents/${encodeURIComponent(documentId)}/restore`, {
+    method: 'POST',
+  })
+}
+
+/**
+ * 立即物理删除回收站资料（DELETE /documents/{documentId}/purge，管理员）：
+ * 不等 30 天到期，资料及全部版本彻底删除、释放 totalSize 空间，不可恢复。
+ * @param documentId 资料标识。
+ * @throws ApiError：404 资料不在回收站（已恢复/已物理删除/不存在）、403 非管理员。
+ */
+export async function purgeDocument(documentId: string): Promise<void> {
+  await apiFetch<void>(`/documents/${encodeURIComponent(documentId)}/purge`, { method: 'DELETE' })
 }

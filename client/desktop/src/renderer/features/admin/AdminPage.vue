@@ -50,13 +50,17 @@ import {
   getDocumentParseStatus,
   listDocumentCategories,
   listDocuments,
+  listRecycleBin,
+  purgeDocument,
   reprocessDocument,
+  restoreDocument,
   updateDocument,
   updateDocumentContent,
   uploadDocument,
   type DocumentStatus,
   type KnowledgeDocument,
   type ParseTier,
+  type RecycleBinDocument,
   type ReprocessScope,
   type VisibilityScope,
   type VisibilityType,
@@ -102,7 +106,11 @@ const sec = ref((route.query.sec as string) || 'home')
 // 切换到指定子页面：资料库/管人/权限审批切入时拉真实接口数据。参数 s：子页面标识（见 sec 说明）。无返回值。
 function show(s: string): void {
   sec.value = s
-  if (s === 'lib') void loadLibrary(true)
+  // 切入资料库先回资料列表视图（回收站经工具栏入口再打开），不残留上次的回收站视图
+  if (s === 'lib') {
+    recycleOpen.value = false
+    void loadLibrary(true)
+  }
   if (s === 'models') void loadAdminModels()
   if (s === 'entSettings') void loadEntSettings()
   if (s === 'people') void loadPeople()
@@ -605,8 +613,9 @@ function userCandidates(keyword: string): AdminUser[] {
   )
 }
 /**
- * 删除一份资料：先弹应用内确认框（删除后 AI 无法再检索），确认后调真实接口逻辑删除，
- * 成功 toast 并刷新列表；失败走持久错误条显示服务端 message。
+ * 删除一份资料：先弹应用内确认框（删除后 AI 无法再检索、进回收站保留 30 天），
+ * 确认后调真实接口删除进回收站，成功 toast 并刷新列表；
+ * 失败走持久错误条显示服务端 message。
  * @param doc 要删除的资料条目。
  */
 async function delLib(doc: KnowledgeDocument): Promise<void> {
@@ -623,6 +632,123 @@ async function delLib(doc: KnowledgeDocument): Promise<void> {
     await reportLibError(err)
   } finally {
     libBusyId.value = ''
+  }
+}
+
+/* ---------- 企业资料库回收站 ---------- */
+// 回收站视图开关：true 时资料库子页面切换为回收站视图（隐藏资料列表工具栏/筛选/表格），
+// 入口在资料库工具栏，资料库本身仅管理员可见，回收站随之仅管理员可见。
+const recycleOpen = ref(false)
+// 回收站分页与列表：recyclePage 当前页码（从 1 起）；recyclePer 每页条数默认 10
+// （可选 10/20/30/50/100，与资料列表同一套 Pager）；recycleRows 本页已删除资料；
+// recycleTotal 回收站总份数；recycleLoading 加载中标记。
+const recyclePage = ref(1)
+const recyclePer = ref(10)
+const recycleRows = ref<RecycleBinDocument[]>([])
+const recycleTotal = ref(0)
+const recycleLoading = ref(false)
+// 正在恢复/立即物理删除的回收站资料标识，防重复点击；空串表示无。
+const recycleBusyId = ref('')
+/**
+ * 拉回收站列表：按当前页码与每页条数取已删除资料（每条带删除时间、
+ * 到期自动物理删除时间与剩余天数倒计时）；失败走资料库持久错误条
+ * 显示服务端 message，不静默装作回收站为空。
+ * 本页被恢复/物理删空但还有数据时回退一页重拉，不停留在空页。
+ */
+async function loadRecycleBin(): Promise<void> {
+  recycleLoading.value = true
+  try {
+    // result：本页回收站条目与总份数（PageResult）
+    const result = await listRecycleBin({ page: recyclePage.value, pageSize: recyclePer.value })
+    recycleRows.value = result.items
+    recycleTotal.value = result.total
+    libError.value = ''
+    if (!result.items.length && result.total > 0 && recyclePage.value > 1) {
+      recyclePage.value -= 1
+      await loadRecycleBin()
+    }
+  } catch (err) {
+    await reportLibError(err)
+  } finally {
+    recycleLoading.value = false
+  }
+}
+/**
+ * 打开回收站视图：切到回收站并回第一页拉列表（已在第一页直接拉，
+ * 不在第一页靠分页 watch 拉，避免重复请求）。
+ */
+function openRecycleBin(): void {
+  recycleOpen.value = true
+  if (recyclePage.value !== 1) recyclePage.value = 1
+  else void loadRecycleBin()
+}
+// 回收站分页变化重新拉本页（仅回收站视图打开时，避免资料列表翻页误触发）。
+watch([recyclePage, recyclePer], () => {
+  if (recycleOpen.value) void loadRecycleBin()
+})
+// 语言切换后回收站打开着则重拉：清掉旧语言错误文案，倒计时文案随语言刷新。
+watch(locale, () => {
+  if (recycleOpen.value) void loadRecycleBin()
+})
+/**
+ * 回收站自动物理删除倒计时文案：剩余天数 + 到期时间，每行必显；
+ * 没手动立即删除的到期自动物理删除，remainingDays 为 0 时明示今日到期、
+ * 即将自动删除，剩余 1 天英文用单数说法。
+ * @param item 回收站条目（remainingDays/expiresAt 以服务端为准）。
+ * @returns 倒计时展示文案。
+ */
+function recycleCountdownLabel(item: RecycleBinDocument): string {
+  // expires：到期自动物理删除时间，本地时区展示
+  const expires = formatDateTime(item.expiresAt)
+  if (item.remainingDays <= 0) return t('admin.lib.recycleDueToday', { expires })
+  if (item.remainingDays === 1) {
+    return t('admin.lib.recycleCountdownOne', { days: item.remainingDays, expires })
+  }
+  return t('admin.lib.recycleCountdown', { days: item.remainingDays, expires })
+}
+/**
+ * 从回收站恢复一份资料：成功 toast 并同时刷新回收站与资料列表
+ * （恢复的资料回到资料库）；失败走持久错误条显示服务端 message。
+ * @param item 要恢复的回收站条目。
+ */
+async function restoreRecycle(item: RecycleBinDocument): Promise<void> {
+  recycleBusyId.value = item.id
+  try {
+    await restoreDocument(item.id)
+    demo.toast(t('admin.lib.restoreToast', { name: item.name }))
+    await Promise.all([loadRecycleBin(), loadLibrary()])
+  } catch (err) {
+    await reportLibError(err)
+  } finally {
+    recycleBusyId.value = ''
+  }
+}
+/**
+ * 立即物理删除回收站一份资料：先弹应用内确认框明示不可恢复、
+ * 将释放全部版本合计空间，确认后不等 30 天到期立即彻底删除；
+ * 成功 toast 并同时刷新回收站与资料列表，失败走持久错误条。
+ * @param item 要立即物理删除的回收站条目。
+ */
+async function purgeRecycle(item: RecycleBinDocument): Promise<void> {
+  // size：全部版本合计大小格式化文案，确认与成功提示共用（释放空间口径）
+  const size = formatFileSize(item.totalSize)
+  if (
+    !(await confirmDialog({
+      message: t('admin.lib.purgeConfirm', { name: item.name, size }),
+      confirmText: t('admin.lib.purge'),
+      danger: true,
+    }))
+  )
+    return
+  recycleBusyId.value = item.id
+  try {
+    await purgeDocument(item.id)
+    demo.toast(t('admin.lib.purgeToast', { name: item.name, size }))
+    await Promise.all([loadRecycleBin(), loadLibrary()])
+  } catch (err) {
+    await reportLibError(err)
+  } finally {
+    recycleBusyId.value = ''
   }
 }
 /**
@@ -2245,8 +2371,8 @@ function exportReport(): void {
       <button @click="loadLibrary(true)">{{ t('common.retry') }}</button>
       <button @click="libError = ''">{{ t('common.close') }}</button>
     </div>
-    <!-- 资料库工具栏：名称搜索 + 上传资料入口 -->
-    <div class="libBar">
+    <!-- 资料库工具栏：名称搜索 + 回收站/上传资料入口（回收站视图打开时隐藏） -->
+    <div v-if="!recycleOpen" class="libBar">
       <span class="filterRow" style="margin: 0">
         <input
           v-model="libSearch"
@@ -2256,10 +2382,14 @@ function exportReport(): void {
         >
         <button @click="libFilterChanged">{{ t('common.search') }}</button>
       </span>
-      <button class="primary" @click="openUpload">{{ t('admin.lib.uploadBtn') }}</button>
+      <!-- 入口按钮组：回收站复用 ghostBtn、上传复用 primary，不自创样式 -->
+      <span style="display: flex; gap: 10px">
+        <button class="ghostBtn" @click="openRecycleBin">{{ t('admin.lib.recycleBtn') }}</button>
+        <button class="primary" @click="openUpload">{{ t('admin.lib.uploadBtn') }}</button>
+      </span>
     </div>
-    <!-- 资料库筛选行：处理状态、分类、可见范围下拉，及权限说明 -->
-    <div class="filterRow">
+    <!-- 资料库筛选行：处理状态、分类、可见范围下拉，及权限说明（回收站视图打开时隐藏） -->
+    <div v-if="!recycleOpen" class="filterRow">
       <select v-model="libStatus" @change="libFilterChanged">
         <option value="">{{ t('admin.lib.allStatuses') }}</option>
         <option value="pending_parse">{{ t('admin.lib.statePendingParse') }}</option>
@@ -2282,7 +2412,7 @@ function exportReport(): void {
     </div>
     <!-- 行内传输进度条：下载/更新版本时显示；有总大小显示百分比，
          无总大小转圈并只报已传输大小，不假造进度 -->
-    <div v-if="libTransfer" class="transferBar" role="status">
+    <div v-if="!recycleOpen && libTransfer" class="transferBar" role="status">
       <span class="transferName">
         {{
           libTransfer.kind === 'download'
@@ -2311,7 +2441,7 @@ function exportReport(): void {
     </div>
     <!-- 资料列表表格：资料、分类、可见范围、状态、版本、大小、上传人、更新时间与行内操作；
          更新时间列定宽不折行，表格设最小宽度窄窗口横向滚动不塌陷 -->
-    <table class="libTable">
+    <table v-if="!recycleOpen" class="libTable">
       <colgroup>
         <col>
         <col style="width: 92px">
@@ -2431,11 +2561,90 @@ function exportReport(): void {
       </tbody>
     </table>
     <Pager
+      v-if="!recycleOpen"
       v-model:page="libPage"
       v-model:per="libPer"
       :total="libTotal"
       :unit="t('admin.lib.unit')"
     />
+    <!-- 企业资料库回收站视图：删除保留 30 天自动物理删除，每行倒计时（剩余天数 + 到期时间），
+         可恢复或手动立即物理删除；按钮复用 ghostBtn（立即删除加 danger），分页复用 Pager -->
+    <template v-if="recycleOpen">
+      <div class="libBar">
+        <b>{{ t('admin.lib.recycleTitle') }}</b>
+        <button class="ghostBtn" @click="recycleOpen = false">
+          {{ t('admin.lib.recycleBack') }}
+        </button>
+      </div>
+      <p class="muted" style="margin: 0 0 12px; font-size: 13px; line-height: 1.6">
+        {{ t('admin.lib.recycleHint') }}
+      </p>
+      <table class="libTable">
+        <colgroup>
+          <col>
+          <col style="width: 92px">
+          <col style="width: 152px">
+          <col style="width: 280px">
+          <col style="width: 220px">
+        </colgroup>
+        <thead>
+          <tr>
+            <th>{{ t('admin.lib.colDoc') }}</th>
+            <th>{{ t('admin.lib.colSize') }}</th>
+            <th class="nowrapCell">{{ t('admin.lib.colDeletedAt') }}</th>
+            <th>{{ t('admin.lib.colCountdown') }}</th>
+            <th style="text-align: right">{{ t('admin.colAction') }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="x in recycleRows" :key="x.id">
+            <td>
+              {{ x.name }}
+              <span class="muted">({{ docTypeLabel(x.name) }})</span>
+              <!-- 分类、版本与上传人小字：恢复前核对是哪一份资料 -->
+              <div class="muted libParseMeta">
+                {{ x.category || t('admin.lib.noCategory') }} · v{{ x.version }} ·
+                {{ x.uploadedBy.name }}
+              </div>
+            </td>
+            <!-- 大小列展示全部版本合计 totalSize，即立即物理删除释放的空间 -->
+            <td>{{ formatFileSize(x.totalSize) }}</td>
+            <td class="nowrapCell">{{ formatDateTime(x.deletedAt) }}</td>
+            <!-- 自动物理删除倒计时：剩余天数 + 到期时间，0 天明示今日到期即将自动删除 -->
+            <td>{{ recycleCountdownLabel(x) }}</td>
+            <td style="text-align: right">
+              <span style="display: flex; gap: 8px; justify-content: flex-end">
+                <button
+                  class="ghostBtn"
+                  :disabled="recycleBusyId === x.id"
+                  @click="restoreRecycle(x)"
+                >
+                  {{ t('admin.lib.restore') }}
+                </button>
+                <button
+                  class="ghostBtn danger"
+                  :disabled="recycleBusyId === x.id"
+                  @click="purgeRecycle(x)"
+                >
+                  {{ t('admin.lib.purge') }}
+                </button>
+              </span>
+            </td>
+          </tr>
+          <tr v-if="!recycleRows.length">
+            <td colspan="5" class="muted">
+              {{ recycleLoading ? t('admin.lib.loading') : libError || t('admin.lib.recycleEmpty') }}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <Pager
+        v-model:page="recyclePage"
+        v-model:per="recyclePer"
+        :total="recycleTotal"
+        :unit="t('admin.lib.unit')"
+      />
+    </template>
   </section>
 
   <!-- 企业模型（真实接口）：全量含停用、添加/编辑/停用启用/删除/设默认/测试连通 -->

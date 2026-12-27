@@ -238,6 +238,34 @@ def delete_file(
         pass
 
 
+def delete_file_strict(
+    # 存储键：相对路径如 documents/fil_xxx.docx
+    storage_key: str,
+) -> None:
+    """严格删除已存文件本体，回收站物理删除用，失败必须抛错。
+
+    入参：storage_key 存储键。
+    出参：无。文件不存在视为已删（上次尝试已删掉一部分后
+    重试、或文件本就丢失时保证重试能推进）；权限、磁盘、
+    路径穿越、存储未接入等失败抛 ApiError 500，调用方据此
+    中止物理删除、不删库记录，修好后可重试。与 delete_file
+    的静默回滚清理口径分开：物理删除绝不静默吞失败，否则
+    库记录删了、文件本体留作孤儿且无从追溯。
+    """
+    # 先校验存储可用，s3 未接入明确报错不假装已清理
+    storage_type()
+    # 拼安全路径，穿越根目录抛 500
+    target = _local_target(storage_key)
+    try:
+        # 删除文件本体，missing_ok 容忍文件已不在
+        target.unlink(missing_ok=True)
+    except OSError as exc:
+        # 权限或磁盘异常转统一 Error，不泄露服务器路径细节
+        raise ApiError(
+            500, "storage_error", "文件物理删除失败，资料仍保留在回收站，请稍后重试"
+        ) from exc
+
+
 def save_bytes(
     # 目标存储键：相对路径如 documents/doc_xxx/1/parse/images/img_001.png
     storage_key: str,

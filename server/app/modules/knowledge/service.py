@@ -1,24 +1,31 @@
 """知识库资料域业务层（knowledge）。
 
-承载契约 docs/api/paths/knowledge.yaml 全部 10 个接口的业务规则，
-依据 docs/serve/knowledge-plan.md 第三节 23 条与第十节八条拍板：
+承载契约 docs/api/paths/knowledge.yaml 全部接口的业务规则，
+依据 docs/serve/knowledge-plan.md 第三节 23 条与第十节八条拍板，
+及 docs/serve/recycle-bin-plan.md 回收站口径：
 上传必选可见范围四档、格式不限单文件 200MB、可执行文件隔离存放
 不执行不解析、上传后待解析 pending_parse 并排 parse 任务、
 个人授权叠加判权含 admin_only、重复内容允许各自独立、
 更新版本名称类型都可换名称随新文件、分类空字符串清空、
-多文件由前端逐个调用本单文件接口、删资料申请授权保留批准 409。
+多文件由前端逐个调用本单文件接口、删资料申请授权保留批准 409、
+删除进回收站保留 30 天可恢复、手动或到期自动物理删除。
 解析由 MinerU 独立服务对接（parse_service）：上传更新重新处理后
 派 Redis 队列，元素整批换版落库、图片表格摘要后台异步补；
 向量化与检索属后续批次。
-全部逻辑删除、来源端标记、审计与业务同一事务，出错抛 ApiError
+默认逻辑删除（回收站物理删除为例外）、来源端标记、审计与业务
+同一事务，出错抛 ApiError
 走统一 Error。接口层只做参数与响应转换，跨域判权经权限域
 业务层对外函数，不直查权限域表。
 """
 
+# asyncio：回收站自动清理后台 worker 循环
+import asyncio
 # json：上传 multipart 里 visibility JSON 字符串解析
 import json
 # logging：下载文件丢失等内部异常记录
 import logging
+# math：回收站剩余天数向上取整
+import math
 # mimetypes：按扩展名兜底推断 MIME 类型
 import mimetypes
 # re：文件名扩展名清洗
@@ -26,14 +33,14 @@ import re
 # uuid：不透明字符串 ID 生成
 import uuid
 # datetime：UTC 时间计算，库表存 naive UTC
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 # pathlib.Path：文件名取末段与扩展名
 from pathlib import Path
 
 # pydantic 校验异常：visibility 结构校验失败转 details
 from pydantic import ValidationError
 # SQLAlchemy 查询构造、聚合与条件更新
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, or_, select, update
 # SQLAlchemy 异步会话类型
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -62,6 +69,7 @@ from app.modules.knowledge.schemas import (
     CategoryListOut,
     DocumentOut,
     DocumentParseStatusOut,
+    RecycleBinDocumentOut,
     UpdateDocumentIn,
     UploadedByOut,
     VisibilityScope,
@@ -145,12 +153,12 @@ def _iso_utc(
 async def _audit(
     # 数据库会话
     session: AsyncSession,
-    # 操作人用户 ID
-    actor_user_id: str,
+    # 操作人用户 ID，系统自动操作（如回收站到期清理）为 None
+    actor_user_id: str | None,
     # 操作类型，如 knowledge.document_upload
     action: str,
-    # 来源端标记
-    platform: str,
+    # 来源端标记，系统自动操作为 None
+    platform: str | None,
     # 目标类型，本域恒为 document，拒绝上传无资料时也记 document
     target_type: str,
     # 目标 ID，拒绝上传尚无资料时为空字符串
@@ -183,7 +191,9 @@ async def _audit(
             detail=detail,
             created_at=now,
             updated_at=now,
-            created_platform=platform,
+            # created_platform 非空列，系统自动操作回落 desktop 占位，
+            # 与真人操作的区分看 actor 与 detail，不靠此字段
+            created_platform=platform or "desktop",
         )
     )
 
@@ -1380,15 +1390,16 @@ async def delete_document(
     # 请求 IP，可为空
     ip_address: str | None,
 ) -> None:
-    """删除资料（管理员）：逻辑删除只打标记，审计保留追溯。
+    """删除资料（管理员）：逻辑删除进回收站，保留 30 天。
 
     入参：session 会话、admin 管理员、document_id 资料 ID、
     platform 来源端、ip_address 操作 IP。
     出参：无，接口返回 204。
     异常：不存在或重复删除抛 404。
     说明：可见名单与未完成入库任务一并逻辑删除；版本行与原文件
-    保留不物理删；关联申请授权保留，批准时校验 409、
-    已有授权因资料已删自然失效。
+    保留，保留期内可恢复或手动物理删除，期满自动物理删除
+    （口径见 docs/serve/recycle-bin-plan.md）；关联申请授权
+    保留，批准时校验 409、已有授权因资料已删自然失效。
     """
     # 归一化来源端
     platform = _normalize_platform(platform)
@@ -1896,3 +1907,687 @@ async def download_document(
     await session.commit()
     # 返回路径、下载文件名与 MIME
     return path, document.title, file_record.mime_type or "application/octet-stream"
+
+
+# ---------------------------------------------------------------------------
+# 企业资料库回收站：删除保留 30 天、恢复、手动/到期自动物理删除。
+# 口径见 docs/serve/recycle-bin-plan.md：回收站状态即 documents.deleted_at
+# 非空，不加表不加字段；物理删除是全局逻辑删除规则的唯一例外，只发生在
+# 回收站资料的手动立即删与保留期满自动删两个出口。
+# ---------------------------------------------------------------------------
+
+# 回收站自动清理单轮最多处理份数，积压下一轮继续，防一轮占满 worker
+RECYCLE_CLEANUP_BATCH_SIZE = 100
+# 恢复可见名单的删除时间容差秒数：删除时名单与资料打同一 deleted_at，
+# 容差吸收库表毫秒截断；删除前更早移出的名单不复活（近似口径见文档）
+RECYCLE_VISIBILITY_RESTORE_TOLERANCE_SECONDS = 1
+
+
+def _recycle_retention_days() -> int:
+    """取回收站保留天数配置。
+
+    返回值：保留天数，默认 30；配置小于 1 时按 1 天兜底，
+    防误配 0 或负数导致删除即物理删、失去恢复机会。
+    """
+    # 配置保留天数，空值按默认 30
+    days = settings.document_recycle_retention_days or 30
+    # 下限 1 天兜底
+    return max(1, days)
+
+
+def _recycle_expires_at(
+    # 删除（进回收站）时间，naive UTC
+    deleted_at: datetime,
+) -> datetime:
+    """算回收站资料到期自动物理删除时间。
+
+    入参：deleted_at 删除时间。
+    返回值：删除时间加保留天数，naive UTC。
+    """
+    # 到期时间等于删除时间加保留天数
+    return deleted_at + timedelta(days=_recycle_retention_days())
+
+
+def _recycle_remaining_days(
+    # 到期时间，naive UTC
+    expires_at: datetime,
+    # 当前时间，naive UTC，调用方传入保证同一批列表口径一致
+    now: datetime,
+) -> int:
+    """算剩余保留天数，向上取整且不小于 0。
+
+    入参：expires_at 到期时间、now 当前时间。
+    返回值：剩余天数；已到期未及巡检时为 0。
+    """
+    # 剩余秒数，可为负
+    remaining_seconds = (expires_at - now).total_seconds()
+    # 已到期剩余 0 天
+    if remaining_seconds <= 0:
+        return 0
+    # 向上取整到天，不足一天按一天展示
+    return math.ceil(remaining_seconds / 86400)
+
+
+async def _document_file_records(
+    # 数据库会话
+    session: AsyncSession,
+    # 资料 ID 列表
+    document_ids: list[str],
+) -> dict[str, dict[str, FileRecord]]:
+    """批量收集资料的全部文件记录：各版本原文件加解析产物。
+
+    入参：session 会话、document_ids 资料 ID 列表。
+    返回值：资料 ID 到（文件 ID 到 FileRecord）的映射，同一
+    文件记录只出现一次。收集口径：document_versions.file_id
+    全部版本原文件、document_elements.file_id 元素原件，
+    以及存储键前缀 documents/<document_id>/ 的解析产物文件
+    （结果包每个文件都落 files 表，markdown.md 等不被元素
+    引用的也要算进总大小并在物理删除时删净）。
+    """
+    # 结果映射，逐份初始化空字典
+    records: dict[str, dict[str, FileRecord]] = {
+        document_id: {} for document_id in document_ids
+    }
+    # 空列表直接返回
+    if not document_ids:
+        return records
+    # 文件 ID 到所属资料 ID 集合：一份文件可被多份资料引用时
+    # （元素原件哈希复用）每份资料都记，物理删时逐份收集
+    owners: dict[str, set[str]] = {}
+    # 查全部版本原文件 ID，含已逻辑删除版本行
+    version_result = await session.execute(
+        select(DocumentVersion.document_id, DocumentVersion.file_id).where(
+            DocumentVersion.document_id.in_(document_ids)
+        )
+    )
+    for document_id, file_id in version_result.all():
+        # 记录原文件归属
+        owners.setdefault(file_id, set()).add(document_id)
+    # 查全部元素原件文件 ID，含已逻辑删除的旧批元素
+    element_result = await session.execute(
+        select(DocumentElement.document_id, DocumentElement.file_id).where(
+            DocumentElement.document_id.in_(document_ids),
+            DocumentElement.file_id.is_not(None),
+        )
+    )
+    for document_id, file_id in element_result.all():
+        # 记录元素原件归属
+        owners.setdefault(file_id, set()).add(document_id)
+    # 解析产物存储键前缀条件：documents/<document_id>/ 开头，
+    # autoescape 转义资料 ID 里的下划线，防 LIKE 通配误匹配
+    prefix_conditions = [
+        FileRecord.storage_key.startswith(
+            f"documents/{document_id}/", autoescape=True
+        )
+        for document_id in document_ids
+    ]
+    # 查询条件：引用收集的文件 ID 或解析产物前缀命中
+    conditions = list(prefix_conditions)
+    if owners:
+        # 引用收集的文件 ID 一并查
+        conditions.append(FileRecord.id.in_(list(owners)))
+    # 批量查文件记录
+    file_result = await session.execute(
+        select(FileRecord).where(or_(*conditions))
+    )
+    for record in file_result.scalars().all():
+        # 按引用归属登记
+        for document_id in owners.get(record.id, set()):
+            records[document_id][record.id] = record
+        # 按存储键前缀登记解析产物：第二段即资料 ID
+        parts = record.storage_key.split("/", 2)
+        if len(parts) == 3 and parts[0] == "documents":
+            # 前缀命中的资料 ID 在本次列表内才登记
+            if parts[1] in records:
+                records[parts[1]][record.id] = record
+    # 返回收集结果
+    return records
+
+
+async def list_recycle_bin(
+    # 数据库会话
+    session: AsyncSession,
+    # 页码，从 1 开始
+    page: int,
+    # 每页条数，五档之一
+    page_size: int,
+) -> PageResult[RecycleBinDocumentOut]:
+    """回收站列表（管理员）：已删除资料分页，按删除时间倒序。
+
+    入参：session 会话、page 页码、page_size 每页条数。
+    返回值：PageResult，items 为 RecycleBinDocumentOut，带
+    当前版本大小、全部文件合计大小、到期时间与剩余天数。
+    """
+    # 每页条数归一化，页码下限 1
+    page_size = normalize_page_size(page_size)
+    page = max(page, 1)
+    # 当前时间，本页剩余天数共用同一口径
+    now = _now()
+    # 查回收站总数：deleted_at 非空即在回收站
+    total_result = await session.execute(
+        select(func.count())
+        .select_from(Document)
+        .where(Document.deleted_at.is_not(None))
+    )
+    # 总条数
+    total = total_result.scalar() or 0
+    # 查本页，删除时间倒序、创建时间倒序兜底排序稳定
+    result = await session.execute(
+        select(Document)
+        .where(Document.deleted_at.is_not(None))
+        .order_by(Document.deleted_at.desc(), Document.created_at.desc())
+        .offset(page_offset(page, page_size))
+        .limit(page_size)
+    )
+    # 本页资料对象
+    documents = list(result.scalars().all())
+    # 空页直接返回
+    if not documents:
+        return PageResult(items=[], total=total, page=page, pageSize=page_size)
+    # 本页资料 ID 列表
+    document_ids = [doc.id for doc in documents]
+    # 全部文件记录映射，算 totalSize 用
+    file_records = await _document_file_records(session, document_ids)
+    # 当前版本 ID 集合
+    version_ids = {
+        doc.current_version_id for doc in documents if doc.current_version_id
+    }
+    # 版本 ID 到版本对象映射
+    versions: dict[str, DocumentVersion] = {}
+    if version_ids:
+        # 批量查当前版本
+        version_result = await session.execute(
+            select(DocumentVersion).where(
+                DocumentVersion.id.in_(version_ids)
+            )
+        )
+        # 组装映射
+        versions = {
+            version.id: version
+            for version in version_result.scalars().all()
+        }
+    # 分类 ID 集合
+    category_ids = {doc.category_id for doc in documents if doc.category_id}
+    # 分类 ID 到名称映射，只认未删除分类，与资料列表同口径
+    category_names: dict[str, str] = {}
+    if category_ids:
+        # 批量查分类名
+        category_result = await session.execute(
+            select(DocumentCategory.id, DocumentCategory.name).where(
+                DocumentCategory.id.in_(category_ids),
+                DocumentCategory.deleted_at.is_(None),
+            )
+        )
+        # 组装映射
+        category_names = {row[0]: row[1] for row in category_result.all()}
+    # 上传人 ID 集合
+    uploader_ids = {doc.uploader_user_id for doc in documents}
+    # 上传人 ID 到当前姓名映射，含已注销上传人保展示
+    uploader_names: dict[str, str] = {}
+    if uploader_ids:
+        # 批量查上传人姓名
+        uploader_result = await session.execute(
+            select(User.id, User.display_name).where(
+                User.id.in_(uploader_ids)
+            )
+        )
+        # 组装映射，姓名为空给空字符串
+        uploader_names = {
+            row[0]: row[1] or "" for row in uploader_result.all()
+        }
+    # 逐份组装出参
+    items: list[RecycleBinDocumentOut] = []
+    for doc in documents:
+        # 当前版本对象，缺失时版本号与大小兜底
+        version = versions.get(doc.current_version_id or "")
+        # 当前版本原文件记录，size 取它的字节数
+        current_file = (
+            file_records[doc.id].get(version.file_id) if version else None
+        )
+        # 到期时间，deleted_at 在回收站必非空
+        expires_at = _recycle_expires_at(doc.deleted_at)  # type: ignore[arg-type]
+        # 组装单份出参
+        items.append(
+            RecycleBinDocumentOut(
+                id=doc.id,
+                name=doc.title,
+                size=current_file.size_bytes if current_file else 0,
+                totalSize=sum(
+                    record.size_bytes
+                    for record in file_records[doc.id].values()
+                ),
+                category=category_names.get(doc.category_id or ""),
+                status=doc.status,
+                version=version.version_no if version else 1,
+                uploadedBy=UploadedByOut(
+                    id=doc.uploader_user_id,
+                    name=uploader_names.get(doc.uploader_user_id, ""),
+                ),
+                deletedAt=_iso_utc(doc.deleted_at) or "",
+                expiresAt=_iso_utc(expires_at) or "",
+                remainingDays=_recycle_remaining_days(expires_at, now),
+            )
+        )
+    # 组装分页出参
+    return PageResult(items=items, total=total, page=page, pageSize=page_size)
+
+
+async def restore_document(
+    # 数据库会话
+    session: AsyncSession,
+    # 操作管理员
+    admin: User,
+    # 资料 ID
+    document_id: str,
+    # 来源端标记
+    platform: str | None,
+    # 请求 IP，可为空
+    ip_address: str | None,
+) -> DocumentOut:
+    """恢复回收站资料（管理员）：清删除标记，名单一并恢复。
+
+    入参：session 会话、admin 管理员、document_id 资料 ID、
+    platform 来源端、ip_address 操作 IP。
+    返回值：恢复后的 DocumentOut。
+    异常：资料不存在 404；未删除（不在回收站）409。
+    说明：可见名单只复活删除时一并逻辑删除的行（deleted_at
+    与资料相同或相差不超过 1 秒），删除前已移出的不复活；
+    入库任务不复活，删除时 processing 的状态回 pending_parse
+    供管理员手动重新处理；申请与授权记录全程未动，恢复后
+    待审批申请可批准、有效授权重新生效。
+    """
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 按主键查资料含已删除，区分不存在与未删除
+    result = await session.execute(
+        select(Document).where(Document.id == document_id)
+    )
+    # 资料对象
+    document = result.scalars().first()
+    # 不存在 404
+    if document is None:
+        raise ApiError(404, "not_found", "资料不存在")
+    # 未删除不在回收站，不能恢复
+    if document.deleted_at is None:
+        raise ApiError(
+            409, "document_not_in_recycle_bin", "资料未删除，不在回收站"
+        )
+    # 资料名称与删除时间快照，审计与名单复活判定用
+    title = document.title
+    deleted_at = document.deleted_at
+    # 删除时处理状态，processing 恢复后回待解析
+    status_at_delete = document.status
+    # 当前时间
+    now = _now()
+    # 条件更新清删除标记：仍在回收站才恢复，与物理删除互斥，
+    # 并发恢复后到者影响行数为 0 返回 409
+    update_result = await session.execute(
+        update(Document)
+        .where(
+            Document.id == document_id,
+            Document.deleted_at.is_not(None),
+        )
+        .values(
+            deleted_at=None,
+            updated_at=now,
+            updated_platform=platform,
+            # 处理中任务已被删除动作取消，状态回待解析，
+            # 否则卡在 processing 且重新处理被 409 拦住
+            status=(
+                "pending_parse"
+                if status_at_delete == "processing"
+                else status_at_delete
+            ),
+            # 摘要生成中同理回待生成，worker 按 pending 补
+            summary_status=(
+                "pending"
+                if document.summary_status == "generating"
+                else document.summary_status
+            ),
+        )
+    )
+    # 已被并发恢复或物理删除
+    if update_result.rowcount == 0:
+        await session.rollback()
+        raise ApiError(
+            409, "document_not_in_recycle_bin", "资料不在回收站"
+        )
+    # 名单复活时间窗口：与资料删除时间相同或相差不超过容差
+    window_start = deleted_at - timedelta(
+        seconds=RECYCLE_VISIBILITY_RESTORE_TOLERANCE_SECONDS
+    )
+    window_end = deleted_at + timedelta(
+        seconds=RECYCLE_VISIBILITY_RESTORE_TOLERANCE_SECONDS
+    )
+    # 复活删除时一并逻辑删除的可见角色名单，删除前移出的不复活
+    await session.execute(
+        update(DocumentVisibilityRole)
+        .where(
+            DocumentVisibilityRole.document_id == document_id,
+            DocumentVisibilityRole.deleted_at.is_not(None),
+            DocumentVisibilityRole.deleted_at >= window_start,
+            DocumentVisibilityRole.deleted_at <= window_end,
+        )
+        .values(
+            deleted_at=None, updated_at=now, updated_platform=platform
+        )
+    )
+    # 复活删除时一并逻辑删除的可见人员名单
+    await session.execute(
+        update(DocumentVisibilityUser)
+        .where(
+            DocumentVisibilityUser.document_id == document_id,
+            DocumentVisibilityUser.deleted_at.is_not(None),
+            DocumentVisibilityUser.deleted_at >= window_start,
+            DocumentVisibilityUser.deleted_at <= window_end,
+        )
+        .values(
+            deleted_at=None, updated_at=now, updated_platform=platform
+        )
+    )
+    # 当前版本状态与资料同步回待解析，口径同资料行
+    if status_at_delete == "processing" and document.current_version_id:
+        await session.execute(
+            update(DocumentVersion)
+            .where(DocumentVersion.id == document.current_version_id)
+            .values(
+                status="pending_parse",
+                updated_at=now,
+                updated_platform=platform,
+            )
+        )
+    # 记恢复审计
+    await _audit(
+        session, admin.id, "knowledge.document_restore", platform,
+        "document", document_id, ip_address,
+        {"name": title, "deletedAt": _iso_utc(deleted_at)},
+    )
+    # 提交事务
+    await session.commit()
+    # 条件更新绕过 ORM 对象，过期后重查拿恢复后资料
+    session.expire_all()
+    # 重查资料组装出参
+    restored = await _get_document(session, document_id)
+    items = await _documents_out(session, [restored])
+    # 返回恢复后资料
+    return items[0]
+
+
+async def _purge_document(
+    # 数据库会话
+    session: AsyncSession,
+    # 资料 ID
+    document_id: str,
+    # 操作人用户 ID，自动清理为 None
+    actor_user_id: str | None,
+    # 来源端标记，自动清理为 None
+    platform: str | None,
+    # 请求 IP，自动清理为 None
+    ip_address: str | None,
+    # 物理删除方式：manual 手动立即删 / auto 到期自动删
+    mode: str,
+) -> int:
+    """物理删除一份回收站资料，手动与自动清理共用。
+
+    入参：session 会话、document_id 资料 ID、actor_user_id
+    操作人（自动清理为空）、platform 来源端、ip_address
+    操作 IP、mode 方式 manual/auto。
+    返回值：释放字节数，全部文件记录 size_bytes 合计。
+    异常：资料不存在 404；未删除（不在回收站）409；磁盘
+    文件删失败抛 500 且不删任何库记录，资料仍在回收站
+    可重试。先删全部磁盘文件、全部成功后才在一个事务里
+    物理删元素、版本、可见名单、入库任务、文件记录与
+    资料本行并写审计；申请与授权记录保留，审计保留。
+    """
+    # 查资料含已删除，MySQL 下行锁防与恢复并发：
+    # 锁住资料行期间恢复的条件更新等锁，不出现恢复了又被删
+    statement = select(Document).where(Document.id == document_id)
+    # 会话绑定方言名，SQLite 测试库不支持 FOR UPDATE 跳过
+    dialect_name = (
+        session.bind.dialect.name if session.bind is not None else ""
+    )
+    if dialect_name == "mysql":
+        # 锁定资料行直到本事务提交或回滚
+        statement = statement.with_for_update()
+    # 执行查询
+    result = await session.execute(statement)
+    # 资料对象
+    document = result.scalars().first()
+    # 不存在 404
+    if document is None:
+        raise ApiError(404, "not_found", "资料不存在")
+    # 未删除资料不能直接物理删，须先删除进回收站留恢复窗口
+    if document.deleted_at is None:
+        raise ApiError(
+            409,
+            "document_not_in_recycle_bin",
+            "资料未删除，不能物理删除，请先删除进回收站",
+        )
+    # 资料名称与删除时间快照，审计用（删行后对象不可再读）
+    title = document.title
+    deleted_at = document.deleted_at
+    # 收集全部文件记录：各版本原文件加解析产物
+    file_records = (
+        await _document_file_records(session, [document_id])
+    )[document_id]
+    # 预计释放字节，同一文件记录只计一次
+    released_bytes = sum(
+        record.size_bytes for record in file_records.values()
+    )
+    # 存储键去重：多条记录同键时只删一次磁盘文件
+    storage_keys = sorted(
+        {record.storage_key for record in file_records.values()}
+    )
+    # 逐个严格删磁盘文件：任一失败抛错中止，不删库记录，
+    # 已删掉的文件重试时按不存在视为已删，保证可重试推进
+    try:
+        for storage_key in storage_keys:
+            # 严格删除，失败抛 ApiError 500
+            storage.delete_file_strict(storage_key)
+    except Exception:
+        # 回滚未提交事务释放行锁，资料完整留在回收站
+        await session.rollback()
+        # 记日志供排查磁盘问题，不记文件内容
+        logger.exception(
+            "回收站物理删除删文件失败 documentId=%s mode=%s",
+            document_id, mode,
+        )
+        # 原样抛出，手动接口转 500、自动清理下一轮重试
+        raise
+    # 文件记录 ID 列表，删 files 行用
+    file_ids = list(file_records)
+    try:
+        # 物理删全部解析元素行，含已逻辑删除的旧批
+        await session.execute(
+            delete(DocumentElement).where(
+                DocumentElement.document_id == document_id
+            )
+        )
+        # 物理删可见角色名单全部行，含历史移出行
+        await session.execute(
+            delete(DocumentVisibilityRole).where(
+                DocumentVisibilityRole.document_id == document_id
+            )
+        )
+        # 物理删可见人员名单全部行
+        await session.execute(
+            delete(DocumentVisibilityUser).where(
+                DocumentVisibilityUser.document_id == document_id
+            )
+        )
+        # 物理删入库任务全部行，含已完成已取消
+        await session.execute(
+            delete(IngestionTask).where(
+                IngestionTask.document_id == document_id
+            )
+        )
+        # 物理删全部版本行
+        await session.execute(
+            delete(DocumentVersion).where(
+                DocumentVersion.document_id == document_id
+            )
+        )
+        # 物理删原文件与解析产物文件记录行
+        if file_ids:
+            await session.execute(
+                delete(FileRecord).where(FileRecord.id.in_(file_ids))
+            )
+        # 物理删资料本行，仍以在回收站为条件防并发恢复后误删：
+        # 行锁下正常必中，影响行数为 0 说明状态已变，回滚报错
+        delete_result = await session.execute(
+            delete(Document).where(
+                Document.id == document_id,
+                Document.deleted_at.is_not(None),
+            )
+        )
+        if delete_result.rowcount == 0:
+            # 状态已变（如已被恢复），回滚全部删行
+            await session.rollback()
+            raise ApiError(
+                409, "document_not_in_recycle_bin", "资料不在回收站"
+            )
+        # 写物理删除审计，审计行保留不随资料删；
+        # 申请与个人授权记录保留，批准时仍按资料已删 409
+        await _audit(
+            session, actor_user_id, "knowledge.document_purge",
+            platform, "document", document_id, ip_address,
+            {
+                "name": title,
+                "releasedBytes": released_bytes,
+                "fileCount": len(storage_keys),
+                "mode": mode,
+                "deletedAt": _iso_utc(deleted_at),
+            },
+        )
+        # 提交事务，删行与审计同一事务
+        await session.commit()
+    except Exception:
+        # 删库失败回滚，记录仍在回收站；磁盘文件已删净，
+        # 重试时缺失文件视为已删，删库可继续完成
+        await session.rollback()
+        raise
+    # 返回释放字节
+    return released_bytes
+
+
+async def purge_document(
+    # 数据库会话
+    session: AsyncSession,
+    # 操作管理员
+    admin: User,
+    # 资料 ID
+    document_id: str,
+    # 来源端标记
+    platform: str | None,
+    # 请求 IP，可为空
+    ip_address: str | None,
+) -> None:
+    """手动立即物理删除回收站资料（管理员），不可恢复。
+
+    入参：session 会话、admin 管理员、document_id 资料 ID、
+    platform 来源端、ip_address 操作 IP。
+    出参：无，接口返回 204。
+    异常：不存在 404；未删除资料 409；磁盘文件删失败 500
+    且资料仍在回收站可重试。
+    """
+    # 归一化来源端
+    platform = _normalize_platform(platform)
+    # 共用物理删除实现，方式记 manual
+    await _purge_document(
+        session, document_id, admin.id, platform, ip_address, "manual"
+    )
+
+
+async def cleanup_expired_recycle_bin(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前时间，naive UTC；为空取真实当前时间，测试可注入
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """自动清理一轮到期回收站资料，逐份物理删除。
+
+    入参：session 会话、now 当前时间（测试注入用）。
+    返回值：统计字典 scanned 本轮扫到份数、purged 已物理
+    删除份数、failed 失败份数、releasedBytes 释放字节。
+    说明：到期口径 deleted_at 早于当前时间减保留天数；
+    单轮最多处理 RECYCLE_CLEANUP_BATCH_SIZE 份，单份失败
+    记日志不影响其他份，失败份下一轮巡检重试。
+    """
+    # 当前时间，注入优先
+    current = now or _now()
+    # 到期界限：删除时间早于此即保留期满
+    deadline = current - timedelta(days=_recycle_retention_days())
+    # 扫到期资料 ID，删除时间旧的先清，单轮限量
+    result = await session.execute(
+        select(Document.id)
+        .where(
+            Document.deleted_at.is_not(None),
+            Document.deleted_at < deadline,
+        )
+        .order_by(Document.deleted_at.asc())
+        .limit(RECYCLE_CLEANUP_BATCH_SIZE)
+    )
+    # 到期资料 ID 列表
+    document_ids = list(result.scalars().all())
+    # 本轮统计
+    stats = {
+        "scanned": len(document_ids),
+        "purged": 0,
+        "failed": 0,
+        "releasedBytes": 0,
+    }
+    # 逐份独立物理删除，单份失败不影响其他份
+    for document_id in document_ids:
+        try:
+            # 自动物理删除，方式记 auto、无操作人
+            released = await _purge_document(
+                session, document_id, None, None, None, "auto"
+            )
+            # 累计成功份数与释放字节
+            stats["purged"] += 1
+            stats["releasedBytes"] += released
+        except Exception:
+            # 回滚本份未提交事务，下一份继续、失败份下轮重试
+            await session.rollback()
+            # 累计失败份数并记日志
+            stats["failed"] += 1
+            logger.exception(
+                "回收站到期自动物理删除失败 documentId=%s", document_id
+            )
+    # 返回本轮统计
+    return stats
+
+
+async def run_recycle_cleanup_loop() -> None:
+    """回收站自动清理后台循环：启动先跑一轮，之后按间隔巡检。
+
+    入参：无。出参：无，进程存活期间常驻；单轮异常记日志
+    不退出循环。间隔取 DOCUMENT_RECYCLE_CLEANUP_INTERVAL_
+    SECONDS，默认每小时；多实例只在一台开启 worker。
+    """
+    # 会话工厂延迟导入，避免模块加载期循环依赖
+    from app.core.database import async_session_factory
+
+    # 周期清理
+    while True:
+        try:
+            async with async_session_factory() as session:
+                # 执行一轮到期清理
+                stats = await cleanup_expired_recycle_bin(session)
+                # 有到期资料才记日志，无事不刷屏
+                if stats["scanned"]:
+                    logger.info("回收站自动清理完成：%s", stats)
+        except asyncio.CancelledError:
+            # 进程关闭时退出循环
+            raise
+        except Exception:
+            # 单轮异常记日志，下一轮继续
+            logger.exception("回收站自动清理轮次失败")
+        # 睡一个巡检间隔，下限 60 秒防误配高频扫库
+        await asyncio.sleep(
+            max(
+                60,
+                settings.document_recycle_cleanup_interval_seconds
+                or 3600,
+            )
+        )

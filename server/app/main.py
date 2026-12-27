@@ -46,6 +46,8 @@ from app.modules.auth.router import router as auth_router
 from app.modules.automation.router import router as automation_router
 from app.modules.chat.router import router as chat_router
 from app.modules.knowledge.router import router as knowledge_router
+# 知识库业务层：回收站自动清理后台 worker
+from app.modules.knowledge import service as knowledge_service
 # MinerU 解析内部接口路由与后台 worker
 from app.modules.knowledge import parse_service
 from app.modules.knowledge.parse_router import router as parse_internal_router
@@ -89,12 +91,14 @@ async def lifespan(
     # FastAPI 应用实例
     _app: FastAPI,
 ):
-    """应用生命周期：启动解析巡检与摘要 worker，关闭时取消。
+    """应用生命周期：启动后台 worker，关闭时取消。
 
     入参：_app 应用实例。出参：异步上下文，yield 前启动
     后台任务、yield 后取消。PARSE_WORKER_ENABLED 关闭时
-    不启动（多实例只开一台）；worker 异常不阻断主服务，
-    存量 queued 任务由巡检启动恢复派发。
+    不启动解析巡检与摘要 worker，DOCUMENT_RECYCLE_WORKER_
+    ENABLED 关闭时不启动回收站自动清理（多实例只开一台）；
+    worker 异常不阻断主服务，存量 queued 任务由巡检启动
+    恢复派发，到期回收站资料由清理 worker 物理删除。
     """
     # 后台任务列表，关闭时逐个取消
     tasks: list[asyncio.Task] = []
@@ -104,6 +108,14 @@ async def lifespan(
         # 摘要循环后台补图片表格摘要
         tasks.append(asyncio.create_task(parse_service.run_summary_loop()))
         logger.info("解析巡检与摘要 worker 已启动")
+    if settings.document_recycle_worker_enabled:
+        # 回收站清理循环：启动先跑一轮，之后按间隔巡检到期资料
+        tasks.append(
+            asyncio.create_task(
+                knowledge_service.run_recycle_cleanup_loop()
+            )
+        )
+        logger.info("回收站自动清理 worker 已启动")
     try:
         # 应用运行期间挂起
         yield

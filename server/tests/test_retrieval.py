@@ -439,6 +439,70 @@ class RetrievalPureTest(unittest.TestCase):
             ["S7-1200 工作存储器 25KB"], question,
         )
         self.assertEqual(plain, "工作存储器 25KB。")
+        # 实测串错（2026-12-28）：摘要「分别为」列举曾把
+        # 1214C（实际 50KB）补到 25KB 上；非表格文本不作
+        # 归属依据，只认表格同列确证的 1211C、1212C
+        summary = (
+            "S7-1200 CPU 1211C、1212C、1214C 工作存储器"
+            "分别为 25KB、25KB、50KB"
+        )
+        strict = qualify_numeric_claims(
+            "S7-1200 CPU 的工作存储器容量为 25 KB。[4]",
+            evidence + [
+                "S7-1200入门指南.PDF第6页| 特征 | CPU 1211C |\n"
+                "|---|---|\n| 工作存储器 | 25 KB |",
+                summary,
+            ],
+            question,
+        )
+        self.assertIn("25 KB（1211C、1212C）", strict)
+        self.assertNotIn("1214C", strict)
+        # 只有摘要列举、无表格确证时不补，不猜
+        summary_only = qualify_numeric_claims(
+            "S7-1200 工作存储器 25KB。", [summary], question,
+        )
+        self.assertEqual(
+            summary_only, "S7-1200 工作存储器 25KB。")
+        # HTML 表格（MinerU 常见输出）同列确证，多列不串列
+        html = qualify_numeric_claims(
+            "S7-1200 工作存储器 25KB。",
+            [
+                "S7-1200<table><tr><th>特征</th><th>1211C</th>"
+                "<th>1212C</th><th>1214C</th></tr>"
+                "<tr><td>工作存储器</td><td>25KB</td>"
+                "<td>25KB</td><td>50KB</td></tr></table>",
+            ],
+            question,
+        )
+        self.assertIn("25KB（1211C、1212C）", html)
+        self.assertNotIn("1214C", html)
+        # 无分隔行、表头格多型号、首列格多型号、错行数值
+        # 都属不确定，一律不补
+        for uncertain in (
+            "S7-1200| 特征 | CPU 1212C |\n"
+            "| 工作存储器 | 25 KB |",
+            "S7-1200| 特征 | 1211C 1214C |\n"
+            "|---|---|\n| 工作存储器 | 25 KB |",
+            "S7-1200| 型号 | 工作存储器 |\n"
+            "|---|---|\n| 1211C、1214C | 25 KB |",
+            "S7-1200| 特征 | CPU 1214C |\n"
+            "|---|---|\n| 电源电压 | 25 KB |",
+        ):
+            kept_uncertain = qualify_numeric_claims(
+                "S7-1200 CPU 的工作存储器容量为 25 KB。",
+                [uncertain], question,
+            )
+            self.assertNotIn("（", kept_uncertain)
+        # 行首列单型号同行确证可补
+        row_first = qualify_numeric_claims(
+            "S7-1200 工作存储器 25KB。",
+            [
+                "S7-1200| 型号 | 工作存储器 |\n"
+                "|---|---|\n| 1212C | 25 KB |",
+            ],
+            question,
+        )
+        self.assertIn("25KB（1212C）", row_first)
 
     def test_knowledge_prompt_lists_all_and_cites(self):
         """提示词要求分型号列全、逐行标注引用。"""

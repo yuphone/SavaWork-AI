@@ -746,20 +746,114 @@ def _specific_model_tokens(
 
 
 def _table_models_for_claim(
-    # 证据片段原文，可能含 Markdown 表格
+    # 证据片段原文，可能含 Markdown 或 HTML 表格
     fragment: str,
     # 数值声明在片段中的起始位置
     claim_start: int,
-) -> list[str]:
-    """从 Markdown 表格结构找数值所属型号。
+) -> tuple[list[str], str]:
+    """从表格结构找数值所属型号，只认同列/同行确证。
 
     入参：fragment 证据片段、claim_start 数值位置。返回值：
-    型号原文列表。两种表形都认：型号在表头列、数值在
-    同列行内（多型号多列规格表按列对齐，不串列）；型号
-    在同一行首列、数值在同行后列。非表格片段返回空，
-    由调用方走就近型号兜底。不含任何领域词表。
+    (型号原文列表, 数值所在行与表头的上下文文本)。只认两种
+    确证表形：型号在表头同列、数值在该列数据行；型号在
+    数据行首列、数值在同行后列。Markdown 表必须有分隔行
+    且表头、分隔行、数据行列数一致；HTML 表（MinerU 常见
+    输出）表头行与数据行列数一致。表头格或首列格含多个
+    型号、表头与首列型号冲突、列数不一致、数值不在表格
+    数据行内，一律返回空表示不确定，调用方不补型号。
+    实测教训（2026-12-28）：摘要文本「1211C、1212C、
+    1214C 工作存储器分别为 25KB、25KB、50KB」曾被就近
+    型号簇把三个型号全补到 25KB 上，1214C 实际 50KB，
+    串错严重；故非表格文本一律不作型号归属依据。不含
+    任何领域词表，换资料领域不改代码。
     """
-    # 逐行计算偏移，定位数值所在行
+    # 型号格确证判定：格内恰好一个具体型号才算确证，
+    # 多个型号同格无法判定数值归谁，返回 None 表不确定
+    def _cell_model(
+        # 单元格原文
+        cell: str,
+    ) -> str | None:
+        """取单元格内唯一具体型号。
+
+        入参：cell 单元格文本。返回值：唯一型号原文；
+        无型号返回空串，多个型号返回 None 表不确定。
+        """
+        tokens = [
+            token for _s, _e, token in _specific_model_tokens(cell)
+        ]
+        if len(tokens) > 1:
+            return None
+        return tokens[0] if tokens else ""
+
+    # 表头同列与行首列两路合并：任一路不确定或两路冲突
+    # 都判不确定不补，宁可不补不可串错
+    def _merge_models(
+        # 表头同列格文本
+        header_cell: str,
+        # 数据行首列格文本，数值在首列时传空串
+        first_cell: str,
+    ) -> list[str]:
+        """合并表头同列与行首列的型号确证结果。
+
+        入参：header_cell 表头同列格、first_cell 行首列格。
+        返回值：确证型号列表，不确定或冲突返回空列表。
+        """
+        header_model = _cell_model(header_cell)
+        first_model = _cell_model(first_cell)
+        if header_model is None or first_model is None:
+            return []
+        models = [m for m in (header_model, first_model) if m]
+        if len(models) == 2 and _compact_entity(models[0]) \
+                != _compact_entity(models[1]):
+            return []
+        return models[:1]
+
+    # HTML 表格：MinerU 表格元素常以 <table> 输出，逐行
+    # 逐格定位数值所在格，表头取第一行
+    if "<tr" in fragment.lower():
+        # 全部行与其单元格（格内文本起止位置与原文）
+        html_rows: list[list[tuple[int, int, str]]] = []
+        for row_match in re.finditer(
+            r"<tr\b[^>]*>(.*?)</tr>", fragment, re.I | re.S
+        ):
+            cells = [
+                (
+                    row_match.start(1) + cell_match.start(1),
+                    row_match.start(1) + cell_match.end(1),
+                    re.sub(r"<[^>]+>", "", cell_match.group(1)),
+                )
+                for cell_match in re.finditer(
+                    r"<t[dh]\b[^>]*>(.*?)</t[dh]>",
+                    row_match.group(1), re.I | re.S,
+                )
+            ]
+            if cells:
+                html_rows.append(cells)
+        # 定位数值所在行列，数值不在任一格内即不确定
+        for row_index, cells in enumerate(html_rows):
+            for column, (cell_start, cell_end, _text) in \
+                    enumerate(cells):
+                if not cell_start <= claim_start < cell_end:
+                    continue
+                # 数值在表头行或列数不一致（疑似合并单元格）
+                # 都无法确证归属，不补
+                if row_index == 0 or len(cells) != len(html_rows[0]):
+                    return [], ""
+                header_cell = html_rows[0][column][2]
+                first_cell = cells[0][2] if column > 0 else ""
+                row_context = " ".join(
+                    text for index, (_s, _e, text) in enumerate(cells)
+                    if index != column
+                ) + " " + " ".join(
+                    # 表头数值列本身常是指标名（如工作存储器），
+                    # 一并作行上下文核对
+                    text for _s, _e, text in html_rows[0]
+                )
+                return _merge_models(header_cell, first_cell), \
+                    row_context
+        return [], ""
+
+    # Markdown 表格：逐行计算偏移，定位数值所在行
     lines = fragment.splitlines(keepends=True)
     offset = 0
     row_index = -1
@@ -770,42 +864,73 @@ def _table_models_for_claim(
             break
         offset += len(line)
     if row_index < 0 or "|" not in lines[row_index]:
-        return []
+        return [], ""
+    # 表格块：数值行上下连续含竖线的行，块外文本不算表内
+    block_start = row_index
+    while block_start > 0 and "|" in lines[block_start - 1]:
+        block_start -= 1
+    block_end = row_index
+    while block_end + 1 < len(lines) \
+            and "|" in lines[block_end + 1]:
+        block_end += 1
+    # 分隔行取数值行上方最近一行，表头紧贴其上；多表
+    # 粘连时按最近分隔行分段，无分隔行结构不可信不补
+    def _is_separator(
+        # 待判行原文
+        line: str,
+    ) -> bool:
+        """判一行是否为 Markdown 表格分隔行。
+
+        入参：line 行原文。返回值：各格均为横线加可选
+        对齐冒号时 True。
+        """
+        cells = [cell.strip() for cell in line.strip().split("|")]
+        cells = [cell for cell in cells if cell]
+        return bool(cells) and all(
+            re.fullmatch(r":?-{1,}:?", cell) for cell in cells
+        )
+
+    separators = [
+        index for index in range(block_start, row_index)
+        if _is_separator(lines[index])
+    ]
+    if not separators:
+        return [], ""
+    separator_index = separators[-1]
+    # 表头须紧贴分隔行上方且本身不是分隔行
+    if separator_index - 1 < block_start \
+            or _is_separator(lines[separator_index - 1]):
+        return [], ""
+    header_cells = lines[separator_index - 1].split("|")
+    row_cells = lines[row_index].split("|")
+    separator_cells = lines[separator_index].split("|")
+    # 列数不一致说明表格结构已损坏或合并单元格，不补
+    if not len(header_cells) == len(row_cells) \
+            == len(separator_cells):
+        return [], ""
     # 数值所在单元格序号：按竖线切分后逐格累加长度定位
-    cells = lines[row_index].split("|")
-    column = 0
+    column = -1
     cursor = row_offset
-    for index, cell in enumerate(cells):
+    for index, cell in enumerate(row_cells):
         if cursor <= claim_start < cursor + len(cell) + 1:
             column = index
             break
         cursor += len(cell) + 1
-    models: list[str] = []
-    # 同行数值格之前的单元格：行首型号形
-    for cell in cells[:column]:
-        models.extend(
-            token for _s, _e, token in _specific_model_tokens(cell)
-        )
-    # 表头同列：向上找分隔行（|---|---|），其上一行是表头；
-    # 无分隔行时取数值行上方第一个表格行作表头
-    header_cells: list[str] = []
-    for index in range(row_index - 1, -1, -1):
-        if "|" not in lines[index]:
-            continue
-        if re.fullmatch(r"[|:\-\s]+", lines[index].strip()):
-            if index > 0 and "|" in lines[index - 1]:
-                header_cells = lines[index - 1].split("|")
-            break
-        header_cells = lines[index].split("|")
-    if column < len(header_cells):
-        models.extend(
-            token
-            for _s, _e, token in _specific_model_tokens(
-                header_cells[column]
-            )
-        )
-    return models
-
+    if column < 0:
+        return [], ""
+    # 首列序号：行首竖线切出的空串不算首列
+    first_column = 1 if row_cells and not row_cells[0].strip() else 0
+    header_cell = header_cells[column]
+    first_cell = row_cells[first_column] \
+        if column > first_column else ""
+    row_context = " ".join(
+        cell for index, cell in enumerate(row_cells)
+        if index != column
+    ) + " " + " ".join(
+        # 表头数值列本身常是指标名，一并作行上下文核对
+        cell for cell in header_cells
+    )
+    return _merge_models(header_cell, first_cell), row_context
 
 def qualify_numeric_claims(
     # 模型回答正文，可能数值未写明对应型号
@@ -824,11 +949,12 @@ def qualify_numeric_claims(
     以偏概全。提示词已要求列全，但小模型仍漏写，故在
     落库前做确定性后处理，不靠重答碰运气：数值句若已
     含具体型号（问题点名的系列名不算，如 S7-1200）则
-    不动；否则到证据中找与该数值同表同列、同行或就近
-    共现的型号，补成「25 KB（1212C）」。同一数值在多个
-    型号下都成立时逐个列出（1211C、1212C）。找不到候选
-    型号、候选过多（超过 6 个疑似整表罗列）时原样保留，
-    不猜。型号从证据原文抽取、无领域词表，换医学、法律
+    不动；否则只按证据表格同列/同行确证找所属型号，
+    补成「25 KB（1212C）」。同一数值在多个型号下都
+    成立时逐个列出（1211C、1212C）。非表格文本（摘要
+    「分别为」列举等）、结构不完整或归属不确定时原样
+    保留不补，宁可不补不可串错；候选过多（超过 6 个
+    疑似整表罗列）同样不补。型号从证据原文抽取、无领域词表，换医学、法律
     等资料同法适用；补出的型号随后仍过数字型号校验，
     串型号会被校验拦下走重答/挽救。
     """
@@ -852,7 +978,6 @@ def qualify_numeric_claims(
         scoped_evidence = list(evidence_texts)
     if not scoped_evidence:
         return content
-    scoped_lower = "\n".join(scoped_evidence).lower()
 
     def _candidates(
         # 回答数值声明
@@ -862,7 +987,7 @@ def qualify_numeric_claims(
         # 回答句中已出现的型号压紧形态集合
         present: set[str],
     ) -> list[str]:
-        """找证据中与数值声明同表/就近共现的型号候选。
+        """找证据表格中与数值声明同列/同行确证的型号候选。
 
         入参：claim 数值声明、checkable 上下文关键词、
         present 句中已有型号。返回值：型号原文列表，
@@ -888,37 +1013,29 @@ def qualify_numeric_claims(
                     )
                     if hits < min(2, len(checkable)):
                         continue
-                # 表格结构优先：同列/同行型号最可靠
-                models = _table_models_for_claim(
+                # 只认表格同列/同行确证：非表格文本的就近
+                # 共现不作归属依据（摘要「分别为」列举曾把
+                # 1214C 串到 25KB 上），不确定不补
+                models, row_context = _table_models_for_claim(
                     fragment, allowed["start"]
                 )
                 if not models:
-                    # 就近兜底：数值前最近的型号簇，如
-                    # 「1211C/1212C为25KB」两型号都算；
-                    # 簇内间隔只许分隔符与系词，间隔含
-                    # 其它数值说明是上一条声明的型号，停
-                    preceding = [
-                        item
-                        for item in _specific_model_tokens(fragment)
-                        if item[1] <= allowed["start"]
-                        and allowed["start"] - item[1] <= 800
-                    ]
-                    cluster: list[str] = []
-                    boundary = allowed["start"]
-                    for start, end, token in reversed(preceding):
-                        gap = fragment[end:boundary]
-                        if cluster and not re.fullmatch(
-                            r"[\s/、,，和与及或为是：:]*", gap
-                        ):
-                            break
-                        if not cluster and len(gap) > 800:
-                            break
-                        cluster.append(token)
-                        boundary = start
-                        # 簇向左延伸只认紧邻分隔的型号
-                        if len(cluster) >= 6:
-                            break
-                    models = list(reversed(cluster))
+                    continue
+                # 行上下文须与声明句谈同一指标：数值所在行
+                # 与表头（除数值格外）至少命中一个可核对词，
+                # 防同表错行数值借型号；对不上不补
+                # 指标词优先认中文词，cpu 这类拉丁泛词在表头
+                # 型号格里也会出现，不能算谈同一指标
+                indicator_words = [
+                    word for word in checkable
+                    if any("\u4e00" <= char <= "\u9fff"
+                           for char in word)
+                ] or list(checkable)
+                if indicator_words and not any(
+                    word in row_context.lower()
+                    for word in indicator_words
+                ):
+                    continue
                 for token in models:
                     compact = _compact_entity(token)
                     # 问题点名的系列名（如 S7-1200）不是具体
@@ -973,11 +1090,9 @@ def qualify_numeric_claims(
         if not claims:
             pieces.append(sentence)
             continue
-        checkable = {
-            word
-            for word in _claim_context_keywords(sentence)
-            if word in scoped_lower
-        }
+        # 指标词不按证据过滤：证据里没有指标词说明该数值
+        # 行谈的不是同一指标，不能只剩 cpu 等泛词放行
+        checkable = _claim_context_keywords(sentence)
         # 自后向前插入限定，前面的声明位置不受影响
         qualified = sentence
         for claim in reversed(claims):

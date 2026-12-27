@@ -1194,6 +1194,53 @@ async def _vector_search(
     return await asyncio.to_thread(_search_sync)
 
 
+# 重排序单条候选送模型的最大字符数：候选原文供引用不截断，
+# 送精排只取前段判相关性，避免单条超模型上下文导致整批 400
+RERANK_DOCUMENT_MAX_CHARS = 1200
+# 重排序单批候选数：40 条整批一请求时任一条超长或整批超时
+# 会全批降级，分小批并行后单批失败不拖垮其余批次
+RERANK_BATCH_SIZE = 8
+
+
+def rerank_document_text(
+    # 候选索引文本，可能很长
+    text: str,
+    # 送重排序模型的最大字符数
+    max_chars: int = RERANK_DOCUMENT_MAX_CHARS,
+) -> str:
+    """截断送重排序模型的候选文本，原文引用不受影响。
+
+    入参：text 候选索引文本、max_chars 上限字符数。
+    返回值：不超过上限的文本；章节路径在文本前部，截断
+    后仍保留主题信息判相关性。
+    """
+    # 空文本原样返回，调用方候选本就有文本
+    if not text:
+        return ""
+    # 超限只取前段，防单条超过重排序模型上下文整批被拒
+    return text[:max_chars]
+
+
+def rerank_batches(
+    # 候选命中字典列表
+    candidates: list[dict],
+    # 单批候选数
+    batch_size: int = RERANK_BATCH_SIZE,
+) -> list[list[dict]]:
+    """把重排序候选切小批，单批失败不拖垮整批精排。
+
+    入参：candidates 候选、batch_size 单批条数。
+    返回值：候选子列表的列表，保持原融合序切分。
+    """
+    # 批大小至少 1，防配置误传 0 死循环
+    size = max(1, batch_size)
+    # 按原序切分，批内 index 回填时以批为单位对齐
+    return [
+        candidates[start:start + size]
+        for start in range(0, len(candidates), size)
+    ]
+
+
 async def _rerank(
     # 数据库会话
     session: AsyncSession,
@@ -1206,10 +1253,20 @@ async def _rerank(
 
     入参：session、query、candidates。
     返回值：(排序后候选, 是否精排生效)；无公司指定重
-    排序模型或服务不可达返回原序与 False，界面明示。
+    排序模型或全部批次失败返回原序与 False，界面明示。
+    候选分小批并行、单条文本截断后送模型，单批失败只
+    丢该批并记日志原因，其余批次分数照常精排，避免
+    一条超长候选或整批超时导致全部降级答非所问。
     """
     model = await pick_company_model(session, "reranker")
-    if model is None or not candidates:
+    if model is None:
+        # 登记缺失与服务故障分开记日志，排查先看模型登记
+        logger.warning(
+            "重排序未生效：未找到公司指定重排序模型，"
+            "请核对企业模型登记类型与公司指定标记"
+        )
+        return candidates, False
+    if not candidates:
         return candidates, False
     try:
         # 地址复检入参为模型行，内部按 scope 分口径
@@ -1218,6 +1275,23 @@ async def _rerank(
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+    except Exception as exc:
+        # 地址或 Key 配置问题同样透明降级，日志记类型不记密钥
+        logger.warning(
+            "重排序配置不可用，透明降级融合序：%s",
+            type(exc).__name__,
+        )
+        return candidates, False
+
+    async def _rerank_batch(
+        # 本批候选子列表
+        batch: list[dict],
+    ) -> list[dict]:
+        """单批重排序打分，失败抛异常由调用方记日志。
+
+        入参：batch 本批候选。返回值：带相关性分的候选
+        列表；HTTP 错误、超时与空结果都抛异常，不静默。
+        """
         async with httpx.AsyncClient(
             timeout=settings.retrieval_model_timeout_seconds
         ) as client:
@@ -1226,29 +1300,64 @@ async def _rerank(
                 json={
                     "model": model.model_name,
                     "query": query,
-                    "documents": [item["text"] for item in candidates],
+                    # 单条截断防超上下文整批被拒，原文不改
+                    "documents": [
+                        rerank_document_text(item["text"])
+                        for item in batch
+                    ],
                 },
                 headers=headers,
             )
             response.raise_for_status()
             data = response.json()
-        # 按相关性分数重排并回填
-        ranked: list[dict] = []
+        # 按批内 index 回填相关性分数
+        scored: list[dict] = []
         for item in data.get("results") or []:
             index = item.get("index")
-            if isinstance(index, int) and 0 <= index < len(candidates):
-                candidate = dict(candidates[index])
-                candidate["score"] = float(item.get("relevance_score") or 0)
-                ranked.append(candidate)
-        if not ranked:
-            return candidates, False
-        ranked.sort(key=lambda item: item["score"], reverse=True)
-        return ranked, True
-    except Exception:
-        # 透明降级：融合序继续，调用方明示精排未生效
-        logger.warning("重排序不可达，透明降级融合序")
-        return candidates, False
+            if isinstance(index, int) and 0 <= index < len(batch):
+                candidate = dict(batch[index])
+                candidate["score"] = float(
+                    item.get("relevance_score") or 0
+                )
+                scored.append(candidate)
+        if not scored:
+            # 空结果按失败处理，日志能区分接口形态异常
+            raise ValueError("rerank results empty")
+        return scored
 
+    # 小批并行送模型，return_exceptions 让单批失败不取消其余批
+    batches = rerank_batches(candidates)
+    results = await asyncio.gather(
+        *(_rerank_batch(batch) for batch in batches),
+        return_exceptions=True,
+    )
+    # 汇总成功批次，失败批次记原因：状态码或异常类型与规模，
+    # 只记计数不记问题与资料正文
+    ranked: list[dict] = []
+    for batch, result in zip(batches, results):
+        if isinstance(result, Exception):
+            # HTTP 错误记状态码，超时与连接错误记异常类型
+            status = getattr(
+                getattr(result, "response", None), "status_code", None
+            )
+            logger.warning(
+                "重排序单批失败：type=%s status=%s batch=%s "
+                "maxChars=%s，其余批次继续精排",
+                type(result).__name__, status, len(batch),
+                max((len(item["text"]) for item in batch), default=0),
+            )
+            continue
+        ranked.extend(result)
+    if not ranked:
+        # 全部批次失败才整路降级，调用方明示精排未生效
+        logger.warning(
+            "重排序全部批次失败，透明降级融合序：candidates=%s",
+            len(candidates),
+        )
+        return candidates, False
+    # 跨批相关性分同口径，合并后统一降序
+    ranked.sort(key=lambda item: item["score"], reverse=True)
+    return ranked, True
 
 async def search_knowledge(
     # 数据库会话

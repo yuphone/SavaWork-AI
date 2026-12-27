@@ -9,6 +9,8 @@ from app.modules.knowledge.retrieval import (
     fuse_rankings,
     milvus_search_ef,
     prefilter_candidates,
+    rerank_batches,
+    rerank_document_text,
     salvage_grounded_answer,
     split_index_chunks,
     tokenize,
@@ -61,6 +63,21 @@ class RetrievalPureTest(unittest.TestCase):
         # 任意正数 k 都必须满足 Milvus 的 ef>k 硬约束
         for limit in (1, 40, 64, 80, 128, 500):
             self.assertGreater(milvus_search_ef(limit), limit)
+
+    def test_rerank_document_truncated_and_batched(self):
+        """重排序单条截断防超上下文，候选分小批防整批降级。"""
+        # 超长候选只截送模型文本，长度不超过上限
+        self.assertEqual(len(rerank_document_text("甲" * 5000)), 1200)
+        # 短文本原样保留
+        self.assertEqual(rerank_document_text("工作存储器"), "工作存储器")
+        # 40 条候选切 5 批、每批 8 条且不丢不重
+        candidates = [{"elementId": str(i)} for i in range(40)]
+        batches = rerank_batches(candidates)
+        self.assertEqual([len(batch) for batch in batches], [8] * 5)
+        self.assertEqual(
+            [item["elementId"] for batch in batches for item in batch],
+            [str(i) for i in range(40)],
+        )
 
     def test_prefilter_drops_irrelevant_candidates(self):
         """向量低且 BM25 弱的候选不送精排，字面强命中保留。"""

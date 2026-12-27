@@ -15,24 +15,43 @@ ping -c 3 10.66.0.1   # WireGuard 通腾讯云
 python3 --version; which uv || echo no-uv
 ```
 
-## 二、安装 vLLM（cu126 后端，版本锁死记录）
+## 二、安装 vLLM（锁 0.19.1 + cu126 后端）
+
+版本口径（2026-12-27 实测修正）：vLLM 自 0.20.0 起默认 wheel 改为
+CUDA 13.0 编译，`--torch-backend=cu126` 只换 PyTorch 后端、换不掉
+vLLM 本体二进制；驱动 560/CUDA 12.6 装最新版（实测 0.34.0）会在
+`vllm --version` 报 `libcudart.so.13: cannot open shared object file`。
+故锁 CUDA 13 默认化之前的最后一版 0.19.1（配 torch 2.10 cu126），
+不升驱动、不装 CUDA 13。已装坏的环境不要在原地降级，整目录重建。
 
 ```bash
 mkdir -p /data/models /data/vllm && cd /data/vllm
 # uv 未装才装（清华镜像）
 export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+export UV_LINK_MODE=copy   # /data 与缓存不同文件系统，免硬链接警告
 which uv || pip install uv -i https://pypi.tuna.tsinghua.edu.cn/simple
+# 若已按旧版装过最新 vLLM（报 libcudart.so.13），先整目录挪走重建：
+# deactivate; mv .venv .venv-cu13-broken
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-# 关键：驱动 560 只支持 CUDA 12.6，必须显式 cu126，不能默认（默认 cu128）
-uv pip install vllm --torch-backend=cu126
-uv pip install modelscope
-python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+# 关键：版本锁死 0.19.1 且显式 cu126，两者缺一不可
+# transformers 必须同锁 5.5.3（vLLM 0.19.1 发布时配套版）：不锁会装到
+# 最新版（实测 5.27.1），其 processor 新增 image_pad 校验，Qwen2.5-VL
+# 启动 profile dummy 阶段报 image_pad no images、EngineCore 起不来。
+# kernels 必须同锁 0.14.1：0.15 起 LayerRepository 强制要 version/revision，
+# transformers 5.5.3 的 hub_kernels 映射没传，import 即报 Either a revision
+# or a version must be specified（实测 kernels 0.19.3）；0.14.1 接受旧写法。
+uv pip install "vllm==0.19.1" "transformers==5.5.3" "kernels==0.14.1" --torch-backend=cu126
+uv pip install "modelscope==1.40.3"
+python -c "import torch, transformers, kernels; print(torch.__version__, torch.cuda.is_available(), transformers.__version__, kernels.__version__)"
 vllm --version
 uv pip freeze > /data/vllm/requirements-lock.txt   # 锁死记录，带回提交
 ```
 
-torch.cuda.is_available() 必须为 True，否则停下回报，不要硬上。
+验收：torch 应为 2.10.x+cu126 且 cuda True、transformers 输出 5.5.3、
+kernels 输出 0.14.1，
+`vllm --version` 输出 0.19.1 不报错；任一不符停下回报，不要硬上。确认无误后可删
+`.venv-cu13-broken` 释放磁盘。
 
 ## 三、下载权重（ModelScope）
 
@@ -53,6 +72,11 @@ ls /data/models/*/LICENSE 2>/dev/null; du -sh /data/models/*
 Embedding 12%、Reranker 12%，留余量防 OOM。API Key 三服务共用一个
 自设强随机串，只放命令与主服务配置，不进 Git、不贴聊天。
 
+生成模型Key
+```
+openssl rand -hex 32
+```
+
 窗口一 LLM 8300：
 
 ```bash
@@ -61,7 +85,8 @@ export VLLM_API_KEY=在此填自设强随机串
 vllm serve /data/models/Qwen2.5-VL-7B-Instruct-AWQ \
   --host 10.66.0.2 --port 8300 \
   --served-model-name savawork-llm \
-  --quantization awq --max-model-len 32768 \
+  --quantization awq --dtype float16 --max-model-len 32768 \
+  --limit-mm-per-prompt '{"image": 4, "video": 0}' \
   --gpu-memory-utilization 0.55 --max-num-seqs 4 \
   --api-key "$VLLM_API_KEY"
 ```
@@ -74,7 +99,8 @@ export VLLM_API_KEY=同上一个串
 vllm serve /data/models/Qwen3-Embedding-0.6B \
   --host 10.66.0.2 --port 8310 \
   --served-model-name savawork-embedding \
-  --task embed --gpu-memory-utilization 0.12 \
+  --runner pooling --max-model-len 8192 \
+  --gpu-memory-utilization 0.12 \
   --api-key "$VLLM_API_KEY"
 ```
 
@@ -86,22 +112,27 @@ export VLLM_API_KEY=同上一个串
 vllm serve /data/models/Qwen3-Reranker-0.6B \
   --host 10.66.0.2 --port 8320 \
   --served-model-name savawork-reranker \
-  --task score --gpu-memory-utilization 0.12 \
+  --runner pooling --max-model-len 8192 \
+  --hf-overrides '{"architectures": ["Qwen3ForSequenceClassification"], "classifier_from_token": ["no", "yes"], "is_original_qwen3_reranker": true}' \
+  --gpu-memory-utilization 0.12 \
   --api-key "$VLLM_API_KEY"
 ```
 
---task 参数名随 vLLM 版本可能变化（embed/score 或 pooling 任务），
-启动报错先看 `vllm serve --help | grep -i task`，按实际版本调整并回报。
+注：vLLM 0.19.1 已用 `--runner pooling` 替代旧 `--task embed/score`；
+Qwen3-Reranker 官方原版必须带上面的 `--hf-overrides` 转序列分类，
+否则按生成模型加载、/score 与 /rerank 不可用。LLM 限每请求最多 4 图、
+0 视频，防多图预留显存 OOM；摘要单图、聊天多图都在此限内。
 
 ## 五、健康检查
 
 GPU 机本机（另开窗口）：
 
 ```bash
+export VLLM_API_KEY=同启动时的串   # 新窗口变量不共享，先填
 nvidia-smi   # 记录三服务+MinerU 显存峰值
-curl -s http://10.66.0.2:8300/v1/models -H "Authorization: Bearer $VLLM_API_KEY"
-curl -s http://10.66.0.2:8310/v1/models -H "Authorization: Bearer $VLLM_API_KEY"
-curl -s http://10.66.0.2:8320/v1/models -H "Authorization: Bearer $VLLM_API_KEY"
+curl -s http://10.66.0.2:8300/v1/models -H "Authorization: Bearer $VLLM_API_KEY"   # LLM 大模型 Qwen2.5-VL-7B-Instruct-AWQ（savawork-llm）：视觉一体，聊天问答与图片/表格摘要生成
+curl -s http://10.66.0.2:8310/v1/models -H "Authorization: Bearer $VLLM_API_KEY"   # 向量模型 Qwen3-Embedding-0.6B（savawork-embedding）：文本向量化，语义路由与知识库检索召回
+curl -s http://10.66.0.2:8320/v1/models -H "Authorization: Bearer $VLLM_API_KEY"   # 重排序模型 Qwen3-Reranker-0.6B（savawork-reranker）：对召回结果按相关性打分排序
 ```
 
 腾讯云主服务机同样 curl 三地址（验证 WireGuard 链路），再测最小推理：
@@ -120,6 +151,30 @@ Reranker 一对打分。无 Key 调用应被拒。
 
 ## 七、故障对照
 
+- `libcudart.so.13` 找不到：装了 0.20+ 的 CUDA 13 本体 wheel，
+  按第二节整目录重建并锁 vllm==0.19.1，不要补装 CUDA 13 库硬凑。
+- `torch.bfloat16 is not supported for quantization method awq`：
+  AWQ 只支持 float16，LLM 启动命令必须带 `--dtype float16`
+  （第四节窗口一第 79 行）。
+- `Found 1 <|image_pad|> tokens in the text but no images were passed`
+  （Qwen2.5-VL 启动 profile dummy 阶段、EngineCore failed）：
+  transformers 版本太新（实测 5.27.1），与 vLLM 0.19.1 不兼容。
+  已装环境直接降级（清华镜像）后重跑启动命令，不用重建 venv。
+  注意 uv pip 默认不降级已装包：只写 `uv pip install "transformers==5.5.3"`
+  会静默保持新版（实测仍 5.27.1），必须加 `--reinstall-package`：
+  `export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`
+  `uv pip install --reinstall-package transformers "transformers==5.5.3"`
+  降完先验 `python -c "import transformers; print(transformers.__version__)"`
+  输出 5.5.3，再 freeze 更新锁文件、重跑启动命令。
+- `Either a revision or a version must be specified`
+  （transformers/integrations/hub_kernels.py import 阶段）：
+  kernels 太新（实测 0.19.3）。kernels 0.15 起 LayerRepository 强制
+  version/revision，transformers 5.5.3 的映射没传。降到 0.14.1
+  （接受旧写法），同样必须加 `--reinstall-package`：
+  `export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`
+  `uv pip install --reinstall-package kernels "kernels==0.14.1"`
+  降完验 `python -c "import kernels; print(kernels.__version__)"`
+  输出 0.14.1，再 freeze 更新锁文件、重跑启动命令。
 - torch.cuda False 或 CUDA 版本报错：装错后端，重装 cu126。
 - OOM：降 --gpu-memory-utilization 或 --max-model-len，先停摘要批处理。
 - 端口不通：查 wg0、服务是否绑 10.66.0.2、窗口是否还活着。

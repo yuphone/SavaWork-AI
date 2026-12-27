@@ -12,13 +12,15 @@ def model_type_from_params(
 ) -> str:
     """从 params 读取模型类型，历史缺省 chat。
 
-    入参：params 原始 JSON。返回值：chat 或 embedding；
-    只认显式 embedding，其余历史值统一 chat。
+    入参：params 原始 JSON。返回值：chat/embedding/reranker；
+    只认显式 embedding 与 reranker，其余历史值统一 chat。
     """
     # 非字典按历史模型处理
     values = params if isinstance(params, dict) else {}
-    # 显式 embedding 才算向量模型
-    return "embedding" if values.get("modelType") == "embedding" else "chat"
+    # 显式类型才算向量或重排序模型
+    if values.get("modelType") in ("embedding", "reranker"):
+        return values["modelType"]
+    return "chat"
 
 
 def embedding_dimensions_from_params(
@@ -44,7 +46,7 @@ def embedding_dimensions_from_params(
 def same_type_models(
     # 模型行列表，每行含 params 属性
     models: list,
-    # 目标类型 chat/embedding
+    # 目标类型 chat/embedding/reranker
     target_type: str,
 ) -> list:
     """筛同类型模型，默认隔离统一口径。
@@ -95,6 +97,22 @@ def embeddings_url(
     return base_url + "/embeddings"
 
 
+def rerank_url(
+    # 已校验归一化服务地址
+    base_url: str,
+) -> str:
+    """拼重排序接口地址，已完整时不重复拼。
+
+    入参：base_url 服务地址。返回值：完整 rerank 地址。
+    """
+    if base_url.endswith("/rerank"):
+        return base_url
+    for suffix in ("/chat/completions", "/embeddings"):
+        if base_url.endswith(suffix):
+            return base_url[: -len(suffix)] + "/rerank"
+    return base_url + "/rerank"
+
+
 def model_test_request(
     # 模型类型 chat/embedding
     target_type: str,
@@ -113,6 +131,13 @@ def model_test_request(
     matryoshka 裁剪维度，带 dimensions 会被 400 拒绝；在线
     供应商默认维度与配置一致时同样无需传。
     """
+    # 重排序模型走 rerank 最小打分
+    if target_type == "reranker":
+        return rerank_url(base_url), {
+            "model": model_name,
+            "query": "ping",
+            "documents": ["ping"],
+        }
     # 向量模型走 embeddings，请求体不带 dimensions
     if target_type == "embedding":
         # dimensions 参数保留入参兼容，本地校验在响应侧做
@@ -148,6 +173,14 @@ def model_test_response_ok(
     # 对话形态
     if target_type == "chat":
         return isinstance(data.get("choices"), list) and bool(data["choices"])
+    # 重排序形态：results 非空且带分数
+    if target_type == "reranker":
+        results = data.get("results")
+        return (
+            isinstance(results, list) and bool(results)
+            and isinstance(results[0], dict)
+            and isinstance(results[0].get("relevance_score"), (int, float))
+        )
     # 向量形态
     items = data.get("data")
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):

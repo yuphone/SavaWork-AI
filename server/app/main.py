@@ -50,6 +50,8 @@ from app.modules.knowledge.router import router as knowledge_router
 from app.modules.knowledge import service as knowledge_service
 # MinerU 解析内部接口路由与后台 worker
 from app.modules.knowledge import parse_service
+# 知识库检索：向量化 worker 与 Milvus 健康
+from app.modules.knowledge import retrieval
 from app.modules.knowledge.parse_router import router as parse_internal_router
 from app.modules.models.router import router as models_router
 from app.modules.notifications.router import router as notifications_router
@@ -108,6 +110,9 @@ async def lifespan(
         # 摘要循环后台补图片表格摘要
         tasks.append(asyncio.create_task(parse_service.run_summary_loop()))
         logger.info("解析巡检与摘要 worker 已启动")
+        # 向量化 worker：存量 ready 资料自动补索引
+        tasks.append(asyncio.create_task(retrieval.run_index_loop()))
+        logger.info("向量化索引 worker 已启动")
     if settings.document_recycle_worker_enabled:
         # 回收站清理循环：启动先跑一轮，之后按间隔巡检到期资料
         tasks.append(
@@ -287,6 +292,8 @@ async def health_check() -> dict[str, Any]:
     redis_ok = await check_redis()
     # 解析服务健康：连不上只标注不拖垮主服务健康口径
     parse_health = await parse_service.fetch_parse_service_health()
+    # Milvus 健康，检索不可用时明示不拖垮主服务
+    milvus_ok = await retrieval.milvus_health()
     # 两者都通才算 ok，否则 degraded
     overall = "ok" if (mysql_ok and redis_ok) else "degraded"
     # 组装健康状态响应，字段小驼峰与契约风格一致
@@ -295,6 +302,7 @@ async def health_check() -> dict[str, Any]:
         "mysql": "ok" if mysql_ok else "unavailable",
         "redis": "ok" if redis_ok else "unavailable",
         "parseService": "ok" if parse_health.get("ok") else "unavailable",
+        "milvus": "ok" if milvus_ok else "unavailable",
         "appName": settings.app_name,
         "env": settings.app_env,
     }

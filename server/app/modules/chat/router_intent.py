@@ -313,7 +313,7 @@ def route_intent(
         reasons.append("semantic_low_confidence_general")
         confidence = min(confidence, 0.62)
     # 未开通路线集合
-    unavailable = [route for route in routes if route in ("knowledge", "web", "tool")]
+    unavailable = [route for route in routes if route in ("web", "tool")]  # 知识库已开通
     policy = "knowledge_policy" in label_set
     # 报销流程等制度问题可能同时接近敏感资料标签；只有敏感分数
     # 明显高于制度分数时才按敏感资料拦截，否则保留通用回答选项。
@@ -324,29 +324,13 @@ def route_intent(
     )
     general = "general" in label_set
 
-    # 附件加知识库：先澄清只分析附件，避免只看附件下完整结论
+    # 附件加知识库：两路证据汇合后生成
     if "attachment" in routes and "knowledge" in routes:
         return RouteDecision(
-            primary="attachment", routes=routes, confidence=confidence,
-            availability="needs_confirmation", action="waiting_confirmation",
-            unavailable_routes=["knowledge"], reason_codes=reasons,
-            status_label="企业知识库问答尚未开通",
-            confirmation=_confirmation(
-                "企业知识库问答尚未开通，暂时不能把附件与公司制度完整核对。是否只分析附件本身？",
-                [
-                    {
-                        "id": "attachment_only",
-                        "label": "只分析附件",
-                        "description": "只看本次附件，不代表已核对公司制度",
-                    },
-                    {
-                        "id": "answer_general",
-                        "label": "按通用知识回答",
-                        "description": "通用信息，不是公司规定",
-                    },
-                ],
-            ),
-            notice="企业知识库问答尚未开通。",
+            primary="knowledge", routes=routes, confidence=confidence,
+            availability="available", action="model",
+            unavailable_routes=unavailable, reason_codes=reasons,
+            status_label="正在查企业资料",
         )
 
     # 用户提到附件但本条消息没有附件：明确请上传，不能假装已看到
@@ -354,11 +338,11 @@ def route_intent(
         return RouteDecision(
             primary="attachment", routes=["attachment"] + (["knowledge"] if "knowledge" in routes else []),
             confidence=confidence, availability="needs_confirmation",
-            action="waiting_confirmation", unavailable_routes=["knowledge"] if "knowledge" in routes else [],
+            action="waiting_confirmation", unavailable_routes=[],
             reason_codes=reasons + ["attachment_referenced_but_missing"],
             status_label="等待上传附件",
             confirmation=_confirmation(
-                "这条消息还没有附件，企业知识库问答也尚未开通。请先上传附件；上传后我可以只分析附件本身，暂时不能完整核对公司制度。",
+                "这条消息还没有附件，请先上传附件；上传后我可以结合企业资料核对。",
                 [
                     {
                         "id": "answer_general",
@@ -370,48 +354,19 @@ def route_intent(
             notice="尚未收到附件，也没有查询公司内部资料。",
         )
 
-    # 敏感内部资料：不给通用回答选项，不查询不外发
-    if sensitive:
-        return RouteDecision(
-            primary="knowledge", routes=routes, confidence=confidence,
-            availability="not_available", action="unavailable",
-            unavailable_routes=unavailable, reason_codes=reasons,
-            status_label="企业知识库问答尚未开通",
-            notice="企业知识库问答尚未开通，本次没有查询公司内部资料，也不会用通用答案冒充内部数据。",
-        )
-
-    # 制度流程类知识库问题：未开通时可选择通用回答
-    if routes == ["knowledge"] and policy:
-        return RouteDecision(
-            primary="knowledge", routes=routes, confidence=confidence,
-            availability="needs_confirmation", action="waiting_confirmation",
-            unavailable_routes=["knowledge"], reason_codes=reasons,
-            status_label="企业知识库问答尚未开通",
-            confirmation=_confirmation(
-                "这涉及公司内部规定。企业知识库问答尚未开通，是否按通用知识回答？",
-                [
-                    {
-                        "id": "answer_general",
-                        "label": "按通用知识回答",
-                        "description": "通用信息，不是公司规定",
-                    },
-                ],
-            ),
-            notice="企业知识库问答尚未开通。",
-        )
-
-    # 知识库组合其他未开通路线：整体不调用模型冒充
+    # 知识库路线已开通：权限前置过滤后检索生成，敏感资料无权不进上下文
     if "knowledge" in routes:
-        notice = "企业知识库问答尚未开通，本次没有查询公司内部资料，也不会用通用答案冒充公司规定。"
+        # 组合联网或工具未开通时明示，知识库部分正常检索
+        notice = ""
         if "web" in routes:
-            notice += "联网搜索也尚未开通，本次没有联网查询最新信息。"
+            notice += "联网搜索尚未开通，本次只查企业资料。"
         if "tool" in routes:
-            notice += "任务工具也尚未开通，本次没有执行外部动作。"
+            notice += "任务工具尚未开通，本次没有执行外部动作。"
         return RouteDecision(
             primary="knowledge", routes=routes, confidence=confidence,
-            availability="not_available", action="unavailable",
+            availability="available", action="model",
             unavailable_routes=unavailable, reason_codes=reasons,
-            status_label="企业知识库问答尚未开通", notice=notice,
+            status_label="正在查企业资料", notice=notice,
         )
 
     # 联网加工具组合：两项均未开通，整体不调用普通模型冒充

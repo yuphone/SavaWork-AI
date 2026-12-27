@@ -59,8 +59,10 @@ cat > /etc/docker/daemon.json <<'EOF'
 }
 EOF
 systemctl enable --now docker   # 开机自启并立即启动
-docker info | grep -A2 "Registry Mirrors"   # 确认加速地址已生效
+docker info | grep -A2 "Registry Mirrors"   # 必须能看到加速地址；无输出说明配置没生效，先别拉镜像
 ```
+
+实测坑（2026-12-28）：从聊天或文档复制命令时，引号可能被替换成中文弯引号，daemon.json 写进去的是弯引号，Docker 读不进去、镜像加速不生效，拉 milvusdb 镜像直连 Docker Hub 超时。写入后先 `cat /etc/docker/daemon.json` 检查全部为英文直引号，再用上面的 grep 确认 `Registry Mirrors` 有输出；不对就按本节命令整段重写文件并 `systemctl restart docker`。
 
 - `registry-mirrors`：Docker Hub 镜像加速，拉 milvusdb 镜像走国内缓存。加速地址可能失效，失效时换一个可用的并重启 Docker。注意 etcd 镜像在 quay.io，不走此加速，拉取慢时见第七节故障对照。
 - `data-root`：镜像与容器数据放 `/data/docker`，不占系统盘。
@@ -74,6 +76,7 @@ docker info | grep -A2 "Registry Mirrors"   # 确认加速地址已生效
 
 ```bash
 mkdir -p /data/milvus/etcd /data/milvus/minio /data/milvus/milvus
+chmod -R 777 /data/milvus   # 必须执行：容器内进程非 root，目录权限不放开 standalone 建子目录报 permission denied 并反复重启（2026-12-28 实测）
 cat > /data/milvus/docker-compose.yml <<'EOF'
 # SavaWork Milvus Standalone：etcd 存元数据、MinIO 存数据文件、standalone 是向量数据库本体
 services:
@@ -195,7 +198,9 @@ curl -s -X POST http://10.66.0.2:19530/v2/vectordb/collections/list -H "Content-
 | 现象 | 原因与处理 |
 | --- | --- |
 | `docker compose up` 拉 etcd 镜像超时 | etcd 在 quay.io，不走 Docker Hub 加速。重试几次；仍不行换时段或给 Docker 配代理，不要改镜像版本绕过 |
-| standalone 反复重启，日志报连不上 etcd/minio | 先 `docker compose ps` 看 etcd、minio 是否 healthy；再看两处 MinIO 密码是否一致；数据目录权限是否为 root 可写 |
+| 拉 milvusdb 镜像直连 Docker Hub 超时（`dial tcp ... registry-1.docker.io ... i/o timeout`） | 镜像加速没生效，多半是 daemon.json 里混入中文弯引号。`cat /etc/docker/daemon.json` 检查引号，整段重写为英文直引号，`systemctl restart docker` 后 `docker info \| grep -i -A3 mirror` 必须看到加速地址，再重新 `docker compose up -d`（2026-12-28 实测） |
+| standalone 反复重启，日志 `failed to mkdir ... permission denied` | 数据目录权限没放开。执行 `chmod -R 777 /data/milvus` 后 `docker compose up -d`，等约 1 分钟 healthz 返回 OK（2026-12-28 实测） |
+| standalone 反复重启，日志报连不上 etcd/minio | 先 `docker compose ps` 看 etcd、minio 是否 healthy；再看两处 MinIO 密码是否一致 |
 | healthz 长时间不返回 OK | 首次启动需 1～3 分钟；超过看 `docker compose logs standalone` 尾部报错，常见为内存不足或数据目录不可写 |
 | 腾讯云 curl 超时，GPU 机本地正常 | 查 WireGuard：两端 `wg show` 握手时间、腾讯云 ping 10.66.0.2；再确认 compose 端口绑定写的是 10.66.0.2 而非 127.0.0.1 |
 | 端口被占用 | `ss -tlnp \| grep -E '19530\|9091'` 看占用进程，确认不是旧 Milvus 容器残留 |

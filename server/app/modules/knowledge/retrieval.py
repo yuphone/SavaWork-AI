@@ -1,0 +1,920 @@
+"""知识库检索接入（knowledge.retrieval）。
+
+依据 docs/serve/retrieval-plan.md 六项拍板：Milvus 单独服务放
+GPU 机、BM25 进程内 rank-bm25 加 jieba、重排序透明降级、
+双路各召回 40 精排取 8、语义缓存本期不做、重排序模型域
+登记。MySQL 为唯一事实来源，Milvus 与 BM25 为可重建派生
+索引；权限过滤在召回层前置，无权内容不进大模型上下文；
+表格图片摘要供检索、原件供引用。Neo4j 本期不用。
+"""
+
+# asyncio：同步 Milvus SDK 放线程池、worker 循环
+import asyncio
+# logging：检索与索引日志只记标识与计数，不记资料正文与密钥
+import logging
+# re：引用编号校验与分词兜底
+import re
+# datetime/timezone：UTC 时间
+from datetime import datetime, timezone
+
+# httpx：向量与重排序模型 HTTP 调用
+import httpx
+# SQLAlchemy 查询与更新
+from sqlalchemy import func, select, update
+# SQLAlchemy 异步会话类型
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# 全局配置：Milvus 地址与检索参数
+from app.core.config import get_settings
+# 数据库会话工厂，worker 独立短事务
+from app.core.database import async_session_factory
+# 账号域用户模型，判权入参类型
+from app.modules.auth.models import User
+# 本域数据模型
+from app.modules.knowledge.models import (
+    Document,
+    DocumentElement,
+    DocumentVisibilityRole,
+    DocumentVisibilityUser,
+)
+# 模型类型判定与接口地址拼装纯逻辑
+from app.modules.models.model_capabilities import (
+    embedding_dimensions_from_params,
+    embeddings_url,
+    model_type_from_params,
+    rerank_url,
+)
+# 模型域数据模型与 Key 解密、地址复检
+from app.modules.models.models import ModelConfig
+from app.modules.models.service import (
+    decrypt_model_key,
+    validate_saved_model_base_url,
+)
+# 权限域判权：员工角色与个人授权
+from app.modules.permissions import service as permissions_service
+
+# 本模块日志器
+logger = logging.getLogger(__name__)
+# 全局配置单例
+settings = get_settings()
+# BM25 内存索引缓存：键为可见集合指纹，值为 (元素标识列表, BM25 对象, 文本列表)
+_bm25_cache: dict = {}
+
+
+def _now() -> datetime:
+    """当前 UTC 时间，库表存 naive UTC。返回值：naive datetime。"""
+    # 去时区与既有库表口径一致
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def tokenize(
+    # 待分词文本
+    text: str,
+) -> list[str]:
+    """中文分词：jieba 优先，缺失时字级加词级兜底。
+
+    入参：text 原文。返回值：小写词元列表，过滤空白与单字
+    标点；型号等字母数字串整段保留，保证专名精确召回。
+    """
+    # 空文本无词元
+    if not text:
+        return []
+    try:
+        # jieba 精确模式分词，锁版依赖
+        import jieba
+
+        # 分词并归一化
+        tokens = [item.strip().lower() for item in jieba.lcut(text)]
+    except Exception:
+        # 兜底：字母数字串整段、中文逐字加双字组合
+        tokens = re.findall(r"[a-z0-9][a-z0-9\-_./]*", text.lower())
+        # 中文连续段
+        for segment in re.findall(r"[\u4e00-\u9fff]+", text):
+            tokens.extend(list(segment))
+            tokens.extend(
+                segment[index:index + 2]
+                for index in range(len(segment) - 1)
+            )
+    # 过滤空与纯标点
+    return [
+        token for token in tokens
+        if token and re.search(r"[a-z0-9\u4e00-\u9fff]", token)
+    ]
+
+
+def element_index_text(
+    # 解析元素行
+    element: DocumentElement,
+) -> str:
+    """组装元素向量化与 BM25 共用索引文本。
+
+    入参：element 元素。返回值：章节路径加正文或摘要图注；
+    表格图片用摘要加图注不向量化整表全部单元格，正文用
+    原文。空文本返回空串，调用方跳过不建索引。
+    """
+    # 章节路径前缀，脱离上下文也能判相关性
+    parts: list[str] = []
+    if element.section_path:
+        parts.append(element.section_path)
+    # 表格图片：摘要加图注，摘要未就绪先用图注与原文兜底
+    if element.element_type in ("table", "image"):
+        if element.summary:
+            parts.append(element.summary)
+        if element.caption:
+            parts.append(element.caption)
+        if not element.summary and element.content:
+            parts.append(element.content[:2000])
+    else:
+        # 正文标题列表公式：原文
+        if element.content:
+            parts.append(element.content)
+        if element.caption:
+            parts.append(element.caption)
+    # 合并去空白
+    return "\n".join(part.strip() for part in parts if part and part.strip())
+
+
+def split_index_chunks(
+    # 索引文本
+    text: str,
+    # 单块最大字符数
+    max_chars: int = 800,
+    # 相邻块重叠字符数
+    overlap: int = 100,
+) -> list[str]:
+    """超长文本拆子块向量化，命中回查原元素。
+
+    入参：text 文本、max_chars 单块上限、overlap 重叠。
+    返回值：子块列表；短文本单块，长文本按字符窗口拆分
+    并保留重叠防语义切断。
+    """
+    # 短文本直接单块
+    if len(text) <= max_chars:
+        return [text] if text else []
+    # 子块列表与步长
+    chunks: list[str] = []
+    step = max(1, max_chars - overlap)
+    # 窗口滑动拆分
+    for start in range(0, len(text), step):
+        chunk = text[start:start + max_chars]
+        if chunk:
+            chunks.append(chunk)
+        if start + max_chars >= len(text):
+            break
+    return chunks
+
+
+def validate_citations(
+    # 模型回答正文，含 [1] 形式引用编号
+    content: str,
+    # 本次召回出处总数，编号从 1 起
+    source_count: int,
+) -> tuple[str, list[int]]:
+    """引用校验：编号必须对应真实召回元素。
+
+    入参：content 回答、source_count 出处数。
+    返回值：(清洗后正文, 无效编号列表)；越界编号移除并
+    记录，不原样输出指向不存在或无权资料的引用。
+    """
+    # 无效编号收集
+    invalid: list[int] = []
+
+    def _replace(
+        # 正则匹配对象
+        match: re.Match,
+    ) -> str:
+        """单个引用编号替换：有效保留、无效移除并记录。"""
+        # 编号整数
+        number = int(match.group(1))
+        if 1 <= number <= source_count:
+            return match.group(0)
+        invalid.append(number)
+        return ""
+
+    # 逐个校验 [数字] 引用
+    cleaned = re.sub(r"\[(\d+)\]", _replace, content)
+    return cleaned, invalid
+
+
+def fuse_rankings(
+    # 向量召回元素标识有序列表
+    vector_ids: list[str],
+    # BM25 召回元素标识有序列表
+    bm25_ids: list[str],
+) -> list[tuple[str, float]]:
+    """双路召回 RRF 融合排序，重排序降级时也用此序。
+
+    入参：两路有序标识。返回值：(标识, 融合分) 按分降序；
+    RRF 只看名次不看原始分数量纲，双路都命中自然靠前。
+    """
+    # 融合分累加表
+    scores: dict[str, float] = {}
+    # 两路分别按名次计分，常数 60 为 RRF 通用平滑值
+    for ranking in (vector_ids, bm25_ids):
+        for index, element_id in enumerate(ranking):
+            scores[element_id] = scores.get(element_id, 0.0) + 1.0 / (
+                60 + index + 1
+            )
+    # 按分降序返回
+    return sorted(scores.items(), key=lambda item: item[1], reverse=True)
+
+
+async def pick_company_model(
+    # 数据库会话
+    session: AsyncSession,
+    # 目标类型 embedding/reranker/chat
+    target_type: str,
+) -> ModelConfig | None:
+    """取公司指定模型，按类型隔离防选错。
+
+    入参：session 会话、target_type 类型。
+    返回值：启用企业模型中标记公司指定的同类型一个，
+    默认优先；无则 None，调用方明示不冒充。
+    """
+    # 查启用公司指定企业模型，类型在 params 过滤
+    result = await session.execute(
+        select(ModelConfig)
+        .where(
+            ModelConfig.scope == "company",
+            ModelConfig.company_designated == 1,
+            ModelConfig.enabled == 1,
+            ModelConfig.deleted_at.is_(None),
+        )
+        .order_by(ModelConfig.is_default.desc(), ModelConfig.created_at.asc())
+    )
+    # 只留同类型
+    for candidate in result.scalars().all():
+        if model_type_from_params(candidate.params) == target_type:
+            return candidate
+    return None
+
+
+async def visible_document_ids(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+) -> list[str]:
+    """算当前用户可见且已入库资料集合，权限前置过滤用。
+
+    入参：session 会话、user 用户。返回值：资料标识列表。
+    口径与知识库判权一致：管理员全可见；个人授权叠加含
+    admin_only；company 全体；roles 角色交集；users 本人
+    名单。只含 ready 且未删除资料，隔离资料无元素不入选。
+    """
+    # 查全部 ready 未删除资料的标识与可见范围
+    result = await session.execute(
+        select(Document.id, Document.visibility).where(
+            Document.status == "ready",
+            Document.deleted_at.is_(None),
+        )
+    )
+    # 资料范围列表
+    documents = result.all()
+    # 管理员全可见
+    if user.role == "admin":
+        return [item[0] for item in documents]
+    # 可见集合先收全公司档
+    visible = {
+        item[0] for item in documents if item[1] == "company"
+    }
+    # 全部资料标识，名单批量查询用
+    all_ids = [item[0] for item in documents]
+    if not all_ids:
+        return []
+    # 员工所属角色
+    my_role_ids = await permissions_service.user_role_ids(session, user.id)
+    # 可见角色名单批量查
+    role_result = await session.execute(
+        select(DocumentVisibilityRole.document_id, DocumentVisibilityRole.role_id)
+        .where(
+            DocumentVisibilityRole.document_id.in_(all_ids),
+            DocumentVisibilityRole.deleted_at.is_(None),
+        )
+    )
+    # 角色命中放行
+    for document_id, role_id in role_result.all():
+        if role_id in my_role_ids:
+            visible.add(document_id)
+    # 可见人员名单批量查，本人命中放行
+    user_result = await session.execute(
+        select(DocumentVisibilityUser.document_id).where(
+            DocumentVisibilityUser.document_id.in_(all_ids),
+            DocumentVisibilityUser.user_id == user.id,
+            DocumentVisibilityUser.deleted_at.is_(None),
+        )
+    )
+    visible.update(item[0] for item in user_result.all())
+    # 个人授权叠加：未放行资料逐个查有效授权
+    for document_id, _visibility in documents:
+        if document_id not in visible and await (
+            permissions_service.has_active_document_grant(
+                session, user.id, document_id
+            )
+        ):
+            visible.add(document_id)
+    return sorted(visible)
+
+
+def _milvus_client():
+    """建 Milvus 客户端，同步 SDK 只在线程池里调用。
+
+    返回值：MilvusClient；地址端口走配置，只绑内网。
+    """
+    # 延迟导入，Milvus 未启用时不拖累主服务启动
+    from pymilvus import MilvusClient
+
+    # 连接串拼装，鉴权账号密码配置了才带
+    uri = f"http://{settings.milvus_host}:{settings.milvus_port}"
+    if settings.milvus_user:
+        return MilvusClient(
+            uri=uri,
+            user=settings.milvus_user,
+            password=settings.milvus_password,
+            timeout=settings.retrieval_milvus_timeout_seconds,
+        )
+    return MilvusClient(
+        uri=uri, timeout=settings.retrieval_milvus_timeout_seconds
+    )
+
+
+def _collection_name(
+    # 向量维度
+    dimensions: int,
+) -> str:
+    """集合名带维度，换模型换维度走新集合重建。
+
+    入参：dimensions 维度。返回值：集合名。
+    """
+    # 配置前缀加维度后缀
+    return f"{settings.retrieval_collection_prefix}_{dimensions}"
+
+
+def _ensure_collection_sync(
+    # 向量维度
+    dimensions: int,
+) -> str:
+    """确保 Milvus 集合与 HNSW 索引存在，同步执行。
+
+    入参：dimensions 维度。返回值：集合名。字段含元素、
+    资料、版本标识与向量，权限过滤按资料标识表达式前置。
+    """
+    # 客户端与集合名
+    client = _milvus_client()
+    name = _collection_name(dimensions)
+    # 已存在直接用
+    if client.has_collection(name):
+        return name
+    # 建集合：主键子块标识、元素资料版本元数据、向量
+    from pymilvus import DataType
+
+    schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
+    schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=100)
+    schema.add_field("element_id", DataType.VARCHAR, max_length=36)
+    schema.add_field("document_id", DataType.VARCHAR, max_length=36)
+    schema.add_field("version_id", DataType.VARCHAR, max_length=36)
+    schema.add_field("vector", DataType.FLOAT_VECTOR, dim=dimensions)
+    # HNSW 索引，余弦度量
+    index_params = client.prepare_index_params()
+    index_params.add_index(
+        field_name="vector",
+        index_type="HNSW",
+        metric_type="COSINE",
+        params={"M": 16, "efConstruction": 200},
+    )
+    client.create_collection(
+        collection_name=name, schema=schema, index_params=index_params
+    )
+    return name
+
+
+async def milvus_health() -> bool:
+    """Milvus 健康检查，健康接口与问答前置用。返回值：可达 True。"""
+    # 未启用直接不可达口径
+    if not settings.retrieval_enabled:
+        return False
+    try:
+        # 线程池里列集合探活
+        await asyncio.to_thread(
+            lambda: _milvus_client().list_collections()
+        )
+        return True
+    except Exception:
+        # 不可达记日志不抛错
+        logger.warning("Milvus 健康检查失败")
+        return False
+
+
+async def embed_texts(
+    # 公司指定向量模型行
+    model: ModelConfig,
+    # 待向量化文本列表
+    texts: list[str],
+) -> list[list[float]]:
+    """批量调用向量模型，不传 dimensions 本地校验维度。
+
+    入参：model 模型行、texts 文本。返回值：向量列表与
+    输入同序。异常：服务不可达或形态不对抛 RuntimeError。
+    """
+    # 地址复检与 Key 解密
+    base_url = await validate_saved_model_base_url(model.base_url)
+    api_key = decrypt_model_key(model)
+    # 请求头，有 Key 才带鉴权
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    # 发请求，维度绝不传供应商
+    async with httpx.AsyncClient(
+        timeout=settings.retrieval_model_timeout_seconds
+    ) as client:
+        response = await client.post(
+            embeddings_url(base_url),
+            json={"model": model.model_name, "input": texts},
+            headers=headers,
+        )
+        response.raise_for_status()
+        data = response.json()
+    # 按 index 排序取向量
+    items = sorted(data.get("data") or [], key=lambda item: item.get("index", 0))
+    vectors = [item.get("embedding") for item in items]
+    # 形态与维度本地校验
+    expected = embedding_dimensions_from_params(model.params)
+    if len(vectors) != len(texts) or any(
+        not isinstance(vector, list) or not vector for vector in vectors
+    ):
+        raise RuntimeError("向量模型返回形态不正确")
+    if expected is not None and any(len(vector) != expected for vector in vectors):
+        raise RuntimeError("向量维度与配置不一致")
+    return vectors
+
+
+async def _refresh_index_counts(
+    # 数据库会话
+    session: AsyncSession,
+    # 资料标识
+    document_id: str,
+) -> None:
+    """刷新资料索引计数与徽标状态。
+
+    入参：session 会话、document_id 资料。返回值：无。
+    当前版本元素全 done 为 done，有 failed 为 failed，
+    其余 pending/generating 口径与摘要徽标一致。
+    """
+    # 查资料行
+    document = await session.get(Document, document_id)
+    if document is None or not document.current_version_id:
+        return
+    # 当前版本元素索引状态分组计数
+    result = await session.execute(
+        select(DocumentElement.index_status, func.count())
+        .where(
+            DocumentElement.document_id == document_id,
+            DocumentElement.document_version_id == document.current_version_id,
+            DocumentElement.deleted_at.is_(None),
+        )
+        .group_by(DocumentElement.index_status)
+    )
+    # 状态计数表
+    counts = {row[0]: row[1] for row in result.all()}
+    total = sum(counts.values())
+    done = counts.get("done", 0)
+    # 写回资料索引字段
+    document.index_total_count = total
+    document.index_done_count = done
+    if total and done == total:
+        document.index_status = "done"
+    elif counts.get("failed"):
+        document.index_status = "failed"
+    elif counts.get("indexing"):
+        document.index_status = "indexing"
+    else:
+        document.index_status = "pending"
+    document.updated_at = _now()
+
+
+async def process_index_batch(
+    # 数据库会话
+    session: AsyncSession,
+) -> dict:
+    """处理一批待向量化元素，索引 worker 每轮调用。
+
+    入参：session 会话。返回值：统计字典。存量 ready 资料
+    元素 index_status 默认 pending 自动补齐；批次内逐元素
+    复查资料删除状态，已删跳过不烧算力；无公司指定向量
+    模型或 Milvus 不可达保持 pending 明示不冒充。
+    """
+    # 未启用检索不处理
+    if not settings.retrieval_enabled:
+        return {"done": 0, "failed": 0, "skipped": 0}
+    # 取公司指定向量模型
+    model = await pick_company_model(session, "embedding")
+    if model is None:
+        return {"done": 0, "failed": 0, "skipped": 1}
+    # 本轮待索引元素：当前版本、资料 ready 未删除
+    result = await session.execute(
+        select(DocumentElement)
+        .join(Document, Document.id == DocumentElement.document_id)
+        .where(
+            DocumentElement.index_status.in_(("pending", "failed")),
+            DocumentElement.deleted_at.is_(None),
+            Document.current_version_id == DocumentElement.document_version_id,
+            Document.status == "ready",
+            Document.deleted_at.is_(None),
+        )
+        .order_by(DocumentElement.document_id, DocumentElement.sort_order)
+        .limit(max(1, settings.retrieval_index_batch_size))
+    )
+    elements = list(result.scalars().all())
+    if not elements:
+        return {"done": 0, "failed": 0, "skipped": 0}
+    # 组装子块：元素标识到子块文本列表
+    chunk_rows: list[tuple[DocumentElement, int, str]] = []
+    for element in elements:
+        text = element_index_text(element)
+        if not text:
+            # 空文本直接 done，不建向量
+            element.index_status = "done"
+            element.indexed_at = _now()
+            continue
+        for chunk_index, chunk in enumerate(split_index_chunks(
+            text,
+            settings.retrieval_chunk_max_chars,
+            settings.retrieval_chunk_overlap_chars,
+        )):
+            chunk_rows.append((element, chunk_index, chunk))
+    # 统计
+    done_count = 0
+    failed_count = 0
+    try:
+        # 批量向量化子块
+        vectors = await embed_texts(
+            model, [row[2] for row in chunk_rows]
+        ) if chunk_rows else []
+        # 写 Milvus 子块记录，主键元素加子块序号幂等覆盖
+        if chunk_rows:
+            dimensions = len(vectors[0])
+
+            def _upsert_sync() -> None:
+                """同步写 Milvus，线程池执行。"""
+                name = _ensure_collection_sync(dimensions)
+                records = [
+                    {
+                        "id": f"{element.id}:{chunk_index}",
+                        "element_id": element.id,
+                        "document_id": element.document_id,
+                        "version_id": element.document_version_id,
+                        "vector": vector,
+                    }
+                    for (element, chunk_index, _text), vector in zip(
+                        chunk_rows, vectors
+                    )
+                ]
+                _milvus_client().upsert(collection_name=name, data=records)
+
+            await asyncio.to_thread(_upsert_sync)
+        # 逐元素复查删除后回写状态
+        indexed_ids = {row[0].id for row in chunk_rows}
+        for element in elements:
+            if element.id not in indexed_ids and element.index_status == "done":
+                continue
+            document = await session.get(Document, element.document_id)
+            # 批次内删除复查：已删资料迟到结果丢弃
+            if document is None or document.deleted_at is not None:
+                continue
+            element.index_status = "done"
+            element.index_model = f"{model.id}:{model.model_name}"[:200]
+            element.index_error = None
+            element.indexed_at = _now()
+            element.updated_at = _now()
+            done_count += 1
+    except Exception as exc:  # noqa: BLE001 单批失败不拖垮 worker
+        # 失败标记待重试，原因不存供应商原始响应
+        logger.warning("向量化批次失败：%s", exc)
+        for element in elements:
+            if element.index_status != "done":
+                element.index_status = "failed"
+                element.index_error = str(exc)[:500]
+                failed_count += 1
+    # 刷新涉及资料计数后提交
+    for document_id in {element.document_id for element in elements}:
+        await _refresh_index_counts(session, document_id)
+    await session.commit()
+    # BM25 缓存失效，下次查询重建
+    _bm25_cache.clear()
+    return {"done": done_count, "failed": failed_count, "skipped": 0}
+
+
+async def run_index_loop() -> None:
+    """向量化 worker 循环，启动先补存量再按间隔轮询。"""
+    while True:
+        try:
+            # 独立短事务处理一批
+            async with async_session_factory() as session:
+                await process_index_batch(session)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("向量化 worker 本轮失败")
+        # 轮询间隔可配置
+        await asyncio.sleep(max(1, settings.retrieval_index_interval_seconds))
+
+
+async def delete_document_index(
+    # 资料标识
+    document_id: str,
+) -> bool:
+    """删除资料全部向量，删除进回收站与物理删共用。
+
+    入参：document_id 资料。返回值：成功或未启用 True，
+    Milvus 不可达 False，调用方记日志靠权限复核兜底，
+    恢复或重建时重新向量化。
+    """
+    if not settings.retrieval_enabled:
+        return True
+    try:
+        def _delete_sync() -> None:
+            """同步按资料标识删全部集合向量。"""
+            client = _milvus_client()
+            for name in client.list_collections():
+                if name.startswith(settings.retrieval_collection_prefix):
+                    client.delete(
+                        collection_name=name,
+                        filter=f'document_id == "{document_id}"',
+                    )
+
+        await asyncio.to_thread(_delete_sync)
+        _bm25_cache.clear()
+        return True
+    except Exception:
+        logger.warning("删除资料向量失败 documentId=%s", document_id)
+        return False
+
+
+async def _bm25_search(
+    # 数据库会话
+    session: AsyncSession,
+    # 可见资料标识集合
+    visible_ids: list[str],
+    # 查询文本
+    query: str,
+    # 召回条数
+    top_k: int,
+) -> list[str]:
+    """BM25 关键词召回，只在可见集合内检索。
+
+    入参：session、visible_ids、query、top_k。
+    返回值：元素标识有序列表。内存索引按可见集合与元素
+    总数缓存，索引变更时清缓存重建。
+    """
+    if not visible_ids:
+        return []
+    # 缓存键：可见集合指纹
+    cache_key = hash(tuple(visible_ids))
+    cached = _bm25_cache.get(cache_key)
+    if cached is None:
+        # 查可见资料当前版本全部元素
+        result = await session.execute(
+            select(DocumentElement)
+            .join(Document, Document.id == DocumentElement.document_id)
+            .where(
+                DocumentElement.document_id.in_(visible_ids),
+                DocumentElement.deleted_at.is_(None),
+                Document.current_version_id
+                == DocumentElement.document_version_id,
+                Document.deleted_at.is_(None),
+            )
+            .order_by(DocumentElement.document_id, DocumentElement.sort_order)
+        )
+        elements = list(result.scalars().all())
+        # 元素标识与分词文本
+        element_ids = [item.id for item in elements]
+        corpus = [tokenize(element_index_text(item)) for item in elements]
+        # 建 BM25 索引，空语料不建
+        bm25 = None
+        if corpus and any(corpus):
+            from rank_bm25 import BM25Okapi
+
+            bm25 = BM25Okapi(corpus)
+        cached = (element_ids, bm25)
+        _bm25_cache.clear()
+        _bm25_cache[cache_key] = cached
+    element_ids, bm25 = cached
+    if bm25 is None:
+        return []
+    # 查询分词打分取前 top_k 且分数大于 0
+    scores = bm25.get_scores(tokenize(query))
+    ranked = sorted(
+        zip(element_ids, scores), key=lambda item: item[1], reverse=True
+    )
+    return [item[0] for item in ranked[:top_k] if item[1] > 0]
+
+
+async def _vector_search(
+    # 公司指定向量模型
+    model: ModelConfig,
+    # 可见资料标识集合
+    visible_ids: list[str],
+    # 查询文本
+    query: str,
+    # 召回条数
+    top_k: int,
+) -> list[str]:
+    """Milvus 向量召回，权限过滤表达式前置。
+
+    入参：model、visible_ids、query、top_k。
+    返回值：元素标识有序列表，子块命中回查原元素去重。
+    """
+    if not visible_ids:
+        return []
+    # 问题向量化
+    vectors = await embed_texts(model, [query])
+    vector = vectors[0]
+    dimensions = len(vector)
+    # 权限过滤表达式：只召回可见资料
+    quoted = ", ".join(f'"{item}"' for item in visible_ids)
+    filter_expr = f"document_id in [{quoted}]"
+
+    def _search_sync() -> list[str]:
+        """同步 Milvus 检索，线程池执行。"""
+        name = _ensure_collection_sync(dimensions)
+        results = _milvus_client().search(
+            collection_name=name,
+            data=[vector],
+            filter=filter_expr,
+            limit=top_k * 2,
+            output_fields=["element_id"],
+            search_params={"metric_type": "COSINE", "params": {"ef": 64}},
+        )
+        # 子块命中去重回原元素
+        seen: list[str] = []
+        for hit in results[0] if results else []:
+            element_id = hit.get("entity", {}).get("element_id")
+            if element_id and element_id not in seen:
+                seen.append(element_id)
+            if len(seen) >= top_k:
+                break
+        return seen
+
+    return await asyncio.to_thread(_search_sync)
+
+
+async def _rerank(
+    # 数据库会话
+    session: AsyncSession,
+    # 查询文本
+    query: str,
+    # 候选命中字典列表，含 text
+    candidates: list[dict],
+) -> tuple[list[dict], bool]:
+    """重排序精排，失败透明降级回融合序。
+
+    入参：session、query、candidates。
+    返回值：(排序后候选, 是否精排生效)；无公司指定重
+    排序模型或服务不可达返回原序与 False，界面明示。
+    """
+    model = await pick_company_model(session, "reranker")
+    if model is None or not candidates:
+        return candidates, False
+    try:
+        base_url = await validate_saved_model_base_url(model.base_url)
+        api_key = decrypt_model_key(model)
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        async with httpx.AsyncClient(
+            timeout=settings.retrieval_model_timeout_seconds
+        ) as client:
+            response = await client.post(
+                rerank_url(base_url),
+                json={
+                    "model": model.model_name,
+                    "query": query,
+                    "documents": [item["text"] for item in candidates],
+                },
+                headers=headers,
+            )
+            response.raise_for_status()
+            data = response.json()
+        # 按相关性分数重排并回填
+        ranked: list[dict] = []
+        for item in data.get("results") or []:
+            index = item.get("index")
+            if isinstance(index, int) and 0 <= index < len(candidates):
+                candidate = dict(candidates[index])
+                candidate["score"] = float(item.get("relevance_score") or 0)
+                ranked.append(candidate)
+        if not ranked:
+            return candidates, False
+        ranked.sort(key=lambda item: item["score"], reverse=True)
+        return ranked, True
+    except Exception:
+        # 透明降级：融合序继续，调用方明示精排未生效
+        logger.warning("重排序不可达，透明降级融合序")
+        return candidates, False
+
+
+async def search_knowledge(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 查询文本
+    query: str,
+) -> dict:
+    """企业知识库双路召回加精排，聊天问答入口。
+
+    入参：session、user、query。
+    返回值：字典含 status（ok/no_evidence/unavailable）、
+    hits 命中列表（资料名页码章节原文分数）、reranked
+    是否精排、notice 明示文案。权限前置加召回后复核，
+    无权内容不进上下文；服务不可达明确 unavailable，
+    不降级为无依据回答。
+    """
+    # 未启用或无向量模型明确不可用
+    if not settings.retrieval_enabled:
+        return {"status": "unavailable", "hits": [], "reranked": False,
+                "notice": "企业知识库检索尚未启用。"}
+    model = await pick_company_model(session, "embedding")
+    if model is None:
+        return {"status": "unavailable", "hits": [], "reranked": False,
+                "notice": "未配置公司指定向量模型，知识库检索暂不可用。"}
+    # 权限前置：可见资料集合
+    visible_ids = await visible_document_ids(session, user)
+    if not visible_ids:
+        return {"status": "no_evidence", "hits": [], "reranked": False,
+                "notice": "当前账号没有可检索的企业资料。"}
+    try:
+        # 双路各召回 40
+        vector_ids = await _vector_search(
+            model, visible_ids, query, settings.retrieval_recall_top_k
+        )
+        bm25_ids = await _bm25_search(
+            session, visible_ids, query, settings.retrieval_recall_top_k
+        )
+    except Exception:
+        logger.exception("知识库召回失败")
+        return {"status": "unavailable", "hits": [], "reranked": False,
+                "notice": "知识库检索暂不可用，请稍后重试。"}
+    # 融合去重取候选上限
+    fused = fuse_rankings(vector_ids, bm25_ids)
+    candidate_ids = [
+        item[0] for item in fused[:settings.retrieval_candidate_top_k]
+    ]
+    if not candidate_ids:
+        return {"status": "no_evidence", "hits": [], "reranked": False,
+                "notice": "企业资料中未找到相关依据。"}
+    # 回查元素与资料，召回后复核可见与当前版本
+    result = await session.execute(
+        select(DocumentElement, Document)
+        .join(Document, Document.id == DocumentElement.document_id)
+        .where(
+            DocumentElement.id.in_(candidate_ids),
+            DocumentElement.document_id.in_(visible_ids),
+            DocumentElement.deleted_at.is_(None),
+            Document.current_version_id == DocumentElement.document_version_id,
+            Document.deleted_at.is_(None),
+        )
+    )
+    # 按融合序组装候选
+    rows = {element.id: (element, document) for element, document in result.all()}
+    candidates: list[dict] = []
+    for element_id, score in fused:
+        if element_id not in rows:
+            continue
+        element, document = rows[element_id]
+        candidates.append({
+            "elementId": element.id,
+            "documentId": document.id,
+            "title": document.title,
+            "page": element.page_no or None,
+            "sectionPath": element.section_path,
+            "elementType": element.element_type,
+            # 原件供引用：表格整表、图片摘要加图注、正文原文
+            "content": element.content or element.summary or "",
+            "summary": element.summary,
+            "text": element_index_text(element),
+            "score": score,
+            "summaryComplete": document.summary_status == "done",
+        })
+    # 重排序精排取 8，失败透明降级
+    ranked, reranked = await _rerank(session, query, candidates)
+    hits = ranked[:settings.retrieval_final_top_k]
+    # 相关性阈值：精排最高分过低判定无依据，阈值可配置
+    if (
+        reranked and hits
+        and hits[0]["score"] < settings.retrieval_relevance_threshold
+    ):
+        return {"status": "no_evidence", "hits": [], "reranked": reranked,
+                "notice": "企业资料中未找到足够相关的依据。"}
+    # 明示文案：精排降级与摘要未完整分别披露
+    notices: list[str] = []
+    if not reranked:
+        notices.append("重排序未生效，本次按召回融合排序。")
+    if any(not hit["summaryComplete"] for hit in hits):
+        notices.append("部分资料摘要未完整，回答可能不完整。")
+    return {
+        "status": "ok" if hits else "no_evidence",
+        "hits": hits,
+        "reranked": reranked,
+        "notice": " ".join(notices),
+    }

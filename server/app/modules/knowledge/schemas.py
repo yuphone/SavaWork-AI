@@ -76,6 +76,12 @@ class DocumentOut(_CamelModel):
     summaryDoneCount: int = 0
     # 需生成摘要元素总数（图片加表格），徽标 x/y 的 y
     summaryTotalCount: int = 0
+    # 索引状态 pending/generating/done/failed
+    indexStatus: str = "pending"
+    # 索引已完成元素数
+    indexDoneCount: int = 0
+    # 索引元素总数
+    indexTotalCount: int = 0
     # 当前版本解析完成时间 ISO 8601，未完成省略
     parsedAt: str | None = None
     # 是否隔离：True 可执行等文件隔离存放，不解析、不进 AI 上下文，

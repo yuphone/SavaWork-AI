@@ -2015,6 +2015,9 @@ async def process_summary_batch(
         )
         if context_doc is None or context_ver is None:
             continue
+        # 批次内复查删除状态：资料已删跳过，不继续烧 GPU
+        if context_doc.deleted_at is not None or element.deleted_at is not None:
+            continue
         # 占位 generating 并提交，防重复生成
         element.summary_status = "generating"
         element.updated_at = _now()
@@ -2037,6 +2040,12 @@ async def process_summary_batch(
             summary = await generate_element_summary(
                 model, element, image_bytes, image_mime
             )
+            # 生成后复查删除：已删迟到结果丢弃不回写
+            await session.refresh(context_doc)
+            if context_doc.deleted_at is not None:
+                element.summary_status = "pending"
+                await session.commit()
+                continue
             # 成功落库：摘要、模型、完成时间
             element.summary = summary
             element.summary_status = "done"

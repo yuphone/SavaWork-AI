@@ -54,6 +54,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [模型部署执行说明](docs/serve/run-model-deploy.md) | GPU 机 vLLM 三服务（8300/8310/8320 绑 WireGuard 内网）：清华镜像装 cu126 版、ModelScope 下权重、显存分配、健康检查与登记企业模型步骤 |
 | [知识库检索接入实现说明](docs/serve/retrieval-plan.md) | 元素向量化入库、Milvus 落点与版本锁定、BM25、重排序、权限前置过滤、引用校验、聊天问答链路、删除同步索引与待拍板清单 |
 | [Milvus 部署执行说明](docs/serve/run-milvus-deploy.md) | GPU 机 Docker 单独服务部署 Milvus v3.0.8 Standalone：清华源装 Docker 与镜像加速、compose 三容器逐项注释、只绑 WireGuard 内网 19530、数据落 /data、健康检查与腾讯云连通验证 |
+| [执行知识库检索接入增量 SQL](docs/serve/run-retrieval-sql.md) | 服务器拉代码、备份、执行 007 增量、验证资料与元素索引状态字段，存量 ready 资料落 pending 等向量化补一轮 |
 
 ## 目录结构
 

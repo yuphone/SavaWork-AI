@@ -49,6 +49,8 @@ from app.core.storage import delete_file, local_path, save_upload
 from app.modules.auth.models import AuditLog, FileRecord, User
 # 知识库域内部接口：可执行隔离判定同一口径
 from app.modules.knowledge.service import is_executable_file
+# 知识库检索：双路召回精排与引用校验
+from app.modules.knowledge.retrieval import search_knowledge, validate_citations
 # 模型域内部接口：可用模型、解密、深度思考、窗口、公司指定、
 # 地址复检、个人记忆只读与低分阈值
 from app.modules.models.service import (
@@ -499,7 +501,7 @@ def _route_out(
     )] or [message.route]
     # 未开通路线从组合路线推导
     unavailable = [
-        route for route in routes if route in ("knowledge", "web", "tool")
+        route for route in routes if route in ("web", "tool")
     ]
     # 判断依据代码
     reasons = message.route_reason_codes
@@ -2522,6 +2524,20 @@ async def _finalize_generation(
             conversation.last_message_at = now
             conversation.updated_at = now
             conversation.updated_platform = platform
+        # 知识库出处落库，引用可定位资料页码元素
+        if status == "completed":
+            for index, hit in enumerate(context.get("knowledgeHits") or []):
+                session.add(MessageSource(
+                    id=_new_id("src"), message_id=assistant_id,
+                    source_type="document", document_id=hit.get("documentId"),
+                    chunk_id=None, element_id=hit.get("elementId"),
+                    title=(hit.get("title") or "")[:500], url=None,
+                    page_no=hit.get("page"),
+                    snippet=(hit.get("content") or "")[:2000],
+                    sort_order=index, created_at=now, updated_at=now,
+                    deleted_at=None, created_platform=platform,
+                    updated_platform=platform,
+                ))
         # 真实调用模型才写用量，停止失败也记已确认用量
         if model_called:
             session.add(
@@ -2984,6 +3000,46 @@ async def _run_generation(
                 attachment_text = attachment_text[:attachment_budget_tokens] + (
                     "\n[附件文本过长，本次只分析前一部分]"
                 )
+            # 知识库路线：权限前置检索，证据汇合附件
+            knowledge_text = ""
+            if "knowledge" in (decision.routes or []):
+                if not model_company_designated(model):
+                    raise ModelCallError(
+                        "COMPANY_MODEL_REQUIRED",
+                        "涉及公司内部资料时，使用公司指定模型。",
+                        retryable=True,
+                    )
+                event_id += 1
+                await _emit_event(
+                    assistant_id, event_id, "tool_progress", decision,
+                    stage="searching_knowledge",
+                    progress_label="正在查企业资料",
+                )
+                retrieval = await search_knowledge(
+                    session, user, context["content"]
+                )
+                context["knowledgeHits"] = retrieval.get("hits") or []
+                if retrieval.get("notice"):
+                    route_notice = (
+                        (route_notice + " " if route_notice else "")
+                        + retrieval["notice"]
+                    )
+                if retrieval.get("status") != "ok":
+                    knowledge_text = (
+                        "检索结果：" + (retrieval.get("notice") or "未找到依据")
+                        + "。必须明确告知未找到企业资料依据，"
+                        "不得用通用答案冒充公司规定。"
+                    )
+                else:
+                    knowledge_parts = []
+                    for index, hit in enumerate(context["knowledgeHits"], 1):
+                        knowledge_parts.append(
+                            f"[{index}] 《{hit['title']}》"
+                            f"第{hit.get('page') or '-'}页 "
+                            f"{hit.get('sectionPath') or ''}\n"
+                            + (hit.get("content") or hit.get("summary") or "")[:4000]
+                        )
+                    knowledge_text = "\n\n".join(knowledge_parts)
             # 组装模型消息
             model_messages = build_model_messages(
                 personal_memory=personal_memory,
@@ -2993,6 +3049,7 @@ async def _run_generation(
                 attachment_text=attachment_text,
                 route_notice=route_notice,
                 general_disclaimer=decision.general_disclaimer,
+                knowledge_text=knowledge_text,
             )
             # 输入 token 估算兜底
             estimated_input_tokens = sum(
@@ -3078,8 +3135,12 @@ async def _run_generation(
                     ).first()
                     if stop_row and (stop_row[0] is not None or stop_row[1] != "generating"):
                         raise asyncio.CancelledError()
-        # 最终正文
+        # 最终正文，知识库回答引用校验移除越界编号
         final_content = "".join(content_parts)
+        if context.get("knowledgeHits") is not None and "knowledge" in (decision.routes or []):
+            final_content, _invalid = validate_citations(
+                final_content, len(context.get("knowledgeHits") or [])
+            )
         # 空正文视为模型异常明确失败
         if not final_content.strip():
             raise ModelCallError(

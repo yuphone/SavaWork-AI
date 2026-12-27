@@ -1967,7 +1967,7 @@ async function revokeGrantItem(g: Grant): Promise<void> {
 }
 
 // —— 企业模型子页面（真实接口 lib/api/models）：全量含停用、增删改、停用启用、设默认、测试 ——
-// 企业模型全量列表（含停用项、chat 与 embedding、带 baseUrl，默认排第一）。
+// 企业模型全量列表（含停用项、chat / embedding / reranker、带 baseUrl，默认排第一）。
 const adminModelRows = ref<ModelEntry[]>([])
 // 企业模型列表加载进行中标记：加载时表格显示占位文案。
 const adminModelsLoading = ref(false)
@@ -2689,15 +2689,17 @@ function exportReport(): void {
             <span v-if="x.companyDesignated" class="badgeOn" style="margin-left: 6px">
               {{ t('chat.companyDesignatedModel') }}
             </span>
-            <!-- 类型徽标：chat 对话模型 / embedding 语义向量模型，复用既有徽标样式 -->
+            <!-- 类型徽标：chat 对话 / embedding 向量 / reranker 重排序，复用既有徽标样式 -->
             <span
-              :class="x.modelType === 'embedding' ? 'badgeOn' : 'badgeOff'"
+              :class="x.modelType === 'chat' ? 'badgeOff' : 'badgeOn'"
               style="margin-left: 6px"
             >
               {{
                 x.modelType === 'embedding'
                   ? t('admin.models.modelTypeEmbedding')
-                  : t('admin.models.modelTypeChat')
+                  : x.modelType === 'reranker'
+                    ? t('admin.models.modelTypeReranker')
+                    : t('admin.models.modelTypeChat')
               }}
             </span>
             <span
@@ -2715,10 +2717,10 @@ function exportReport(): void {
               {{ x.enabled ? t('admin.models.stateEnabled') : t('admin.models.stateDisabled') }}
             </span>
           </td>
-          <!-- 深度思考只对 chat 有意义；embedding 显示占位，避免误读为不支持深度思考的聊天模型 -->
+          <!-- 深度思考只对 chat 有意义；embedding / reranker 显示占位，避免误读为聊天模型 -->
           <td class="muted">
             {{
-              x.modelType === 'embedding'
+              x.modelType !== 'chat'
                 ? '—'
                 : x.supportsDeepThinking
                   ? t('admin.models.deepSupported')
@@ -2741,13 +2743,15 @@ function exportReport(): void {
                   <el-dropdown-item command="edit">{{
                     t('admin.models.actionEdit')
                   }}</el-dropdown-item>
-                  <!-- 测试入口文案按类型区分：embedding 不误导为对话连通测试 -->
+                  <!-- 测试入口文案按类型区分：embedding / reranker 不误导为对话连通测试 -->
                   <el-dropdown-item command="test">{{
                     x.modelType === 'embedding'
                       ? t('admin.models.testEmbeddingConnection')
-                      : t('admin.models.actionTest')
+                      : x.modelType === 'reranker'
+                        ? t('admin.models.testRerankerConnection')
+                        : t('admin.models.actionTest')
                   }}</el-dropdown-item>
-                  <!-- 默认模型按类型隔离：chat 设为聊天默认，embedding 设为语义路由默认 -->
+                  <!-- 默认模型按类型隔离：chat 聊天默认、embedding 向量默认、reranker 重排序默认 -->
                   <el-dropdown-item
                     command="default"
                     :disabled="x.isDefault || !x.enabled"

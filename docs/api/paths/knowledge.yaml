@@ -4,7 +4,10 @@
 # 解析对接（MinerU 独立解析服务，见 docs/serve/mineru-integration-plan.md）：
 # 上传后自动解析 pending_parse -> processing -> ready / failed；图片与表格摘要
 # 在 ready 后后台异步补，资料出参带摘要状态与进度，客户端显示「摘要生成中 x/y」
-# 徽标，问答用到摘要未完成资料时明示回答可能不完整。解析服务与主服务之间的
+# 徽标，问答用到摘要未完成资料时明示回答可能不完整。向量索引（检索接入，
+# 见 docs/serve/retrieval-plan.md）：ready 后后台异步向量化，资料出参带索引
+# 状态与进度，客户端显示「索引中 x/y」徽标；索引未完成时问答明示回答可能
+# 不完整。解析服务与主服务之间的
 # 内部接口不进本对外契约，单独写在 docs/api/internal/parse-service.yaml。
 # 回收站（见 docs/serve/recycle-bin-plan.md）：删除进回收站保留 30 天
 # （DOCUMENT_RECYCLE_RETENTION_DAYS 可配置），期满自动物理删除；
@@ -394,10 +397,10 @@ paths:
   /documents/{documentId}/parse-status:
     get:
       tags: [知识库资料]
-      summary: 查询资料解析与摘要进度
+      summary: 查询资料解析、摘要与索引进度
       description: |
         返回当前版本的解析状态、实际档位、页数、元素数、尝试次数、失败
-        原因与图片表格摘要进度，供资料库列表徽标与详情轮询使用。管理员
+        原因、图片表格摘要进度与向量索引进度，供资料库列表徽标与详情轮询使用。管理员
         或对该资料有可见权限的员工可看；无权返回 404，不暴露资料存在。
         摘要未完成时资料仍可看可下载，问答检索只用已生成部分并明示
         回答可能不完整，不冒充完整。界面口径：企业资料库入口只有
@@ -409,7 +412,7 @@ paths:
         - $ref: '#/components/parameters/DocumentId'
       responses:
         '200':
-          description: 解析与摘要进度
+          description: 解析、摘要与索引进度
           content:
             application/json:
               schema:
@@ -478,7 +481,7 @@ components:
     # 企业资料条目：文件信息、处理状态与可见范围。
     Document:
       type: object
-      required: [id, name, size, status, summaryStatus, summaryDoneCount, summaryTotalCount, quarantined, version, visibility, uploadedBy, uploadedAt, updatedAt, platform]
+      required: [id, name, size, status, summaryStatus, summaryDoneCount, summaryTotalCount, indexStatus, indexDoneCount, indexTotalCount, quarantined, version, visibility, uploadedBy, uploadedAt, updatedAt, platform]
       properties:
         # 资料唯一标识，回答出处以此定位。
         id:
@@ -546,6 +549,23 @@ components:
           type: integer
           minimum: 0
           example: 62
+        # 向量索引状态：pending 待索引、indexing 索引中、done 已完成、
+        # failed 索引失败。ready 后后台异步向量化，索引完资料库徽标消失；
+        # 存量 ready 资料默认 pending，等向量化 worker 补一轮。
+        indexStatus:
+          type: string
+          enum: [pending, indexing, done, failed]
+          example: indexing
+        # 向量索引已完成元素数，与 indexTotalCount 组成「索引中 x/y」徽标。
+        indexDoneCount:
+          type: integer
+          minimum: 0
+          example: 120
+        # 需向量化的元素总数，worker 领取时按当前版本元素数确定，未领取为 0。
+        indexTotalCount:
+          type: integer
+          minimum: 0
+          example: 348
         # 当前版本解析完成时间，ISO 8601 带时区；未解析完成时省略。
         parsedAt:
           type: string
@@ -658,10 +678,10 @@ components:
           type: integer
           minimum: 0
           example: 30
-    # 资料解析与摘要进度：当前版本的解析任务与摘要生成状态汇总。
+    # 资料解析、摘要与索引进度：当前版本的解析任务、摘要生成与向量索引状态汇总。
     DocumentParseStatus:
       type: object
-      required: [documentId, version, status, summaryStatus, summaryDoneCount, summaryTotalCount, attemptCount]
+      required: [documentId, version, status, summaryStatus, summaryDoneCount, summaryTotalCount, indexStatus, indexDoneCount, indexTotalCount, attemptCount]
       properties:
         # 资料唯一标识。
         documentId:
@@ -719,6 +739,21 @@ components:
           type: integer
           minimum: 0
           example: 62
+        # 向量索引状态：pending、indexing、done、failed。
+        indexStatus:
+          type: string
+          enum: [pending, indexing, done, failed]
+          example: pending
+        # 向量索引已完成元素数。
+        indexDoneCount:
+          type: integer
+          minimum: 0
+          example: 0
+        # 需向量化的元素总数，worker 领取时确定，未领取为 0。
+        indexTotalCount:
+          type: integer
+          minimum: 0
+          example: 348
         # 本次解析开始时间，ISO 8601 带时区；未开始时省略。
         startedAt:
           type: string

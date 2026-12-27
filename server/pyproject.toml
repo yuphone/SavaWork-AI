@@ -39,6 +39,8 @@ dependencies = [
     "pymilvus==3.0.7",
     "neo4j==6.4.1",
     "rank-bm25==0.2.2",
+    # jieba：BM25 中文分词，精确锁定
+    "jieba==0.42.1",
     "mcp==2.4.1",
     # greenlet：SQLAlchemy 异步引擎运行时隐式需要，代码不直接 import，
     # 缺失时启动即报 greenlet 缺失；精确锁定与 uv.lock 一致

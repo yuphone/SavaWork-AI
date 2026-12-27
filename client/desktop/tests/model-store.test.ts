@@ -2,7 +2,8 @@
  * 聊天可用模型 store 偏好同步测试：钉死「个人偏好变化即同步聊天选中、
  * 偏好不变的普通重拉保留手动选择」口径——设置页保存/清除默认模型后
  * load() 按「个人偏好→企业默认→第一项」重选，切语言等重拉不覆盖手动选中，
- * 个人设置拉取失败不误判偏好被清除；embedding 语义向量模型不进入聊天选择。
+ * 个人设置拉取失败不误判偏好被清除；embedding 语义向量模型与 reranker
+ * 重排序模型不进入聊天选择（员工不显示）。
  * 接口层以 mock 替身注入，不发真实请求。
  */
 import { createPinia, setActivePinia } from 'pinia'
@@ -84,6 +85,17 @@ describe('useModelsStore 偏好同步', () => {
     expect(store.items.map((m) => m.id)).toEqual(['b', 'c'])
     expect(store.selectedId).toBe('b')
     store.select('emb')
+    expect(store.selectedId).toBe('b')
+  })
+
+  it('reranker 不进入聊天选择，偏好误指向 reranker 时回落企业默认', async () => {
+    api.list = [model('rerank', false, 'reranker'), model('b', true), model('c')]
+    api.settings = { defaultModelId: 'rerank' }
+    const store = useModelsStore()
+    await store.load()
+    expect(store.items.map((m) => m.id)).toEqual(['b', 'c'])
+    expect(store.selectedId).toBe('b')
+    store.select('rerank')
     expect(store.selectedId).toBe('b')
   })
 

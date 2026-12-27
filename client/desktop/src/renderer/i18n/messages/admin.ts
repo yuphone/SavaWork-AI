@@ -63,7 +63,7 @@ export default {
       // 企业模型子页面：全量列表含停用项、添加/编辑/停用启用/删除/设默认/测试连通
       models: {
         title: '企业模型',
-        hint: '只支持 OpenAI 兼容协议，可添加对话模型与语义向量模型；Key 服务端加密存储不回显，可留空（无 Key 本地模型）。默认模型按类型分开：对话默认用于聊天，语义向量默认用于意图识别；语义向量模型不进入聊天选择。',
+        hint: '只支持 OpenAI 兼容协议，可添加对话模型、语义向量模型与重排序模型；Key 服务端加密存储不回显，可留空（无 Key 本地模型）。默认模型按类型分开：对话默认用于聊天，语义向量默认用于意图识别与检索，重排序默认用于检索结果重排序；语义向量与重排序模型不进入聊天选择，员工不显示。',
         add: '添加企业模型',
         edit: '编辑企业模型',
         colModel: '模型',
@@ -87,6 +87,7 @@ export default {
         formModelType: '模型类型',
         modelTypeChat: '对话模型',
         modelTypeEmbedding: '语义向量模型',
+        modelTypeReranker: '重排序模型',
         formModelTypeLockedHint: '模型类型创建后不可修改；如需换类型，请新建模型。',
         formEmbeddingDesc:
           '用于意图语义识别与知识检索。开发阶段可先用在线模型跑通流程，正式部署可切换为私有模型。',
@@ -96,6 +97,10 @@ export default {
         formEmbeddingDimensionsHint: '默认 1024，须与服务商实际输出维度一致',
         enterEmbeddingDimensions: '向量维度须为正整数',
         testEmbeddingConnection: '测试向量连通',
+        formRerankerDesc:
+          '用于对知识检索召回的候选片段按相关性重新排序，提升引用质量。开发阶段可先用在线模型跑通流程，正式部署可切换为私有模型。',
+        formRerankerModelNamePlaceholder: '服务商处真实重排序模型名，如 Qwen3-Reranker-0.6B',
+        testRerankerConnection: '测试重排序连通',
         formName: '服务名称',
         formNamePlaceholder: '如：通义千问 Max',
         formModelName: '模型名',
@@ -580,7 +585,7 @@ export default {
       // Company models sub-page: full list incl. disabled, add/edit/enable/disable/delete/default/test
       models: {
         title: 'Company models',
-        hint: 'OpenAI-compatible APIs only, for chat and semantic embedding models. Keys are stored encrypted on the server and never shown back; leave blank for a keyless local model. Defaults are separate by type: the chat default is used for chat, and the embedding default is used for intent routing. Embedding models never appear in chat selection.',
+        hint: 'OpenAI-compatible APIs only, for chat, semantic embedding and reranker models. Keys are stored encrypted on the server and never shown back; leave blank for a keyless local model. Defaults are separate by type: the chat default is used for chat, the embedding default for intent routing and retrieval, and the reranker default for re-ranking retrieved passages. Embedding and reranker models never appear in chat selection or to employees.',
         add: 'Add company model',
         edit: 'Edit company model',
         colModel: 'Model',
@@ -604,6 +609,7 @@ export default {
         formModelType: 'Model type',
         modelTypeChat: 'Chat model',
         modelTypeEmbedding: 'Semantic embedding model',
+        modelTypeReranker: 'Reranker model',
         formModelTypeLockedHint:
           'Model type cannot be changed after creation. Create a new model to use another type.',
         formEmbeddingDesc:
@@ -615,6 +621,11 @@ export default {
         formEmbeddingDimensionsHint: 'Default 1024; must match the provider output dimensions',
         enterEmbeddingDimensions: 'Embedding dimensions must be a positive integer',
         testEmbeddingConnection: 'Test embedding connection',
+        formRerankerDesc:
+          'Re-ranks candidate passages recalled by knowledge retrieval by relevance to improve citation quality. An online model can be used during development, then replaced with a private deployment for production.',
+        formRerankerModelNamePlaceholder:
+          'The real reranker model name at the provider, e.g. Qwen3-Reranker-0.6B',
+        testRerankerConnection: 'Test reranker connection',
         formName: 'Service name',
         formNamePlaceholder: 'e.g. Qwen Max',
         formModelName: 'Model name',

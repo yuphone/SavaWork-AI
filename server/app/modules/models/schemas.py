@@ -62,7 +62,7 @@ class ModelRequestIn(_CamelModel):
     apiKey: str | None = None
     # 模型类型：chat 对话模型 / embedding 向量模型，历史缺省 chat；
     # 个人模型只许 chat，企业 embedding 供语义路由与知识检索
-    modelType: Literal["chat", "embedding"] = "chat"
+    modelType: Literal["chat", "embedding", "reranker"] = "chat"
     # 向量维度，仅 embedding 模型可选；有值时连通与调用显式传 dimensions
     embeddingDimensions: int | None = Field(default=None, ge=1, le=65536)
     # 是否支持深度思考，决定输入框深度思考开关是否可用，默认不支持
@@ -101,7 +101,7 @@ class UpdateAdminModelIn(_CamelModel):
     # 新 Key，未传不改、传空字符串清除；加密存储不回显
     apiKey: str | None = None
     # 模型类型，未传不改；改类型时业务层按同类型重新处理默认隔离
-    modelType: Literal["chat", "embedding"] | None = None
+    modelType: Literal["chat", "embedding", "reranker"] | None = None
     # 向量维度，未传不改；仅 embedding 模型使用
     embeddingDimensions: int | None = Field(default=None, ge=1, le=65536)
     # 是否支持深度思考，未传不改
@@ -186,7 +186,7 @@ class ModelOut(_CamelModel):
     # 是否启用中，停用企业模型只在管理员列表出现
     enabled: bool
     # 模型类型：chat 对话 / embedding 向量，历史模型缺省 chat
-    modelType: Literal["chat", "embedding"]
+    modelType: Literal["chat", "embedding", "reranker"]
     # 向量维度，未配置时省略
     embeddingDimensions: int | None = None
     # 是否支持深度思考

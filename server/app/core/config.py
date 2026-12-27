@@ -160,10 +160,38 @@ class Settings(BaseSettings):
     # 是否启用回收站自动清理 worker；多实例部署只开一台，防多台同时清理
     document_recycle_worker_enabled: bool = True
 
-    # Milvus 向量库主机，后续检索阶段启用
+    # 是否启用知识库检索：向量化 worker、双路召回与问答
+    retrieval_enabled: bool = True
+    # Milvus 向量库主机，单独服务放 GPU 机时填 WireGuard 内网地址
     milvus_host: str = "127.0.0.1"
     # Milvus 端口
     milvus_port: int = 19530
+    # Milvus 鉴权账号，未启用鉴权为空，正式生产启用
+    milvus_user: str = ""
+    # Milvus 鉴权密码，只放服务器 .env
+    milvus_password: str = ""
+    # Milvus 集合名前缀，实际集合名带向量维度后缀
+    retrieval_collection_prefix: str = "savawork_elements"
+    # 向量化 worker 轮询间隔秒数与单批元素数
+    retrieval_index_interval_seconds: int = 5
+    # 向量化单批元素数
+    retrieval_index_batch_size: int = 32
+    # 超长元素子块最大字符与重叠字符
+    retrieval_chunk_max_chars: int = 800
+    # 子块重叠字符
+    retrieval_chunk_overlap_chars: int = 100
+    # 双路各召回条数、合并候选上限、精排进上下文条数
+    retrieval_recall_top_k: int = 40
+    # 合并候选上限
+    retrieval_candidate_top_k: int = 40
+    # 精排取前条数进上下文
+    retrieval_final_top_k: int = 8
+    # 精排相关性阈值，测评校准后调整，初值保守低
+    retrieval_relevance_threshold: float = 0.05
+    # 向量重排序模型调用超时秒数
+    retrieval_model_timeout_seconds: float = 60.0
+    # Milvus 调用超时秒数
+    retrieval_milvus_timeout_seconds: float = 30.0
     # Neo4j 图数据库连接地址，后续检索阶段启用
     neo4j_uri: str = "bolt://127.0.0.1:7687"
     # Neo4j 账号

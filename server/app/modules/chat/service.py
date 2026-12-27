@@ -53,6 +53,7 @@ from app.modules.knowledge.service import is_executable_file
 from app.modules.knowledge.retrieval import (
     cited_source_hits,
     ensure_answer_citations,
+    qualify_numeric_claims,
     salvage_grounded_answer,
     search_knowledge,
     validate_answer_claims,
@@ -3250,6 +3251,12 @@ async def _run_generation(
                 + (hit.get("content") or hit.get("summary") or "")
                 for hit in context.get("knowledgeHits") or []
             ]
+            # 数值未写型号先确定性补限定：证据表格中数值
+            # 所属型号补回句中（如 25KB 补 1212C），不靠
+            # 重答；补完仍过下方校验，串型号会被拦下
+            final_content = qualify_numeric_claims(
+                final_content, evidence_texts, context["content"],
+            )
             # 防编造校验：数字与型号须在证据原文或问题中出现
             invalid_claims = validate_answer_claims(
                 final_content, evidence_texts, context["content"],
@@ -3276,6 +3283,7 @@ async def _run_generation(
                                 + "。请重新回答：只能使用证据原文中出现的"
                                 "数字与型号；证据中相关型号、版本、"
                                 "类别逐行列全，不得只取一行代表全部；"
+                                "每个数值须写明对应型号；"
                                 "每一句每一行末尾标注引用编号如[1]；"
                                 "只回答证据能支撑的部分，证据没有"
                                 "写明的直接说明"
@@ -3294,6 +3302,10 @@ async def _run_generation(
                         }
                     retry_text, _retry_invalid = validate_citations(
                         retry_text, len(context.get("knowledgeHits") or [])
+                    )
+                    # 重答同样补型号限定后再校验，口径一致
+                    retry_text = qualify_numeric_claims(
+                        retry_text, evidence_texts, context["content"],
                     )
                     # 重答仍含无依据声明则不用重答正文，
                     # 同样记声明本身便于排查误拦

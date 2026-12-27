@@ -12,6 +12,7 @@ from app.modules.knowledge.retrieval import (
     fuse_rankings,
     milvus_search_ef,
     prefilter_candidates,
+    qualify_numeric_claims,
     query_variants,
     rerank_batches,
     rerank_document_text,
@@ -385,6 +386,59 @@ class RetrievalPureTest(unittest.TestCase):
         # 已有引用不重复补
         kept = ensure_answer_citations("结论 25KB[2]。", hits)
         self.assertEqual(kept.count("[2]"), 1)
+
+    def test_qualify_numeric_claims_adds_model(self):
+        """数值未写型号时按证据表格补型号限定。"""
+        # 实测（2026-12-28）：回答只写 25KB 带出处，25KB
+        # 是入门指南表格 CPU 1212C 一列的值，不写型号
+        # 以偏概全；后处理须补成 25 KB（1212C）
+        evidence = [
+            "S7-1200入门指南.PDF第7页| 特征 | CPU 1212C |\n"
+            "|---|---|\n| 工作存储器 | 25 KB |",
+        ]
+        question = "S7-1200 CPU 的工作存储器有多大？"
+        answer = qualify_numeric_claims(
+            "S7-1200 CPU 的工作存储器容量为 25 KB。[4]",
+            evidence, question,
+        )
+        self.assertIn("25 KB（1212C）", answer)
+        # 补完仍过数字型号校验，不串型号
+        self.assertEqual(
+            validate_answer_claims(answer, evidence, question), []
+        )
+        # 已写具体型号不重复补
+        kept = qualify_numeric_claims(
+            "1212C 工作存储器 25KB。", evidence, question,
+        )
+        self.assertEqual(kept.count("1212C"), 1)
+        # 同一数值多个型号都成立时逐个列出
+        both = qualify_numeric_claims(
+            "S7-1200 工作存储器 25KB。",
+            evidence + [
+                "S7-1200入门指南.PDF第6页| 特征 | CPU 1211C |\n"
+                "|---|---|\n| 工作存储器 | 25 KB |",
+            ],
+            question,
+        )
+        self.assertIn("1211C", both)
+        self.assertIn("1212C", both)
+        # 多列规格表按列对齐，不把别列型号补进来
+        multi = qualify_numeric_claims(
+            "S7-1200 工作存储器 50KB。",
+            [
+                "S7-1200手册第1页| 特征 | 1211C | 1214C |\n"
+                "|---|---|---|\n| 工作存储器 | 25KB | 50KB |",
+            ],
+            question,
+        )
+        self.assertIn("50KB（1214C）", multi)
+        self.assertNotIn("1211C", multi)
+        # 证据无型号候选时原样保留，不猜
+        plain = qualify_numeric_claims(
+            "工作存储器 25KB。",
+            ["S7-1200 工作存储器 25KB"], question,
+        )
+        self.assertEqual(plain, "工作存储器 25KB。")
 
     def test_knowledge_prompt_lists_all_and_cites(self):
         """提示词要求分型号列全、逐行标注引用。"""

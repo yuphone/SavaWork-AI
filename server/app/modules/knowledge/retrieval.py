@@ -704,6 +704,305 @@ def _claim_context_keywords(
     return keywords
 
 
+# 型号串正则：可字母开头（Q06HCPU）也可数字开头（1211C），
+# 数值加单位形似型号（50KB）由 _is_numeric_unit_token 排除。
+# 校验与型号限定后处理共用同一口径，换资料领域不改代码。
+_MODEL_TOKEN_PATTERN = (
+    r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+    r"|\d+[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+)
+
+
+def _compact_entity(
+    # 型号串原文
+    token: str,
+) -> str:
+    """型号串压紧形态：小写去空格连字符等分隔符。
+
+    入参：token 型号原文。返回值：压紧串，供写法差异
+    （S7-1200 与 S71200）下判同与判已出现。
+    """
+    return re.sub(r"[\s\-/_ ,，]", "", token.lower())
+
+
+def _specific_model_tokens(
+    # 待抽取文本
+    text: str,
+) -> list[tuple[int, int, str]]:
+    """抽取文本中的具体型号串位置表。
+
+    入参：text 文本。返回值：(起始, 结束, 型号原文) 列表，
+    只留含字母与数字、长度至少 3 且不是数值加单位词形
+    （50KB）的串；纯英文词、纯数字、年份都不是型号限定。
+    """
+    return [
+        (match.start(), match.end(), match.group())
+        for match in re.finditer(_MODEL_TOKEN_PATTERN, text)
+        if len(match.group()) >= 3
+        and any(char.isdigit() for char in match.group())
+        and any(char.isalpha() for char in match.group())
+        and not _is_numeric_unit_token(match.group())
+    ]
+
+
+def _table_models_for_claim(
+    # 证据片段原文，可能含 Markdown 表格
+    fragment: str,
+    # 数值声明在片段中的起始位置
+    claim_start: int,
+) -> list[str]:
+    """从 Markdown 表格结构找数值所属型号。
+
+    入参：fragment 证据片段、claim_start 数值位置。返回值：
+    型号原文列表。两种表形都认：型号在表头列、数值在
+    同列行内（多型号多列规格表按列对齐，不串列）；型号
+    在同一行首列、数值在同行后列。非表格片段返回空，
+    由调用方走就近型号兜底。不含任何领域词表。
+    """
+    # 逐行计算偏移，定位数值所在行
+    lines = fragment.splitlines(keepends=True)
+    offset = 0
+    row_index = -1
+    row_offset = 0
+    for index, line in enumerate(lines):
+        if offset <= claim_start < offset + len(line):
+            row_index, row_offset = index, offset
+            break
+        offset += len(line)
+    if row_index < 0 or "|" not in lines[row_index]:
+        return []
+    # 数值所在单元格序号：按竖线切分后逐格累加长度定位
+    cells = lines[row_index].split("|")
+    column = 0
+    cursor = row_offset
+    for index, cell in enumerate(cells):
+        if cursor <= claim_start < cursor + len(cell) + 1:
+            column = index
+            break
+        cursor += len(cell) + 1
+    models: list[str] = []
+    # 同行数值格之前的单元格：行首型号形
+    for cell in cells[:column]:
+        models.extend(
+            token for _s, _e, token in _specific_model_tokens(cell)
+        )
+    # 表头同列：向上找分隔行（|---|---|），其上一行是表头；
+    # 无分隔行时取数值行上方第一个表格行作表头
+    header_cells: list[str] = []
+    for index in range(row_index - 1, -1, -1):
+        if "|" not in lines[index]:
+            continue
+        if re.fullmatch(r"[|:\-\s]+", lines[index].strip()):
+            if index > 0 and "|" in lines[index - 1]:
+                header_cells = lines[index - 1].split("|")
+            break
+        header_cells = lines[index].split("|")
+    if column < len(header_cells):
+        models.extend(
+            token
+            for _s, _e, token in _specific_model_tokens(
+                header_cells[column]
+            )
+        )
+    return models
+
+
+def qualify_numeric_claims(
+    # 模型回答正文，可能数值未写明对应型号
+    content: str,
+    # 本次证据原文列表，模型实际看到的出处文本
+    evidence_texts: list[str],
+    # 用户问题原文，用于实体作用域收窄
+    question_text: str = "",
+) -> str:
+    """给未写型号的数值声明确定性补型号限定。
+
+    入参：content 回答、evidence_texts 证据、question_text
+    问题。返回值：补限定后的正文。实测（2026-12-28）：
+    问 S7-1200 工作存储器，回答只写「25 KB」并带出处，
+    25KB 实际是表格中 CPU 1212C 一列的值，不写型号即
+    以偏概全。提示词已要求列全，但小模型仍漏写，故在
+    落库前做确定性后处理，不靠重答碰运气：数值句若已
+    含具体型号（问题点名的系列名不算，如 S7-1200）则
+    不动；否则到证据中找与该数值同表同列、同行或就近
+    共现的型号，补成「25 KB（1212C）」。同一数值在多个
+    型号下都成立时逐个列出（1211C、1212C）。找不到候选
+    型号、候选过多（超过 6 个疑似整表罗列）时原样保留，
+    不猜。型号从证据原文抽取、无领域词表，换医学、法律
+    等资料同法适用；补出的型号随后仍过数字型号校验，
+    串型号会被校验拦下走重答/挽救。
+    """
+    if not content or not evidence_texts:
+        return content
+    # 问题实体作用域与校验一致：问题点名型号时只认含该
+    # 型号的证据片段，防把别家文档的型号补进来
+    question_entities = {
+        _compact_entity(token)
+        for _s, _e, token in _specific_model_tokens(question_text)
+    }
+    if question_entities:
+        scoped_evidence = [
+            text for text in evidence_texts
+            if any(
+                entity in _compact_entity(text)
+                for entity in question_entities
+            )
+        ]
+    else:
+        scoped_evidence = list(evidence_texts)
+    if not scoped_evidence:
+        return content
+    scoped_lower = "\n".join(scoped_evidence).lower()
+
+    def _candidates(
+        # 回答数值声明
+        claim: dict,
+        # 声明所在句可核对上下文关键词
+        checkable: set[str],
+        # 回答句中已出现的型号压紧形态集合
+        present: set[str],
+    ) -> list[str]:
+        """找证据中与数值声明同表/就近共现的型号候选。
+
+        入参：claim 数值声明、checkable 上下文关键词、
+        present 句中已有型号。返回值：型号原文列表，
+        按证据出现顺序去重，已在句中出现的型号不重复补。
+        """
+        found: dict[str, str] = {}
+        for fragment in scoped_evidence:
+            masked = _mask_model_tokens(
+                fragment, _MODEL_TOKEN_PATTERN, keep_length=True
+            )
+            for allowed in _extract_numeric_claims(masked):
+                if not _numeric_claim_grounded(claim, [allowed]):
+                    continue
+                # 上下文同窗与校验同口径：数值附近窗口须
+                # 谈同一件事，防同文档错行数值借型号
+                if checkable:
+                    window = fragment[
+                        max(0, allowed["start"] - 800):
+                        allowed["start"] + 800
+                    ].lower()
+                    hits = sum(
+                        1 for word in checkable if word in window
+                    )
+                    if hits < min(2, len(checkable)):
+                        continue
+                # 表格结构优先：同列/同行型号最可靠
+                models = _table_models_for_claim(
+                    fragment, allowed["start"]
+                )
+                if not models:
+                    # 就近兜底：数值前最近的型号簇，如
+                    # 「1211C/1212C为25KB」两型号都算；
+                    # 簇内间隔只许分隔符与系词，间隔含
+                    # 其它数值说明是上一条声明的型号，停
+                    preceding = [
+                        item
+                        for item in _specific_model_tokens(fragment)
+                        if item[1] <= allowed["start"]
+                        and allowed["start"] - item[1] <= 800
+                    ]
+                    cluster: list[str] = []
+                    boundary = allowed["start"]
+                    for start, end, token in reversed(preceding):
+                        gap = fragment[end:boundary]
+                        if cluster and not re.fullmatch(
+                            r"[\s/、,，和与及或为是：:]*", gap
+                        ):
+                            break
+                        if not cluster and len(gap) > 800:
+                            break
+                        cluster.append(token)
+                        boundary = start
+                        # 簇向左延伸只认紧邻分隔的型号
+                        if len(cluster) >= 6:
+                            break
+                    models = list(reversed(cluster))
+                for token in models:
+                    compact = _compact_entity(token)
+                    # 问题点名的系列名（如 S7-1200）不是具体
+                    # 型号限定，补了仍以偏概全，不作候选；
+                    # 句中已出现的型号不重复补
+                    if compact not in present \
+                            and compact not in question_entities:
+                        found.setdefault(compact, token)
+        return list(found.values())
+
+    # 逐句处理，保留句末标点与换行原样拼回
+    pieces: list[str] = []
+    for match in re.finditer(r"[^。；;\n]+[。；;]?|\n", content):
+        sentence = match.group()
+        if not sentence.strip():
+            pieces.append(sentence)
+            continue
+        # 句中已有具体型号（问题系列名除外）则整句不动：
+        # 已写型号的数值不再补，防重复与错配
+        present = {
+            _compact_entity(token)
+            for _s, _e, token in _specific_model_tokens(sentence)
+        }
+        specific_present = present - question_entities
+        if specific_present:
+            pieces.append(sentence)
+            continue
+        # 引用编号、页码定位、行首序号等长遮蔽，不算数值
+        masked_sentence = re.sub(
+            r"\[\d+\]|第\s*\d+\s*页",
+            lambda item: " " * len(item.group()),
+            sentence,
+        )
+        masked_sentence = re.sub(
+            r"^\s*\d+[.、)]\s*",
+            lambda item: " " * len(item.group()),
+            masked_sentence,
+        )
+        masked_sentence = _mask_model_tokens(
+            masked_sentence, _MODEL_TOKEN_PATTERN, keep_length=True
+        )
+        claims = [
+            claim
+            for claim in _extract_numeric_claims(masked_sentence)
+            # 裸年份不是规格数值，不补型号限定
+            if not (
+                claim["unit"] is None
+                and 1900 <= claim["number"] <= 2099
+                and claim["number"] == int(claim["number"])
+            )
+        ]
+        if not claims:
+            pieces.append(sentence)
+            continue
+        checkable = {
+            word
+            for word in _claim_context_keywords(sentence)
+            if word in scoped_lower
+        }
+        # 自后向前插入限定，前面的声明位置不受影响
+        qualified = sentence
+        for claim in reversed(claims):
+            candidates = _candidates(claim, checkable, present)
+            if not candidates or len(candidates) > 6:
+                continue
+            insert_at = claim["start"] + len(claim["raw"])
+            # 裸数值后跟量词（4096点）时限定补在量词之后，
+            # 不拆开数值与量词
+            if claim["unit"] is None and insert_at < len(qualified) \
+                    and qualified[insert_at] in "点个台条项倍页年月日元":
+                insert_at += 1
+            qualified = (
+                qualified[:insert_at]
+                + "（" + "、".join(candidates) + "）"
+                + qualified[insert_at:]
+            )
+            # 同句后续声明已补的型号记入 present 防重复
+            present.update(
+                _compact_entity(token) for token in candidates
+            )
+        pieces.append(qualified)
+    return "".join(pieces)
+
+
 def salvage_grounded_answer(
     # 模型回答正文，校验未通过的原文
     content: str,
@@ -774,10 +1073,7 @@ def validate_answer_claims(
     # 后者旧正则抓不到，回答 1211C 被拆成裸数字 1211
     # 误拦；数值加单位形似型号由 _is_numeric_unit_token
     # 在各使用处排除
-    model_pattern = (
-        r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
-        r"|\d+[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
-    )
+    model_pattern = _MODEL_TOKEN_PATTERN
     question_entities = {
         re.sub(r"[\s\-/_ ,，]", "", token.lower())
         for token in re.findall(model_pattern, question_text)

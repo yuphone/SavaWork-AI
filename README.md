@@ -50,6 +50,8 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [MinerU 主服务对接部署联调](docs/serve/run-parse-integration.md) | 两端 .env 配置、启动顺序、健康检查、开发机 CPU 小文件页面五步验证与回报清单 |
 | [MinerU 解析改走远程 GPU 机](docs/serve/run-parse-gpu-remote.md) | 腾讯云主服务经 WireGuard 内网连 muliao GPU 机解析，密钥与 wg0.conf、两端 .env、启动顺序、健康检查与失败对照 |
 | [主应用与 MinerU 交互说明](docs/serve/mineru-interaction.md) | 架构图、四条链路、派单领任务/签名下载/结果回推/元素落库/摘要异步、失败重试、安全与全部服务端口表 |
+| [模型部署方案](docs/serve/model-deploy-plan.md) | GPU 机部署大模型（含视觉）/向量/重排序模型：选型与 24G 显存预算、推理框架对比、端口与内网形态、主服务对接、十项拍板结果与具体型号核对 |
+| [模型部署执行说明](docs/serve/run-model-deploy.md) | GPU 机 vLLM 三服务（8300/8310/8320 绑 WireGuard 内网）：清华镜像装 cu126 版、ModelScope 下权重、显存分配、健康检查与登记企业模型步骤 |
 
 ## 目录结构
 

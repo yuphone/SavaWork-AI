@@ -310,6 +310,42 @@ class RetrievalPureTest(unittest.TestCase):
             cited_source_hits("企业资料中未找到依据。", hits), []
         )
 
+
+    def test_validate_claims_cross_fragment_same_document(self):
+        """同资料表头与数值行分属片段时合法规格表不误拦。"""
+        # 实测（2026-12-28）：索引全 done、精排 strong
+        # topScore 0.913，仍 claims unsupported 明示无依据。
+        # 表头型号与数值行被解析拆成相邻元素，逐片段共现
+        # 与数字开头型号（1211C）旧正则抓不到是误拦根因
+        evidence = [
+            "S7-1200入门手册.PDF第139页CPU规格 1211C 1214C",
+            "S7-1200入门手册.PDF第139页CPU规格 "
+            "工作存储器 50KB 100KB",
+        ]
+        question = "S7-1200 CPU 的工作存储器有多大？"
+        self.assertEqual(validate_answer_claims(
+            "CPU1211C工作存储器50KB，CPU1214C工作存储器100KB[1]。",
+            evidence, question,
+        ), [])
+        # 列表式回答逐行挽救，合法行保留、编造行剔除
+        salvaged = salvage_grounded_answer(
+            "1211C工作存储器50KB\n1217C工作存储器999KB\n",
+            evidence, question,
+        )
+        self.assertIn("50KB", salvaged)
+        self.assertNotIn("999", salvaged)
+        # 跨资料串答仍拦：别家文档真数字不借用
+        self.assertTrue(validate_answer_claims(
+            "工作RAM大小128M字节。",
+            evidence + ["三菱手册.pdf第2页 工作RAM 128M字节"],
+            question,
+        ))
+        # Kbyte 单位写法等价放行
+        self.assertEqual(validate_answer_claims(
+            "工作存储器50KB。",
+            ["S7-1200 工作存储器 50 Kbyte"], question,
+        ), [])
+
     def test_reranker_type_and_test_request(self):
         """重排序类型判定、地址与连通形态。"""
         self.assertEqual(

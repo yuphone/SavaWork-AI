@@ -349,6 +349,11 @@ _UNIT_EQUIVALENTS: dict[str, tuple[str, float, float | None]] = {
     "b": ("capacity", 1, None), "byte": ("capacity", 1, None),
     "bytes": ("capacity", 1, None), "字节": ("capacity", 1, None),
     "kb": ("capacity", 1024, 1000), "kib": ("capacity", 1024, None),
+    "kbyte": ("capacity", 1024, 1000), "kbytes": ("capacity", 1024, 1000),
+    "mbyte": ("capacity", 1024 ** 2, 1000 ** 2),
+    "mbytes": ("capacity", 1024 ** 2, 1000 ** 2),
+    "gbyte": ("capacity", 1024 ** 3, 1000 ** 3),
+    "gbytes": ("capacity", 1024 ** 3, 1000 ** 3),
     "千字节": ("capacity", 1024, 1000),
     "mb": ("capacity", 1024 ** 2, 1000 ** 2),
     "mib": ("capacity", 1024 ** 2, None),
@@ -396,7 +401,7 @@ _UNIT_PATTERN = (
     r"(?:千字节|兆字节|吉字节|太字节|K\s*字节|M\s*字节|G\s*字节|字节"
     r"|毫米|厘米|千米|公里|毫克|千克|公斤|毫秒|分钟|小时"
     r"|米|克|吨|秒|%"
-    r"|KiB|MiB|GiB|TiB|KB|MB|GB|TB|bytes|byte|mm|cm|km"
+    r"|KiB|MiB|GiB|TiB|Kbytes|Kbyte|Mbytes|Mbyte|Gbytes|Gbyte|KB|MB|GB|TB|bytes|byte|mm|cm|km"
     r"|mg|kg|ms|min|sec|hr|[KMG]|[Bbtshgm])(?![A-Za-z])"
 )
 
@@ -553,6 +558,21 @@ def _numeric_claim_grounded(
     return False
 
 
+def _is_numeric_unit_token(
+    # 待判定词形，如 50KB、1211C
+    token: str,
+) -> bool:
+    """判断词形是否为数值加单位而非型号串。
+
+    入参：token 词形。返回值：50KB、128MB 这类数字加
+    单位返回 True，1211C、Q06HCPU 这类型号返回 False。
+    型号正则扩到数字开头后，数值加单位形似型号，须先
+    排除，否则 50KB 被当型号遮蔽、数值校验无从下手。
+    """
+    match = re.fullmatch(r"\d+(?:\.\d+)?(.+)", token)
+    return bool(match and _unit_entry(match.group(1)) is not None)
+
+
 def _mask_model_tokens(
     # 待遮蔽文本
     text: str,
@@ -575,6 +595,9 @@ def _mask_model_tokens(
         token = match.group()
         if not any(char.isdigit() for char in token) \
                 and _unit_entry(token) is not None:
+            return token
+        # 数值加单位（50KB）不是型号，不遮蔽
+        if _is_numeric_unit_token(token):
             return token
         return " " * len(token) if keep_length else " "
 
@@ -628,7 +651,8 @@ def salvage_grounded_answer(
     方明示部分内容已省略，出处只挂保留部分。
     """
     # 按句末标点切分并保留标点，逐句校验
-    parts = re.split(r"(?<=[。；;])", content)
+    # 列表式回答常一行一条无句末标点，换行也切分挽救
+    parts = re.split(r"(?<=[。；;\n])", content)
     # 保留句收集
     kept = [
         part.strip() for part in parts
@@ -676,11 +700,19 @@ def validate_answer_claims(
     # 依据走明示不知道，不借其它文档数字凑答。跨文档
     # 合法综合若数值片段未复述型号会被拦，防串答优先，
     # 靠重答只答有依据部分与逐句挽救兜底。
-    model_pattern = r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+    # 型号可字母开头（Q06HCPU）也可数字开头（1211C），
+    # 后者旧正则抓不到，回答 1211C 被拆成裸数字 1211
+    # 误拦；数值加单位形似型号由 _is_numeric_unit_token
+    # 在各使用处排除
+    model_pattern = (
+        r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+        r"|\d+[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+    )
     question_entities = {
         re.sub(r"[\s\-/_ ,，]", "", token.lower())
         for token in re.findall(model_pattern, question_text)
         if any(char.isdigit() for char in token) and len(token) >= 3
+        and not _is_numeric_unit_token(token)
     }
     if question_entities:
         scoped_evidence = [
@@ -712,10 +744,28 @@ def validate_answer_claims(
         # 只校验含数字的型号串，纯英文词不算硬声明
         if not any(char.isdigit() for char in token):
             continue
-        if len(token) < 3:
+        if len(token) < 3 or _is_numeric_unit_token(token):
             continue
         compact = re.sub(r"[\s\-/_ ,，]", "", token.lower())
-        if compact not in allowed_compact and token not in invalid:
+        # 型号带通用前缀或后缀写法不误拦：回答 CPU1211C、
+        # 证据只写 1211C（规格表表头常见），或反之。只认
+        # 证据中含数字的型号串与回答型号互为子串且较短者
+        # 至少 4 字符，防短串偶然包含放行编造型号
+        contained = compact in allowed_compact or any(
+            len(other) >= 4 and (other in compact or compact in other)
+            for other in {
+                re.sub(r"[\s\-/_ ,，]", "", item.lower())
+                # 证据型号可数字开头（1211C），字母开头
+                # 正则抓不到，须用数字字母混合口径抽取
+                for item in re.findall(
+                    r"[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)*",
+                    allowed_text,
+                )
+                if any(char.isdigit() for char in item)
+                and any(char.isalpha() for char in item)
+            }
+        )
+        if not contained and token not in invalid:
             invalid.append(token)
     # 数字校验前移除型号串，型号里的数字不单独算声明，
     # 证据侧同样移除，防拿型号内数字冒充数值依据
@@ -761,7 +811,7 @@ def validate_answer_claims(
             if word in scoped_lower
         }
         # 有据须同时满足：数值连单位在某片段成立，且该
-        # 数值在片段中的相邻窗口（前后 400 字，容规格
+        # 数值在片段中的相邻窗口（前后 800 字，容规格
         # 表表头与行值距离）含至少一个可核对上下文词；
         # 无可核对词时只看数值本身
         grounded = False
@@ -771,9 +821,11 @@ def validate_answer_claims(
             if not checkable:
                 grounded = True
                 break
+            # 窗口 800 字：整表原文入证据后表头/行标签与
+            # 深处数值距离常超 400，窗口太小合法数值被拦
             window = fragment[
-                max(0, allowed["start"] - 400):
-                allowed["start"] + 400
+                max(0, allowed["start"] - 800):
+                allowed["start"] + 800
             ].lower()
             # 至少命中两个可核对词（只有一个时命中它）：
             # 单个二元组太泛，存储卡含「存储」不等于在谈
@@ -799,6 +851,7 @@ def validate_answer_claims(
             for match in re.finditer(model_pattern, sentence)
             if any(char.isdigit() for char in match.group())
             and len(match.group()) >= 3
+            and not _is_numeric_unit_token(match.group())
         ]
         if not model_spans:
             continue
@@ -823,15 +876,58 @@ def validate_answer_claims(
             # 才放行；型号与数字分属不同片段的合法跨片段
             # 综合靠上方最近配对加下方整答挽救兜底，不在
             # 此放宽到同文档共现，防沾边数字安到别型号上
+            # 共现作用域：同一资料的相邻片段合并核对。规格
+            # 表表头型号与数值行常被解析拆成不同元素、邻居
+            # 扩展后分属不同证据片段，逐片段共现会把合法
+            # 规格表回答整答拦下（2026-12-28 实测精排
+            # strong 仍明示无依据）。证据文本以资料标题加
+            # 页码开头，按标题分组即同资料；跨资料仍不合并，
+            # 防别家文档数字串答。数值本身另有上下文同窗
+            # 校验兜底，同资料错行数字仍会被拦
+            def _doc_key(text: str) -> str:
+                # 标题为页码标记前部分，无标记时整段为一组
+                return re.split(r"第[^页]{0,6}页", text, maxsplit=1)[0]
+
+            groups: dict[str, list[str]] = {}
+            for text in scoped_evidence:
+                groups.setdefault(_doc_key(text), []).append(text)
             grounded = any(
-                compact in re.sub(r"[\s\-/_ ,，]", "", text.lower())
+                any(
+                    compact in re.sub(
+                        r"[\s\-/_ ,，]", "", text.lower()
+                    )
+                    or any(
+                        len(other) >= 4 and other in compact
+                        for other in {
+                            re.sub(
+                                r"[\s\-/_ ,，]", "", item.lower()
+                            )
+                            for item in re.findall(
+                                r"[A-Za-z0-9]+"
+                                r"(?:[-/][A-Za-z0-9]+)*",
+                                text,
+                            )
+                            if any(
+                                char.isdigit() for char in item
+                            )
+                            and any(
+                                char.isalpha() for char in item
+                            )
+                        }
+                    )
+                    for text in group
+                )
                 and _numeric_claim_grounded(
                     claim,
-                    _extract_numeric_claims(
-                        _mask_model_tokens(text, model_pattern)
-                    ),
+                    [
+                        item
+                        for text in group
+                        for item in _extract_numeric_claims(
+                            _mask_model_tokens(text, model_pattern)
+                        )
+                    ],
                 )
-                for text in scoped_evidence
+                for group in groups.values()
             )
             claim = token + "+" + number
             if not grounded and claim not in invalid:

@@ -3254,10 +3254,13 @@ async def _run_generation(
                 final_content, evidence_texts, context["content"],
             )
             if invalid_claims:
-                # 只记无依据声明个数，不记正文与资料内容
+                # 记无依据声明本身便于排查误拦：声明只是
+                # 回答中的数字/型号串，不记回答正文与资料
+                # 原文；count 与 claims 一并记
                 logger.warning(
-                    "knowledge answer claims unsupported count=%s",
-                    len(invalid_claims),
+                    "knowledge answer claims unsupported "
+                    "count=%s claims=%s",
+                    len(invalid_claims), invalid_claims,
                 )
                 # 拦截后重答一次：明确指出无依据声明，要求只用
                 # 证据作答、证据没有就明说不知道
@@ -3288,10 +3291,18 @@ async def _run_generation(
                     retry_text, _retry_invalid = validate_citations(
                         retry_text, len(context.get("knowledgeHits") or [])
                     )
-                    # 重答仍含无依据声明则不用重答正文
-                    if not validate_answer_claims(
+                    # 重答仍含无依据声明则不用重答正文，
+                    # 同样记声明本身便于排查误拦
+                    retry_invalid = validate_answer_claims(
                         retry_text, evidence_texts, context["content"],
-                    ):
+                    )
+                    if retry_invalid:
+                        logger.warning(
+                            "knowledge answer retry claims "
+                            "unsupported count=%s claims=%s",
+                            len(retry_invalid), retry_invalid,
+                        )
+                    if not retry_invalid:
                         final_content = retry_text
                         invalid_claims = []
                 except Exception:

@@ -743,6 +743,43 @@ class ParseServiceTest(unittest.TestCase):
         finally:
             asyncio.run(toggle(1))
 
+    def test_summary_pick_excludes_embedding_model(self):
+        """摘要选模型排除向量模型，即使其为默认且公司指定。"""
+        # 种子时间，向量模型创建时间更早排在前面
+        now = datetime(2026, 12, 26, 11, 0, 0)
+
+        async def seed_and_pick():
+            """插入向量模型后选摘要模型，返回值模型标识。"""
+            async with self.factory() as session:
+                session.add(self.ModelConfig(
+                    id="mdl_embedding", name="向量模型",
+                    provider="openai", model_name="embed-model",
+                    base_url="http://127.0.0.1:8310/v1", scope="company",
+                    is_default=1, enabled=1, company_designated=1,
+                    params={"modelType": "embedding"},
+                    created_at=now, updated_at=now,
+                ))
+                await session.commit()
+            async with self.factory() as session:
+                picked = await (
+                    self.parse_service.pick_company_designated_model(session)
+                )
+                return picked.id if picked else None
+
+        async def cleanup():
+            """删除向量模型种子，不影响其他用例。"""
+            async with self.factory() as session:
+                row = await session.get(self.ModelConfig, "mdl_embedding")
+                if row is not None:
+                    await session.delete(row)
+                    await session.commit()
+
+        try:
+            # 应跳过向量模型选对话模型
+            self.assertEqual(asyncio.run(seed_and_pick()), "mdl_designated")
+        finally:
+            asyncio.run(cleanup())
+
 
 if __name__ == "__main__":
     # 直接运行本文件时执行全部用例

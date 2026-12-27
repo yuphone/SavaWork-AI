@@ -18,7 +18,7 @@
 5. 重启主服务，健康检查应含 `milvus: ok`，日志含向量化索引 worker 已启动。
 6. 桌面端企业模型新增重排序模型：地址 `http://10.66.0.2:8320/v1`、模型名 `savawork-reranker`、标记公司指定，测试连通。
 7. 等存量资料索引状态变可检索，聊天问企业资料问题，回答带 [1] 引用与出处。
-8. 证据门槛参数可用默认值：`RETRIEVAL_RELEVANCE_THRESHOLD=0.10`、`RETRIEVAL_WEAK_THRESHOLD=0.03`、`RETRIEVAL_VECTOR_MIN_SCORE=0.35`、`RETRIEVAL_DEGRADED_VECTOR_MIN_SCORE=0.50`，口径见 `docs/serve/knowledge-routing-arch.md` 第四节；改阈值前先跑测评集。
+8. 证据门槛参数可用默认值：`RETRIEVAL_RELEVANCE_THRESHOLD=0.30`、`RETRIEVAL_WEAK_THRESHOLD=0.10`、`RETRIEVAL_VECTOR_MIN_SCORE=0.45`、`RETRIEVAL_DEGRADED_VECTOR_MIN_SCORE=0.60`，口径见 `docs/serve/knowledge-routing-arch.md` 第四节；改阈值前先跑测评集。
 
 ## 验证清单
 

@@ -11,6 +11,7 @@ from app.modules.knowledge.retrieval import (
     prefilter_candidates,
     split_index_chunks,
     tokenize,
+    validate_answer_claims,
     validate_citations,
 )
 from app.modules.models.model_capabilities import (
@@ -65,25 +66,26 @@ class RetrievalPureTest(unittest.TestCase):
         candidates = [
             {"elementId": "a", "vectorScore": 0.2, "bm25Norm": 0.3},
             {"elementId": "b", "vectorScore": 0.6, "bm25Norm": 0.0},
-            {"elementId": "c", "vectorScore": 0.28, "bm25Norm": 1.0},
+            {"elementId": "c", "vectorScore": 0.38, "bm25Norm": 1.0},
+            {"elementId": "d", "vectorScore": 0.28, "bm25Norm": 1.0},
         ]
-        kept = prefilter_candidates(candidates, 0.35)
+        kept = prefilter_candidates(candidates, 0.45)
         self.assertEqual([item["elementId"] for item in kept], ["b", "c"])
 
     def test_evidence_gate_reranked_strong_weak_none(self):
         """精排逐条过滤：强证据用、弱相关不用、无相关通用。"""
         strong = [{"score": 0.4}, {"score": 0.02}, {"score": 0.2}]
         status, hits, level, _top = evidence_gate(
-            strong, True, 0.10, 0.03, 0.50, 8
+            strong, True, 0.30, 0.10, 0.60, 8
         )
         self.assertEqual((status, level), ("ok", "strong"))
-        self.assertEqual(len(hits), 2)
+        self.assertEqual(len(hits), 1)
         status, hits, level, _top = evidence_gate(
-            [{"score": 0.05}], True, 0.10, 0.03, 0.50, 8
+            [{"score": 0.2}], True, 0.30, 0.10, 0.60, 8
         )
         self.assertEqual((status, level, hits), ("no_evidence", "weak", []))
         status, hits, level, _top = evidence_gate(
-            [{"score": 0.01}], True, 0.10, 0.03, 0.50, 8
+            [{"score": 0.05}], True, 0.30, 0.10, 0.60, 8
         )
         self.assertEqual((status, level), ("no_evidence", "none"))
 
@@ -93,14 +95,51 @@ class RetrievalPureTest(unittest.TestCase):
             {"vectorScore": 0.62}, {"vectorScore": 0.4},
         ]
         status, hits, level, _top = evidence_gate(
-            candidates, False, 0.10, 0.03, 0.50, 8
+            candidates, False, 0.30, 0.10, 0.60, 8
         )
         self.assertEqual((status, level), ("ok", "strong"))
         self.assertEqual(len(hits), 1)
         status, hits, level, _top = evidence_gate(
-            [{"vectorScore": 0.4}], False, 0.10, 0.03, 0.50, 8
+            [{"vectorScore": 0.5}], False, 0.30, 0.10, 0.60, 8
         )
         self.assertEqual((status, level, hits), ("no_evidence", "weak", []))
+
+    def test_validate_answer_claims_blocks_fabricated_numbers(self):
+        """数字型号不在证据原文出现即判无依据，防硬凑。"""
+        # 证据只有 I/O 模块 64 点，回答安到 CPU 型号上
+        evidence = ["QX40 输入模块 64 点，Q06HCPU 见规格表"]
+        invalid = validate_answer_claims(
+            "Q06HCPU 可能有 64 个 I/O 点，Q12HCPU 也有 64 个[1]。",
+            evidence, "Q系列CPU模块的I/O点数是多少？",
+        )
+        # Q12HCPU 不在证据与问题中，必须被拦
+        self.assertIn("Q12HCPU", invalid)
+        # 64 与 Q06HCPU 各自在证据里但不同片段对应，
+        # 同句共现校验必须拦下组合编造
+        invalid = validate_answer_claims(
+            "Q06HCPU 有 64 个 I/O 点。",
+            ["QX40 输入模块 64 点", "Q06HCPU 见规格表"],
+            "I/O点数是多少？",
+        )
+        self.assertIn("Q06HCPU+64", invalid)
+        # 编造数值 4096 不在证据中，必须被拦
+        invalid = validate_answer_claims(
+            "Q06HCPU 为 4096 点。", evidence, "I/O点数是多少？"
+        )
+        self.assertIn("4096", invalid)
+        # 中文数字同样校验，六十四不在证据数字集合外放行
+        invalid = validate_answer_claims(
+            "该模块六十四点。", evidence, "多少点？"
+        )
+        self.assertEqual(invalid, [])
+
+    def test_validate_answer_claims_allows_grounded(self):
+        """证据与问题中出现的数字型号、千分位写法放行。"""
+        evidence = ["Q06HCPU 的 I/O 点数为 4,096 点"]
+        invalid = validate_answer_claims(
+            "1. Q06HCPU 为 4096 点[1]。", evidence, "Q06HCPU 多少点？"
+        )
+        self.assertEqual(invalid, [])
 
     def test_reranker_type_and_test_request(self):
         """重排序类型判定、地址与连通形态。"""

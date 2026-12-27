@@ -199,6 +199,181 @@ def validate_citations(
     return cleaned, invalid
 
 
+def _normalize_claim_number(
+    # 原始数字文本，可带千分位逗号与小数
+    raw: str,
+) -> str:
+    """归一化数字文本供证据比对。
+
+    入参：raw 原始数字。返回值：去千分位、去多余前导零与
+    小数尾零后的规范文本，如 4,096 与 4096.0 都归一为
+    4096，避免同一数值因写法不同被误拦。
+    """
+    # 去千分位逗号
+    text = raw.replace(",", "")
+    if "." in text:
+        # 小数去尾零，整数部分去前导零
+        integer, fraction = text.split(".", 1)
+        fraction = fraction.rstrip("0")
+        integer = integer.lstrip("0") or "0"
+        return integer + ("." + fraction if fraction else "")
+    # 整数去前导零
+    return text.lstrip("0") or "0"
+
+
+def _chinese_number_value(
+    # 中文数字文本，如六十四、四千零九十六
+    text: str,
+) -> int | None:
+    """把简单中文整数转成阿拉伯整数，无法解析返回 None。
+
+    入参：text 中文数字。返回值：整数或 None。只处理
+    零到亿的常规写法，供「六十四点」这类中文数字声明与
+    证据中的阿拉伯数字互相比对；解析不了不猜测。
+    """
+    # 中文数字字符映射
+    digits = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2,
+              "三": 3, "四": 4, "五": 5, "六": 6, "七": 7,
+              "八": 8, "九": 9}
+    # 小单位与大单位映射
+    small_units = {"十": 10, "百": 100, "千": 1000}
+    big_units = {"万": 10000, "亿": 100000000}
+    # 累计结果、当前节值与待乘数字
+    total = 0
+    section = 0
+    pending: int | None = None
+    for char in text:
+        if char in digits:
+            pending = digits[char]
+        elif char in small_units:
+            # 十位省略一时按一十处理，如十四
+            section += (pending if pending is not None else 1) * small_units[char]
+            pending = None
+        elif char in big_units:
+            section += pending or 0
+            total += (section or 1) * big_units[char]
+            section = 0
+            pending = None
+        else:
+            return None
+    return total + section + (pending or 0)
+
+
+def _extract_claim_numbers(
+    # 待抽取文本，已移除型号串与引用编号
+    text: str,
+) -> list[str]:
+    """抽取文本中的数字声明并归一化。
+
+    入参：text 文本。返回值：归一化数字文本列表（保序去重
+    由调用方处理）。阿拉伯数字全抽；中文数字只抽带量词
+    的，如六十四点、三年，避免「一下、一般」等日常用语
+    被误判为数值声明。
+    """
+    # 全角数字与小数点转半角，统一抽取口径
+    normalized = text.translate(str.maketrans(
+        "０１２３４５６７８９．％", "0123456789.%"
+    ))
+    # 阿拉伯数字：千分位写法优先整体匹配
+    numbers = [
+        _normalize_claim_number(raw)
+        for raw in re.findall(
+            r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?", normalized
+        )
+    ]
+    # 中文数字加量词：点个台条项倍页年月日元米秒分时
+    for raw in re.findall(
+        r"[零〇一二两三四五六七八九十百千万亿]+"
+        r"(?=[点个台条项倍页年月日元米秒分时%])",
+        normalized,
+    ):
+        value = _chinese_number_value(raw)
+        if value is not None:
+            numbers.append(str(value))
+    return numbers
+
+
+def validate_answer_claims(
+    # 模型回答正文
+    content: str,
+    # 本次证据原文列表，模型实际看到的出处文本
+    evidence_texts: list[str],
+    # 用户问题原文，问题里已给的数字型号允许复述
+    question_text: str = "",
+) -> list[str]:
+    """校验回答中的数字与型号是否在证据或问题中出现。
+
+    入参：content 回答、evidence_texts 证据原文列表、
+    question_text 用户问题。返回值：无依据声明列表，空表
+    示全部有据。规则：型号串（字母数字混合，如 Q06HCPU、
+    S7-1200）与数字（含中文数字加量词）逐个与证据加问题
+    比对；引用编号 [1] 与行首列表序号不算声明；型号比对
+    忽略大小写与连字符空格，数字比对忽略千分位与尾零。
+    这是防编造的确定性护栏：相关性分数只能保证召回沾边，
+    保证不了模型不把沾边片段里的数字安到别的型号上，
+    故回答落库前再逐个核对硬声明。
+    """
+    # 允许来源：问题加全部证据原文
+    allowed_text = question_text + "\n" + "\n".join(evidence_texts)
+    # 回答先去掉引用编号与行首列表序号，不算数值声明
+    cleaned = re.sub(r"\[\d+\]", "", content)
+    cleaned = re.sub(r"(?m)^\s*\d+[.、)]\s*", "", cleaned)
+    # 型号串正则：字母开头、含字母数字与连字符斜杠
+    model_pattern = r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+    # 允许文本压紧形态：小写去空格连字符斜杠下划线逗号，
+    # 型号写法差异（Q06-CCPU-V 与 Q06CCPU-V）不误拦
+    allowed_compact = re.sub(
+        r"[\s\-/_ ,，]", "", allowed_text.lower()
+    )
+    # 无依据声明收集，保序去重
+    invalid: list[str] = []
+    for token in re.findall(model_pattern, cleaned):
+        # 只校验含数字的型号串，纯英文词不算硬声明
+        if not any(char.isdigit() for char in token):
+            continue
+        if len(token) < 3:
+            continue
+        compact = re.sub(r"[\s\-/_ ,，]", "", token.lower())
+        if compact not in allowed_compact and token not in invalid:
+            invalid.append(token)
+    # 数字校验前移除型号串，型号里的数字不单独算声明，
+    # 证据侧同样移除，防拿型号内数字冒充数值依据
+    answer_numeric = re.sub(model_pattern, " ", cleaned)
+    allowed_numeric = re.sub(model_pattern, " ", allowed_text)
+    # 允许数字集合
+    allowed_numbers = set(_extract_claim_numbers(allowed_numeric))
+    for number in _extract_claim_numbers(answer_numeric):
+        if number not in allowed_numbers and number not in invalid:
+            invalid.append(number)
+    # 同句共现校验：型号与数字各自在证据里出现还不够，
+    # 防把 I/O 模块的 64 点安到 CPU 型号上；同句声明的
+    # 型号加数字须在同一证据片段中共现才算有据
+    for sentence in re.split(r"[。；;\n]", cleaned):
+        # 本句型号串与数字（数字抽取前移除型号串）
+        sentence_models = [
+            token for token in re.findall(model_pattern, sentence)
+            if any(char.isdigit() for char in token) and len(token) >= 3
+        ]
+        sentence_numbers = _extract_claim_numbers(
+            re.sub(model_pattern, " ", sentence)
+        )
+        for token in sentence_models:
+            compact = re.sub(r"[\s\-/_ ,，]", "", token.lower())
+            for number in sentence_numbers:
+                # 任一证据片段同时含该型号与该数字才放行
+                grounded = any(
+                    compact in re.sub(r"[\s\-/_ ,，]", "", text.lower())
+                    and number in set(_extract_claim_numbers(
+                        re.sub(model_pattern, " ", text)
+                    ))
+                    for text in evidence_texts
+                )
+                claim = token + "+" + number
+                if not grounded and claim not in invalid:
+                    invalid.append(claim)
+    return invalid
+
+
 def fuse_rankings(
     # 向量召回元素标识有序列表
     vector_ids: list[str],
@@ -250,7 +425,7 @@ def prefilter_candidates(
 
     入参：candidates 候选、vector_min_score 向量下限。
     返回值：保留候选。规则：向量余弦达到下限保留；向量略
-    低但 BM25 强命中（归一化不低于 0.5 且向量不低于 0.25）
+    低但 BM25 强命中（归一化不低于 0.5 且向量不低于 0.35）
     也保留，照顾型号、条款号等字面精确查询。默认检索探测
     下普通问题大多在此被滤掉，不产生精排调用成本。
     """
@@ -260,7 +435,7 @@ def prefilter_candidates(
         if float(item.get("vectorScore") or 0.0) >= vector_min_score
         or (
             float(item.get("bm25Norm") or 0.0) >= 0.5
-            and float(item.get("vectorScore") or 0.0) >= 0.25
+            and float(item.get("vectorScore") or 0.0) >= 0.35
         )
     ]
 

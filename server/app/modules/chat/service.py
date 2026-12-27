@@ -49,8 +49,12 @@ from app.core.storage import delete_file, local_path, save_upload
 from app.modules.auth.models import AuditLog, FileRecord, User
 # 知识库域内部接口：可执行隔离判定同一口径
 from app.modules.knowledge.service import is_executable_file
-# 知识库检索：双路召回精排与引用校验
-from app.modules.knowledge.retrieval import search_knowledge, validate_citations
+# 知识库检索：双路召回精排、引用校验与数字型号防编造校验
+from app.modules.knowledge.retrieval import (
+    search_knowledge,
+    validate_answer_claims,
+    validate_citations,
+)
 # 模型域内部接口：可用模型、解密、深度思考、窗口、公司指定、
 # 地址复检、个人记忆只读与低分阈值
 from app.modules.models.service import (
@@ -2753,10 +2757,20 @@ async def _run_generation(
                         (retrieval.get("notice") or "企业知识库检索暂不可用。")
                         + "本次按通用知识回答，不代表企业资料结论。"
                     )
+                elif evidence_level == "weak" and not context.get("attachmentIds"):
+                    # 弱相关：沾边但不足以作答，确定性明示不知道，
+                    # 不调用大模型拿沾边片段硬凑数字型号；用户可
+                    # 换说法再问，或明确要求按通用知识回答
+                    deterministic_content = (
+                        "企业资料中未找到足够相关的依据，我不知道这个问题的"
+                        "企业资料结论，本次没有按通用知识冒充回答。"
+                        "你可以换个说法再问，或明确回复“按通用知识回答”。"
+                    )
                 elif evidence_level == "weak":
-                    # 弱相关：不用证据，通用回答并明示无足够依据
+                    # 弱相关但带附件：以附件分析为主，知识库弱证据
+                    # 不用并明示，不拿沾边片段补附件结论
                     retrieval_notice = (
-                        "企业资料中未找到足够相关的依据，以下为通用回答，"
+                        "企业资料中未找到足够相关的依据，本次只按附件分析，"
                         "不代表企业资料结论。"
                     )
                 # evidence_level=none 且未指向内部来源：探测无相
@@ -3161,6 +3175,11 @@ async def _run_generation(
                 continue
             # 正文拼接
             content_parts.append(chunk.text)
+            # 知识库回答先缓冲不发增量：数字型号校验通过后才
+            # 以终态快照放行，防编造文本先被用户看到再撤回；
+            # 普通聊天仍逐字流式
+            if context.get("knowledgeHits"):
+                continue
             # 增量事件发布
             event_id += 1
             await _emit_event(
@@ -3203,12 +3222,81 @@ async def _run_generation(
                     ).first()
                     if stop_row and (stop_row[0] is not None or stop_row[1] != "generating"):
                         raise asyncio.CancelledError()
-        # 最终正文，知识库回答引用校验移除越界编号
+        # 最终正文，知识库回答先引用校验再数字型号校验
         final_content = "".join(content_parts)
         if context.get("knowledgeHits"):
             final_content, _invalid = validate_citations(
                 final_content, len(context.get("knowledgeHits") or [])
             )
+            # 防编造校验：数字与型号须在证据原文或问题中出现
+            invalid_claims = validate_answer_claims(
+                final_content,
+                [
+                    (hit.get("title") or "") + (hit.get("sectionPath") or "")
+                    + (hit.get("content") or hit.get("summary") or "")
+                    for hit in context.get("knowledgeHits") or []
+                ],
+                context["content"],
+            )
+            if invalid_claims:
+                # 只记无依据声明个数，不记正文与资料内容
+                logger.warning(
+                    "knowledge answer claims unsupported count=%s",
+                    len(invalid_claims),
+                )
+                # 拦截后重答一次：明确指出无依据声明，要求只用
+                # 证据作答、证据没有就明说不知道
+                try:
+                    retry_text, retry_usage = await collect_model_text(
+                        model, validated_url, api_key,
+                        model_messages + [
+                            {"role": "assistant", "content": final_content},
+                            {"role": "user", "content": (
+                                "上一回答中的以下数字或型号在企业资料证据中"
+                                "没有依据：" + "、".join(invalid_claims)
+                                + "。请重新回答：只能使用证据原文中出现的"
+                                "数字与型号并标注引用编号；证据没有写明的"
+                                "直接说明企业资料中未找到依据、不知道，"
+                                "不要推测或补全。"
+                            )},
+                        ],
+                    )
+                    # 重答用量并入本次用量估算口径
+                    if retry_usage:
+                        usage = {
+                            "prompt_tokens": int((usage or {}).get("prompt_tokens") or 0)
+                            + int(retry_usage.get("prompt_tokens") or 0),
+                            "completion_tokens": int((usage or {}).get("completion_tokens") or 0)
+                            + int(retry_usage.get("completion_tokens") or 0),
+                        }
+                    retry_text, _retry_invalid = validate_citations(
+                        retry_text, len(context.get("knowledgeHits") or [])
+                    )
+                    # 重答仍含无依据声明则不用重答正文
+                    if not validate_answer_claims(
+                        retry_text,
+                        [
+                            (hit.get("title") or "")
+                            + (hit.get("sectionPath") or "")
+                            + (hit.get("content") or hit.get("summary") or "")
+                            for hit in context.get("knowledgeHits") or []
+                        ],
+                        context["content"],
+                    ):
+                        final_content = retry_text
+                        invalid_claims = []
+                except Exception:
+                    # 重答失败不放行原回答，走下方明示分支
+                    logger.warning("knowledge answer retry failed")
+                if invalid_claims:
+                    # 重答后仍无依据：确定性明示不知道，不给结论，
+                    # 出处不落库，避免无依据回答挂企业资料出处
+                    final_content = (
+                        "企业资料中未找到足够依据支撑回答中的数字或型号，"
+                        "我不知道这个问题的企业资料结论，本次不给出该结论。"
+                        "你可以换个说法再问，或明确回复“按通用知识回答”。"
+                    )
+                    context["knowledgeHits"] = []
         # 空正文视为模型异常明确失败
         if not final_content.strip():
             raise ModelCallError(

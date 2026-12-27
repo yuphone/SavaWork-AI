@@ -5,10 +5,13 @@ import unittest
 
 # 被测纯逻辑，导入路径在服务器项目内
 from app.modules.knowledge.retrieval import (
+    cited_source_hits,
+    element_index_text,
     evidence_gate,
     fuse_rankings,
     milvus_search_ef,
     prefilter_candidates,
+    query_variants,
     rerank_batches,
     rerank_document_text,
     salvage_grounded_answer,
@@ -261,6 +264,50 @@ class RetrievalPureTest(unittest.TestCase):
                 "内存为50KB。", ["S7-1200 工作存储器 50KB"], question
             ),
             [],
+        )
+
+    def test_table_content_enters_index_text(self):
+        """表格整表原文入索引，数值行不再只靠摘要召回。"""
+        # 假元素：摘要不含数值，整表原文含工作存储器行
+        from types import SimpleNamespace
+
+        element = SimpleNamespace(
+            section_path="CPU 规格", element_type="table",
+            summary="CPU 规格表", caption="表 1",
+            content="1211C 工作存储器 50KB；1214C 工作存储器 100KB",
+        )
+        text = element_index_text(element)
+        self.assertIn("50KB", text)
+        self.assertIn("CPU 规格表", text)
+
+    def test_query_variants_keyword_route(self):
+        """查询改写保留型号指标词、去掉通用疑问虚词。"""
+        variants = query_variants("S7-1200 CPU 的工作存储器有多大？")
+        self.assertEqual(variants[0], "S7-1200 CPU 的工作存储器有多大？")
+        self.assertTrue(any("工作" in item or "存储器" in item
+                            for item in variants[1:]))
+        self.assertTrue(all("多大" not in item for item in variants[1:]))
+        # 多路融合：关键词路靠前命中也能进候选前列
+        ranked = fuse_rankings(["a", "b"], ["c", "a"], ["c"])
+        self.assertEqual(ranked[0][0], "c")
+
+    def test_rerank_text_query_window_keeps_deep_row(self):
+        """超长整表精排摘录含关键词深处行，不只取前段。"""
+        text = "表头" * 1000 + "工作存储器 50KB" + "尾" * 1000
+        excerpt = rerank_document_text(text, query="工作存储器多大")
+        self.assertLessEqual(len(excerpt), 1200)
+        self.assertIn("50KB", excerpt)
+
+    def test_cited_source_hits_only_actual_citations(self):
+        """出处只挂实际引用片段，无引用回答不挂出处。"""
+        hits = [{"elementId": "a"}, {"elementId": "b"},
+                {"elementId": "c"}]
+        cited = cited_source_hits("结论[2]，补充[2][1]。", hits)
+        self.assertEqual(
+            [item["elementId"] for item in cited], ["b", "a"]
+        )
+        self.assertEqual(
+            cited_source_hits("企业资料中未找到依据。", hits), []
         )
 
     def test_reranker_type_and_test_request(self):

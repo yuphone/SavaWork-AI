@@ -7,8 +7,8 @@ docs/serve/knowledge-routing-arch.md 路由整改：聊天默认先
 进程内 rank-bm25 加 jieba、重排序透明降级、双路各召回
 40 精排取 8、语义缓存本期不做。MySQL 为唯一事实来源，
 Milvus 与 BM25 为可重建派生索引；权限过滤在召回层前置，
-无权内容不进大模型上下文；表格图片摘要供检索、原件供
-引用。Neo4j 本期不用。
+无权内容不进大模型上下文；表格图片摘要加整表原文入
+索引、原件供引用，出处只挂实际引用片段。Neo4j 本期不用。
 """
 
 # asyncio：同步 Milvus SDK 放线程池、worker 循环
@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 # httpx：向量与重排序模型 HTTP 调用
 import httpx
 # SQLAlchemy 查询与更新
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 # SQLAlchemy 异步会话类型
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -62,6 +62,10 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 # BM25 内存索引缓存：键为可见集合指纹，值为 (元素标识列表, BM25 对象, 文本列表)
 _bm25_cache: dict = {}
+# 索引文本组装版本：v2 起表格/图片整表原文入索引（见
+# element_index_text）；版本写入元素 index_model 后缀，
+# worker 据此自动重索引存量表格/图片元素，不需人工清库
+INDEX_TEXT_VERSION = "v2"
 
 
 def _now() -> datetime:
@@ -105,28 +109,98 @@ def tokenize(
     ]
 
 
+# 查询改写停用词：只含通用疑问与虚词，与资料领域无关；
+# 型号、专名、指标词一律保留，换工业/医学/法律资料不改
+_QUERY_STOPWORDS = {
+    "的", "了", "是", "在", "有", "和", "与", "或", "吗", "呢",
+    "什么", "怎么", "如何", "多少", "多大", "多长", "多高",
+    "请问", "一下", "这个", "那个", "哪些", "哪个", "是否",
+    "what", "how", "is", "are", "the", "a", "an", "of", "in",
+    "please", "tell", "me",
+}
+
+
+def query_variants(
+    # 用户问题原文
+    query: str,
+) -> list[str]:
+    """生成多路召回查询：原文加关键词改写。
+
+    入参：query 问题原文。返回值：去重后的查询列表，第一
+    条恒为原文。关键词路去掉通用疑问虚词、只留型号专名
+    与指标词（如「S7-1200 CPU 的工作存储器有多大」改写
+    为型号加工作存储器），向量与 BM25 各跑一路再融合，
+    避免疑问句式稀释专名权重、规格表行排不进候选。
+    改写只做通用语言处理，不含任何领域词表。
+    """
+    # 原文路恒保留，语义完整性靠它
+    variants = [query]
+    # 关键词路：分词去停用词与单字虚词，保序去重
+    keywords: list[str] = []
+    for token in tokenize(query):
+        if token in _QUERY_STOPWORDS or token in keywords:
+            continue
+        keywords.append(token)
+    # 关键词拼接与原文不同且非空才加一路，防无谓重复调用
+    keyword_query = " ".join(keywords)
+    if keyword_query and keyword_query.lower() != query.strip().lower():
+        variants.append(keyword_query)
+    return variants
+
+
+def cited_source_hits(
+    # 回答正文，含 [1] 形式引用编号
+    content: str,
+    # 本次进上下文的命中列表，编号从 1 起与正文对应
+    hits: list[dict],
+) -> list[dict]:
+    """出处只挂回答实际引用的片段。
+
+    入参：content 回答、hits 进上下文命中。返回值：被正文
+    [n] 引用到的命中，按首次引用顺序去重。无引用（包括
+    明示未找到依据的回答）返回空，出处不挂一堆未用片段
+    冒充依据；逐句挽救后只剩保留句的引用，口径自动一致。
+    """
+    # 按首次出现顺序收集有效引用编号
+    cited: list[dict] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"\[(\d+)\]", content or ""):
+        index = int(match.group(1)) - 1
+        if 0 <= index < len(hits):
+            element_id = str(hits[index].get("elementId") or index)
+            if element_id not in seen:
+                seen.add(element_id)
+                cited.append(hits[index])
+    return cited
+
+
 def element_index_text(
     # 解析元素行
     element: DocumentElement,
 ) -> str:
     """组装元素向量化与 BM25 共用索引文本。
 
-    入参：element 元素。返回值：章节路径加正文或摘要图注；
-    表格图片用摘要加图注不向量化整表全部单元格，正文用
-    原文。空文本返回空串，调用方跳过不建索引。
+    入参：element 元素。返回值：章节路径加摘要、图注与
+    原文。表格/图片整表（整图 OCR）原文必须入索引并拆
+    子块：旧口径只索引摘要加图注，规格表数值行（如工作
+    存储器 50KB）不在摘要里就永远召不回，问答只能明示
+    无依据或串别家数字。摘要图注保留作语义路牌，原文
+    作数值与专名精确召回，两者互补。空文本返回空串，
+    调用方跳过不建索引。
     """
     # 章节路径前缀，脱离上下文也能判相关性
     parts: list[str] = []
     if element.section_path:
         parts.append(element.section_path)
-    # 表格图片：摘要加图注，摘要未就绪先用图注与原文兜底
+    # 表格图片：摘要、图注与整表原文全入索引，超长由
+    # split_index_chunks 拆子块，不再截断丢数值行
     if element.element_type in ("table", "image"):
         if element.summary:
             parts.append(element.summary)
         if element.caption:
             parts.append(element.caption)
-        if not element.summary and element.content:
-            parts.append(element.content[:2000])
+        if element.content:
+            parts.append(element.content)
     else:
         # 正文标题列表公式：原文
         if element.content:
@@ -766,20 +840,19 @@ def validate_answer_claims(
 
 
 def fuse_rankings(
-    # 向量召回元素标识有序列表
-    vector_ids: list[str],
-    # BM25 召回元素标识有序列表
-    bm25_ids: list[str],
+    # 各路召回元素标识有序列表（向量/BM25 × 查询改写多路）
+    *rankings: list[str],
 ) -> list[tuple[str, float]]:
-    """双路召回 RRF 融合排序，重排序降级时也用此序。
+    """多路召回 RRF 融合排序，重排序降级时也用此序。
 
-    入参：两路有序标识。返回值：(标识, 融合分) 按分降序；
-    RRF 只看名次不看原始分数量纲，双路都命中自然靠前。
+    入参：任意多路有序标识。返回值：(标识, 融合分) 按分
+    降序；RRF 只看名次不看原始分数量纲，多路都命中自然
+    靠前，单路靠前（如关键词路命中规格表行）也能进候选。
     """
     # 融合分累加表
     scores: dict[str, float] = {}
-    # 两路分别按名次计分，常数 60 为 RRF 通用平滑值
-    for ranking in (vector_ids, bm25_ids):
+    # 各路分别按名次计分，常数 60 为 RRF 通用平滑值
+    for ranking in rankings:
         for index, element_id in enumerate(ranking):
             scores[element_id] = scores.get(element_id, 0.0) + 1.0 / (
                 60 + index + 1
@@ -817,8 +890,10 @@ def prefilter_candidates(
     入参：candidates 候选、vector_min_score 向量下限。
     返回值：保留候选。规则：向量余弦达到下限保留；向量略
     低但 BM25 强命中（归一化不低于 0.5 且向量不低于 0.35）
-    也保留，照顾型号、条款号等字面精确查询。默认检索探测
-    下普通问题大多在此被滤掉，不产生精排调用成本。
+    也保留，照顾型号、条款号等字面精确查询；BM25 原始分
+    极强（专名加指标词精确命中）即使未进向量召回也保留
+    送精排裁决，防规格表行被预过滤挡在门外。默认检索
+    探测下普通问题大多在此被滤掉，不产生精排调用成本。
     """
     # 逐条按向量与 BM25 强度保留
     return [
@@ -827,6 +902,10 @@ def prefilter_candidates(
         or (
             float(item.get("bm25Norm") or 0.0) >= 0.5
             and float(item.get("vectorScore") or 0.0) >= 0.35
+        )
+        or (
+            float(item.get("bm25Norm") or 0.0) >= 0.9
+            and float(item.get("bm25Score") or 0.0) >= 12.0
         )
     ]
 
@@ -1198,12 +1277,30 @@ async def process_index_batch(
     model = await pick_company_model(session, "embedding")
     if model is None:
         return {"done": 0, "failed": 0, "skipped": 1}
-    # 本轮待索引元素：当前版本、资料 ready 未删除
+    # 本轮待索引元素：当前版本、资料 ready 未删除；含
+    # 索引文本版本过期（index_model 后缀非当前版）的存量
+    # 表格/图片元素，整表原文入索引后自动重向量化，
+    # 正文元素组装口径未变不全库重跑
     result = await session.execute(
         select(DocumentElement)
         .join(Document, Document.id == DocumentElement.document_id)
         .where(
-            DocumentElement.index_status.in_(("pending", "failed")),
+            or_(
+                DocumentElement.index_status.in_(
+                    ("pending", "failed")
+                ),
+                (
+                    DocumentElement.element_type.in_(
+                        ("table", "image")
+                    )
+                    & (
+                        DocumentElement.index_model.is_(None)
+                        | ~DocumentElement.index_model.endswith(
+                            ":" + INDEX_TEXT_VERSION
+                        )
+                    )
+                ),
+            ),
             DocumentElement.deleted_at.is_(None),
             Document.current_version_id == DocumentElement.document_version_id,
             Document.status == "ready",
@@ -1220,8 +1317,13 @@ async def process_index_batch(
     for element in elements:
         text = element_index_text(element)
         if not text:
-            # 空文本直接 done，不建向量
+            # 空文本直接 done 并记索引版本，不建向量也不
+            # 被版本过期条件反复捞起重跑
             element.index_status = "done"
+            element.index_model = (
+                f"{model.id}:{model.model_name}"
+                f":{INDEX_TEXT_VERSION}"
+            )[:200]
             element.indexed_at = _now()
             continue
         for chunk_index, chunk in enumerate(split_index_chunks(
@@ -1270,7 +1372,10 @@ async def process_index_batch(
             if document is None or document.deleted_at is not None:
                 continue
             element.index_status = "done"
-            element.index_model = f"{model.id}:{model.model_name}"[:200]
+            element.index_model = (
+                f"{model.id}:{model.model_name}"
+                f":{INDEX_TEXT_VERSION}"
+            )[:200]
             element.index_error = None
             element.indexed_at = _now()
             element.updated_at = _now()
@@ -1359,7 +1464,8 @@ async def _bm25_search(
     if not visible_ids:
         return []
     # 缓存键：可见集合指纹
-    cache_key = hash(tuple(visible_ids))
+    # 缓存键含索引文本版本，组装口径升级后旧缓存自动失效
+    cache_key = hash((INDEX_TEXT_VERSION, tuple(visible_ids)))
     cached = _bm25_cache.get(cache_key)
     if cached is None:
         # 查可见资料当前版本全部元素
@@ -1484,18 +1590,44 @@ def rerank_document_text(
     text: str,
     # 送重排序模型的最大字符数
     max_chars: int = RERANK_DOCUMENT_MAX_CHARS,
+    # 查询文本，超长时按关键词命中窗口摘录
+    query: str = "",
 ) -> str:
     """截断送重排序模型的候选文本，原文引用不受影响。
 
-    入参：text 候选索引文本、max_chars 上限字符数。
-    返回值：不超过上限的文本；章节路径在文本前部，截断
-    后仍保留主题信息判相关性。
+    入参：text 候选索引文本、max_chars 上限、query 查询。
+    返回值：不超过上限的文本。超长整表只取前段会把深处
+    数值行截掉、精排判不相关；改为前段（章节与表头）
+    加关键词命中窗口摘录，让精排看得到问题所问那一行。
+    无关键词命中时退回取前段，防超模型上下文整批被拒。
     """
     # 空文本原样返回，调用方候选本就有文本
-    if not text:
-        return ""
-    # 超限只取前段，防单条超过重排序模型上下文整批被拒
-    return text[:max_chars]
+    if not text or len(text) <= max_chars:
+        return text[:max_chars] if text else ""
+    # 查询关键词（去停用词、长度至少 2），小写匹配
+    keywords = [
+        token for token in tokenize(query)
+        if token not in _QUERY_STOPWORDS and len(token) >= 2
+    ]
+    lowered = text.lower()
+    # 收集关键词命中窗口：命中点前后各 200 字
+    windows: list[str] = []
+    seen_starts: set[int] = set()
+    for keyword in keywords:
+        start = lowered.find(keyword)
+        while start >= 0 and len(windows) < 4:
+            window_start = max(0, start - 200)
+            if window_start not in seen_starts:
+                seen_starts.add(window_start)
+                windows.append(text[window_start:start + 200])
+            start = lowered.find(keyword, start + len(keyword))
+    if not windows:
+        # 无命中窗口退回前段，章节路径在前部保主题信息
+        return text[:max_chars]
+    # 前段保章节表头，其余预算给命中窗口，省略号分隔
+    head = text[:300]
+    excerpt = head + " … " + " … ".join(windows)
+    return excerpt[:max_chars]
 
 
 def rerank_batches(
@@ -1579,7 +1711,7 @@ async def _rerank(
                     "query": query,
                     # 单条截断防超上下文整批被拒，原文不改
                     "documents": [
-                        rerank_document_text(item["text"])
+                        rerank_document_text(item["text"], query=query)
                         for item in batch
                     ],
                 },
@@ -1636,6 +1768,84 @@ async def _rerank(
     ranked.sort(key=lambda item: item["score"], reverse=True)
     return ranked, True
 
+async def _expand_neighbor_hits(
+    # 数据库会话
+    session: AsyncSession,
+    # 可见资料标识集合，邻居同样权限前置
+    visible_ids: list[str],
+    # 证据门槛通过的命中列表
+    hits: list[dict],
+) -> list[dict]:
+    """命中片段邻居扩展：补同资料相邻元素。
+
+    入参：session、visible_ids、hits。返回值：原命中加
+    相邻元素（sort_order 前后各一）后的列表，总数不超
+    final_top_k 加 4。规格表表头、型号行、数值行常被
+    解析拆成相邻元素，只取命中单个元素会缺行缺列；
+    邻居带 neighbor 标记与原命中同口径组装，引用编号
+    按扩展后顺序，模型实际看到什么出处就挂什么。
+    """
+    if not hits:
+        return hits
+    # 已有元素集合与邻居坐标（资料标识加顺序号）
+    known = {hit["elementId"] for hit in hits}
+    coords = {
+        (hit["documentId"], (hit.get("sortOrder") or 0) + delta)
+        for hit in hits for delta in (-1, 1)
+    }
+    if not coords:
+        return hits
+    # 查邻居元素，权限与当前版本复核与召回同口径
+    result = await session.execute(
+        select(DocumentElement, Document)
+        .join(Document, Document.id == DocumentElement.document_id)
+        .where(
+            # 只查命中资料内邻居顺序号，不全表扫描可见元素
+            DocumentElement.document_id.in_(
+                [hit["documentId"] for hit in hits]
+            ),
+            DocumentElement.sort_order.in_(
+                [order for _doc, order in coords]
+            ),
+            DocumentElement.deleted_at.is_(None),
+            Document.current_version_id
+            == DocumentElement.document_version_id,
+            Document.deleted_at.is_(None),
+        )
+    )
+    # 坐标精确匹配后组装，防同顺序号串到别家资料
+    expanded = list(hits)
+    cap = settings.retrieval_final_top_k + 4
+    for element, document in result.all():
+        if len(expanded) >= cap:
+            break
+        if element.id in known:
+            continue
+        if (element.document_id, element.sort_order) not in coords:
+            continue
+        known.add(element.id)
+        expanded.append({
+            "elementId": element.id,
+            "documentId": document.id,
+            "title": document.title,
+            "page": element.page_no or None,
+            "sectionPath": element.section_path,
+            "elementType": element.element_type,
+            "sortOrder": element.sort_order,
+            "content": element.content or element.summary or "",
+            "summary": element.summary,
+            "text": element_index_text(element),
+            # 邻居无独立相关性分，记 0 只作上下文补齐
+            "score": 0.0,
+            "vectorScore": 0.0,
+            "bm25Norm": 0.0,
+            "bm25Score": 0.0,
+            "summaryComplete": document.summary_status == "done",
+            "neighbor": True,
+        })
+    return expanded
+
+
 async def search_knowledge(
     # 数据库会话
     session: AsyncSession,
@@ -1673,27 +1883,41 @@ async def search_knowledge(
                 "evidenceLevel": "none", "topScore": 0.0,
                 "notice": "当前账号没有可检索的企业资料。"}
     try:
-        # 双路各召回 40，带各自原始分数供预过滤与门槛裁决
-        vector_hits = await _vector_search(
-            model, visible_ids, query, settings.retrieval_recall_top_k
-        )
-        bm25_hits = await _bm25_search(
-            session, visible_ids, query, settings.retrieval_recall_top_k
-        )
+        # 查询改写多路：原文加关键词路，每路向量与 BM25
+        # 各召回 top_k，带原始分数供预过滤与门槛裁决；
+        # 关键词路照顾型号加指标词的规格表行精确命中
+        rankings: list[list[str]] = []
+        vector_scores: dict[str, float] = {}
+        bm25_scores: dict[str, float] = {}
+        for variant in query_variants(query):
+            vector_hits = await _vector_search(
+                model, visible_ids, variant,
+                settings.retrieval_recall_top_k,
+            )
+            bm25_hits = await _bm25_search(
+                session, visible_ids, variant,
+                settings.retrieval_recall_top_k,
+            )
+            rankings.append([item[0] for item in vector_hits])
+            rankings.append([item[0] for item in bm25_hits])
+            # 同一元素多路命中保留最高原始分
+            for element_id, score in vector_hits:
+                vector_scores[element_id] = max(
+                    score, vector_scores.get(element_id, 0.0)
+                )
+            for element_id, score in bm25_hits:
+                bm25_scores[element_id] = max(
+                    score, bm25_scores.get(element_id, 0.0)
+                )
     except Exception:
         logger.exception("知识库召回失败")
         return {"status": "unavailable", "hits": [], "reranked": False,
                 "evidenceLevel": "none", "topScore": 0.0,
                 "notice": "知识库检索暂不可用，请稍后重试。"}
-    # 两路原始分索引与 BM25 归一化（除以本路最高分）
-    vector_scores = dict(vector_hits)
-    bm25_scores = dict(bm25_hits)
+    # BM25 归一化（除以全部路最高分）
     bm25_max = max(bm25_scores.values(), default=0.0)
-    # 融合去重取候选上限，融合只看名次
-    fused = fuse_rankings(
-        [item[0] for item in vector_hits],
-        [item[0] for item in bm25_hits],
-    )
+    # 多路融合去重取候选上限，融合只看名次
+    fused = fuse_rankings(*rankings)
     candidate_ids = [
         item[0] for item in fused[:settings.retrieval_candidate_top_k]
     ]
@@ -1727,6 +1951,8 @@ async def search_knowledge(
             "page": element.page_no or None,
             "sectionPath": element.section_path,
             "elementType": element.element_type,
+            # 元素在资料内顺序，邻居扩展补规格表相邻行用
+            "sortOrder": element.sort_order,
             # 原件供引用：表格整表、图片摘要加图注、正文原文
             "content": element.content or element.summary or "",
             "summary": element.summary,
@@ -1738,6 +1964,8 @@ async def search_knowledge(
                 bm25_scores.get(element_id, 0.0) / bm25_max
                 if bm25_max > 0 else 0.0
             ),
+            # BM25 原始分，预过滤极强精确命中例外用
+            "bm25Score": bm25_scores.get(element_id, 0.0),
             "summaryComplete": document.summary_status == "done",
         })
     # 预过滤：无关候选不送精排，普通问题在此判无证据
@@ -1791,6 +2019,12 @@ async def search_knowledge(
         return {"status": "no_evidence", "hits": [], "reranked": reranked,
                 "evidenceLevel": level, "topScore": top_score,
                 "notice": "企业资料中未找到足够相关的依据。"}
+    # 邻居扩展：规格表常拆成表头与数值行等相邻元素，
+    # 命中片段的同资料前后相邻元素一并进上下文（上限
+    # final_top_k 加 4），防数值行与表头分家答不出；
+    # 邻居仍过权限与当前版本复核，数字校验继续兜底，
+    # 出处只挂回答实际引用到的片段
+    hits = await _expand_neighbor_hits(session, visible_ids, hits)
     # 明示文案：精排降级与摘要未完整分别披露
     notices: list[str] = []
     if not reranked:

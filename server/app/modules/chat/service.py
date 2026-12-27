@@ -51,6 +51,7 @@ from app.modules.auth.models import AuditLog, FileRecord, User
 from app.modules.knowledge.service import is_executable_file
 # 知识库检索：双路召回精排、引用校验与数字型号防编造校验
 from app.modules.knowledge.retrieval import (
+    cited_source_hits,
     salvage_grounded_answer,
     search_knowledge,
     validate_answer_claims,
@@ -2496,7 +2497,12 @@ async def _finalize_generation(
             "updated_at": now,
             "updated_platform": platform,
         }
-        if context.get("knowledgeHits"):
+        # 路线以实际用没用资料为准：出处收窄到引用片段后
+        # knowledgeHits 可能为空，knowledgeUsed 仍标记本轮
+        # 证据进过上下文，历史判权不因出处收窄而放松
+        if context.get("knowledgeHits") or context.get(
+            "knowledgeUsed"
+        ):
             final_values["route"] = "knowledge"
             final_values["route_routes"] = list(decision.routes)
         # 条件更新：仍 generating 且未删除才写终态
@@ -2720,6 +2726,11 @@ async def _run_generation(
                     session, user, context["content"]
                 )
                 context["knowledgeHits"] = retrieval.get("hits") or []
+                # 证据是否进上下文标记，终态路线与历史判权用
+                context["knowledgeUsed"] = (
+                    retrieval.get("status") == "ok"
+                    and bool(context["knowledgeHits"])
+                )
                 evidence_level = retrieval.get("evidenceLevel") or "none"
                 if retrieval.get("status") == "ok":
                     # 证据强：内部资料进上下文前复核公司指定，
@@ -3311,6 +3322,14 @@ async def _run_generation(
                         "你可以换个说法再问，或明确回复“按通用知识回答”。"
                     )
                     context["knowledgeHits"] = []
+        # 出处只挂实际引用片段：进上下文的命中可能多条，
+        # 回答只引用其中几条（或明示未找到依据一条未引）
+        # 时出处随之收窄，不挂一堆未用资料冒充依据；
+        # 路线与历史判权由 knowledgeUsed 标记保持不变
+        if context.get("knowledgeHits"):
+            context["knowledgeHits"] = cited_source_hits(
+                final_content, context["knowledgeHits"]
+            )
         # 空正文视为模型异常明确失败
         if not final_content.strip():
             raise ModelCallError(

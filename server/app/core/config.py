@@ -182,8 +182,9 @@ class Settings(BaseSettings):
     retrieval_chunk_overlap_chars: int = 100
     # 双路各召回条数、合并候选上限、精排进上下文条数
     retrieval_recall_top_k: int = 40
-    # 合并候选上限
-    retrieval_candidate_top_k: int = 40
+    # 合并候选上限：查询改写多路融合后取 60 送预过滤，
+    # 防规格表行被单路候选挤出；预过滤后才送精排
+    retrieval_candidate_top_k: int = 60
     # 精排取前条数进上下文
     retrieval_final_top_k: int = 8
     # 精排相关性使用阈值：逐条过滤，达到才进上下文带引用回答；

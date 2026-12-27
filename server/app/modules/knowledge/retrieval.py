@@ -259,84 +259,252 @@ def _chinese_number_value(
     return total + section + (pending or 0)
 
 
-def _extract_claim_numbers(
-    # 待抽取文本，已移除型号串与引用编号
-    text: str,
-) -> list[str]:
-    """抽取文本中的数字声明并归一化。
+# 通用单位等价表：别名 -> (量纲, 换算到基准单位的倍率,
+# 备选倍率或 None)。数字校验按「数值加单位」整体核对，
+# 不再只比裸数字：证据写 128KB、回答写 128M字节，裸数字
+# 都是 128 却差 1024 倍，必须拦下（2026-12-28 实测
+# S7-1200 工作存储器被答成 128M 字节）。等价只在同一
+# 量纲内成立，容量、长度、质量、时间、百分比互不冒充；
+# 容量保留 1024 与 1000 两种进制口径（50KB 既可写
+# 51200 字节也可写 0.05MB），其余量纲倍率唯一。单字母
+# 单位按大小写区分量纲：大写 K/M/G 为容量，小写 m 为
+# 米、g 为克，避免同一字母跨量纲误配。新领域资料出现
+# 新单位时只往本表加别名，不改校验逻辑。
+_UNIT_EQUIVALENTS: dict[str, tuple[str, float, float | None]] = {
+    # 容量，基准单位字节
+    "b": ("capacity", 1, None), "byte": ("capacity", 1, None),
+    "bytes": ("capacity", 1, None), "字节": ("capacity", 1, None),
+    "kb": ("capacity", 1024, 1000), "kib": ("capacity", 1024, None),
+    "千字节": ("capacity", 1024, 1000),
+    "mb": ("capacity", 1024 ** 2, 1000 ** 2),
+    "mib": ("capacity", 1024 ** 2, None),
+    "兆字节": ("capacity", 1024 ** 2, 1000 ** 2),
+    "gb": ("capacity", 1024 ** 3, 1000 ** 3),
+    "gib": ("capacity", 1024 ** 3, None),
+    "吉字节": ("capacity", 1024 ** 3, 1000 ** 3),
+    "tb": ("capacity", 1024 ** 4, 1000 ** 4),
+    "tib": ("capacity", 1024 ** 4, None),
+    "太字节": ("capacity", 1024 ** 4, 1000 ** 4),
+    # 容量口语写法：128M字节、50K字节等同 MB、KB
+    "k字节": ("capacity", 1024, 1000),
+    "m字节": ("capacity", 1024 ** 2, 1000 ** 2),
+    "g字节": ("capacity", 1024 ** 3, 1000 ** 3),
+    # 容量单字母缩写，仅大写
+    "K": ("capacity", 1024, 1000),
+    "M": ("capacity", 1024 ** 2, 1000 ** 2),
+    "G": ("capacity", 1024 ** 3, 1000 ** 3),
+    # 长度，基准单位米
+    "mm": ("length", 0.001, None), "毫米": ("length", 0.001, None),
+    "cm": ("length", 0.01, None), "厘米": ("length", 0.01, None),
+    "m": ("length", 1, None), "米": ("length", 1, None),
+    "km": ("length", 1000, None), "千米": ("length", 1000, None),
+    "公里": ("length", 1000, None),
+    # 质量，基准单位克
+    "mg": ("mass", 0.001, None), "毫克": ("mass", 0.001, None),
+    "g": ("mass", 1, None), "克": ("mass", 1, None),
+    "kg": ("mass", 1000, None), "千克": ("mass", 1000, None),
+    "公斤": ("mass", 1000, None),
+    "t": ("mass", 1000000, None), "吨": ("mass", 1000000, None),
+    # 时间，基准单位秒
+    "ms": ("time", 0.001, None), "毫秒": ("time", 0.001, None),
+    "s": ("time", 1, None), "sec": ("time", 1, None),
+    "秒": ("time", 1, None),
+    "min": ("time", 60, None), "分钟": ("time", 60, None),
+    "h": ("time", 3600, None), "hr": ("time", 3600, None),
+    "小时": ("time", 3600, None),
+    # 百分比，基准为百分点本身
+    "%": ("percent", 1, None),
+}
 
-    入参：text 文本。返回值：归一化数字文本列表（保序去重
-    由调用方处理）。阿拉伯数字全抽；中文数字只抽带量词
-    的，如六十四点、三年，避免「一下、一般」等日常用语
-    被误判为数值声明。
+# 单位别名正则：长别名优先，防 MB 被 M 先截走；英文别名
+# 后不许再跟英文字母，防把普通英文词首字母当单位
+_UNIT_PATTERN = (
+    r"(?:千字节|兆字节|吉字节|太字节|K\s*字节|M\s*字节|G\s*字节|字节"
+    r"|毫米|厘米|千米|公里|毫克|千克|公斤|毫秒|分钟|小时"
+    r"|米|克|吨|秒|%"
+    r"|KiB|MiB|GiB|TiB|KB|MB|GB|TB|bytes|byte|mm|cm|km"
+    r"|mg|kg|ms|min|sec|hr|[KMG]|[Bbtshgm])(?![A-Za-z])"
+)
+
+
+def _extract_numeric_claims(
+    # 待抽取文本，型号串已由调用方移除或遮蔽
+    text: str,
+) -> list[dict]:
+    """抽取数值声明，保留数值、单位与量纲供整体核对。
+
+    入参：text 文本。返回值：声明字典列表，每项含 raw
+    原文、start 起始位置、number 数值、unit 单位别名
+    （无单位为 None）、dimension 量纲（无单位为 None）、
+    base_values 换算到基准单位的数值集合（容量含两种
+    进制口径）。阿拉伯数字与带量词或单位的中文数字都
+    抽；无单位数字是裸声明，带单位数字必须连单位一起
+    与证据核对，128M字节不得靠裸数字 128 命中 128KB。
     """
-    # 全角数字与小数点转半角，统一抽取口径
+    # 全角数字与小数点、百分号转半角，统一抽取口径
     normalized = text.translate(str.maketrans(
         "０１２３４５６７８９．％", "0123456789.%"
     ))
-    # 阿拉伯数字：千分位写法优先整体匹配
-    numbers = [
-        _normalize_claim_number(raw)
-        for raw in re.findall(
-            r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?", normalized
-        )
-    ]
-    # 中文数字加量词：点个台条项倍页年月日元米秒分时
-    for raw in re.findall(
-        r"[零〇一二两三四五六七八九十百千万亿]+"
-        r"(?=[点个台条项倍页年月日元米秒分时%])",
+    # 声明收集，按出现顺序
+    claims: list[dict] = []
+    # 阿拉伯数字加可选单位：千分位写法优先整体匹配
+    for match in re.finditer(
+        r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+        r"\s*(" + _UNIT_PATTERN + r")?",
         normalized,
     ):
-        value = _chinese_number_value(raw)
-        if value is not None:
-            numbers.append(str(value))
-    return numbers
-
-
-
-def _number_unit_variants(
-    # 待抽取文本，可含 KB/MB/GB/字节等容量单位
-    text: str,
-) -> set[str]:
-    """生成容量数字的单位等价变体集合供证据比对。
-
-    入参：text 文本。返回值：归一化数字文本集合。证据写
-    50KB、回答换算成 51200 字节是合法表达，不应误拦；
-    故对带容量单位的数字同时生成字节、KB、MB 三种口径
-    （1024 与 1000 两种进制都生成），比对时任一命中即
-    视为同一数值。无单位数字不生成变体，防数值本身被
-    放宽。
-    """
-    # 容量单位到字节的倍率，1024 进制为主
-    factors = {"b": 1, "字节": 1, "kb": 1024, "k": 1024,
-               "mb": 1024 ** 2, "m": 1024 ** 2,
-               "gb": 1024 ** 3, "g": 1024 ** 3}
-    # 变体集合
-    variants: set[str] = set()
-    for raw, unit in re.findall(
-        r"(\d+(?:\.\d+)?)\s*(KB|MB|GB|字节|B|K|M|G)\b",
-        text, flags=re.IGNORECASE,
+        claims.append(_make_numeric_claim(
+            match.group(), match.start(),
+            float(match.group(1).replace(",", "")),
+            match.group(2),
+        ))
+    # 中文数字加量词或单位：六十四点、一百二十八兆字节；
+    # 日常用语（一下、一般）无量词不抽，不误判声明
+    for match in re.finditer(
+        r"([零〇一二两三四五六七八九十百千万亿]+)"
+        r"\s*(" + _UNIT_PATTERN + r"|[点个台条项倍页年月日元])",
+        normalized,
     ):
-        # 当前数值与单位倍率
-        value = float(raw)
-        factor = factors[unit.lower()]
-        # 字节口径与 KB、MB 口径，两种进制各一份
-        for base in (1024, 1000):
-            scale = factor if base == 1024 else {
-                "b": 1, "字节": 1, "kb": 1000, "k": 1000,
-                "mb": 1000 ** 2, "m": 1000 ** 2,
-                "gb": 1000 ** 3, "g": 1000 ** 3,
-            }[unit.lower()]
-            byte_value = value * scale
-            for divisor in (1, base, base ** 2):
-                converted = byte_value / divisor
-                if converted == int(converted):
-                    variants.add(str(int(converted)))
-                else:
-                    variants.add(
-                        _normalize_claim_number(str(converted))
-                    )
-    return variants
+        value = _chinese_number_value(match.group(1))
+        if value is None:
+            continue
+        # 量词不是量纲单位时按裸声明处理
+        unit = match.group(2)
+        claims.append(_make_numeric_claim(
+            match.group(), match.start(), float(value),
+            unit if _unit_entry(unit) else None,
+        ))
+    # 按位置排序，中文与阿拉伯声明混排时顺序一致
+    claims.sort(key=lambda item: item["start"])
+    return claims
+
+
+def _unit_entry(
+    # 单位别名原文，可为 None
+    unit: str | None,
+) -> tuple[str, float, float | None] | None:
+    """查单位等价表，返回 (量纲, 倍率, 备选倍率) 或 None。
+
+    入参：unit 单位别名。返回值：表项或 None。单字母
+    K/M/G 与 m/g 按大小写区分量纲，其余别名不分大小写。
+    """
+    if not unit:
+        return None
+    compact = unit.replace(" ", "")
+    if compact in _UNIT_EQUIVALENTS:
+        return _UNIT_EQUIVALENTS[compact]
+    return _UNIT_EQUIVALENTS.get(compact.lower())
+
+
+def _make_numeric_claim(
+    # 声明原文，如 128M字节
+    raw: str,
+    # 声明在文本中的起始位置
+    start: int,
+    # 声明数值部分
+    number: float,
+    # 单位别名原文，无单位为 None
+    unit: str | None,
+) -> dict:
+    """组装单条数值声明字典。
+
+    入参：raw 原文、start 位置、number 数值、unit 单位。
+    返回值：声明字典。带单位时 base_values 为换算到
+    基准单位的数值集合（容量两种进制各一份）；无单位
+    时量纲为空、base_values 只含数值本身。
+    """
+    entry = _unit_entry(unit)
+    if entry is None:
+        return {
+            "raw": raw, "start": start, "number": number,
+            "unit": None, "dimension": None,
+            "base_values": {number},
+        }
+    dimension, factor, alt_factor = entry
+    base_values = {number * factor}
+    if alt_factor is not None:
+        base_values.add(number * alt_factor)
+    return {
+        "raw": raw, "start": start, "number": number,
+        "unit": unit, "dimension": dimension,
+        "base_values": base_values,
+    }
+
+
+def _numeric_claim_grounded(
+    # 待核对的回答数值声明
+    claim: dict,
+    # 允许来源的数值声明列表（证据或问题）
+    allowed_claims: list[dict],
+) -> bool:
+    """判断一条数值声明是否在允许来源中有依据。
+
+    入参：claim 回答声明、allowed_claims 允许声明。
+    返回值：是否有据。带单位声明只认同量纲且换算到
+    基准单位后相等的允许声明（128MB 认 128M字节、
+    131072KB，不认 128KB），或数值恰等于其基准换算值
+    的裸声明（证据直接写字节数）；裸声明认同数值裸
+    声明，也认数值部分或基准换算值相等的带单位声明
+    （回答只写 51200、证据写 50KB 不误拦），但裸声明
+    的宽松不反向放行带单位声明的单位错误。
+    """
+    # 数值相等判定：相对容差吸收浮点换算误差
+    def _close(left: float, right: float) -> bool:
+        return abs(left - right) <= 1e-6 * max(1.0, abs(left), abs(right))
+
+    for allowed in allowed_claims:
+        if claim["unit"] is not None:
+            if allowed["unit"] is not None:
+                if allowed["dimension"] != claim["dimension"]:
+                    continue
+                if any(
+                    _close(mine, theirs)
+                    for mine in claim["base_values"]
+                    for theirs in allowed["base_values"]
+                ):
+                    return True
+            elif any(
+                _close(base, allowed["number"])
+                for base in claim["base_values"]
+            ):
+                return True
+        else:
+            if _close(claim["number"], allowed["number"]):
+                return True
+            if any(
+                _close(claim["number"], base)
+                for base in allowed["base_values"]
+            ):
+                return True
+    return False
+
+
+def _mask_model_tokens(
+    # 待遮蔽文本
+    text: str,
+    # 型号串正则，与 validate_answer_claims 共用口径
+    model_pattern: str,
+    # 是否以等长空格遮蔽（同句配对需保持位置不变）
+    keep_length: bool = False,
+) -> str:
+    """遮蔽型号串但保留纯单位词，供数值声明抽取。
+
+    入参：text 文本、model_pattern 型号正则、keep_length
+    是否等长遮蔽。返回值：遮蔽后文本。KB、MB 这类纯
+    单位词形似型号串，若一并遮蔽，128MB 只剩裸数字
+    128，单位校验无从下手（2026-12-28 实测根因之一）；
+    故单位等价表中的纯字母别名原样保留，含数字的真
+    型号串才遮蔽，型号内数字不冒充数值依据。
+    """
+    def _replace(match: re.Match) -> str:
+        # 当前词形：纯单位词保留，其余遮蔽
+        token = match.group()
+        if not any(char.isdigit() for char in token) \
+                and _unit_entry(token) is not None:
+            return token
+        return " " * len(token) if keep_length else " "
+
+    return re.sub(model_pattern, _replace, text)
 
 
 def salvage_grounded_answer(
@@ -383,7 +551,9 @@ def validate_answer_claims(
     示全部有据。规则：型号串（字母数字混合，如 Q06HCPU、
     S7-1200）与数字（含中文数字加量词）逐个与证据加问题
     比对；引用编号 [1] 与行首列表序号不算声明；型号比对
-    忽略大小写与连字符空格，数字比对忽略千分位与尾零。
+    忽略大小写与连字符空格，数字连单位整体比对
+    （见 _UNIT_EQUIVALENTS 通用单位等价表），千分位
+    与尾零归一化，单位写错量级不放行。
     这是防编造的确定性护栏：相关性分数只能保证召回沾边，
     保证不了模型不把沾边片段里的数字安到别的型号上，
     故回答落库前再逐个核对硬声明。
@@ -416,17 +586,20 @@ def validate_answer_claims(
             invalid.append(token)
     # 数字校验前移除型号串，型号里的数字不单独算声明，
     # 证据侧同样移除，防拿型号内数字冒充数值依据
-    answer_numeric = re.sub(model_pattern, " ", cleaned)
-    allowed_numeric = re.sub(model_pattern, " ", allowed_text)
-    # 允许数字集合，含单位等价变体：证据写 50KB、回答写
-    # 51200 字节或 0.05MB 是同一数值，不误拦；变体只做
-    # 1024 与 1000 两种进制换算，不放宽数值本身
-    allowed_numbers = set(_extract_claim_numbers(allowed_numeric))
-    allowed_numbers |= _number_unit_variants(allowed_numeric)
-    for number in _extract_claim_numbers(answer_numeric):
-        variants = {number} | _number_unit_variants(answer_numeric)
-        if not variants & allowed_numbers and number not in invalid:
-            invalid.append(number)
+    answer_numeric = _mask_model_tokens(cleaned, model_pattern)
+    allowed_numeric = _mask_model_tokens(allowed_text, model_pattern)
+    # 允许数值声明集合：数值连单位整体核对，证据写
+    # 50KB、回答写 51200 字节或 0.05MB 是同一量纲同一
+    # 换算值，不误拦；回答写 128M字节而证据只有 128KB
+    # 时量纲相同但换算值差 1024 倍，必须拦下
+    allowed_claims = _extract_numeric_claims(allowed_numeric)
+    for claim in _extract_numeric_claims(answer_numeric):
+        # 无依据声明带单位原文回报，如 128M字节，重答
+        # 提示能明确指出错在数值还是单位
+        label = claim["raw"].replace(" ", "")
+        if not _numeric_claim_grounded(claim, allowed_claims) \
+                and label not in invalid:
+            invalid.append(label)
     # 同句共现校验：型号与数字各自在证据里出现还不够，
     # 防把 I/O 模块的 64 点安到 CPU 型号上。配对按最近
     # 型号原则：每个数字只与同句中离它最近的前置型号
@@ -447,38 +620,32 @@ def validate_answer_claims(
             continue
         # 数字位置表：型号串先以等长空格遮蔽再抽数字，
         # 型号内数字不单独成声明，位置保持不变
-        masked = re.sub(
-            model_pattern,
-            lambda match: " " * len(match.group()),
-            sentence,
+        masked = _mask_model_tokens(
+            sentence, model_pattern, keep_length=True
         )
-        for match in re.finditer(
-            r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?",
-            masked,
-        ):
-            # 当前数字归一化文本与位置
-            number = _normalize_claim_number(match.group())
+        for claim in _extract_numeric_claims(masked):
+            # 当前声明原文（数值加单位）与位置
+            number = claim["raw"].replace(" ", "")
             # 最近前置型号优先，无前置取最近后置型号
             preceding = [
-                item for item in model_spans if item[0] < match.start()
+                item for item in model_spans if item[0] < claim["start"]
             ]
             token = (
                 preceding[-1][1] if preceding else model_spans[0][1]
             )
             compact = re.sub(r"[\s\-/_ ,，]", "", token.lower())
-            # 任一证据片段同时含该型号与该数字（含单位
-            # 等价变体）才放行；型号与数字分属不同片段的
-            # 合法跨片段综合靠上方最近配对加下方整答挽救
-            # 兜底，不在此放宽到同文档共现，防沾边数字安
-            # 到别型号上
+            # 任一证据片段同时含该型号与该数值声明（连
+            # 单位整体核对，128M字节不认同片段的 128KB）
+            # 才放行；型号与数字分属不同片段的合法跨片段
+            # 综合靠上方最近配对加下方整答挽救兜底，不在
+            # 此放宽到同文档共现，防沾边数字安到别型号上
             grounded = any(
                 compact in re.sub(r"[\s\-/_ ,，]", "", text.lower())
-                and (
-                    {number} | _number_unit_variants(sentence)
-                ) & (
-                    set(_extract_claim_numbers(
-                        re.sub(model_pattern, " ", text)
-                    )) | _number_unit_variants(text)
+                and _numeric_claim_grounded(
+                    claim,
+                    _extract_numeric_claims(
+                        _mask_model_tokens(text, model_pattern)
+                    ),
                 )
                 for text in evidence_texts
             )

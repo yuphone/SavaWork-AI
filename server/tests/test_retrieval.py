@@ -195,6 +195,36 @@ class RetrievalPureTest(unittest.TestCase):
         self.assertIn("50KB", salvaged)
         self.assertNotIn("999", salvaged)
 
+    def test_validate_claims_unit_magnitude(self):
+        """数值连单位整体核对，单位量级写错不靠裸数字放行。"""
+        # 实测教训：证据 128KB，回答 128M 字节差 1024 倍
+        invalid = validate_answer_claims(
+            "工作 RAM 的大小是 128M 字节。",
+            ["S7-1200 工作存储器 128 KB"],
+            "S7-1200 CPU 的工作存储器有多大？",
+        )
+        self.assertIn("128M字节", invalid)
+        # 同量纲等价写法放行：MB、M字节、KB 换算互通
+        for answer, evidence in (
+            ("工作存储器128MB。", ["工作存储器128M字节"]),
+            ("工作存储器128MB。", ["工作存储器131072KB"]),
+            ("工作存储器0.05MB。", ["工作存储器50KB"]),
+            ("耗时1.5小时。", ["耗时90分钟"]),
+            ("长度2米。", ["长度200厘米"]),
+        ):
+            self.assertEqual(
+                validate_answer_claims(answer, evidence, "多少？"), []
+            )
+        # 跨量纲或量级错误拦截：秒不冒充小时、毫米不冒充米
+        for answer, evidence in (
+            ("耗时1.5小时。", ["耗时90秒"]),
+            ("长度2米。", ["长度200毫米"]),
+            ("工作存储器一百二十八兆字节。", ["工作存储器128KB"]),
+        ):
+            self.assertTrue(
+                validate_answer_claims(answer, evidence, "多少？")
+            )
+
     def test_reranker_type_and_test_request(self):
         """重排序类型判定、地址与连通形态。"""
         self.assertEqual(

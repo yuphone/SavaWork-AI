@@ -1,8 +1,11 @@
 """语义路由相似度、标签阈值与多标签选择（chat.semantic_labels）。
 
 纯逻辑模块，不依赖 HTTP 与数据库，供 semantic_router 计算
-标签、router_intent 做五路决定、单元测试直接验证。阈值后续
-须用真实企业问题集测评校准，不能凭单个例子随意调。
+标签、router_intent 做五路决定、单元测试直接验证。标签只
+表达与资料领域无关的通用意图（附件、工具、联网、否定、
+注入、明确指向内部来源）；问题属于哪个行业、哪类资料不
+在这里判断，企业资料是否相关由检索分数裁决。阈值须用真
+实问题集测评校准，不能凭单个例子随意调。
 """
 
 # math：余弦相似度计算
@@ -17,8 +20,9 @@ NEAR_THRESHOLD_MARGIN = 0.08
 # 各语义标签绝对阈值；后续须用真实企业问题集测评校准
 LABEL_THRESHOLDS: dict[str, float] = {
     "general": 0.46,
-    "knowledge_policy": 0.50,
-    "sensitive_internal": 0.50,
+    # 明确指向内部来源：只判用户是否在指企业资料本身，
+    # 不判资料主题；工业、医学、法律等任意领域共用同一标签
+    "internal_reference": 0.50,
     "web_realtime": 0.48,
     "tool_action": 0.48,
     "attachment_reference": 0.46,

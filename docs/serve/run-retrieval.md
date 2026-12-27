@@ -4,11 +4,21 @@
 
 1. 本地提交推送，腾讯云与 GPU 机拉取。
 2. 腾讯云按 `docs/serve/run-retrieval-sql.md` 执行 007 SQL。
-3. 腾讯云 `server/.env` 设置 `MILVUS_HOST=10.66.0.2`，其余检索参数可用默认值。
+3. 腾讯云 `server/.env` 设置 `MILVUS_HOST=10.66.0.2`（变量名与 `server/app/core/config.py` 字段 `milvus_host`、`.env.example` 一致），其余检索参数可用默认值。注意 `.env` 多由示例复制、已有 `MILVUS_HOST=127.0.0.1` 旧行，只追加新行会被旧行或 grep 判断跳过，日志仍连 127.0.0.1；须替换旧行并核对：
+
+   ```bash
+   # 在腾讯云 ~/savawork/server 目录执行：把已有 MILVUS_HOST 行替换为 GPU 机 WireGuard 内网地址
+   sed -i 's/^MILVUS_HOST=.*/MILVUS_HOST=10.66.0.2/' .env
+   # 若无该行则追加一行（sed 无匹配时不报错，靠这步兜底）
+   grep -q '^MILVUS_HOST=' .env || echo 'MILVUS_HOST=10.66.0.2' >> .env
+   # 核对只剩一行且为 10.66.0.2，再重启主服务
+   grep '^MILVUS_HOST=' .env
+   ```
 4. 腾讯云安装依赖带加速：`UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple uv sync --locked`。新增 jieba 后 `uv.lock` 须在本地生成并提交，服务器禁止临时补装改锁。
 5. 重启主服务，健康检查应含 `milvus: ok`，日志含向量化索引 worker 已启动。
 6. 桌面端企业模型新增重排序模型：地址 `http://10.66.0.2:8320/v1`、模型名 `savawork-reranker`、标记公司指定，测试连通。
 7. 等存量资料索引状态变可检索，聊天问企业资料问题，回答带 [1] 引用与出处。
+8. 证据门槛参数可用默认值：`RETRIEVAL_RELEVANCE_THRESHOLD=0.10`、`RETRIEVAL_WEAK_THRESHOLD=0.03`、`RETRIEVAL_VECTOR_MIN_SCORE=0.35`、`RETRIEVAL_DEGRADED_VECTOR_MIN_SCORE=0.50`，口径见 `docs/serve/knowledge-routing-arch.md` 第四节；改阈值前先跑测评集。
 
 ## 验证清单
 
@@ -16,6 +26,10 @@
 - 删除资料后问不到，恢复后索引重建问得到，物理删后无残留。
 - 停重排序服务提问，回答明示重排序未生效仍可答。
 - 无依据问题明确说未找到，不编造。
+- 任意领域问题默认探测：工业参数、医学、法律、制度各问一题，资料有依据带引用、无依据不冒充，换领域不改代码。
+- 明确说不要查内部资料：不探测，回答标明通用信息不是公司规定。
+- 明确指向内部来源但资料没有：明示无依据，不调用大模型编造。
+- 非公司指定模型问到有依据问题：引导切换公司指定模型，证据不外发。
 - GPU 关机时检索明示不可用，不走在线模型。
 
 ## 回滚

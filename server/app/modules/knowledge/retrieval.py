@@ -1,11 +1,14 @@
 """知识库检索接入（knowledge.retrieval）。
 
-依据 docs/serve/retrieval-plan.md 六项拍板：Milvus 单独服务放
-GPU 机、BM25 进程内 rank-bm25 加 jieba、重排序透明降级、
-双路各召回 40 精排取 8、语义缓存本期不做、重排序模型域
-登记。MySQL 为唯一事实来源，Milvus 与 BM25 为可重建派生
-索引；权限过滤在召回层前置，无权内容不进大模型上下文；
-表格图片摘要供检索、原件供引用。Neo4j 本期不用。
+依据 docs/serve/retrieval-plan.md 六项拍板与
+docs/serve/knowledge-routing-arch.md 路由整改：聊天默认先
+检索探测，企业资料是否相关只由本模块的相关性分数裁决，
+不靠意图分类猜资料主题。Milvus 单独服务放 GPU 机、BM25
+进程内 rank-bm25 加 jieba、重排序透明降级、双路各召回
+40 精排取 8、语义缓存本期不做。MySQL 为唯一事实来源，
+Milvus 与 BM25 为可重建派生索引；权限过滤在召回层前置，
+无权内容不进大模型上下文；表格图片摘要供检索、原件供
+引用。Neo4j 本期不用。
 """
 
 # asyncio：同步 Milvus SDK 放线程池、worker 循环
@@ -217,6 +220,87 @@ def fuse_rankings(
             )
     # 按分降序返回
     return sorted(scores.items(), key=lambda item: item[1], reverse=True)
+
+
+def prefilter_candidates(
+    # 候选命中字典列表，含 vectorScore 与 bm25Norm
+    candidates: list[dict],
+    # 向量余弦预过滤下限
+    vector_min_score: float,
+) -> list[dict]:
+    """精排前预过滤：无关候选不送重排序模型。
+
+    入参：candidates 候选、vector_min_score 向量下限。
+    返回值：保留候选。规则：向量余弦达到下限保留；向量略
+    低但 BM25 强命中（归一化不低于 0.5 且向量不低于 0.25）
+    也保留，照顾型号、条款号等字面精确查询。默认检索探测
+    下普通问题大多在此被滤掉，不产生精排调用成本。
+    """
+    # 逐条按向量与 BM25 强度保留
+    return [
+        item for item in candidates
+        if float(item.get("vectorScore") or 0.0) >= vector_min_score
+        or (
+            float(item.get("bm25Norm") or 0.0) >= 0.5
+            and float(item.get("vectorScore") or 0.0) >= 0.25
+        )
+    ]
+
+
+def evidence_gate(
+    # 候选命中字典列表，精排后 score 为相关性分
+    candidates: list[dict],
+    # 精排是否生效
+    reranked: bool,
+    # 精排使用阈值
+    relevance_threshold: float,
+    # 弱证据阈值
+    weak_threshold: float,
+    # 精排降级时向量余弦使用下限
+    degraded_vector_min_score: float,
+    # 进上下文条数上限
+    final_top_k: int,
+) -> tuple[str, list[dict], str, float]:
+    """证据门槛裁决：相关性分数决定用不用企业资料。
+
+    入参：candidates 候选、reranked 精排是否生效、三档阈
+    值、final_top_k 条数上限。返回值：(status, hits,
+    evidence_level, top_score)，status 为 ok/no_evidence，
+    evidence_level 为 strong/weak/none。规则：精排生效时逐
+    条过滤，达到使用阈值才进上下文；最高分只到弱阈值判
+    weak；精排降级时改用更高的向量余弦下限逐条过滤，达
+    不到不拿融合序冒充相关性。
+    """
+    # 无候选直接无证据
+    if not candidates:
+        return "no_evidence", [], "none", 0.0
+    if reranked:
+        # 精排最高分与逐条过滤后的强证据
+        top_score = max(float(item.get("score") or 0.0) for item in candidates)
+        strong = [
+            item for item in candidates
+            if float(item.get("score") or 0.0) >= relevance_threshold
+        ][:final_top_k]
+        if strong:
+            return "ok", strong, "strong", top_score
+        # 弱相关：有点关系但不足以作答依据，明示不用
+        if top_score >= weak_threshold:
+            return "no_evidence", [], "weak", top_score
+        return "no_evidence", [], "none", top_score
+    # 精排降级：向量余弦逐条过滤，门槛高于预过滤下限
+    top_score = max(
+        float(item.get("vectorScore") or 0.0) for item in candidates
+    )
+    strong = [
+        item for item in candidates
+        if float(item.get("vectorScore") or 0.0)
+        >= degraded_vector_min_score
+    ][:final_top_k]
+    if strong:
+        return "ok", strong, "strong", top_score
+    if top_score >= degraded_vector_min_score - 0.15:
+        return "no_evidence", [], "weak", top_score
+    return "no_evidence", [], "none", top_score
 
 
 async def pick_company_model(
@@ -659,12 +743,14 @@ async def _bm25_search(
     query: str,
     # 召回条数
     top_k: int,
-) -> list[str]:
+) -> list[tuple[str, float]]:
     """BM25 关键词召回，只在可见集合内检索。
 
     入参：session、visible_ids、query、top_k。
-    返回值：元素标识有序列表。内存索引按可见集合与元素
-    总数缓存，索引变更时清缓存重建。
+    返回值：(元素标识, BM25 原始分) 有序列表，只含分数大
+    于 0 的命中。内存索引按可见集合缓存，索引变更时清缓
+    存重建。原始分量纲随语料变化，只作预过滤强度参考，
+    不直接作证据门槛。
     """
     if not visible_ids:
         return []
@@ -706,7 +792,10 @@ async def _bm25_search(
     ranked = sorted(
         zip(element_ids, scores), key=lambda item: item[1], reverse=True
     )
-    return [item[0] for item in ranked[:top_k] if item[1] > 0]
+    return [
+        (item[0], float(item[1]))
+        for item in ranked[:top_k] if item[1] > 0
+    ]
 
 
 async def _vector_search(
@@ -718,11 +807,13 @@ async def _vector_search(
     query: str,
     # 召回条数
     top_k: int,
-) -> list[str]:
+) -> list[tuple[str, float]]:
     """Milvus 向量召回，权限过滤表达式前置。
 
     入参：model、visible_ids、query、top_k。
-    返回值：元素标识有序列表，子块命中回查原元素去重。
+    返回值：(元素标识, 余弦相似度) 有序列表，子块命中回
+    查原元素去重并保留该元素最高子块分。余弦分供预过滤
+    与精排降级门槛使用，不在此处截断。
     """
     if not visible_ids:
         return []
@@ -734,7 +825,7 @@ async def _vector_search(
     quoted = ", ".join(f'"{item}"' for item in visible_ids)
     filter_expr = f"document_id in [{quoted}]"
 
-    def _search_sync() -> list[str]:
+    def _search_sync() -> list[tuple[str, float]]:
         """同步 Milvus 检索，线程池执行。"""
         name = _ensure_collection_sync(dimensions)
         results = _milvus_client().search(
@@ -745,15 +836,24 @@ async def _vector_search(
             output_fields=["element_id"],
             search_params={"metric_type": "COSINE", "params": {"ef": 64}},
         )
-        # 子块命中去重回原元素
-        seen: list[str] = []
+        # 子块命中去重回原元素，保留最高余弦分；COSINE 度量
+        # 下 Milvus distance 即余弦相似度，越大越相关
+        best: dict[str, float] = {}
+        order: list[str] = []
         for hit in results[0] if results else []:
             element_id = hit.get("entity", {}).get("element_id")
-            if element_id and element_id not in seen:
-                seen.append(element_id)
-            if len(seen) >= top_k:
-                break
-        return seen
+            if not element_id:
+                continue
+            score = float(hit.get("distance") or 0.0)
+            if element_id not in best:
+                order.append(element_id)
+                best[element_id] = score
+            elif score > best[element_id]:
+                best[element_id] = score
+            if len(order) >= top_k and element_id in order[:top_k]:
+                # 已凑够元素数，后续子块只可能更新已有元素分数
+                continue
+        return [(item, best[item]) for item in order[:top_k]]
 
     return await asyncio.to_thread(_search_sync)
 
@@ -826,43 +926,58 @@ async def search_knowledge(
 
     入参：session、user、query。
     返回值：字典含 status（ok/no_evidence/unavailable）、
-    hits 命中列表（资料名页码章节原文分数）、reranked
-    是否精排、notice 明示文案。权限前置加召回后复核，
-    无权内容不进上下文；服务不可达明确 unavailable，
-    不降级为无依据回答。
+    hits 命中列表（资料名页码章节原文分数）、reranked 是
+    否精排、evidenceLevel 证据等级 strong/weak/none、
+    topScore 最高相关性分、notice 明示文案。默认检索探测
+    下由证据等级裁决用不用资料：strong 带引用回答，weak
+    明示未找到足够相关依据，none 按通用知识回答不冒充。
+    权限前置加召回后复核，无权内容不进上下文；服务不可
+    达明确 unavailable，不降级为无依据回答。
     """
     # 未启用或无向量模型明确不可用
     if not settings.retrieval_enabled:
         return {"status": "unavailable", "hits": [], "reranked": False,
+                "evidenceLevel": "none", "topScore": 0.0,
                 "notice": "企业知识库检索尚未启用。"}
     model = await pick_company_model(session, "embedding")
     if model is None:
         return {"status": "unavailable", "hits": [], "reranked": False,
+                "evidenceLevel": "none", "topScore": 0.0,
                 "notice": "未配置公司指定向量模型，知识库检索暂不可用。"}
     # 权限前置：可见资料集合
     visible_ids = await visible_document_ids(session, user)
     if not visible_ids:
         return {"status": "no_evidence", "hits": [], "reranked": False,
+                "evidenceLevel": "none", "topScore": 0.0,
                 "notice": "当前账号没有可检索的企业资料。"}
     try:
-        # 双路各召回 40
-        vector_ids = await _vector_search(
+        # 双路各召回 40，带各自原始分数供预过滤与门槛裁决
+        vector_hits = await _vector_search(
             model, visible_ids, query, settings.retrieval_recall_top_k
         )
-        bm25_ids = await _bm25_search(
+        bm25_hits = await _bm25_search(
             session, visible_ids, query, settings.retrieval_recall_top_k
         )
     except Exception:
         logger.exception("知识库召回失败")
         return {"status": "unavailable", "hits": [], "reranked": False,
+                "evidenceLevel": "none", "topScore": 0.0,
                 "notice": "知识库检索暂不可用，请稍后重试。"}
-    # 融合去重取候选上限
-    fused = fuse_rankings(vector_ids, bm25_ids)
+    # 两路原始分索引与 BM25 归一化（除以本路最高分）
+    vector_scores = dict(vector_hits)
+    bm25_scores = dict(bm25_hits)
+    bm25_max = max(bm25_scores.values(), default=0.0)
+    # 融合去重取候选上限，融合只看名次
+    fused = fuse_rankings(
+        [item[0] for item in vector_hits],
+        [item[0] for item in bm25_hits],
+    )
     candidate_ids = [
         item[0] for item in fused[:settings.retrieval_candidate_top_k]
     ]
     if not candidate_ids:
         return {"status": "no_evidence", "hits": [], "reranked": False,
+                "evidenceLevel": "none", "topScore": 0.0,
                 "notice": "企业资料中未找到相关依据。"}
     # 回查元素与资料，召回后复核可见与当前版本
     result = await session.execute(
@@ -876,7 +991,7 @@ async def search_knowledge(
             Document.deleted_at.is_(None),
         )
     )
-    # 按融合序组装候选
+    # 按融合序组装候选，带两路原始分
     rows = {element.id: (element, document) for element, document in result.all()}
     candidates: list[dict] = []
     for element_id, score in fused:
@@ -895,17 +1010,44 @@ async def search_knowledge(
             "summary": element.summary,
             "text": element_index_text(element),
             "score": score,
+            # 向量余弦分与 BM25 归一化分，预过滤与降级门槛用
+            "vectorScore": vector_scores.get(element_id, 0.0),
+            "bm25Norm": (
+                bm25_scores.get(element_id, 0.0) / bm25_max
+                if bm25_max > 0 else 0.0
+            ),
             "summaryComplete": document.summary_status == "done",
         })
-    # 重排序精排取 8，失败透明降级
-    ranked, reranked = await _rerank(session, query, candidates)
-    hits = ranked[:settings.retrieval_final_top_k]
-    # 相关性阈值：精排最高分过低判定无依据，阈值可配置
-    if (
-        reranked and hits
-        and hits[0]["score"] < settings.retrieval_relevance_threshold
-    ):
+    # 预过滤：无关候选不送精排，普通问题在此判无证据
+    filtered = prefilter_candidates(
+        candidates, settings.retrieval_vector_min_score
+    )
+    if not filtered:
+        # 最高向量分接近下限判弱相关，其余判无相关
+        top_vector = max(
+            (item["vectorScore"] for item in candidates), default=0.0
+        )
+        level = (
+            "weak"
+            if top_vector >= settings.retrieval_vector_min_score - 0.10
+            else "none"
+        )
+        return {"status": "no_evidence", "hits": [], "reranked": False,
+                "evidenceLevel": level, "topScore": top_vector,
+                "notice": "企业资料中未找到足够相关的依据。"}
+    # 重排序精排，失败透明降级回融合序
+    ranked, reranked = await _rerank(session, query, filtered)
+    # 证据门槛逐条过滤：分数决定用不用资料，不看问题主题
+    status, hits, level, top_score = evidence_gate(
+        ranked, reranked,
+        settings.retrieval_relevance_threshold,
+        settings.retrieval_weak_threshold,
+        settings.retrieval_degraded_vector_min_score,
+        settings.retrieval_final_top_k,
+    )
+    if status != "ok":
         return {"status": "no_evidence", "hits": [], "reranked": reranked,
+                "evidenceLevel": level, "topScore": top_score,
                 "notice": "企业资料中未找到足够相关的依据。"}
     # 明示文案：精排降级与摘要未完整分别披露
     notices: list[str] = []
@@ -914,8 +1056,10 @@ async def search_knowledge(
     if any(not hit["summaryComplete"] for hit in hits):
         notices.append("部分资料摘要未完整，回答可能不完整。")
     return {
-        "status": "ok" if hits else "no_evidence",
+        "status": "ok",
         "hits": hits,
         "reranked": reranked,
+        "evidenceLevel": level,
+        "topScore": top_score,
         "notice": " ".join(notices),
     }

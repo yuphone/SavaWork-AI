@@ -2350,24 +2350,27 @@ async def get_default_embedding_model(
 ) -> ModelConfig | None:
     """内部接口：取语义路由可用的默认企业 embedding 模型。
 
-    入参：session 会话。返回值：默认、启用、未删除的
-    embedding 行；未配置返回 None。管理员把模型设为默认
-    embedding 即表示企业选用该服务处理语义路由，开发期可
-    使用在线模型测试假数据，正式期可换私有部署。
-    说明：返回行含 Key 密文，只供业务层内部调用，绝不直接出参。
+    入参：session 会话。返回值：默认、启用、未删除且标记
+    公司指定的 embedding 行；未配置或未标记返回 None。
+    语义路由要把用户问题原文发给该模型，问题可能涉及内部
+    资料，所以与检索共用同一口径：只用企业明确授权可处理
+    内部资料的模型，在线或私有化由企业自主决定，系统不按
+    厂商或地址写死。说明：返回行含 Key 密文，只供业务层
+    内部调用，绝不直接出参。
     """
-    # 查默认启用企业模型，类型在业务层统一判定
+    # 查默认启用且公司指定企业模型，类型在业务层统一判定
     result = await session.execute(
         select(ModelConfig)
         .where(
             ModelConfig.scope == "company",
+            ModelConfig.company_designated == 1,
             ModelConfig.is_default == 1,
             ModelConfig.enabled == 1,
             ModelConfig.deleted_at.is_(None),
         )
         .order_by(ModelConfig.created_at.asc(), ModelConfig.id.asc())
     )
-    # 只认默认 embedding，未设默认视为未配置
+    # 只认默认且公司指定 embedding，未标记视为未配置
     return next(
         iter(_same_type_models(list(result.scalars().all()), "embedding")),
         None,

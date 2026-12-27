@@ -2477,6 +2477,23 @@ async def _finalize_generation(
     now = _now()
     # 独立短事务落终态
     async with async_session_factory() as session:
+        # 终态字段：探测命中证据时主路线落 knowledge，
+        # 历史判权与出处口径以实际用没用资料为准
+        final_values: dict = {
+            "content": content,
+            "status": status,
+            "input_tokens": max(0, input_tokens),
+            "output_tokens": max(0, output_tokens),
+            "error_code": error_code,
+            "error_message": error_message,
+            "generation_finished_at": now,
+            "last_event_id": next_event_id,
+            "updated_at": now,
+            "updated_platform": platform,
+        }
+        if context.get("knowledgeHits"):
+            final_values["route"] = "knowledge"
+            final_values["route_routes"] = list(decision.routes)
         # 条件更新：仍 generating 且未删除才写终态
         result = await session.execute(
             update(Message)
@@ -2485,18 +2502,7 @@ async def _finalize_generation(
                 Message.status == "generating",
                 Message.deleted_at.is_(None),
             )
-            .values(
-                content=content,
-                status=status,
-                input_tokens=max(0, input_tokens),
-                output_tokens=max(0, output_tokens),
-                error_code=error_code,
-                error_message=error_message,
-                generation_finished_at=now,
-                last_event_id=next_event_id,
-                updated_at=now,
-                updated_platform=platform,
-            )
+            .values(**final_values)
         )
         # 未更新说明已删或已终态，不复活不发终态事件
         if not result.rowcount:
@@ -2613,9 +2619,10 @@ async def _run_generation(
     """后台执行一次模型生成：上下文、压缩、流式、落库。
 
     入参：context 生成上下文。返回值：无。
-    普通聊天与附件分析才进入本函数；知识库、联网、工具路线
-    已在发送层拦截不调用模型。个人记忆只读不自动写，
-    摘要只服务当前会话，附件不自动入库。
+    除纯工具、纯联网、等附件与注入拦截外，其余消息都进
+    入本函数并默认先检索探测企业资料，证据强弱由检索分
+    数裁决。个人记忆只读不自动写，摘要只服务当前会话，
+    附件不自动入库。
     """
     # 上下文常用标识
     assistant_id = context["assistantMessageId"]
@@ -2633,6 +2640,10 @@ async def _run_generation(
     model_called = False
     # 输入估算 token，供应商无用量时兜底
     estimated_input_tokens = 0
+    # 检索探测结果：证据文本、披露文案与确定性无依据回答
+    knowledge_text = ""
+    retrieval_notice = ""
+    deterministic_content = ""
     try:
         # 开始事件
         event_id += 1
@@ -2681,6 +2692,75 @@ async def _run_generation(
             validated_url = await validate_saved_model_base_url(model)
             # 解密 Key，只进请求头
             api_key = decrypt_model_key(model)
+            # 默认检索探测：不预判问题主题，先查企业资料再由
+            # 相关性分数裁决。探测在上下文压缩与模型调用之前，
+            # 证据与内部问题不先发给未授权模型。
+            if decision.knowledge_probe:
+                # 明确指向内部来源时问题本身按内部资料对待，
+                # 非公司指定模型直接引导切换，不做通用冒充
+                if decision.internal_reference and not model_company_designated(model):
+                    raise ModelCallError(
+                        "COMPANY_MODEL_REQUIRED",
+                        "涉及公司内部资料时，使用公司指定模型。",
+                        retryable=True,
+                    )
+                if decision.internal_reference:
+                    event_id += 1
+                    await _emit_event(
+                        assistant_id, event_id, "tool_progress", decision,
+                        stage="searching_knowledge",
+                        progress_label="正在查企业资料",
+                    )
+                retrieval = await search_knowledge(
+                    session, user, context["content"]
+                )
+                context["knowledgeHits"] = retrieval.get("hits") or []
+                evidence_level = retrieval.get("evidenceLevel") or "none"
+                if retrieval.get("status") == "ok":
+                    # 证据强：内部资料进上下文前复核公司指定，
+                    # 非指定模型不接收证据，引导切换后重试
+                    if not model_company_designated(model):
+                        raise ModelCallError(
+                            "COMPANY_MODEL_REQUIRED",
+                            "企业资料中有相关依据，涉及公司内部资料时，使用公司指定模型。",
+                            retryable=True,
+                        )
+                    # 主路线升级为知识库，落库与历史判权以此为准
+                    decision.primary = "knowledge"
+                    if "knowledge" not in decision.routes:
+                        decision.routes.append("knowledge")
+                    retrieval_notice = retrieval.get("notice") or ""
+                    knowledge_parts = []
+                    for index, hit in enumerate(context["knowledgeHits"], 1):
+                        knowledge_parts.append(
+                            f"[{index}] 《{hit['title']}》"
+                            f"第{hit.get('page') or '-'}页 "
+                            f"{hit.get('sectionPath') or ''}\n"
+                            + (hit.get("content") or hit.get("summary") or "")[:4000]
+                        )
+                    knowledge_text = "\n\n".join(knowledge_parts)
+                elif decision.internal_reference and not context.get("attachmentIds"):
+                    # 明确指向内部来源却无足够依据：确定性明示，
+                    # 不调用大模型编造，也不拿通用答案冒充
+                    deterministic_content = (
+                        "企业资料中未找到足够相关的依据，本次没有按通用知识冒充公司资料回答。"
+                        + (retrieval.get("notice") or "")
+                        + "你可以换个说法再问，或明确回复“按通用知识回答”。"
+                    )
+                elif retrieval.get("status") == "unavailable":
+                    # 检索不可用透明降级：通用回答并明示未查资料
+                    retrieval_notice = (
+                        (retrieval.get("notice") or "企业知识库检索暂不可用。")
+                        + "本次按通用知识回答，不代表企业资料结论。"
+                    )
+                elif evidence_level == "weak":
+                    # 弱相关：不用证据，通用回答并明示无足够依据
+                    retrieval_notice = (
+                        "企业资料中未找到足够相关的依据，以下为通用回答，"
+                        "不代表企业资料结论。"
+                    )
+                # evidence_level=none 且未指向内部来源：探测无相
+                # 关资料，普通通用回答，不声称查过企业资料
             # 个人记忆只读注入，关闭或为空返回空
             personal_memory = await get_personal_memory_for_chat(session, user)
             # 最新摘要行
@@ -2719,6 +2799,19 @@ async def _run_generation(
                 .order_by(Message.created_at, Message.id)
             )
             history_messages = list(history_result.scalars().all())
+            # 历史含知识库回答时，原文与摘要都按内部资料对待：
+            # 非公司指定模型不接收历史，引导切换或新建会话，
+            # 避免上一轮内部内容随普通路线发给未授权模型
+            if (
+                not deterministic_content
+                and not model_company_designated(model)
+                and any(item.route == "knowledge" for item in history_messages)
+            ):
+                raise ModelCallError(
+                    "COMPANY_MODEL_REQUIRED",
+                    "较早对话含企业资料内容，涉及公司内部资料时，使用公司指定模型，或新建会话。",
+                    retryable=True,
+                )
             # 附件文本组装：绑定附件加复用原附件
             attachment_ids = list(context.get("attachmentIds") or []) + list(
                 context.get("reusedAttachmentIds") or []
@@ -2814,6 +2907,8 @@ async def _run_generation(
                 + estimate_tokens(summary_text)
                 + estimate_tokens(context["content"])
                 + estimate_tokens(attachment_text)
+                # 检索证据计入预算，超限先压缩较早轮次
+                + estimate_tokens(knowledge_text)
                 + 500
             )
             # 压缩计划
@@ -2827,11 +2922,13 @@ async def _run_generation(
                 recent_max_tokens=settings.chat_context_recent_max_tokens,
             )
             # 路由说明，压缩失败时追加披露
-            route_notice = decision.notice or ""
+            route_notice = " ".join(
+                part for part in (decision.notice, retrieval_notice) if part
+            )
             # 最近轮次默认计划结果
             recent_rounds = plan.recent_rounds
             # 达到触发阈值先压缩较早轮次
-            if plan.should_compact:
+            if plan.should_compact and not deterministic_content:
                 # 含内部资料摘要只能公司指定模型生成
                 older_has_internal = summary_contains_internal or any(
                     item.route == "knowledge"
@@ -3000,46 +3097,8 @@ async def _run_generation(
                 attachment_text = attachment_text[:attachment_budget_tokens] + (
                     "\n[附件文本过长，本次只分析前一部分]"
                 )
-            # 知识库路线：权限前置检索，证据汇合附件
-            knowledge_text = ""
-            if "knowledge" in (decision.routes or []):
-                if not model_company_designated(model):
-                    raise ModelCallError(
-                        "COMPANY_MODEL_REQUIRED",
-                        "涉及公司内部资料时，使用公司指定模型。",
-                        retryable=True,
-                    )
-                event_id += 1
-                await _emit_event(
-                    assistant_id, event_id, "tool_progress", decision,
-                    stage="searching_knowledge",
-                    progress_label="正在查企业资料",
-                )
-                retrieval = await search_knowledge(
-                    session, user, context["content"]
-                )
-                context["knowledgeHits"] = retrieval.get("hits") or []
-                if retrieval.get("notice"):
-                    route_notice = (
-                        (route_notice + " " if route_notice else "")
-                        + retrieval["notice"]
-                    )
-                if retrieval.get("status") != "ok":
-                    knowledge_text = (
-                        "检索结果：" + (retrieval.get("notice") or "未找到依据")
-                        + "。必须明确告知未找到企业资料依据，"
-                        "不得用通用答案冒充公司规定。"
-                    )
-                else:
-                    knowledge_parts = []
-                    for index, hit in enumerate(context["knowledgeHits"], 1):
-                        knowledge_parts.append(
-                            f"[{index}] 《{hit['title']}》"
-                            f"第{hit.get('page') or '-'}页 "
-                            f"{hit.get('sectionPath') or ''}\n"
-                            + (hit.get("content") or hit.get("summary") or "")[:4000]
-                        )
-                    knowledge_text = "\n\n".join(knowledge_parts)
+            # 检索探测已在压缩前完成，证据文本与披露文案
+            # 已备好，此处只组装模型消息
             # 组装模型消息
             model_messages = build_model_messages(
                 personal_memory=personal_memory,
@@ -3056,6 +3115,15 @@ async def _run_generation(
                 estimate_tokens(str(item.get("content") or ""))
                 for item in model_messages
             )
+        # 确定性无依据回答：不调用大模型，直接落完成终态
+        if deterministic_content:
+            event_id += 1
+            await _finalize_generation(
+                context, "completed", deterministic_content, event_id,
+                0, estimate_tokens(deterministic_content),
+                token_estimated=True, model_called=False,
+            )
+            return
         # 等待模型事件
         event_id += 1
         await _emit_event(
@@ -3137,7 +3205,7 @@ async def _run_generation(
                         raise asyncio.CancelledError()
         # 最终正文，知识库回答引用校验移除越界编号
         final_content = "".join(content_parts)
-        if context.get("knowledgeHits") is not None and "knowledge" in (decision.routes or []):
+        if context.get("knowledgeHits"):
             final_content, _invalid = validate_citations(
                 final_content, len(context.get("knowledgeHits") or [])
             )

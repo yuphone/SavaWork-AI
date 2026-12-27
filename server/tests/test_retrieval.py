@@ -1,11 +1,13 @@
-"""知识库检索纯逻辑测试：分词、子块、引用校验、融合、重排序类型。"""
+"""知识库检索纯逻辑测试：分词、子块、引用、融合、证据门槛。"""
 
 # unittest 测试框架
 import unittest
 
 # 被测纯逻辑，导入路径在服务器项目内
 from app.modules.knowledge.retrieval import (
+    evidence_gate,
     fuse_rankings,
+    prefilter_candidates,
     split_index_chunks,
     tokenize,
     validate_citations,
@@ -44,6 +46,48 @@ class RetrievalPureTest(unittest.TestCase):
         """双路都命中排前面。"""
         ranked = fuse_rankings(["a", "b"], ["b", "c"])
         self.assertEqual(ranked[0][0], "b")
+
+    def test_prefilter_drops_irrelevant_candidates(self):
+        """向量低且 BM25 弱的候选不送精排，字面强命中保留。"""
+        candidates = [
+            {"elementId": "a", "vectorScore": 0.2, "bm25Norm": 0.3},
+            {"elementId": "b", "vectorScore": 0.6, "bm25Norm": 0.0},
+            {"elementId": "c", "vectorScore": 0.28, "bm25Norm": 1.0},
+        ]
+        kept = prefilter_candidates(candidates, 0.35)
+        self.assertEqual([item["elementId"] for item in kept], ["b", "c"])
+
+    def test_evidence_gate_reranked_strong_weak_none(self):
+        """精排逐条过滤：强证据用、弱相关不用、无相关通用。"""
+        strong = [{"score": 0.4}, {"score": 0.02}, {"score": 0.2}]
+        status, hits, level, _top = evidence_gate(
+            strong, True, 0.10, 0.03, 0.50, 8
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(len(hits), 2)
+        status, hits, level, _top = evidence_gate(
+            [{"score": 0.05}], True, 0.10, 0.03, 0.50, 8
+        )
+        self.assertEqual((status, level, hits), ("no_evidence", "weak", []))
+        status, hits, level, _top = evidence_gate(
+            [{"score": 0.01}], True, 0.10, 0.03, 0.50, 8
+        )
+        self.assertEqual((status, level), ("no_evidence", "none"))
+
+    def test_evidence_gate_degraded_uses_vector_threshold(self):
+        """精排降级改用更高向量下限，不拿融合序冒充相关。"""
+        candidates = [
+            {"vectorScore": 0.62}, {"vectorScore": 0.4},
+        ]
+        status, hits, level, _top = evidence_gate(
+            candidates, False, 0.10, 0.03, 0.50, 8
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(len(hits), 1)
+        status, hits, level, _top = evidence_gate(
+            [{"vectorScore": 0.4}], False, 0.10, 0.03, 0.50, 8
+        )
+        self.assertEqual((status, level, hits), ("no_evidence", "weak", []))
 
     def test_reranker_type_and_test_request(self):
         """重排序类型判定、地址与连通形态。"""

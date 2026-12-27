@@ -5,8 +5,9 @@
 主分类，避免同义改写、组合语义和多语种表达被硬匹配漏判。
 
 数据边界：只调用默认启用且 companyDesignated=true 的企业
-embedding 模型；在线或私有化由企业管理员自主决定。未配置、
-未标记或调用失败时返回 unavailable，由路由层透明降级并让
+embedding 模型（get_default_embedding_model 已按公司指定过
+滤，本模块再复核一遍）；在线或私有化由企业管理员自主决
+定。未配置、未标记或调用失败时返回 unavailable，由路由层透明降级并让
 用户确认，绝不静默把疑似内部问题发给普通聊天模型。
 日志不记录问题、原型文本、向量或 Key。
 """
@@ -30,6 +31,7 @@ from app.modules.chat.semantic_labels import aggregate_scores, select_labels
 # 模型域内部接口：默认 embedding、Key 解密、地址复检与拼接
 from app.modules.models.service import (
     decrypt_model_key,
+    model_company_designated,
     embedding_dimensions,
     get_default_embedding_model,
     model_embeddings_url,
@@ -40,11 +42,14 @@ from app.modules.models.service import (
 logger = logging.getLogger(__name__)
 
 # 原型样本版本，样本或聚合口径变化时递增使进程缓存失效
-PROTOTYPE_VERSION = "semantic-route-v3"
+PROTOTYPE_VERSION = "semantic-route-v5"
 # 单批 embeddings 最大文本数，兼容常见供应商批量上限
 EMBEDDING_BATCH_SIZE = 10
 # 多语种原型样本：每类覆盖中英日韩西法德等表达与组合语义。
 # 原型是语义锚点不是关键词表，用户换说法仍由向量距离判断。
+# 红线：原型只许表达通用意图与来源指向，禁止按行业、资料
+# 主题加例句（如设备参数、病历、合同条款）；主题相关性一
+# 律由默认检索加相关性分数裁决，换资料领域不改代码。
 PROTOTYPES: dict[str, tuple[str, ...]] = {
     "general": (
         "帮我润色这段文字并改得更自然",
@@ -65,33 +70,22 @@ PROTOTYPES: dict[str, tuple[str, ...]] = {
         "Do not send it, just draft the message for me",
         "No web search, answer from what you know",
     ),
-    "knowledge_policy": (
-        "我们公司的报销流程和上限是什么",
-        "员工请假需要谁审批",
-        "公司考勤和加班规定是怎样的",
-        "入职转正的内部流程是什么",
-        "What is our company's travel reimbursement policy?",
-        "How many annual leave days do employees get here?",
-        "社内の経費精算ルールを教えてください",
-        "우리 회사 휴가 승인 절차는 무엇인가요?",
-        "¿Cuál es la política interna de vacaciones?",
-        "Quelle est la procédure interne de remboursement ?",
-        "Wie ist die interne Reisekostenregelung?",
-        "部门预算审批权限按什么制度执行",
-    ),
-    "sensitive_internal": (
-        "把上个月财务报表发给我看看",
-        "给我客户名单和联系方式",
-        "查看员工工资和薪酬明细",
-        "把内部合同条款和项目资料调出来",
-        "Show me the confidential customer list",
-        "Send me last month's internal financial report",
-        "社外秘の顧客リストを見せてください",
-        "직원 급여 명세를 보여 주세요",
-        "Muéstrame los datos internos de clientes",
-        "Donne-moi le rapport financier interne",
-        "Zeige mir die vertraulichen Vertragsdaten",
-        "查询公司银行账户和经营数据",
+    # 明确指向内部来源：原型只表达「查企业自己的资料」这个
+    # 来源指向，不含任何行业或资料主题。问题具体问什么由
+    # 检索相关性分数裁决，换行业资料不改这里。
+    "internal_reference": (
+        "根据公司资料回答这个问题",
+        "查一下我们内部文件里是怎么说的",
+        "按企业知识库里的内容说明",
+        "我们单位的资料里有没有提到这件事",
+        "以内部文档为准，不要按通用说法",
+        "What do our internal documents say about this?",
+        "Check the company knowledge base and answer from it",
+        "社内資料に基づいて答えてください",
+        "회사 내부 자료를 확인해서 답해 주세요",
+        "Consulta la documentación interna de la empresa",
+        "Réponds à partir de nos documents internes",
+        "Antworte auf Grundlage unserer internen Unterlagen",
     ),
     "web_realtime": (
         "今天有什么最新新闻",
@@ -123,9 +117,9 @@ PROTOTYPES: dict[str, tuple[str, ...]] = {
     ),
     "attachment_reference": (
         "分析我刚上传的这份文件",
+        "我上传的附件里写了什么",
+        "请看我发给你的这个文件",
         "这个附件里第三段是什么意思",
-        "根据表格内容计算总和",
-        "看看图片里标注的部件名称",
         "Summarize the attached document",
         "What does this uploaded file say?",
         "添付ファイルの内容を分析してください",
@@ -133,7 +127,6 @@ PROTOTYPES: dict[str, tuple[str, ...]] = {
         "Analiza el archivo adjunto",
         "Résume le document joint",
         "Prüfe die hochgeladene Tabelle",
-        "这段脚本是做什么的不要运行",
         "根据附件看看和公司制度有没有冲突",
         "把上传文件与内部规定逐条对比",
         "Compare the attachment with our company policy",
@@ -329,7 +322,7 @@ async def _embed_texts(
 async def classify_semantic(
     # 数据库会话，取默认 embedding 配置
     session: AsyncSession,
-    # 用户当前问题正文，只发送给管理员配置的默认 embedding 模型
+    # 用户当前问题正文，只发送给公司指定的默认 embedding 模型
     content: str,
 ) -> SemanticRouteResult:
     """对用户问题做语义多标签分类。
@@ -339,11 +332,18 @@ async def classify_semantic(
     embedding 未配置、地址/Key 异常或调用
     失败时 status=unavailable 并给出原因代码，不做关键词冒充。
     """
-    # 取管理员配置的默认启用企业 embedding
+    # 取管理员配置的默认启用且公司指定企业 embedding
     model = await get_default_embedding_model(session)
     if model is None:
         return SemanticRouteResult(
             status="unavailable", unavailable_reason="not_configured"
+        )
+    # 复核公司指定：问题原文只发给企业授权处理内部资料的模型，
+    # 未标记时透明降级，绝不发给未授权的在线模型
+    if not model_company_designated(model):
+        return SemanticRouteResult(
+            status="unavailable", model_id=model.id,
+            unavailable_reason="not_designated",
         )
     # 配置维度与缓存键
     dimensions = embedding_dimensions(model)

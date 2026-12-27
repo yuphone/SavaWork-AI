@@ -186,8 +186,18 @@ class Settings(BaseSettings):
     retrieval_candidate_top_k: int = 40
     # 精排取前条数进上下文
     retrieval_final_top_k: int = 8
-    # 精排相关性阈值，测评校准后调整，初值保守低
-    retrieval_relevance_threshold: float = 0.05
+    # 精排相关性使用阈值：逐条过滤，达到才进上下文带引用回答；
+    # 默认检索探测下此值决定证据强弱，须用测评集校准后调整
+    retrieval_relevance_threshold: float = 0.10
+    # 弱证据阈值：精排最高分在此值与使用阈值之间判弱相关，
+    # 不用证据回答并明示未找到足够相关依据
+    retrieval_weak_threshold: float = 0.03
+    # 向量余弦预过滤下限：低于此值且 BM25 不强时不送精排，
+    # 避免每个普通问题都把无关候选送重排序模型
+    retrieval_vector_min_score: float = 0.35
+    # 精排降级时的向量余弦使用下限：无精排分数时门槛更高，
+    # 达不到判无足够依据，不拿融合序冒充相关性
+    retrieval_degraded_vector_min_score: float = 0.50
     # 向量重排序模型调用超时秒数
     retrieval_model_timeout_seconds: float = 60.0
     # Milvus 调用超时秒数

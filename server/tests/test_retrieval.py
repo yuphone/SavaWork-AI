@@ -7,6 +7,7 @@ import unittest
 from app.modules.knowledge.retrieval import (
     evidence_gate,
     fuse_rankings,
+    milvus_search_ef,
     prefilter_candidates,
     split_index_chunks,
     tokenize,
@@ -46,6 +47,18 @@ class RetrievalPureTest(unittest.TestCase):
         """双路都命中排前面。"""
         ranked = fuse_rankings(["a", "b"], ["b", "c"])
         self.assertEqual(ranked[0][0], "b")
+
+    def test_milvus_search_ef_adapts_to_limit(self):
+        """ef 至少 128 且始终大于 k，防 Milvus 拒绝搜索。"""
+        # 当前召回 top_k=40、子块搜索 k=80，旧固定 ef=64
+        # 会触发 ef should be larger than k；自适应后为 160
+        self.assertEqual(milvus_search_ef(80), 160)
+        # 小召回保留 128 下限，大召回按 k 的两倍增长
+        self.assertEqual(milvus_search_ef(10), 128)
+        self.assertEqual(milvus_search_ef(200), 400)
+        # 任意正数 k 都必须满足 Milvus 的 ef>k 硬约束
+        for limit in (1, 40, 64, 80, 128, 500):
+            self.assertGreater(milvus_search_ef(limit), limit)
 
     def test_prefilter_drops_irrelevant_candidates(self):
         """向量低且 BM25 弱的候选不送精排，字面强命中保留。"""

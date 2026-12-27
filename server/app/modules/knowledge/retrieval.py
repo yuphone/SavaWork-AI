@@ -222,6 +222,24 @@ def fuse_rankings(
     return sorted(scores.items(), key=lambda item: item[1], reverse=True)
 
 
+def milvus_search_ef(
+    # Milvus 本次搜索返回条数上限，即 HNSW 的 k
+    limit: int,
+) -> int:
+    """计算 Milvus HNSW 搜索参数 ef，随返回条数自适应。
+
+    入参：limit 本次搜索 limit，也就是 Milvus 报错口径中的
+    k。返回值：ef 整数。Milvus 要求 ef 必须大于 k；向量
+    召回为子块去重会请求 top_k*2 条，若 ef 固定 64，k=80
+    时直接报 ef should be larger than k 并使整路召回失败。
+    因此 ef 取至少 128 与 limit*2 的较大值，召回规模调整
+    时自动跟随，不再依赖人工同步改常量。
+    """
+    # 128 保证当前及较小召回有足够候选宽度，limit*2 保证
+    # 大召回时 ef 始终严格大于 k
+    return max(128, limit * 2)
+
+
 def prefilter_candidates(
     # 候选命中字典列表，含 vectorScore 与 bm25Norm
     candidates: list[dict],
@@ -828,13 +846,22 @@ async def _vector_search(
     def _search_sync() -> list[tuple[str, float]]:
         """同步 Milvus 检索，线程池执行。"""
         name = _ensure_collection_sync(dimensions)
+        # 子块命中回原元素去重，搜索条数取目标元素数两倍；
+        # 该值同时是 Milvus HNSW 的 k，ef 必须随它自适应
+        search_limit = top_k * 2
+        # ef 至少 128 且为 k 的两倍，避免 ef<=k 时 Milvus
+        # 直接拒绝搜索、知识库整路召回失败
+        search_ef = milvus_search_ef(search_limit)
         results = _milvus_client().search(
             collection_name=name,
             data=[vector],
             filter=filter_expr,
-            limit=top_k * 2,
+            limit=search_limit,
             output_fields=["element_id"],
-            search_params={"metric_type": "COSINE", "params": {"ef": 64}},
+            search_params={
+                "metric_type": "COSINE",
+                "params": {"ef": search_ef},
+            },
         )
         # 子块命中去重回原元素，保留最高余弦分；COSINE 度量
         # 下 Milvus distance 即余弦相似度，越大越相关

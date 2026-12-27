@@ -32,6 +32,10 @@
 - 非公司指定模型问到有依据问题：引导切换公司指定模型，证据不外发。
 - GPU 关机时检索明示不可用，不走在线模型。
 
+## 踩坑记录
+
+- Milvus HNSW 搜索参数 `ef` 必须大于本次返回条数上限 `k`。向量召回为子块去重请求 `top_k*2` 条，当前 `top_k=40` 时 `k=80`；旧代码固定 `ef=64`，Milvus 直接报 `ef(64) should be larger than k(80)`，知识库整路召回失败，回答退回无引用通用内容。现由 `server/app/modules/knowledge/retrieval.py` 的 `milvus_search_ef(limit)` 自适应计算：`ef=max(128, limit*2)`，当前为 160；以后调整召回条数不需人工同步改 `ef`，也禁止再写固定小值。
+
 ## 回滚
 
 停主服务，`RETRIEVAL_ENABLED=false` 后重启，聊天知识库路线明示未启用；007 新增列保留不删。

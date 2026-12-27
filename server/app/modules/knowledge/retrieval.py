@@ -507,6 +507,36 @@ def _mask_model_tokens(
     return re.sub(model_pattern, _replace, text)
 
 
+
+def _claim_context_keywords(
+    # 回答中含数值声明的句子原文
+    sentence: str,
+) -> set[str]:
+    """抽取数值声明所在句的上下文关键词，供窗口核对。
+
+    入参：sentence 回答句子。返回值：关键词集合，含英文词
+    （小写、至少两字母）与中文二元词组；虚词参与的二元
+    组剔除。只用于判断证据中与声明数值相邻的窗口是否在
+    谈同一件事，不做语义分类：同义词改写靠调用方「关键词
+    未在证据中出现则不核对」兜底，不硬编码领域同义词。
+    """
+    # 关键词集合，英文词与中文二元组统一小写存放
+    keywords: set[str] = set()
+    # 英文词：RAM、CPU 等缩写保留，单位词由数值抽取处理
+    for word in re.findall(r"[A-Za-z]{2,}", sentence):
+        if _unit_entry(word) is None:
+            keywords.add(word.lower())
+    # 中文二元组：工作存储器拆工作/作存/存储/储器，
+    # 任一命中证据窗口即算上下文相关
+    stop_chars = set("的是为有在和与及或了个之其该此")
+    for run in re.findall(r"[\u4e00-\u9fff]+", sentence):
+        for index in range(len(run) - 1):
+            pair = run[index:index + 2]
+            if not any(char in stop_chars for char in pair):
+                keywords.add(pair)
+    return keywords
+
+
 def salvage_grounded_answer(
     # 模型回答正文，校验未通过的原文
     content: str,
@@ -558,16 +588,45 @@ def validate_answer_claims(
     保证不了模型不把沾边片段里的数字安到别的型号上，
     故回答落库前再逐个核对硬声明。
     """
-    # 允许来源：问题加全部证据原文
-    allowed_text = question_text + "\n" + "\n".join(evidence_texts)
+    # 问题实体作用域：问题点名具体型号时，数值与型号
+    # 依据只认含该型号的证据片段（标题/章节/正文任一
+    # 处出现即可，证据文本已拼标题与章节）。实测教训
+    # （2026-12-28）：问 S7-1200 工作存储器，证据池混入
+    # 三菱 C 语言控制器手册，其中确有 128M 字节（其它
+    # 型号工作 RAM），旧校验把全部证据拼成一池核对，
+    # 空格写法 128M 字节本身抽取无误，却靠别家文档的
+    # 真数字放行。逐句挽救与重答共用本函数、同样带
+    # 问题原文，故三条路径一并受作用域约束，无旁路。
+    # 问题未点名型号时不收窄，仍用全部证据；点名但无
+    # 片段含该型号时依据只剩问题本身，数值声明判无
+    # 依据走明示不知道，不借其它文档数字凑答。跨文档
+    # 合法综合若数值片段未复述型号会被拦，防串答优先，
+    # 靠重答只答有依据部分与逐句挽救兜底。
+    model_pattern = r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+    question_entities = {
+        re.sub(r"[\s\-/_ ,，]", "", token.lower())
+        for token in re.findall(model_pattern, question_text)
+        if any(char.isdigit() for char in token) and len(token) >= 3
+    }
+    if question_entities:
+        scoped_evidence = [
+            text for text in evidence_texts
+            if any(
+                entity in re.sub(r"[\s\-/_ ,，]", "", text.lower())
+                for entity in question_entities
+            )
+        ]
+    else:
+        scoped_evidence = list(evidence_texts)
+    # 允许来源：问题加作用域内证据原文
+    allowed_text = question_text + "\n" + "\n".join(scoped_evidence)
     # 回答先去掉引用编号与行首列表序号，不算数值声明；
     # 「第N页」是出处定位不是资料数值声明，同样去掉，
     # 否则模型标注页码会被误拦（2026-12-28 实测）
     cleaned = re.sub(r"\[\d+\]", "", content)
     cleaned = re.sub(r"第\s*\d+\s*页", "", cleaned)
     cleaned = re.sub(r"(?m)^\s*\d+[.、)]\s*", "", cleaned)
-    # 型号串正则：字母开头、含字母数字与连字符斜杠
-    model_pattern = r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+    # 型号串正则已在上方实体作用域处定义，共用口径
     # 允许文本压紧形态：小写去空格连字符斜杠下划线逗号，
     # 型号写法差异（Q06-CCPU-V 与 Q06CCPU-V）不误拦
     allowed_compact = re.sub(
@@ -586,19 +645,70 @@ def validate_answer_claims(
             invalid.append(token)
     # 数字校验前移除型号串，型号里的数字不单独算声明，
     # 证据侧同样移除，防拿型号内数字冒充数值依据
-    answer_numeric = _mask_model_tokens(cleaned, model_pattern)
-    allowed_numeric = _mask_model_tokens(allowed_text, model_pattern)
-    # 允许数值声明集合：数值连单位整体核对，证据写
-    # 50KB、回答写 51200 字节或 0.05MB 是同一量纲同一
-    # 换算值，不误拦；回答写 128M字节而证据只有 128KB
-    # 时量纲相同但换算值差 1024 倍，必须拦下
-    allowed_claims = _extract_numeric_claims(allowed_numeric)
+    # 等长遮蔽保持字符位置不变，声明位置可回溯到原句
+    answer_numeric = _mask_model_tokens(
+        cleaned, model_pattern, keep_length=True
+    )
+    # 允许数值声明逐片段抽取并保留所属片段原文：数值
+    # 连单位整体核对（50KB 与 51200 字节、0.05MB 等价，
+    # 128M字节不认 128KB），且须与声明上下文同窗出现，
+    # 防同文档里把存储卡容量安到工作存储器上。问题本
+    # 身作为一个片段，问题已给数字允许复述
+    allowed_entries: list[tuple[dict, str]] = []
+    for fragment in [question_text] + scoped_evidence:
+        masked_fragment = _mask_model_tokens(
+            fragment, model_pattern, keep_length=True
+        )
+        for allowed in _extract_numeric_claims(masked_fragment):
+            allowed_entries.append((allowed, fragment))
+    allowed_claims = [item[0] for item in allowed_entries]
+    # 回答句子区间表：(起始, 结束, 句子原文)，供声明
+    # 按位置找回上下文关键词
+    sentence_spans = [
+        (match.start(), match.end(), match.group())
+        for match in re.finditer(r"[^。；;\n]+", cleaned)
+    ]
+    # 作用域证据小写全文：判断上下文关键词是否在证据
+    # 中出现过，出现过才有资格做窗口核对；同义改写词
+    # 证据里根本没有，不拿它误拦合法回答
+    scoped_lower = allowed_text.lower()
     for claim in _extract_numeric_claims(answer_numeric):
         # 无依据声明带单位原文回报，如 128M字节，重答
         # 提示能明确指出错在数值还是单位
         label = claim["raw"].replace(" ", "")
-        if not _numeric_claim_grounded(claim, allowed_claims) \
-                and label not in invalid:
+        # 声明所在句与可核对上下文关键词
+        sentence = next(
+            (text for start, end, text in sentence_spans
+             if start <= claim["start"] < end),
+            cleaned,
+        )
+        checkable = {
+            word for word in _claim_context_keywords(sentence)
+            if word in scoped_lower
+        }
+        # 有据须同时满足：数值连单位在某片段成立，且该
+        # 数值在片段中的相邻窗口（前后 400 字，容规格
+        # 表表头与行值距离）含至少一个可核对上下文词；
+        # 无可核对词时只看数值本身
+        grounded = False
+        for allowed, fragment in allowed_entries:
+            if not _numeric_claim_grounded(claim, [allowed]):
+                continue
+            if not checkable:
+                grounded = True
+                break
+            window = fragment[
+                max(0, allowed["start"] - 400):
+                allowed["start"] + 400
+            ].lower()
+            # 至少命中两个可核对词（只有一个时命中它）：
+            # 单个二元组太泛，存储卡含「存储」不等于在谈
+            # 工作存储器，防同文档错行数字借泛词过窗
+            hits = sum(1 for word in checkable if word in window)
+            if hits >= min(2, len(checkable)):
+                grounded = True
+                break
+        if not grounded and label not in invalid:
             invalid.append(label)
     # 同句共现校验：型号与数字各自在证据里出现还不够，
     # 防把 I/O 模块的 64 点安到 CPU 型号上。配对按最近
@@ -647,7 +757,7 @@ def validate_answer_claims(
                         _mask_model_tokens(text, model_pattern)
                     ),
                 )
-                for text in evidence_texts
+                for text in scoped_evidence
             )
             claim = token + "+" + number
             if not grounded and claim not in invalid:

@@ -225,6 +225,44 @@ class RetrievalPureTest(unittest.TestCase):
                 validate_answer_claims(answer, evidence, "多少？")
             )
 
+    def test_validate_claims_scoped_to_question_entity(self):
+        """问题点名型号时依据只认含该型号片段，防跨文档串答。"""
+        # 实测教训（2026-12-28）：问 S7-1200 工作存储器，
+        # 证据池混入三菱手册且其中确有 128M 字节，旧校验
+        # 拼池核对靠别家真数字放行；空格写法本身抽取无误
+        evidence = [
+            "S7-1200入门手册 工作存储器 50KB",
+            "三菱C语言控制器 工作RAM 128M字节",
+        ]
+        question = "S7-1200 CPU 的工作存储器有多大？"
+        invalid = validate_answer_claims(
+            "工作 RAM 的大小是 128M 字节。", evidence, question
+        )
+        self.assertIn("128M字节", invalid)
+        # 逐句挽救共用同一校验与问题作用域，不绕过
+        self.assertEqual(
+            salvage_grounded_answer(
+                "工作 RAM 的大小是 128M 字节。", evidence, question
+            ),
+            "",
+        )
+        # 同文档错行：存储卡 128MB 不冒充工作存储器，
+        # 上下文窗口只命中泛词「存储」不算同窗
+        invalid = validate_answer_claims(
+            "工作存储器128MB。",
+            ["S7-1200手册 工作存储器50KB。" + "填充" * 250
+             + " SIMATIC存储卡 128MB"],
+            question,
+        )
+        self.assertIn("128MB", invalid)
+        # 同义改写词证据里没有，不误拦有据数值
+        self.assertEqual(
+            validate_answer_claims(
+                "内存为50KB。", ["S7-1200 工作存储器 50KB"], question
+            ),
+            [],
+        )
+
     def test_reranker_type_and_test_request(self):
         """重排序类型判定、地址与连通形态。"""
         self.assertEqual(

@@ -71,6 +71,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [插件/MCP/Skills 实现说明](docs/serve/plugins-plan.md) | MCP 连接器与 Skills 技能 tab 选项卡、公司管理员上架下架与个人插件开关管控、高风险工具确认、聊天工具调用链路与九项拍板结果 |
 | [插件部署与验证](docs/serve/run-plugins.md) | 013 增量执行、依赖锁版与腾讯云镜像（清华源备选）、OAuth 回调基址、真实 MCP 上架连通、周报与 Excel 技能验证、沙箱检查与故障对照 |
 | [GPU 机服务 systemd 守护](docs/serve/run-gpu-systemd.md) | 三模型与 MinerU 本体/适配层改 systemd 守护：开机自启、崩溃自动拉起、SSH 断开不再被杀，安装脚本与健康检查、运维命令、故障对照 |
+| [执行周报技能防编造增量 SQL](docs/serve/run-weekly-skill-sql.md) | 015 升级内置周报技能正文到 1.0.1：无具体事项时先追问或给待确认模板，禁止示例进展冒充真实周报，备份执行验证与桌面两条验证 |
 
 ## 目录结构
 

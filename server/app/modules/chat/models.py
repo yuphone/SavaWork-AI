@@ -47,8 +47,8 @@ class Conversation(Base):
     owner_user_id: Mapped[str] = mapped_column(String(36), nullable=False)
     # 类型：chat 聊天 / task 任务
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="chat")
-    # 任务状态：pending/running/waiting_confirmation/completed/failed，聊天为 NULL
-    task_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 任务状态：pending/running/waiting_confirmation/completed/failed，聊天为 NULL；最长值 20 字符，字段须 32 宽
+    task_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # 会话标题，接口限制最长 100 字，首条提问后可自动生成
     title: Mapped[str | None] = mapped_column(String(500), nullable=True)
     # 最近一次发送选用模型 ID，关联 models.id

@@ -2081,6 +2081,8 @@ async def _route_with_semantic(
     confirmation_option_id: str | None,
     # 本人是否有可用插件工具或技能
     tool_available: bool = False,
+    # 是否自动化定时任务执行会话
+    automation_execution: bool = False,
 ) -> tuple[object, SemanticRouteResult | None]:
     """异步语义分类后生成五路路由决定。
 
@@ -2098,6 +2100,7 @@ async def _route_with_semantic(
             previous_route=previous_route,
             confirmation_option_id=confirmation_option_id,
             tool_available=tool_available,
+            automation_execution=automation_execution,
         ), None
     # 调用语义分类，内部只选默认且公司指定 embedding
     semantic = await classify_semantic(session, content)
@@ -2110,6 +2113,7 @@ async def _route_with_semantic(
         semantic_scores=semantic.scores, semantic_status=semantic.status,
         semantic_reason=semantic.unavailable_reason,
         tool_available=tool_available,
+        automation_execution=automation_execution,
     )
     return decision, semantic
 
@@ -2348,6 +2352,7 @@ async def send_message(
         body.smartSearch, conversation.kind,
         previous.route if previous else None, body.confirmationOptionId,
         tool_available=bool(plugin_summary["hasUsable"]),
+        automation_execution=conversation.automation_id is not None,
     )
     # 工具未开通提示按插件状态定制，不笼统说未开通
     if "tool" in decision.unavailable_routes and plugin_summary["notice"]:
@@ -4425,6 +4430,7 @@ async def regenerate_message(
         has_analyzable, smart_search, conversation.kind, None,
         original.confirmation_option_id,
         tool_available=bool(plugin_summary["hasUsable"]),
+        automation_execution=conversation.automation_id is not None,
     )
     # 工具未开通提示按插件状态定制，不笼统说未开通
     if "tool" in decision.unavailable_routes and plugin_summary["notice"]:
@@ -4661,6 +4667,7 @@ async def edit_message(
         body.smartSearch, conversation.kind, None,
         body.confirmationOptionId,
         tool_available=bool(plugin_summary["hasUsable"]),
+        automation_execution=conversation.automation_id is not None,
     )
     # 工具未开通提示按插件状态定制，不笼统说未开通
     if "tool" in decision.unavailable_routes and plugin_summary["notice"]:

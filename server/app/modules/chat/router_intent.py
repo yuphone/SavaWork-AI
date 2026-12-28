@@ -219,6 +219,9 @@ def route_intent(
     # 本人是否有可用插件工具或技能，业务层查插件域传入；
     # 默认 False 保旧行为，无可用时工具路线明确未开通
     tool_available: bool = False,
+    # 是否自动化定时任务执行会话：指令是用户预先设定的，
+    # 执行时无人在场确认，不走等附件/待确认、不递归建任务
+    automation_execution: bool = False,
 ) -> RouteDecision:
     """按语义分数与确定性状态给出五路路由决定。
 
@@ -306,6 +309,18 @@ def route_intent(
     ):
         negated_score = semantic_scores.get(negated_label, 0.0)
         positive_score = semantic_scores.get(positive_label, 0.0)
+        # 自动化执行指令是用户预先设定的：弱否定（低于工具
+        # 正向最高分）是语义噪声，不抑制工具执行。真机样本
+        # negated_tool=0.534、immediate_tool=0.592 曾误抑制
+        # 周报定时任务执行。
+        if (
+            automation_execution and route == "tool"
+            and negated_score < max(
+                semantic_scores.get("tool_action", 0.0),
+                semantic_scores.get("immediate_tool", 0.0),
+            )
+        ):
+            continue
         if negated_label in label_set and negated_score >= positive_score - 0.06:
             suppressed_routes.add(route)
             label_set.discard(positive_label)
@@ -361,6 +376,8 @@ def route_intent(
         >= execution_score + AUTOMATION_CREATE_MIN_MARGIN_OVER_EXECUTION
         and "automation" not in suppressed_routes
         and not has_attachment
+        # 自动化执行会话不递归创建定时任务
+        and not automation_execution
     )
     # 路由分数日志：排期分数进入留意区（多标签阈值减近阈值
     # 间隔）就记一行，含各相关分数、门槛与判定结果，供误判
@@ -444,6 +461,19 @@ def route_intent(
             reason_codes=reasons + ["previous_tool_continuation"],
             status_label="正在执行任务",
         )
+    # 自动化执行命中工具/技能时直接工具路线：弱内部指向
+    # 与普通聊天标签不把预设指令拖回知识探测等待确认
+    if (
+        automation_execution and tool and tool_available
+        and not web and not has_attachment
+    ):
+        return RouteDecision(
+            primary="tool", routes=["tool"],
+            confidence=confidence, availability="available",
+            action="model", unavailable_routes=[],
+            reason_codes=reasons + ["automation_execution_tool"],
+            status_label="正在执行任务",
+        )
     if smart_search:
         reasons.append("smart_search_selected")
     if has_attachment:
@@ -455,7 +485,12 @@ def route_intent(
     # 用户明确提到附件但本条消息没有附件：请上传，不能假装已
     # 看到。附件原型只表达显式附件引用，不含表格、型号等主题
     # 词，资料类问题不会误入此分支。
-    if not has_attachment and "attachment_reference" in label_set:
+    # 自动化执行无人在场上传附件：附件引用误判不进等待
+    # 上传分支，按工具/普通路线执行预设指令
+    if (
+        not has_attachment and not automation_execution
+        and "attachment_reference" in label_set
+    ):
         return RouteDecision(
             primary="attachment",
             routes=["attachment"] + (["knowledge"] if internal_reference else []),

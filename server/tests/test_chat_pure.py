@@ -264,6 +264,30 @@ class IntentRouteTest(unittest.TestCase):
         )
         self.assertNotIn("tool", negated.routes)
 
+    def test_automation_execution_tool_not_waiting(self) -> None:
+        """自动化预设指令不进等附件待确认，直接工具路线。
+
+        真机样本：周报定时任务指令 attachment_reference
+        与弱否定分数偏高，曾误进等待上传并写待确认状态
+        触发字段过长报错。
+        """
+        decision = route_intent(
+            "调用周报技能生成上周周报",
+            False, False, False, "task",
+            semantic_scores=semantic_scores(
+                automation_create=0.699, immediate_tool=0.592,
+                attachment_reference=0.565, negated_tool=0.534,
+                tool_action=0.532, web_realtime=0.506,
+                internal_reference=0.502, general=0.470,
+            ),
+            semantic_status="available",
+            tool_available=True,
+            automation_execution=True,
+        )
+        self.assertEqual(decision.primary, "tool")
+        self.assertEqual(decision.action, "model")
+        self.assertFalse(decision.automation_create)
+
     def test_attachment_referenced_but_missing(self) -> None:
         """显式提到附件但未上传时明确等待附件。"""
         decision = route_intent(

@@ -354,6 +354,70 @@ class AutomationRouteTest(unittest.TestCase):
         )
         self.assertFalse(decision.automation_create)
 
+    def test_below_calibrated_min_score_not_created(self) -> None:
+        """排期分数未达校准高置信线，即使明显高于执行也不建。"""
+        # 2026-12-28 真机误判校准：旧门槛 0.50 太低，
+        # 周期性产物的本轮请求也能越过；现须达到 0.68
+        decision = route_intent(
+            "调用周报生成skills帮我写一篇周报",
+            False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                automation_create=0.67, immediate_tool=0.40,
+                tool_action=0.40,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertFalse(decision.automation_create)
+
+    def test_margin_over_immediate_too_small_not_created(self) -> None:
+        """排期只高出立即执行 0.08，未达校准间隔 0.12 不建。"""
+        decision = route_intent(
+            "用报告技能生成周报",
+            False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                automation_create=0.78, immediate_tool=0.70,
+                tool_action=0.60,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertFalse(decision.automation_create)
+        self.assertEqual(decision.primary, "tool")
+
+    def test_margin_over_tool_action_too_small_not_created(self) -> None:
+        """排期与普通工具动作接近时同样不建，优先本轮执行。"""
+        decision = route_intent(
+            "调用技能生成报告",
+            False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                automation_create=0.80, immediate_tool=0.50,
+                tool_action=0.72,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertFalse(decision.automation_create)
+        self.assertEqual(decision.primary, "tool")
+
+    def test_automation_gate_score_log_without_content(self) -> None:
+        """门槛判定记分数日志供校准，且不记问题正文。"""
+        with self.assertLogs(
+            "app.modules.chat.router_intent", level="INFO"
+        ) as captured:
+            route_intent(
+                "调用周报生成skills帮我写一篇周报",
+                False, False, False, "chat",
+                semantic_scores=semantic_scores(
+                    automation_create=0.62, immediate_tool=0.55,
+                    tool_action=0.50,
+                ),
+                semantic_status="available", tool_available=True,
+            )
+        # 日志含各分数与判定结果，不含问题原文
+        joined = "\n".join(captured.output)
+        self.assertIn("automation=0.620", joined)
+        self.assertIn("immediate=0.550", joined)
+        self.assertIn("passed=False", joined)
+        self.assertNotIn("周报生成skills", joined)
+
     def test_negated_tool_suppresses_immediate_skill(self) -> None:
         """明确不要执行时，立即调用技能标签也被抑制。"""
         decision = route_intent(

@@ -14,7 +14,7 @@ embedding 模型（get_default_embedding_model 已按公司指定过
 
 # asyncio：原型向量缓存并发锁
 import asyncio
-# logging：只记错误类别，不记问题与 Key
+# logging：记路由分数与错误类别，不记问题与 Key
 import logging
 # math：向量有限数校验
 import math
@@ -42,7 +42,7 @@ from app.modules.models.service import (
 logger = logging.getLogger(__name__)
 
 # 原型样本版本，样本或聚合口径变化时递增使进程缓存失效
-PROTOTYPE_VERSION = "semantic-route-v7"
+PROTOTYPE_VERSION = "semantic-route-v8"
 # 单批 embeddings 最大文本数，兼容常见供应商批量上限
 EMBEDDING_BATCH_SIZE = 10
 # 多语种原型样本：每类覆盖中英日韩西法德等表达与组合语义。
@@ -124,6 +124,12 @@ PROTOTYPES: dict[str, tuple[str, ...]] = {
         "立即运行这个插件处理当前表格并返回结果",
         "用我安装的工具现在完成本次任务，不要安排以后执行",
         "马上调用技能生成这一次的结果",
+        # 无明确时间词的本轮调用同样是立即执行：用户只说
+        # “调用某技能帮我做某事”默认本轮交付，不等于排期
+        "调用报告生成技能帮我写一篇报告",
+        "用我添加的技能完成这项工作并把结果给我",
+        "调用技能处理这件事，生成结果给我看",
+        "Use the report skill to write a report for me",
         "Run the installed skill now and produce this report",
         "Use the plugin right away to process the current spreadsheet",
         "Execute this skill immediately for the current request, do not schedule it",
@@ -435,10 +441,26 @@ async def classify_semantic(
         input_tokens += query_tokens
         # 聚合分数并选多标签
         scores = aggregate_scores(query_vectors[0], prototype_vectors)
+        labels = select_labels(scores)
+        # 路由分数日志：全标签分数降序与命中标签，供误判
+        # 排查与阈值测评校准；只记分数、标签、原型版本与
+        # 模型标识，不记问题正文、向量或 Key
+        logger.info(
+            "语义路由分数 version=%s model_id=%s labels=%s scores=%s",
+            PROTOTYPE_VERSION,
+            model.id,
+            ",".join(labels) or "-",
+            " ".join(
+                f"{label}={score:.3f}"
+                for label, score in sorted(
+                    scores.items(), key=lambda item: item[1], reverse=True
+                )
+            ),
+        )
         return SemanticRouteResult(
             status="available",
             scores=scores,
-            labels=select_labels(scores),
+            labels=labels,
             model_id=model.id,
             input_tokens=input_tokens,
         )

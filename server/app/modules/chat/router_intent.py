@@ -16,15 +16,21 @@
 天继续，不静默把疑似内部、工具或实时问题发给聊天模型。
 """
 
+# logging：路由分数与自动化门槛判定日志，只记分数不记问题正文
+import logging
 # dataclasses.dataclass：路由决定结构定义
 from dataclasses import dataclass, field
 
 # 语义标签阈值与多标签选择，与 semantic_router 同口径
 from app.modules.chat.semantic_labels import (
-    AUTOMATION_CREATE_MIN_MARGIN_OVER_IMMEDIATE,
+    AUTOMATION_CREATE_MIN_MARGIN_OVER_EXECUTION,
+    AUTOMATION_CREATE_MIN_SCORE,
     LABEL_THRESHOLDS,
     select_labels,
 )
+
+# 本模块日志器：误判排查靠分数日志，不靠猜
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -330,24 +336,54 @@ def route_intent(
         )
 
     # 聊天创建定时任务：创建是持久副作用，不能只凭多标签
-    # 的近阈值保守保留就进入抽取。必须达到 automation_create
-    # 正式阈值、未被否定、未带附件，并且明显高于“立即调用
-    # 工具或技能”意图；两者接近时优先本轮执行，不猜测建
-    # 任务。这样“调用周报技能写一篇周报”走工具路线，只有
-    # “以后每周调用周报技能”这类排期意图明显胜出才创建。
+    # 的近阈值保守保留就进入抽取。门槛校准（2026-12-28
+    # 真机误判后收紧）：排期分数须达到高置信线 0.68，且
+    # 明显高于本轮执行类意图（immediate_tool 与 tool_action
+    # 取高者）至少 0.12，未被否定、未带附件才创建；接近时
+    # 优先本轮执行，不猜测建任务。这样“调用周报技能写一
+    # 篇周报”走工具路线，只有“以后每周调用周报技能”这类
+    # 排期意图明显胜出才创建。漏建可改说法或手动建，误建
+    # 会留下持久任务，故门槛宁严勿松。
     automation_score = semantic_scores.get("automation_create", 0.0)
     immediate_tool_score = semantic_scores.get("immediate_tool", 0.0)
+    tool_action_score = semantic_scores.get("tool_action", 0.0)
+    # 本轮执行类意图分数：立即调用与普通工具动作取高者，
+    # 任一接近排期分数都说明更像本轮执行而非以后排期
+    execution_score = max(immediate_tool_score, tool_action_score)
     immediate_tool = (
         "immediate_tool" in label_set and "tool" not in suppressed_routes
     )
-    if (
+    # 自动化门槛判定结果，先算后记日志再分支，口径一致
+    automation_gate_passed = (
         "automation_create" in label_set
-        and automation_score >= LABEL_THRESHOLDS["automation_create"]
+        and automation_score >= AUTOMATION_CREATE_MIN_SCORE
         and automation_score
-        >= immediate_tool_score + AUTOMATION_CREATE_MIN_MARGIN_OVER_IMMEDIATE
+        >= execution_score + AUTOMATION_CREATE_MIN_MARGIN_OVER_EXECUTION
         and "automation" not in suppressed_routes
         and not has_attachment
-    ):
+    )
+    # 路由分数日志：排期分数进入留意区（多标签阈值减近阈值
+    # 间隔）就记一行，含各相关分数、门槛与判定结果，供误判
+    # 排查与阈值测评校准；只记分数与标签，不记问题正文。
+    if automation_score >= LABEL_THRESHOLDS["automation_create"] - 0.08:
+        logger.info(
+            "语义路由自动化门槛 automation=%.3f immediate=%.3f "
+            "tool=%.3f general=%.3f min_score=%.2f margin=%.2f "
+            "required_margin=%.2f labels=%s suppressed=%s "
+            "has_attachment=%s passed=%s",
+            automation_score,
+            immediate_tool_score,
+            tool_action_score,
+            semantic_scores.get("general", 0.0),
+            AUTOMATION_CREATE_MIN_SCORE,
+            automation_score - execution_score,
+            AUTOMATION_CREATE_MIN_MARGIN_OVER_EXECUTION,
+            ",".join(labels),
+            ",".join(sorted(suppressed_routes)) or "-",
+            has_attachment,
+            automation_gate_passed,
+        )
+    if automation_gate_passed:
         return RouteDecision(
             primary="tool", routes=["tool"], confidence=confidence,
             availability="available", action="automation_create",

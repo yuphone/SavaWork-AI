@@ -4412,12 +4412,23 @@ async def regenerate_message(
     has_analyzable = any(
         _attachment_analyzable(item) for item in original_attachments
     )
+    # 插件可用性：重新生成与新发消息一致判定工具路线，
+    # 有可用技能时不误报任务工具尚未开通
+    from app.modules.plugins import service as plugin_service
+
+    plugin_summary = await plugin_service.plugin_availability_summary(
+        session, user
+    )
     # 重新语义路由原问题，确认承接沿用原选项不重复调用
     decision, semantic_result = await _route_with_semantic(
         session, source_user.content or "", bool(original_attachments),
         has_analyzable, smart_search, conversation.kind, None,
         original.confirmation_option_id,
+        tool_available=bool(plugin_summary["hasUsable"]),
     )
+    # 工具未开通提示按插件状态定制，不笼统说未开通
+    if "tool" in decision.unavailable_routes and plugin_summary["notice"]:
+        decision.notice = plugin_summary["notice"]
     # 附件全不可分析不调用模型
     attachment_unparsed_only = bool(original_attachments) and not has_analyzable
     will_call_model = decision.action == "model" and not attachment_unparsed_only
@@ -4638,11 +4649,22 @@ async def edit_message(
         _attachment_analyzable(attachment)
         for attachment, _ in attachment_rows
     )
+    # 插件可用性：修改问题再发与新发消息一致判定工具路线，
+    # 有可用技能时不误报任务工具尚未开通
+    from app.modules.plugins import service as plugin_service
+
+    plugin_summary = await plugin_service.plugin_availability_summary(
+        session, user
+    )
     decision, semantic_result = await _route_with_semantic(
         session, body.content, bool(attachment_rows), has_analyzable,
         body.smartSearch, conversation.kind, None,
         body.confirmationOptionId,
+        tool_available=bool(plugin_summary["hasUsable"]),
     )
+    # 工具未开通提示按插件状态定制，不笼统说未开通
+    if "tool" in decision.unavailable_routes and plugin_summary["notice"]:
+        decision.notice = plugin_summary["notice"]
     attachment_unparsed_only = bool(attachment_rows) and not has_analyzable
     will_call_model = decision.action == "model" and not attachment_unparsed_only
     # 当前时间与新消息标识

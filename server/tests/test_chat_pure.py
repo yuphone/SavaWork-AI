@@ -447,6 +447,31 @@ class ContractRouteTest(unittest.TestCase):
         self.assertNotIn("recommend", joined)
 
 
+class ToolRouteWiringTest(unittest.TestCase):
+    """工具路线可用性接线测试，防重试路径漏传误报未开通。"""
+
+    def test_all_route_entries_pass_tool_available(self) -> None:
+        """新发、重新生成、修改问题三入口都传插件可用性。
+
+        2026-12-28 实测教训：重新生成与修改问题未传
+        tool_available 时默认 False，已添加周报技能仍被
+        误报任务工具尚未开通。此处按源码接线计数回归，
+        三个入口各传一次才算齐。
+        """
+        # 聊天业务层源码文本
+        service_text = (
+            Path(__file__).resolve().parents[1]
+            / "app/modules/chat/service.py"
+        ).read_text(encoding="utf-8")
+        # 三入口各传一次插件可用性
+        self.assertEqual(
+            service_text.count(
+                'tool_available=bool(plugin_summary["hasUsable"])'
+            ),
+            3,
+        )
+
+
 if __name__ == "__main__":
     # 直接运行全部测试
     unittest.main()

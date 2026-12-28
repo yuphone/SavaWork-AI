@@ -288,6 +288,29 @@ class IntentRouteTest(unittest.TestCase):
         self.assertEqual(decision.action, "model")
         self.assertFalse(decision.automation_create)
 
+    def test_short_daily_reminder_creates_automation(self) -> None:
+        """短句每日提醒走清晰排期档创建定时任务。
+
+        真机样本：automation=0.558 全场最高，弱否定
+        0.548 贴近正向，曾被高置信线与否定抑制双重漏建、
+        掉进知识库检索。
+        """
+        decision = route_intent(
+            "每天晚上七点半，提醒我点外卖。",
+            False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                automation_create=0.558, negated_automation=0.548,
+                tool_action=0.479, negated_tool=0.464,
+                general=0.441, immediate_tool=0.357,
+                attachment_reference=0.351,
+                internal_reference=0.319,
+            ),
+            semantic_status="available",
+            tool_available=True,
+        )
+        self.assertTrue(decision.automation_create)
+        self.assertEqual(decision.action, "automation_create")
+
     def test_attachment_referenced_but_missing(self) -> None:
         """显式提到附件但未上传时明确等待附件。"""
         decision = route_intent(

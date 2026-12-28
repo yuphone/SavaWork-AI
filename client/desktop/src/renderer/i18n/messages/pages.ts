@@ -113,8 +113,10 @@ export default {
       weekday6: '六',
       weekday7: '日',
       weekdayJoiner: '、',
-      // 执行记录弹框
+      // 执行记录页
       recordsTitle: '「{name}」的执行记录',
+      backToList: '返回任务列表',
+      runResultPending: '已开始执行，结果会话生成后可在执行记录打开',
       colRunStatus: '状态',
       colRunTime: '执行时间',
       colRunResult: '结果',
@@ -262,8 +264,10 @@ export default {
       weekday6: 'Sat',
       weekday7: 'Sun',
       weekdayJoiner: ', ',
-      // Run history dialog
+      // Run history page
       recordsTitle: 'Run history for "{name}"',
+      backToList: 'Back to task list',
+      runResultPending: 'Started. Open the result from run history once it is ready',
       colRunStatus: 'Status',
       colRunTime: 'Run time',
       colRunResult: 'Result',

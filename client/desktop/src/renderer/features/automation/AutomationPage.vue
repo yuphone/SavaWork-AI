@@ -2,8 +2,9 @@
 /**
  * 自动化定时任务页：我的定时任务列表（全部/启用/暂停筛选、页码分页）、
  * 新建/编辑弹框（名称、指令、频率含每隔 N 分钟与每天时刻、模型、
- * 联网搜索开关）、暂停/恢复、删除确认、立即运行（撞上正在执行时
- * 409 准确提示）与执行记录弹框（状态、结果摘要、打开结果会话）。
+ * 联网搜索开关）、暂停/恢复、删除确认、立即运行（不弹窗、直接
+ * 打开结果会话，撞上正在执行时 409 准确提示）与执行记录页
+ * （整页打开可返回，状态、结果摘要、打开结果会话）。
  *
  * 数据接真实接口（lib/api/automation），模型选择复用 listModels
  * 并只留启用的 chat 模型；每人上限以列表接口下发的上限字段为准，
@@ -416,8 +417,8 @@ async function toggleEnabled(item: Automation): Promise<void> {
 }
 
 /**
- * 立即运行一次：成功 toast 并打开执行记录弹框看本次执行
- * （含打开结果会话入口），同时重拉列表更新上次/下次时间；
+ * 立即运行一次：不弹窗，成功后直接打开本次执行的结果会话
+ * 看生成过程与结果，同时重拉列表更新上次/下次时间；
  * 撞上正在执行的同一任务时服务端返回 409，给准确提示
  * 「正在执行中，不能重复触发」，不笼统报失败。
  * @param item 要立即运行的定时任务。
@@ -425,10 +426,11 @@ async function toggleEnabled(item: Automation): Promise<void> {
 async function runNow(item: Automation): Promise<void> {
   busyId.value = item.id
   try {
-    await runAutomationNow(item.id)
+    // run：本次执行记录，结果会话由执行进程随后创建回填
+    const run = await runAutomationNow(item.id)
     demo.toast(t('automation.runStarted', { name: item.name }))
     void load()
-    await openRuns(item)
+    await openRunResult(item, run)
   } catch (err) {
     demo.toast(
       isAutomationRunningConflict(err)
@@ -465,8 +467,8 @@ async function remove(item: Automation): Promise<void> {
   }
 }
 
-// —— 执行记录弹框 ——
-// runsOpen：执行记录弹框是否打开
+// —— 执行记录页 ——
+// runsOpen：是否正显示执行记录页（整页切换，不弹窗），返回按钮置回 false
 const runsOpen = ref(false)
 // runsTask：正在看记录的任务（标题与拉取定位用），未打开时为 null
 const runsTask = ref<Automation | null>(null)
@@ -474,15 +476,15 @@ const runsTask = ref<Automation | null>(null)
 const runRows = ref<AutomationRun[]>([])
 // runTotal：该任务执行记录总条数，弹框分页器据此算总页数
 const runTotal = ref(0)
-// runPage/runPer：执行记录分页，与弹框内分页组件双向绑定
+// runPage/runPer：执行记录分页，与记录页分页组件双向绑定
 const runPage = ref(1)
 const runPer = ref(10)
 // runsLoading：执行记录加载进行中标记，空状态区分加载中与真无记录
 const runsLoading = ref(false)
 
 /**
- * 拉取当前任务的执行记录：按弹框分页调接口，失败 toast 准确提示。
- * 未选任务（弹框未打开）时直接返回。
+ * 拉取当前任务的执行记录：按记录页分页调接口，失败 toast 准确提示。
+ * 未选任务（记录页未打开）时直接返回。
  */
 async function loadRuns(): Promise<void> {
   if (!runsTask.value) return
@@ -501,13 +503,13 @@ async function loadRuns(): Promise<void> {
     runsLoading.value = false
   }
 }
-// 执行记录分页变化重新拉取（弹框打开期间才有意义，loadRuns 内已判空）
+// 执行记录分页变化重新拉取（记录页打开期间才有意义，loadRuns 内已判空）
 watch([runPage, runPer], () => {
   if (runsOpen.value) void loadRuns()
 })
 
 /**
- * 打开某任务的执行记录弹框：回到第一页并拉取记录。
+ * 打开某任务的执行记录页：整页切换、回到第一页并拉取记录，返回按钮回任务列表。
  * @param item 要看记录的定时任务。
  */
 async function openRuns(item: Automation): Promise<void> {
@@ -520,7 +522,40 @@ async function openRuns(item: Automation): Promise<void> {
 }
 
 /**
- * 打开执行结果会话：关记录弹框、回聊天页，刷新会话列表后定位
+ * 立即运行后打开本次结果会话：结果会话由执行进程创建后
+ * 回填到执行记录，短轮询等它出现再跳转打开，不弹窗；
+ * 等待超时如实提示去执行记录打开，不假装已跳转。
+ * @param item 本次运行的定时任务。
+ * @param run 本次执行记录（可能尚无结果会话标识）。
+ */
+async function openRunResult(item: Automation, run: AutomationRun): Promise<void> {
+  if (run.conversationId) {
+    await openResultConversation(run)
+    return
+  }
+  // 最多等约 15 秒：执行进程建会话通常在 1 秒内回填
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    try {
+      // result：最新执行记录页，定位本次记录
+      const result = await listAutomationRuns(item.id, { page: 1, pageSize: 10 })
+      // current：本次执行记录的最新状态
+      const current = result.items.find((entry) => entry.id === run.id)
+      if (current?.conversationId) {
+        await openResultConversation(current)
+        return
+      }
+      // 已失败且无结果会话：停等，提示看执行记录
+      if (current?.status === 'failed') break
+    } catch {
+      // 轮询失败不打断等待，下一轮再试
+    }
+  }
+  demo.toast(t('automation.runResultPending'))
+}
+
+/**
+ * 打开执行结果会话：回聊天页，刷新会话列表后定位
  * 打开目标会话（结果会话可能不在已加载列表中，先刷新再找；
  * 仍找不到如实提示，不假装打开了）。与通知页同一打开方式。
  * @param run 带结果会话标识的执行记录。
@@ -543,8 +578,8 @@ async function openResultConversation(run: AutomationRun): Promise<void> {
 </script>
 
 <template>
-  <!-- 页面主体：标题、说明、筛选与新建、任务表格、分页、新建/编辑与执行记录弹框 -->
-  <section class="page">
+  <!-- 任务列表页：标题、说明、筛选与新建、任务表格、分页、新建/编辑弹框；执行记录整页切换不弹窗 -->
+  <section v-if="!runsOpen" class="page">
     <h2>{{ t('automation.title') }}</h2>
     <p class="muted">{{ t('automation.subtitle') }}</p>
     <!-- 筛选与操作行：全部/启用/暂停、新建、刷新与已用数量提示；按钮复用 ghostBtn/primary 既有样式 -->
@@ -767,12 +802,16 @@ async function openResultConversation(run: AutomationRun): Promise<void> {
       </div>
     </Modal>
 
-    <!-- 执行记录弹框：状态、开始/结束时间、结果摘要或失败原因、打开结果会话 -->
-    <Modal
-      v-if="runsOpen"
-      :title="t('automation.recordsTitle', { name: runsTask?.name ?? '' })"
-      @close="runsOpen = false"
-    >
+  </section>
+
+  <!-- 执行记录页：整页打开，返回按钮回任务列表；状态、开始/结束时间、结果摘要或失败原因、打开结果会话 -->
+  <section v-else class="page">
+    <div class="filterRow">
+      <button class="ghostBtn" @click="runsOpen = false">
+        {{ t('automation.backToList') }}
+      </button>
+    </div>
+    <h2>{{ t('automation.recordsTitle', { name: runsTask?.name ?? '' }) }}</h2>
       <table>
         <thead>
           <tr>
@@ -824,12 +863,8 @@ async function openResultConversation(run: AutomationRun): Promise<void> {
           </tr>
         </tbody>
       </table>
-      <!-- 执行记录分页：与 runPage/runPer 双向绑定 -->
-      <Pager v-model:page="runPage" v-model:per="runPer" :total="runTotal" />
-      <div class="modalBtns">
-        <button @click="runsOpen = false">{{ t('common.close') }}</button>
-      </div>
-    </Modal>
+    <!-- 执行记录分页：与 runPage/runPer 双向绑定 -->
+    <Pager v-model:page="runPage" v-model:per="runPer" :total="runTotal" />
   </section>
 </template>
 

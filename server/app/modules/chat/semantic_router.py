@@ -42,7 +42,7 @@ from app.modules.models.service import (
 logger = logging.getLogger(__name__)
 
 # 原型样本版本，样本或聚合口径变化时递增使进程缓存失效
-PROTOTYPE_VERSION = "semantic-route-v8"
+PROTOTYPE_VERSION = "semantic-route-v9"
 # 单批 embeddings 最大文本数，兼容常见供应商批量上限
 EMBEDDING_BATCH_SIZE = 10
 # 多语种原型样本：每类覆盖中英日韩西法德等表达与组合语义。
@@ -196,6 +196,10 @@ PROTOTYPES: dict[str, tuple[str, ...]] = {
     "automation_create": (
         "每天早上九点帮我汇总昨天的销售数据",
         "每个工作日下午六点提醒我写日报",
+        "每天晚上提醒我吃饭",
+        "每天中午提醒我订餐",
+        "每天早上提醒我吃药",
+        "Remind me every evening to order dinner",
         "每周一和周三上午十点检查一次库存",
         "每月一号早上把上月报表整理给我",
         "每小时查一次服务器状态并告诉我",

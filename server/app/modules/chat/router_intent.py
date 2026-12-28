@@ -23,6 +23,9 @@ from dataclasses import dataclass, field
 
 # 语义标签阈值与多标签选择，与 semantic_router 同口径
 from app.modules.chat.semantic_labels import (
+    AUTOMATION_CREATE_CLEAR_MARGIN_OVER_EXECUTION,
+    AUTOMATION_CREATE_CLEAR_MARGIN_OVER_GENERAL,
+    AUTOMATION_CREATE_CLEAR_MIN_SCORE,
     AUTOMATION_CREATE_MIN_MARGIN_OVER_EXECUTION,
     AUTOMATION_CREATE_MIN_SCORE,
     LABEL_THRESHOLDS,
@@ -321,6 +324,12 @@ def route_intent(
             )
         ):
             continue
+        # 弱否定排期不抑制创建：否定原型与排期原型共享周期
+        # 表达，短句提醒里 negated_automation 常贴近正向
+        # （真机样本 0.548 对 0.558）是语义噪声；真否定
+        # 分数不低于排期本身时仍抑制。
+        if route == "automation" and negated_score < positive_score:
+            continue
         if negated_label in label_set and negated_score >= positive_score - 0.06:
             suppressed_routes.add(route)
             label_set.discard(positive_label)
@@ -368,12 +377,31 @@ def route_intent(
     immediate_tool = (
         "immediate_tool" in label_set and "tool" not in suppressed_routes
     )
+    # 高置信档：分数与间隔都过严线
+    automation_strong_gate = (
+        automation_score >= AUTOMATION_CREATE_MIN_SCORE
+        and automation_score
+        >= execution_score + AUTOMATION_CREATE_MIN_MARGIN_OVER_EXECUTION
+    )
+    # 清晰排期档：短句提醒相似度整体偏低，但排期全场最高
+    # 且明显高于执行与普通聊天、否定排期低于排期本身时，
+    # 同样进入结构化抽取（抽取校验是第二道关）。真机样本
+    # automation=0.558、tool=0.479、general=0.441、
+    # negated_automation=0.548。
+    automation_clear_gate = (
+        automation_score >= AUTOMATION_CREATE_CLEAR_MIN_SCORE
+        and automation_score == max(semantic_scores.values(), default=0.0)
+        and automation_score
+        >= execution_score + AUTOMATION_CREATE_CLEAR_MARGIN_OVER_EXECUTION
+        and automation_score
+        >= semantic_scores.get("general", 0.0)
+        + AUTOMATION_CREATE_CLEAR_MARGIN_OVER_GENERAL
+        and semantic_scores.get("negated_automation", 0.0) < automation_score
+    )
     # 自动化门槛判定结果，先算后记日志再分支，口径一致
     automation_gate_passed = (
         "automation_create" in label_set
-        and automation_score >= AUTOMATION_CREATE_MIN_SCORE
-        and automation_score
-        >= execution_score + AUTOMATION_CREATE_MIN_MARGIN_OVER_EXECUTION
+        and (automation_strong_gate or automation_clear_gate)
         and "automation" not in suppressed_routes
         and not has_attachment
         # 自动化执行会话不递归创建定时任务

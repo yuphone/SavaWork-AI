@@ -54,6 +54,20 @@ AUTOMATION_CREATE_MIN_SCORE = 0.68
 # 后续须用路由分数日志积累的真实样本再测评校准，
 # 不能凭单个例子反向放宽。
 AUTOMATION_CREATE_MIN_MARGIN_OVER_EXECUTION = 0.12
+# 清晰排期第二档（2026-12-28 真机漏建后校准）：短句提醒
+# 的相似度整体偏低，“每天晚上七点半，提醒我点外卖”
+# automation=0.558、tool=0.479、immediate=0.357、
+# general=0.441，排期是全场最高且明显高于执行与普通聊天，
+# 却够不到 0.68 高置信线。满足本档全部条件（排期全场
+# 最高、分数至少 0.55、高于执行至少 0.05、高于普通聊天
+# 至少 0.08、否定排期分数低于排期本身）同样进入结构化
+# 抽取，抽取校验仍是第二道关；本轮执行请求 automation
+# 与 immediate 接近（周报样本间隔 0.02）过不了本档。
+AUTOMATION_CREATE_CLEAR_MIN_SCORE = 0.55
+# 清晰排期档：排期分数高于本轮执行类意图的最小间隔
+AUTOMATION_CREATE_CLEAR_MARGIN_OVER_EXECUTION = 0.05
+# 清晰排期档：排期分数高于普通聊天意图的最小间隔
+AUTOMATION_CREATE_CLEAR_MARGIN_OVER_GENERAL = 0.08
 
 def select_labels(
     # 每类聚合分数

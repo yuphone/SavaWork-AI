@@ -116,13 +116,23 @@ export default {
       // 上传文件：未授权提示与添加成功提示
       pickFilesDeniedToast: '未授权「选择 / 拖入文件」，请先在本地能力授权中开启',
       filesAddedToast: '已添加 {count} 个文件，可针对文件提问',
-      // 语音录入：按钮 title、未授权/录入中/不可用/完成提示与演示兜底填入的示例问题
-      voiceInput: '语音录入',
+      // 语音录音：点击开始/再点结束、状态条时长与取消、转写回填与失败提示；
+      // 语言服务端自动识别，录音转写后删除，文本追加回填不自动发送
+      voiceInput: '语音录入（点击开始录音）',
+      voiceStop: '结束录音并转写',
+      voiceCancel: '取消录音',
+      voiceRecording: '正在录音 {duration} / {max}',
+      voiceRecordingHint: '再点一次话筒结束；语言自动识别；录音转写后删除',
+      voiceTranscribing: '正在转写录音…转写后录音将被删除',
       micDeniedToast: '未授权「麦克风」，请先在本地能力授权中开启',
-      voiceRecordingToast: '正在语音录入，再点一次话筒结束',
-      voiceUnavailableToast: '语音识别不可用，请检查麦克风权限',
-      voiceDoneToast: '语音录入完成（原型演示）',
-      voiceDemoText: '帮我查一下公司报销流程',
+      voiceRecordingToast: '正在录音，再点一次话筒结束并转写',
+      voiceMaxDurationToast: '已达到 {max} 秒录音上限，自动结束并转写',
+      voiceCancelledToast: '已取消录音，未上传',
+      voiceEmptyToast: '未识别到语音内容，输入框文字未改动',
+      voiceUnavailableToast: '当前环境不支持录音，输入框文字未改动',
+      voicePermissionDeniedToast: '无法使用麦克风，请检查系统麦克风权限后重试',
+      voiceTranscribeFailed: '语音转写失败：{message}。输入框已有文字已保留',
+      voiceDoneToast: '语音已转写并填入输入框（未自动发送），录音已删除',
       // 聊天 store 界面生成文案：默认会话标题、相对时间、发送方显示名与附件后缀
       newChatTitle: '新对话',
       newTaskTitle: '新任务',
@@ -344,14 +354,29 @@ export default {
       pickFilesDeniedToast:
         '“Pick / drop files” is not authorized yet — enable it in Local capability permissions first',
       filesAddedToast: '{count} file(s) added — you can now ask about them',
-      // Voice input: button title, unauthorized/recording/unavailable/done hints and demo fallback text
-      voiceInput: 'Voice input',
+      // Voice recording: click to start / click again to finish, duration and cancel
+      // in the status bar, transcription fill-in and failure hints; language is
+      // auto-detected by the server, the recording is deleted after transcription,
+      // and text is appended without auto-sending
+      voiceInput: 'Voice input (click to start recording)',
+      voiceStop: 'Stop recording and transcribe',
+      voiceCancel: 'Cancel recording',
+      voiceRecording: 'Recording {duration} / {max}',
+      voiceRecordingHint:
+        'Click the microphone again to finish; language is auto-detected; the recording is deleted after transcription',
+      voiceTranscribing: 'Transcribing recording… it will be deleted afterwards',
       micDeniedToast:
         '“Microphone” is not authorized yet — enable it in Local capability permissions first',
-      voiceRecordingToast: 'Recording… tap the microphone again to finish',
-      voiceUnavailableToast: 'Speech recognition unavailable — check microphone permission',
-      voiceDoneToast: 'Voice input complete (prototype demo)',
-      voiceDemoText: 'Please look up the company reimbursement process',
+      voiceRecordingToast: 'Recording… click the microphone again to finish and transcribe',
+      voiceMaxDurationToast: 'Reached the {max}-second recording limit; stopped and transcribing',
+      voiceCancelledToast: 'Recording cancelled, nothing uploaded',
+      voiceEmptyToast: 'No speech recognized; your input text was left unchanged',
+      voiceUnavailableToast: 'Recording is not supported here; your input text was left unchanged',
+      voicePermissionDeniedToast:
+        'Cannot use the microphone. Check the system microphone permission and retry',
+      voiceTranscribeFailed: 'Voice transcription failed: {message}. Your existing text was kept',
+      voiceDoneToast:
+        'Voice transcribed into the input box (not sent automatically); recording deleted',
       // Chat store generated copy: default titles, relative time, sender names and attachment suffix
       newChatTitle: 'New conversation',
       newTaskTitle: 'New task',

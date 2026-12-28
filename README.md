@@ -60,7 +60,8 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [知识图谱与图关系召回实现说明](docs/serve/graph-plan.md) | Neo4j 部署落点与版本锁定、实体关系抽取与消歧、三路召回融合、图路权限过滤，八项拍板全 A |
 | [Neo4j 部署执行说明](docs/serve/run-neo4j-deploy.md) | GPU 机 Docker 部署 Neo4j 5.26.35-community，只绑 WireGuard 内网 7687，腾讯云执行 008 与图谱验证清单 |
 | [智能搜索联网配置与验证](docs/serve/run-smart-search.md) | 选中智能搜索经 Serper 真联网带来源链接，SERPER_API_KEY 填服务器 server/.env，未配 Key 明示与验证清单 |
-| [语音识别实现说明](docs/serve/voice-plan.md) | Whisper 选型与显存预算、GPU 机 8330 独立服务、录音上传转写回填与删录音口径、待拍板清单 |
+| [语音识别实现说明](docs/serve/voice-plan.md) | Whisper large-v3-turbo 选型与显存预算、GPU 机 8330 独立服务、录音上传转写追加回填与删录音口径、七项拍板全 A |
+| [语音识别部署执行说明](docs/serve/run-voice-deploy.md) | GPU 机清华镜像装锁定版 faster-whisper（驱动 560 锁 ctranslate2 4.6.2）、ModelScope/镜像下 large-v3-turbo 权重、8330 只绑 WireGuard 内网 systemd 守护、健康检查与显存实测、腾讯云配置与语音模型登记、桌面验证与故障对照 |
 
 ## 目录结构
 

@@ -112,6 +112,7 @@ export default {
         modelTypeChat: '对话模型',
         modelTypeEmbedding: '语义向量模型',
         modelTypeReranker: '重排序模型',
+        modelTypeAsr: '语音识别模型',
         formModelTypeLockedHint: '模型类型创建后不可修改；如需换类型，请新建模型。',
         formEmbeddingDesc:
           '用于意图语义识别与知识检索。开发阶段可先用在线模型跑通流程，正式部署可切换为私有模型。',
@@ -125,6 +126,10 @@ export default {
           '用于对知识检索召回的候选片段按相关性重新排序，提升引用质量。开发阶段可先用在线模型跑通流程，正式部署可切换为私有模型。',
         formRerankerModelNamePlaceholder: '服务商处真实重排序模型名，如 Qwen3-Reranker-0.6B',
         testRerankerConnection: '测试重排序连通',
+        formAsrDesc:
+          '用于聊天语音录音转写，语言自动识别，录音转写后删除。开发阶段可先用在线模型跑通流程，正式部署可切换为私有模型。',
+        formAsrModelNamePlaceholder: '服务商处真实语音识别模型名，如 whisper-1',
+        testAsrConnection: '测试语音识别连通',
         formName: '服务名称',
         formNamePlaceholder: '如：我的通义千问',
         formModelName: '模型名',
@@ -470,6 +475,7 @@ export default {
         modelTypeChat: 'Chat model',
         modelTypeEmbedding: 'Semantic embedding model',
         modelTypeReranker: 'Reranker model',
+        modelTypeAsr: 'Speech recognition (ASR) model',
         formModelTypeLockedHint:
           'Model type cannot be changed after creation. Create a new model to use another type.',
         formEmbeddingDesc:
@@ -486,6 +492,11 @@ export default {
         formRerankerModelNamePlaceholder:
           'The real reranker model name at the provider, e.g. Qwen3-Reranker-0.6B',
         testRerankerConnection: 'Test reranker connection',
+        formAsrDesc:
+          'Used to transcribe voice recordings in chat; language is auto-detected and recordings are deleted after transcription. An online model can be used during development, then replaced with a private deployment for production.',
+        formAsrModelNamePlaceholder:
+          'The real speech recognition model name at the provider, e.g. whisper-1',
+        testAsrConnection: 'Test speech recognition connection',
         formName: 'Service name',
         formNamePlaceholder: 'e.g. My Qwen',
         formModelName: 'Model name',

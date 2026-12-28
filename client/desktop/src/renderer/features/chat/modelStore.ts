@@ -2,7 +2,8 @@
  * 聊天可用模型 store（Pinia）：GET /models 的同一份数据供聊天输入框模型下拉、
  * 底部状态栏当前模型、设置页与管理页变更后刷新共用，避免各处各拉一份不一致。
  * 本 store 只保留 chat 对话模型：embedding 语义向量模型只供服务端意图识别与
- * 知识检索，reranker 重排序模型只供服务端对召回片段重排序；两者绝不进入
+ * 知识检索，reranker 重排序模型只供服务端对召回片段重排序，asr 语音识别
+ * 模型只供服务端转写聊天录音；三者绝不进入
  * 聊天选择、个人默认偏好或切换模型候选，员工界面不显示。
  *
  * 默认选中口径：首次加载优先个人偏好（GET /me/settings 的 defaultModelId，
@@ -23,7 +24,7 @@ import { getMySettings, listModels, type ModelEntry, type MySettings } from '@/l
  * 普通函数即 action，最后 return 的成员才对外暴露。
  */
 export const useModelsStore = defineStore('models', () => {
-  /** 我可用的 chat 模型列表（启用的企业对话模型加我的个人模型，默认排第一）；embedding / reranker 已过滤。 */
+  /** 我可用的 chat 模型列表（启用的企业对话模型加我的个人模型，默认排第一）；embedding / reranker / asr 已过滤。 */
   const items = ref<ModelEntry[]>([])
   /** 当前选中的模型标识；为空串表示无可用模型或尚未加载。 */
   const selectedId = ref('')
@@ -86,7 +87,7 @@ export const useModelsStore = defineStore('models', () => {
         () => null,
       ),
     ])
-    // chatList：只保留对话模型；embedding / reranker 即使被服务端下发也不进入聊天选择，
+    // chatList：只保留对话模型；embedding / reranker / asr 即使被服务端下发也不进入聊天选择，
     // 个人偏好若误指向它们，也会因不在 chatList 中而回落企业默认
     const chatList = list.filter((m) => m.modelType === 'chat')
     items.value = chatList

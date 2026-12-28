@@ -2,11 +2,11 @@
 /**
  * 模型添加/编辑弹框（设置页个人模型与管理页企业模型共用）：
  * 服务名称、模型名、API 地址、API Key（密码框）与测试连通；
- * 管理员新增企业模型时可选择 chat 对话模型、embedding 语义向量模型或
- * reranker 重排序模型，编辑已有模型时类型只展示不可改；
- * 个人模型固定 chat、不展示类型选择，员工不显示 embedding / reranker。
+ * 管理员新增企业模型时可选择 chat 对话模型、embedding 语义向量模型、
+ * reranker 重排序模型或 asr 语音识别模型，编辑已有模型时类型只展示不可改；
+ * 个人模型固定 chat、不展示类型选择，员工不显示 embedding / reranker / asr。
  * chat 模型显示深度思考与上下文窗口，embedding 改为显示向量维度与用途说明，
- * reranker 只显示用途说明（无向量维度、深度思考与上下文窗口）；
+ * reranker 与 asr 只显示用途说明（无向量维度、深度思考与上下文窗口）；
  * 企业模型另有公司指定模型开关（企业自主设置），个人模型不展示且恒为非公司指定。
  * 只支持 OpenAI 兼容协议，不设协议选择。Key 编辑时留空表示不修改，
  * 勾选「清除已保存的 Key」才传空字符串清除；新增时留空为无 Key 模型。
@@ -64,11 +64,11 @@ const baseUrl = ref(props.initial?.baseUrl ?? '')
 const apiKey = ref('')
 /** 表单：是否清除已保存的 Key（仅编辑模式）：勾选后保存传空字符串，Key 输入框禁用。 */
 const clearKey = ref(false)
-/** 是否企业模型口径：只有管理员企业模型可选择 embedding / reranker，个人模型固定 chat。 */
+/** 是否企业模型口径：只有管理员企业模型可选择 embedding / reranker / asr，个人模型固定 chat。 */
 const isAdmin = computed(() => props.labelPrefix === 'admin.models')
 /**
  * 表单：模型类型。管理员新增时可切换；编辑时取已有模型类型且按钮禁用；
- * 个人模型无论入参如何都固定 chat，避免把向量/重排序模型加成个人聊天模型。
+ * 个人模型无论入参如何都固定 chat，避免把向量/重排序/语音识别模型加成个人聊天模型。
  */
 const modelType = ref<ModelType>(
   props.labelPrefix === 'admin.models' ? (props.initial?.modelType ?? 'chat') : 'chat',
@@ -77,13 +77,15 @@ const modelType = ref<ModelType>(
 const isEmbedding = computed(() => isAdmin.value && modelType.value === 'embedding')
 /** 是否重排序模型：决定隐藏深度思考/上下文窗口/向量维度，只显示重排序用途说明。 */
 const isReranker = computed(() => isAdmin.value && modelType.value === 'reranker')
+/** 是否语音识别模型：决定隐藏深度思考/上下文窗口/向量维度，只显示语音转写用途说明。 */
+const isAsr = computed(() => isAdmin.value && modelType.value === 'asr')
 /** 是否对话模型：只有 chat 显示深度思考与上下文窗口；个人模型恒为 chat。 */
 const isChat = computed(() => modelType.value === 'chat')
 /** 表单：向量维度文本，仅 embedding 使用；新增默认 1024，编辑回填已有维度。 */
 const embeddingDimensions = ref(
   props.initial?.embeddingDimensions ? String(props.initial.embeddingDimensions) : '1024',
 )
-/** 表单：是否支持深度思考，决定聊天输入框深度思考开关可用性；embedding / reranker 恒为 false。 */
+/** 表单：是否支持深度思考，决定聊天输入框深度思考开关可用性；embedding / reranker / asr 恒为 false。 */
 const deepThinking = ref(props.initial?.supportsDeepThinking ?? false)
 /** 表单：是否公司指定模型，仅企业口径展示；企业自主决定在线或私有化模型均可标记。 */
 const companyDesignated = ref(props.initial?.companyDesignated ?? false)
@@ -91,7 +93,7 @@ const companyDesignated = ref(props.initial?.companyDesignated ?? false)
 const contextWindowTokens = ref(
   props.initial?.contextWindowTokens ? String(props.initial.contextWindowTokens) : '',
 )
-/** 测试连通进行中标记：禁用测试按钮防重复发最小对话/向量/重排序请求。 */
+/** 测试连通进行中标记：禁用测试按钮防重复发最小对话/向量/重排序/语音识别请求。 */
 const testing = ref(false)
 /** 测试结果文案：成功带耗时、失败带服务端归类原因，常驻显示在弹框内；为空不显示。 */
 const testResult = ref('')
@@ -109,9 +111,9 @@ const formError = ref('')
  * Key 语义：勾选清除传空字符串；填写了传填写值；编辑留空不传（不修改）；
  * 新增留空不传（无 Key 模型）。类型语义：管理员按所选类型组装，个人固定 chat；
  * embedding 只发送向量维度且深度思考恒 false，不发送上下文窗口；
- * reranker 不发送向量维度与上下文窗口、深度思考恒 false；
+ * reranker 与 asr 不发送向量维度与上下文窗口、深度思考恒 false；
  * chat 不发送向量维度。编辑保存时父级会剥掉 modelType（后端不支持改类型），
- * 但连通测试保留 modelType 以走正确的对话/向量/重排序测试。
+ * 但连通测试保留 modelType 以走正确的对话/向量/重排序/语音识别测试。
  * @returns 组装好的 ModelRequest；校验未通过时为 null。
  */
 function buildInput(): ModelRequest | null {
@@ -154,7 +156,7 @@ function buildInput(): ModelRequest | null {
     formError.value = t(`${props.labelPrefix}.enterEmbeddingDimensions`)
     return null
   }
-  // trimmedContextWindow：去空格后的上下文窗口文本，留空表示不传；embedding / reranker 不使用
+  // trimmedContextWindow：去空格后的上下文窗口文本，留空表示不传；embedding / reranker / asr 不使用
   const trimmedContextWindow = contextWindowTokens.value.trim()
   // parsedContextWindow：解析后的整数 token 数；留空或非 chat 时为 undefined
   const parsedContextWindow =
@@ -172,11 +174,11 @@ function buildInput(): ModelRequest | null {
     baseUrl: trimmedBaseUrl,
     ...(clearKey.value ? { apiKey: '' } : apiKey.value ? { apiKey: apiKey.value } : {}),
     // 管理员发送所选类型；个人模型固定 chat。编辑保存由父级剥掉本字段，
-    // 连通测试保留本字段以区分对话、向量与重排序接口
+    // 连通测试保留本字段以区分对话、向量、重排序与语音识别接口
     modelType: isAdmin.value ? modelType.value : 'chat',
     // 上面已校验 embedding 维度为正整数，这里用非空断言满足严格可选字段类型
     ...(isEmbedding.value ? { embeddingDimensions: parsedEmbeddingDimensions! } : {}),
-    // embedding / reranker 不参与聊天生成，深度思考恒 false；chat 才使用表单开关
+    // embedding / reranker / asr 不参与聊天生成，深度思考恒 false；chat 才使用表单开关
     supportsDeepThinking: isChat.value ? deepThinking.value : false,
     // 公司指定只在企业口径发送；个人模型不展示、不发送，服务端恒定为 false
     ...(isAdmin.value ? { companyDesignated: companyDesignated.value } : {}),
@@ -264,6 +266,16 @@ function submit(): void {
         >
           {{ t(`${labelPrefix}.modelTypeReranker`) }}
         </button>
+        <button
+          type="button"
+          class="ghostBtn modelTypeBtn"
+          :class="{ on: modelType === 'asr' }"
+          :disabled="!!initial"
+          :aria-pressed="modelType === 'asr'"
+          @click="modelType = 'asr'"
+        >
+          {{ t(`${labelPrefix}.modelTypeAsr`) }}
+        </button>
       </div>
       <p v-if="initial" class="muted formHint">
         {{ t(`${labelPrefix}.formModelTypeLockedHint`) }}
@@ -278,6 +290,11 @@ function submit(): void {
       <p v-if="isReranker" class="muted formHint">
         {{ t(`${labelPrefix}.formRerankerDesc`) }}
       </p>
+      <!-- asr 用途与数据边界：聊天录音上传转写、语言自动识别、转写后删除录音，
+           开发期可先用在线模型，正式期可换私有部署 -->
+      <p v-if="isAsr" class="muted formHint">
+        {{ t(`${labelPrefix}.formAsrDesc`) }}
+      </p>
     </template>
     <label class="flab">{{ t(`${labelPrefix}.formName`) }}</label>
     <input v-model="name" maxlength="50" :placeholder="t(`${labelPrefix}.formNamePlaceholder`)">
@@ -290,7 +307,9 @@ function submit(): void {
           ? t(`${labelPrefix}.formEmbeddingModelNamePlaceholder`)
           : isReranker
             ? t(`${labelPrefix}.formRerankerModelNamePlaceholder`)
-            : t(`${labelPrefix}.formModelNamePlaceholder`)
+            : isAsr
+              ? t(`${labelPrefix}.formAsrModelNamePlaceholder`)
+              : t(`${labelPrefix}.formModelNamePlaceholder`)
       "
     >
     <label class="flab">{{ t(`${labelPrefix}.formApiUrl`) }}</label>
@@ -344,7 +363,7 @@ function submit(): void {
       <p class="muted formHint">{{ t(`${labelPrefix}.formEmbeddingDimensionsHint`) }}</p>
     </template>
     <!-- 上下文窗口：仅 chat 模型展示，企业与个人都可填，留空按服务端默认预算；
-         reranker 无此字段，不展示 -->
+         reranker / asr 无此字段，不展示 -->
     <template v-else-if="isChat">
       <label class="flab">{{ t(`${labelPrefix}.formContextWindow`) }}</label>
       <input
@@ -374,7 +393,9 @@ function submit(): void {
               ? t(`${labelPrefix}.testEmbeddingConnection`)
               : isReranker
                 ? t(`${labelPrefix}.testRerankerConnection`)
-                : t(`${labelPrefix}.testConnection`)
+                : isAsr
+                  ? t(`${labelPrefix}.testAsrConnection`)
+                  : t(`${labelPrefix}.testConnection`)
         }}
       </button>
       <button class="primary" :disabled="saving || testing" @click="submit">

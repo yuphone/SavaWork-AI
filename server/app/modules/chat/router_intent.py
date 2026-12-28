@@ -414,19 +414,36 @@ def route_intent(
     # 联网、内部指向、附件引用等新意图时不延续，新意图
     # 与否定标签优先。2026-12-28 周报技能追问后补充
     # 工作内容只被复述、未按四部分模板成文即此因。
+    # 弱否定与弱内部指向不阻断延续：补充内容里 negated_tool
+    # 分数低于工具正向分数时是语义噪声而非真否定（真机
+    # 样本 negated_tool=0.509、tool_action=0.556 曾误抑制
+    # 延续）；internal_reference 未达自身阈值、只靠近阈值
+    # 保留时同理。真否定分数不低于正向时仍优先抑制。
+    weak_negated_tool = semantic_scores.get(
+        "negated_tool", 0.0
+    ) < max(tool_action_score, immediate_tool_score)
+    weak_internal_reference = semantic_scores.get(
+        "internal_reference", 0.0
+    ) < LABEL_THRESHOLDS["internal_reference"]
     if (
         not tool
         and previous_route == "tool"
         and tool_available
-        and "tool" not in suppressed_routes
+        and ("tool" not in suppressed_routes or weak_negated_tool)
         and not web
-        and not internal_reference
+        and (not internal_reference or weak_internal_reference)
         and not has_attachment
         and "attachment_reference" not in label_set
     ):
-        tool = True
-        immediate_tool = True
-        reasons.append("previous_tool_continuation")
+        # 直接按工具路线返回：弱内部指向与普通聊天标签
+        # 不应把延续轮次拖回知识探测与普通回答
+        return RouteDecision(
+            primary="tool", routes=["tool"],
+            confidence=confidence, availability="available",
+            action="model", unavailable_routes=[],
+            reason_codes=reasons + ["previous_tool_continuation"],
+            status_label="正在执行任务",
+        )
     if smart_search:
         reasons.append("smart_search_selected")
     if has_attachment:

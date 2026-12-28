@@ -233,6 +233,25 @@ class IntentRouteTest(unittest.TestCase):
         self.assertIn(
             "previous_tool_continuation", decision.reason_codes
         )
+        # 真机样本：弱否定与弱内部指向不阻断延续
+        real = route_intent(
+            "本周主要跟进上游客户订单进行情况，其中客户王总、"
+            "客户赵总要的方案正在沟通中，下周预计和客户王总、"
+            "赵总就方案展开具体沟通评审",
+            False, False, False, "chat",
+            previous_route="tool",
+            semantic_scores=semantic_scores(
+                tool_action=0.556, automation_create=0.553,
+                negated_tool=0.509, negated_knowledge=0.491,
+                internal_reference=0.482, general=0.460,
+                negated_automation=0.458, immediate_tool=0.458,
+                attachment_reference=0.456,
+            ),
+            semantic_status="available",
+            tool_available=True,
+        )
+        self.assertEqual(real.primary, "tool")
+        self.assertEqual(real.routes, ["tool"])
         negated = route_intent(
             "不要执行，只按普通聊天说",
             False, False, False, "chat",

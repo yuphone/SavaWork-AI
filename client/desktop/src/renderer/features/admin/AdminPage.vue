@@ -3,7 +3,8 @@
 // 企业资料库、企业模型、企业设置、低分回答、操作记录（审计）、员工对话、管人（角色与员工）、权限审批。
 // 管人、权限审批已接权限域真实接口（lib/api/permissions），企业资料库已接知识库域
 // 真实接口（lib/api/knowledge），企业模型与企业设置已接模型/设置域真实接口
-// （lib/api/models），审计由服务端记录；低分、审计、员工对话仍是演示数据。
+// （lib/api/models），用量统计/CSV 导出、低分复盘、操作审计已接管理统计域
+// 真实接口（lib/api/admin）；员工对话仍是演示数据。
 // 初始子页面由路由 query.sec 决定，便于从其它入口直达（如直达资料库）。
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -77,6 +78,26 @@ import {
   type ModelEntry,
   type ModelRequest,
 } from '@/lib/api/models'
+import {
+  AUDIT_ACTION_OPTIONS,
+  auditActionLabelKey,
+  defaultStatsDateRange,
+  exportStatsCsv,
+  getStatsOverview,
+  handleLowScoreMessage,
+  isValidDateRange,
+  listAuditLogs,
+  listLowScoreMessages,
+  listStatsByUser,
+  statsExportFilename,
+  type AdminPlatform,
+  type AuditLog,
+  type LowScoreMessage,
+  type LowScoreStatus,
+  type StatsOverview,
+  type StatsUserSort,
+  type UserStats,
+} from '@/lib/api/admin'
 import { useModelsStore } from '@/features/chat/modelStore'
 import {
   canReprocessParse,
@@ -87,7 +108,7 @@ import {
   summaryBadge,
 } from '@/lib/documentStatus'
 
-// 演示数据 store：低分回答、审计记录与 toast 等共享状态与动作（资料库/管人/审批已接真实接口）。
+// 演示数据 store：toast 等共享状态与动作（各管理子页面已接真实接口，员工对话除外）。
 const demo = useDemoStore()
 // 登录态 store：待审批角标数与刷新（侧栏/管理首页共用同一计数）。
 const auth = useAuthStore()
@@ -99,8 +120,8 @@ const { t, locale } = useI18n()
 const router = useRouter()
 // 当前路由：读 query.sec 决定进入管理页时先打开哪个子页面。
 const route = useRoute()
-// 当前子页面标识：home 管理首页 / lib 资料库 / models 企业模型 / entSettings 企业设置 /
-// low 低分回答 / audit 操作记录 / emp 员工对话列表 / empConv 员工对话详情 /
+// 当前子页面标识：home 管理首页 / stats 用量统计 / lib 资料库 / models 企业模型 /
+// entSettings 企业设置 / low 低分回答 / audit 操作记录 / emp 员工对话列表 / empConv 员工对话详情 /
 // people 管人 / apply 权限审批（模板 v-else 兜底）；缺省 home。
 const sec = ref((route.query.sec as string) || 'home')
 // 切换到指定子页面：资料库/管人/权限审批切入时拉真实接口数据。参数 s：子页面标识（见 sec 说明）。无返回值。
@@ -111,6 +132,10 @@ function show(s: string): void {
     recycleOpen.value = false
     void loadLibrary(true)
   }
+  if (s === 'home') void loadHomeStats()
+  if (s === 'stats') void loadStats()
+  if (s === 'low') void loadLowScores()
+  if (s === 'audit') void loadAuditLogs()
   if (s === 'models') void loadAdminModels()
   if (s === 'entSettings') void loadEntSettings()
   if (s === 'people') void loadPeople()
@@ -122,6 +147,9 @@ function show(s: string): void {
 // 语言切换后重拉当前子页面数据：避免旧语言错误文案残留或列表停在空状态，
 // 失败会走持久错误条提示，不静默空列表。
 watch(locale, () => {
+  if (sec.value === 'stats') void loadStats()
+  if (sec.value === 'low') void loadLowScores()
+  if (sec.value === 'audit') void loadAuditLogs()
   if (sec.value === 'lib') void loadLibrary()
   if (sec.value === 'models') void loadAdminModels()
   // 企业设置表单有未保存改动时不重拉覆盖（loadEntSettings 内按脏标记判断）
@@ -135,6 +163,10 @@ watch(locale, () => {
 // 进入管理页时：拉待审批数供首页角标，直达资料库/管人/审批子页面时一并拉数据。
 onMounted(() => {
   void loadPendingCount()
+  void loadHomeStats()
+  if (sec.value === 'stats') void loadStats()
+  if (sec.value === 'low') void loadLowScores()
+  if (sec.value === 'audit') void loadAuditLogs()
   if (sec.value === 'lib') void loadLibrary(true)
   if (sec.value === 'models') void loadAdminModels()
   if (sec.value === 'entSettings') void loadEntSettings()
@@ -147,32 +179,18 @@ onMounted(() => {
 
 // 以下为枚举展示映射：演示数据值被筛选与逻辑比较依赖，保持中文原值不变，
 // 仅在展示层按值取当前语言文案；未收录的值原样返回。
-// 审计操作类型的展示名：已知操作类型取词，未收录的原样展示。
-// 参数 op：操作类型数据值；返回值：展示文案。
-function auditOpLabel(op: string): string {
-  const map: Record<string, string> = {
-    全部操作: 'admin.audit.allOps',
-    批准权限申请: 'admin.audit.opApprove',
-    驳回权限申请: 'admin.audit.opReject',
-    上传资料: 'admin.audit.opUpload',
-    修改资料可见范围: 'admin.audit.opModifyScope',
-    调整员工角色: 'admin.audit.opAdjustRole',
-    新建角色: 'admin.audit.opCreateRole',
-    角色改名: 'admin.audit.opRenameRole',
-    删除角色: 'admin.audit.opDeleteRole',
-    员工离职: 'admin.audit.opQuit',
-    员工恢复入职: 'admin.audit.opRehire',
-    忽略低分回答: 'admin.audit.opIgnoreLow',
-    删除资料: 'admin.audit.opDeleteDoc',
-    更新资料版本: 'admin.audit.opUpdateDoc',
-    重新处理资料: 'admin.audit.opRetryDoc',
-    低分回答补资料: 'admin.audit.opSupplementLow',
-    低分回答已解决: 'admin.audit.opResolveLow',
-    撤销个人授权: 'admin.audit.opRevoke',
-    导出用量报表: 'admin.audit.opExport',
-  }
-  const key = map[op]
-  return key ? t(key) : op
+// 审计动作的展示名：已知动作编码取当前语言文案，未收录的原样展示编码（不丢信息）。
+// 参数 action：契约动作编码（如 document.delete）；返回值：展示文案。
+function auditActionLabel(action: string): string {
+  const key = auditActionLabelKey(action)
+  return key ? t(key) : action
+}
+// 来源端的展示名：desktop 桌面端、web 网页端、mobile 手机端。
+// 参数 platform：契约来源端枚举；返回值：展示文案。
+function platformLabel(platform: AdminPlatform): string {
+  if (platform === 'web') return t('admin.stats.platformWeb')
+  if (platform === 'mobile') return t('admin.stats.platformMobile')
+  return t('admin.stats.platformDesktop')
 }
 // 员工账号状态的展示名：active 在职、disabled 已停用。
 // 参数 status：契约状态枚举；返回值：展示文案。
@@ -1120,95 +1138,316 @@ async function submitUpload(): Promise<void> {
   }
 }
 
-// 以下为低分回答子页面：管理员查看 ≤4 分回答原文，补资料、核对或忽略，处理结果都留痕。
-/* ---------- 低分回答 ---------- */
-// 低分回答筛选条件：lowEmp 员工姓名关键词；lowScore 评分筛选（空为全部，'2' 表示 ≤2 分，'3'/'4' 为精确分）；
-// lowFrom/lowTo 时间段起止日期（YYYY-MM-DD，空为不限）。
-const lowEmp = ref('')
-const lowScore = ref('')
-const lowFrom = ref('')
-const lowTo = ref('')
-// 计算属性：按员工、评分、时间段过滤后的低分回答列表，表格直接渲染它，处理动作也以它为下标基准。
-const lowList = computed(() =>
-  demo.lowAnswers.filter(
-    (r) =>
-      (!lowEmp.value.trim() || r.who.includes(lowEmp.value.trim())) &&
-      (!lowScore.value ||
-        (lowScore.value === '2' ? r.score <= 2 : r.score === Number(lowScore.value))) &&
-      (!lowFrom.value || r.date >= lowFrom.value) &&
-      (!lowTo.value || r.date <= lowTo.value),
-  ),
+// 以下为用量统计子页面（真实接口）：近 30 天默认区间，总览卡片、按来源端/模型/天拆分、
+// 按员工分页统计与 CSV 导出（导出由服务端记审计）。失败走持久错误条，不静默空数据。
+/* ---------- 用量统计 ---------- */
+// 统计日期范围：statsFrom/statsTo 起止日期（YYYY-MM-DD，含两端），默认最近 30 天含今天。
+const statsRange = defaultStatsDateRange()
+const statsFrom = ref(statsRange.from)
+const statsTo = ref(statsRange.to)
+// 用量总览数据：管理首页摘要与统计子页面共用同一份，未加载时为 null。
+const statsOverview = ref<StatsOverview | null>(null)
+// 按员工统计：statsUserRows 本页条目、statsUserTotal 总人数、statsSort 排序方式、
+// statsUserPage/statsUserPer 分页（每页可选 10/20/30/50/100，默认 10）。
+const statsUserRows = ref<UserStats[]>([])
+const statsUserTotal = ref(0)
+const statsSort = ref<StatsUserSort>('messages')
+const statsUserPage = ref(1)
+const statsUserPer = ref(10)
+// 统计加载/导出进行中标记与持久错误文案：加载时显示占位，导出时禁用按钮防重复下载，
+// 失败常驻错误条显示服务端 message，成功刷新后清除。
+const statsLoading = ref(false)
+const statsExporting = ref(false)
+const statsError = ref('')
+/**
+ * 数字展示格式：按当前语言加千分位（如 1,286），无值时显示「—」不编造 0。
+ * @param value 要展示的数字，可为 null/undefined（无数据）。
+ * @returns 格式化后的字符串。
+ */
+function fmtNum(value: number | null | undefined): string {
+  return value === null || value === undefined ? '—' : value.toLocaleString(locale.value)
+}
+/**
+ * 平均评分展示格式：保留一位小数，无评分时显示「—」。
+ * @param value 平均评分（0–10），可为 null/undefined（无评分）。
+ * @returns 形如 8.4 的字符串，或「—」。
+ */
+function fmtRating(value: number | null | undefined): string {
+  return value === null || value === undefined ? '—' : value.toFixed(1)
+}
+/**
+ * 报告统计/低分/审计错误：写入对应子页面持久错误条并 toast，
+ * 403 先核对身份是否已变更（已不是管理员则离开管理页）。
+ * @param err 捕获到的错误，文案经 apiErrorMessage（403/409 用服务端 message）。
+ * @param target 错误条归属：stats 用量统计、low 低分复盘、audit 操作记录。
+ */
+async function reportStatsError(
+  err: unknown,
+  target: 'stats' | 'low' | 'audit',
+): Promise<void> {
+  if (await leaveIfNoLongerAdmin(err)) return
+  // message：要常驻展示的错误文案
+  const message = apiErrorMessage(err, t)
+  if (target === 'stats') statsError.value = message
+  else if (target === 'low') lowError.value = message
+  else auditError.value = message
+  demo.toast(message)
+}
+/**
+ * 拉用量统计：总览与按员工本页并行拉取，任一失败走持久错误条。
+ * 日期范围不合法（起始晚于结束）时直接提示、不发请求。
+ */
+async function loadStats(): Promise<void> {
+  if (!isValidDateRange(statsFrom.value, statsTo.value)) {
+    statsError.value = t('admin.stats.dateInvalid')
+    return
+  }
+  statsLoading.value = true
+  try {
+    // [overview, users]：总览与按员工统计并行结果，区间与排序以当前筛选为准
+    const [overview, users] = await Promise.all([
+      getStatsOverview({ from: statsFrom.value, to: statsTo.value }),
+      listStatsByUser({
+        from: statsFrom.value,
+        to: statsTo.value,
+        sort: statsSort.value,
+        page: statsUserPage.value,
+        pageSize: statsUserPer.value,
+      }),
+    ])
+    statsOverview.value = overview
+    statsUserRows.value = users.items
+    statsUserTotal.value = users.total
+    statsError.value = ''
+  } catch (err) {
+    await reportStatsError(err, 'stats')
+  } finally {
+    statsLoading.value = false
+  }
+}
+/** 统计筛选变化（日期/排序）：回第一页并拉取，已在第一页时直接拉。 */
+function statsFilterChanged(): void {
+  if (statsUserPage.value !== 1) statsUserPage.value = 1
+  else void loadStats()
+}
+// 按员工统计分页变化重新拉本页（仅在统计子页面时，避免其他子页面误触发）。
+watch([statsUserPage, statsUserPer], () => {
+  if (sec.value === 'stats') void loadStats()
+})
+/**
+ * 管理首页用量摘要：静默拉近 30 天总览填首页说明行；
+ * 失败不打扰首页（说明行回落通用文案），进统计子页面时再走错误条准确提示。
+ */
+async function loadHomeStats(): Promise<void> {
+  try {
+    // range：近 30 天默认区间，与统计子页面初始区间一致
+    const range = defaultStatsDateRange()
+    statsOverview.value = await getStatsOverview(range)
+  } catch {
+    // 首页摘要拉不到不报错：保留通用说明，统计子页面加载时会给出准确错误
+  }
+}
+// 计算属性：管理首页用量说明行，有总览数据时显示真实数字，否则通用文案。
+const homeUsageDesc = computed(() =>
+  statsOverview.value
+    ? t('admin.home.usageDescLive', {
+        messages: fmtNum(statsOverview.value.messageCount),
+        rating: fmtRating(statsOverview.value.averageRating),
+        low: fmtNum(statsOverview.value.lowScoreCount),
+        users: fmtNum(statsOverview.value.activeUsers),
+      })
+    : t('admin.home.usageDesc'),
 )
-// 忽略一条低分回答：从列表移除并写审计。参数 i：该行在 lowList 中的下标。无返回值。
-function ignoreLow(i: number): void {
-  // 目标低分记录（下标来自表格行渲染，必然存在）。
-  const r = lowList.value[i]!
-  demo.lowAnswers = demo.lowAnswers.filter((x) => x !== r)
-  demo.addAudit('忽略低分回答', `${r.who}：${r.q}`)
-  demo.toast(t('admin.low.ignoreToast'))
-}
-// 为低分问题补资料：标记已补资料待核对并写审计，行内按钮随之变为待核对状态。
-// 参数 i：该行在 lowList 中的下标。无返回值。
-function supplementLow(i: number): void {
-  // 目标低分记录（下标来自表格行渲染，必然存在）。
-  const r = lowList.value[i]!
-  r.supplemented = true
-  demo.addAudit('低分回答补资料', `${r.who}：${r.q}`)
-  demo.toast(t('admin.low.supplementToast'))
-}
-// 核对补资料后的回答：通过则移除该低分记录并写审计（注明补资料后核对通过）。
-// 参数 i：该行在 lowList 中的下标。无返回值。
-function verifyLow(i: number): void {
-  // 目标低分记录（下标来自表格行渲染，必然存在）。
-  const r = lowList.value[i]!
-  demo.lowAnswers = demo.lowAnswers.filter((x) => x !== r)
-  demo.addAudit('低分回答已解决', `${r.who}：${r.q}（补资料后核对通过）`)
-  demo.toast(t('admin.low.verifyToast'))
+/**
+ * 导出用量 CSV：按当前统计区间调服务端导出（format=csv，服务端记审计），
+ * 带鉴权下载 blob 后触发浏览器保存，文件名带区间便于区分多个报表。
+ */
+async function exportStatsReport(): Promise<void> {
+  if (statsExporting.value) return
+  if (!isValidDateRange(statsFrom.value, statsTo.value)) {
+    statsError.value = t('admin.stats.dateInvalid')
+    return
+  }
+  statsExporting.value = true
+  try {
+    // blob：服务端生成的 CSV 文件内容；url：其临时下载地址，用完即释放
+    const blob = await exportStatsCsv({ from: statsFrom.value, to: statsTo.value })
+    const url = URL.createObjectURL(blob)
+    // a：临时下载链接元素，指向 blob 并指定带区间的文件名，点击后即下载
+    const a = document.createElement('a')
+    a.href = url
+    a.download = statsExportFilename(statsFrom.value, statsTo.value)
+    a.click()
+    URL.revokeObjectURL(url)
+    statsError.value = ''
+    demo.toast(t('admin.home.exportDoneToast'))
+  } catch (err) {
+    await reportStatsError(err, 'stats')
+  } finally {
+    statsExporting.value = false
+  }
 }
 
-// 以下为操作记录（审计日志）子页面：按操作人、操作类型、对象关键词、时间段查询，只读不可删。
+// 以下为低分回答复盘子页面（真实接口）：按处理状态与时间段分页查看原文与纠错反馈，
+// 处理后标记已复盘并可记处理说明，服务端留审计。阈值由企业设置决定，不写死分数。
+/* ---------- 低分回答复盘 ---------- */
+// 低分筛选条件：lowStatus 处理状态（pending 待复盘/handled 已复盘，默认待复盘）；
+// lowFrom/lowTo 时间段起止日期（YYYY-MM-DD，空为不限）。
+const lowStatus = ref<LowScoreStatus>('pending')
+const lowFrom = ref('')
+const lowTo = ref('')
+// 低分列表与分页：lowRows 本页条目、lowTotal 总条数、lowPage/lowPer 分页（默认每页 10）。
+const lowRows = ref<LowScoreMessage[]>([])
+const lowTotal = ref(0)
+const lowPage = ref(1)
+const lowPer = ref(10)
+// 低分加载进行中标记与持久错误文案：失败常驻错误条，不静默空列表。
+const lowLoading = ref(false)
+const lowError = ref('')
+// 复盘弹框状态：lowHandleOpen 是否打开；lowHandleItem 正在复盘的条目；
+// lowHandleNote 处理说明（可选，≤500 字）；lowHandling 提交中标记防重复。
+const lowHandleOpen = ref(false)
+const lowHandleItem = ref<LowScoreMessage | null>(null)
+const lowHandleNote = ref('')
+const lowHandling = ref(false)
+/** 拉低分回答本页：带状态/日期/分页调真实接口；日期不合法时提示且不发请求。 */
+async function loadLowScores(): Promise<void> {
+  if (!isValidDateRange(lowFrom.value, lowTo.value)) {
+    lowError.value = t('admin.stats.dateInvalid')
+    return
+  }
+  lowLoading.value = true
+  try {
+    // result：本页低分回答与总数
+    const result = await listLowScoreMessages({
+      status: lowStatus.value,
+      from: lowFrom.value || undefined,
+      to: lowTo.value || undefined,
+      page: lowPage.value,
+      pageSize: lowPer.value,
+    })
+    lowRows.value = result.items
+    lowTotal.value = result.total
+    lowError.value = ''
+  } catch (err) {
+    await reportStatsError(err, 'low')
+  } finally {
+    lowLoading.value = false
+  }
+}
+/** 低分筛选变化：回第一页并拉取，已在第一页时直接拉。 */
+function lowFilterChanged(): void {
+  if (lowPage.value !== 1) lowPage.value = 1
+  else void loadLowScores()
+}
+// 低分分页变化重新拉本页（仅在低分子页面时）。
+watch([lowPage, lowPer], () => {
+  if (sec.value === 'low') void loadLowScores()
+})
+/**
+ * 打开复盘弹框：记录目标条目并清空处理说明，等管理员确认。
+ * @param item 要标记已复盘的低分回答条目。
+ */
+function openLowHandle(item: LowScoreMessage): void {
+  lowHandleItem.value = item
+  lowHandleNote.value = ''
+  lowHandleOpen.value = true
+}
+/**
+ * 确认标记已复盘：带处理说明调接口，成功关弹框、toast 并刷新本页
+ * （待复盘列表中该条随即消失）；失败保留弹框与输入，错误条提示。
+ */
+async function confirmLowHandle(): Promise<void> {
+  if (!lowHandleItem.value || lowHandling.value) return
+  lowHandling.value = true
+  try {
+    await handleLowScoreMessage(lowHandleItem.value.messageId, lowHandleNote.value)
+    lowHandleOpen.value = false
+    lowHandleItem.value = null
+    demo.toast(t('admin.low.handledToast'))
+    await loadLowScores()
+  } catch (err) {
+    await reportStatsError(err, 'low')
+  } finally {
+    lowHandling.value = false
+  }
+}
+
+// 以下为操作记录（审计日志）子页面（真实接口）：按操作人、动作、来源端、时间段
+// 分页查询，只读不可删。操作人下拉复用管人页全部员工名单（allUsers）。
 /* ---------- 操作记录 ---------- */
-// 审计筛选条件（其一）：auditWho 操作人关键词；auditOp 操作类型（全部操作或具体类型）；auditObj 对象关键词。
-const auditWho = ref('')
-const auditOp = ref('全部操作')
-const auditObj = ref('')
-// 审计筛选条件（其二）：auditFrom/auditTo 时间段起止日期（YYYY-MM-DD，空为不限）。
+// 审计筛选条件：auditUserId 操作人标识（空为全部）；auditAction 动作编码（空为全部）；
+// auditPlatform 来源端（空为全部）；auditFrom/auditTo 时间段起止日期（空为不限）。
+const auditUserId = ref('')
+const auditAction = ref('')
+const auditPlatform = ref<'' | AdminPlatform>('')
 const auditFrom = ref('')
 const auditTo = ref('')
-// 审计列表分页：auditPage 当前页码（从 1 起）；auditPer 每页条数，默认 10（可选 10/20/30/50/100）。
+// 审计列表与分页：auditRows 本页条目、auditTotal 总条数、auditPage/auditPer 分页（默认每页 10）。
+const auditRows = ref<AuditLog[]>([])
+const auditTotal = ref(0)
 const auditPage = ref(1)
 const auditPer = ref(10)
-// 操作类型筛选下拉的选项清单：首项「全部操作」为不过滤，其余为可筛选的管理员操作类型。
-const auditOps = [
-  '全部操作',
-  '批准权限申请',
-  '驳回权限申请',
-  '上传资料',
-  '修改资料可见范围',
-  '调整员工角色',
-  '新建角色',
-  '角色改名',
-  '删除角色',
-  '员工离职',
-  '员工恢复入职',
-  '忽略低分回答',
-]
-// 计算属性：按操作人、操作类型、对象、时间段过滤后的审计记录全集；每条记录为元组 [时间, 操作人, 操作, 对象]，
-// 时间比较取日期部分（前 10 位）与筛选日期做字符串比较即可。表格总数与分页以它为准。
-const auditList = computed(() =>
-  demo.audits.filter(
-    (x) =>
-      (!auditWho.value.trim() || x[1]!.includes(auditWho.value.trim())) &&
-      (auditOp.value === '全部操作' || x[2] === auditOp.value) &&
-      (!auditObj.value.trim() || x[3]!.includes(auditObj.value.trim())) &&
-      (!auditFrom.value || x[0]!.slice(0, 10) >= auditFrom.value) &&
-      (!auditTo.value || x[0]!.slice(0, 10) <= auditTo.value),
-  ),
-)
-// 计算属性：当前页要渲染的审计记录行，即 auditList 按 auditPage/auditPer 切片的结果。
-const auditRows = computed(() =>
-  auditList.value.slice((auditPage.value - 1) * auditPer.value, auditPage.value * auditPer.value),
-)
+// 审计加载进行中标记与持久错误文案：失败常驻错误条，不静默空列表。
+const auditLoading = ref(false)
+const auditError = ref('')
+// 动作筛选下拉选项：已知动作编码清单，展示名经 auditActionLabel 取词。
+const auditActionOptions = AUDIT_ACTION_OPTIONS
+/**
+ * 拉审计日志本页：员工名单未加载时先补拉（操作人下拉要用），再带筛选分页调接口；
+ * 日期不合法时提示且不发请求。
+ */
+async function loadAuditLogs(): Promise<void> {
+  if (!isValidDateRange(auditFrom.value, auditTo.value)) {
+    auditError.value = t('admin.stats.dateInvalid')
+    return
+  }
+  auditLoading.value = true
+  try {
+    // 操作人下拉名单：管人页未打开过时 allUsers 为空，这里补拉一次
+    if (!allUsers.value.length) allUsers.value = await listAllAdminUsers()
+    // result：本页审计条目与总数
+    const result = await listAuditLogs({
+      userId: auditUserId.value || undefined,
+      action: auditAction.value || undefined,
+      platform: auditPlatform.value || undefined,
+      from: auditFrom.value || undefined,
+      to: auditTo.value || undefined,
+      page: auditPage.value,
+      pageSize: auditPer.value,
+    })
+    auditRows.value = result.items
+    auditTotal.value = result.total
+    auditError.value = ''
+  } catch (err) {
+    await reportStatsError(err, 'audit')
+  } finally {
+    auditLoading.value = false
+  }
+}
+/** 审计筛选变化：回第一页并拉取，已在第一页时直接拉。 */
+function auditFilterChanged(): void {
+  if (auditPage.value !== 1) auditPage.value = 1
+  else void loadAuditLogs()
+}
+// 审计分页变化重新拉本页（仅在审计子页面时）。
+watch([auditPage, auditPer], () => {
+  if (sec.value === 'audit') void loadAuditLogs()
+})
+/**
+ * 审计对象展示文案：对象名优先，其次对象类型加标识，再拼补充说明；
+ * 都没有时显示「—」，不编造对象。
+ * @param log 审计条目。
+ * @returns 展示文案，如「报销制度.docx · 可见范围：销售部」。
+ */
+function auditTargetText(log: AuditLog): string {
+  // parts：对象名/类型与补充说明的非空片段，拼成一行展示
+  const parts = [
+    log.targetName || (log.targetType ? `${log.targetType} ${log.targetId ?? ''}`.trim() : ''),
+    log.detail || '',
+  ].filter(Boolean)
+  return parts.length ? parts.join(' · ') : '—'
+}
 
 // 以下为员工对话子页面：管理员可查看所有员工对话（办公场景），列表筛选后点开看详情。
 /* ---------- 员工对话 ---------- */
@@ -2228,19 +2467,6 @@ async function saveEntSettings(): Promise<void> {
   }
 }
 
-// 导出用量报表为 CSV 并触发浏览器下载（演示数据），写审计并 toast。无参数；无返回值。
-function exportReport(): void {
-  // 报表 CSV 内容：员工提问次数/平均评分与问题类型占比两段。
-  const csv =
-    '员工,本周提问次数,平均评分\n张伟,86,8.6\n李娜,74,8.2\n王强,61,7.9\n\n问题类型,占比\n制度问答,42%\n数据查询,31%\n文档整理,27%'
-  // 临时下载链接元素：指向 CSV 的 Blob 地址并指定文件名，点击后即下载；CSV 头加 BOM 避免 Excel 打开中文乱码。
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv' }))
-  a.download = '随应AI-用量报表.csv'
-  a.click()
-  demo.addAudit('导出用量报表', '本周用量统计')
-  demo.toast(t('admin.home.exportDoneToast'))
-}
 </script>
 
 <template>
@@ -2261,9 +2487,9 @@ function exportReport(): void {
           <td>
             <b>{{ t('admin.home.usageTitle') }}</b>
           </td>
-          <td class="muted">{{ t('admin.home.usageDesc') }}</td>
+          <td class="muted">{{ homeUsageDesc }}</td>
           <td style="text-align: right">
-            <button @click="exportReport">{{ t('admin.home.exportReport') }}</button>
+            <button @click="show('stats')">{{ t('admin.home.viewStats') }}</button>
           </td>
         </tr>
         <tr>
@@ -2890,125 +3116,292 @@ function exportReport(): void {
     </div>
   </section>
 
-  <!-- 低分回答 -->
+  <!-- 用量统计（真实接口）：总览、按来源端/模型/天/员工拆分与 CSV 导出 -->
+  <section v-else-if="sec === 'stats'" class="page">
+    <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
+    <h2>{{ t('admin.stats.title') }}</h2>
+    <!-- 统计持久错误条：加载/导出失败常驻提示，不靠几秒 toast -->
+    <div v-if="statsError" class="errorBar" role="alert">
+      <span>{{ statsError }}</span>
+      <button @click="loadStats">{{ t('common.retry') }}</button>
+      <button @click="statsError = ''">{{ t('common.close') }}</button>
+    </div>
+    <!-- 统计筛选行：时间段、查询与导出 CSV（按钮复用既有 primary/普通按钮样式） -->
+    <div class="filterRow">
+      <label class="muted">{{ t('admin.dateRange') }}</label>
+      <input v-model="statsFrom" type="date"><span class="muted">{{ t('admin.dateTo') }}</span>
+      <input v-model="statsTo" type="date">
+      <button class="primary" :disabled="statsLoading" @click="statsFilterChanged">
+        {{ t('admin.stats.query') }}
+      </button>
+      <button :disabled="statsExporting" @click="exportStatsReport">
+        {{ statsExporting ? t('admin.stats.exporting') : t('admin.stats.exportCsv') }}
+      </button>
+      <span v-if="statsLoading" class="muted">{{ t('admin.stats.loading') }}</span>
+    </div>
+    <!-- 总览卡片：活跃员工、新建会话、消息总数、Token 用量、平均评分、低分回答 -->
+    <div v-if="statsOverview" class="statsCards">
+      <div class="statsCard">
+        <div class="muted">{{ t('admin.stats.activeUsers') }}</div>
+        <b>{{ fmtNum(statsOverview.activeUsers) }}</b>
+      </div>
+      <div class="statsCard">
+        <div class="muted">{{ t('admin.stats.conversationCount') }}</div>
+        <b>{{ fmtNum(statsOverview.conversationCount) }}</b>
+      </div>
+      <div class="statsCard">
+        <div class="muted">{{ t('admin.stats.messageCount') }}</div>
+        <b>{{ fmtNum(statsOverview.messageCount) }}</b>
+      </div>
+      <div class="statsCard">
+        <div class="muted">{{ t('admin.stats.totalTokens') }}</div>
+        <b>{{ fmtNum(statsOverview.totalTokens) }}</b>
+      </div>
+      <div class="statsCard">
+        <div class="muted">{{ t('admin.stats.averageRating') }}</div>
+        <b>{{ fmtRating(statsOverview.averageRating) }}</b>
+      </div>
+      <div class="statsCard">
+        <div class="muted">{{ t('admin.stats.lowScoreCount') }}</div>
+        <b>{{ fmtNum(statsOverview.lowScoreCount) }}</b>
+      </div>
+    </div>
+    <!-- 按来源端拆分表 -->
+    <div v-if="statsOverview" class="permTitle">{{ t('admin.stats.byPlatformTitle') }}</div>
+    <table v-if="statsOverview">
+      <thead>
+        <tr>
+          <th>{{ t('admin.stats.colPlatform') }}</th>
+          <th>{{ t('admin.stats.colMessages') }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="row in statsOverview.byPlatform" :key="row.platform">
+          <td>{{ platformLabel(row.platform) }}</td>
+          <td>{{ fmtNum(row.messageCount) }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <!-- 按模型拆分表 -->
+    <div v-if="statsOverview" class="permTitle">{{ t('admin.stats.byModelTitle') }}</div>
+    <table v-if="statsOverview">
+      <thead>
+        <tr>
+          <th>{{ t('admin.stats.colModel') }}</th>
+          <th>{{ t('admin.stats.colAnswers') }}</th>
+          <th>{{ t('admin.stats.colTokens') }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="row in statsOverview.byModel" :key="row.modelId">
+          <td>
+            <b>{{ row.modelName }}</b>
+          </td>
+          <td>{{ fmtNum(row.messageCount) }}</td>
+          <td>{{ fmtNum(row.tokens) }}</td>
+        </tr>
+        <tr v-if="!statsOverview.byModel.length">
+          <td colspan="3" class="muted">{{ t('admin.stats.emptyModels') }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <!-- 按天趋势表 -->
+    <div v-if="statsOverview" class="permTitle">{{ t('admin.stats.dailyTitle') }}</div>
+    <table v-if="statsOverview">
+      <thead>
+        <tr>
+          <th>{{ t('admin.stats.colDate') }}</th>
+          <th>{{ t('admin.stats.colMessages') }}</th>
+          <th>{{ t('admin.stats.colActiveUsers') }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="row in statsOverview.daily" :key="row.date">
+          <td>{{ row.date }}</td>
+          <td>{{ fmtNum(row.messageCount) }}</td>
+          <td>{{ fmtNum(row.activeUsers) }}</td>
+        </tr>
+        <tr v-if="!statsOverview.daily.length">
+          <td colspan="3" class="muted">{{ t('admin.stats.emptyDaily') }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <!-- 按员工统计：排序下拉、分页表（员工、会话、消息、Token、平均评分、最近活跃） -->
+    <div class="permTitle">{{ t('admin.stats.byUserTitle') }}</div>
+    <div class="filterRow">
+      <label class="muted">{{ t('admin.stats.sortLabel') }}</label>
+      <select v-model="statsSort" @change="statsFilterChanged">
+        <option value="messages">{{ t('admin.stats.sortMessages') }}</option>
+        <option value="tokens">{{ t('admin.stats.sortTokens') }}</option>
+        <option value="rating">{{ t('admin.stats.sortRating') }}</option>
+      </select>
+      <span class="muted">{{ t('admin.totalItems', { count: statsUserTotal }) }}</span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>{{ t('admin.colEmployee') }}</th>
+          <th>{{ t('admin.stats.colConversations') }}</th>
+          <th>{{ t('admin.stats.colMessages') }}</th>
+          <th>{{ t('admin.stats.colTokens') }}</th>
+          <th>{{ t('admin.stats.averageRating') }}</th>
+          <th>{{ t('admin.stats.colLastActive') }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="row in statsUserRows" :key="row.user.id">
+          <td>
+            <b>{{ row.user.name }}</b>
+            <div class="muted">{{ row.user.email }}</div>
+          </td>
+          <td>{{ fmtNum(row.conversationCount) }}</td>
+          <td>{{ fmtNum(row.messageCount) }}</td>
+          <td>{{ fmtNum(row.tokens) }}</td>
+          <td>{{ fmtRating(row.averageRating) }}</td>
+          <td class="muted" style="white-space: nowrap">
+            {{ row.lastActiveAt ? formatDateTime(row.lastActiveAt) : '—' }}
+          </td>
+        </tr>
+        <tr v-if="!statsUserRows.length && !statsLoading">
+          <td colspan="6" class="muted">{{ t('admin.stats.emptyUsers') }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <Pager v-model:page="statsUserPage" v-model:per="statsUserPer" :total="statsUserTotal" />
+  </section>
+
+  <!-- 低分回答复盘（真实接口） -->
   <section v-else-if="sec === 'low'" class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.low.title') }}</h2>
-    <!-- 低分回答筛选行：员工、评分、时间段与条数统计 -->
+    <!-- 低分持久错误条：加载/复盘失败常驻提示 -->
+    <div v-if="lowError" class="errorBar" role="alert">
+      <span>{{ lowError }}</span>
+      <button @click="loadLowScores">{{ t('common.retry') }}</button>
+      <button @click="lowError = ''">{{ t('common.close') }}</button>
+    </div>
+    <!-- 低分筛选行：处理状态、时间段与条数统计 -->
     <div class="filterRow">
-      <input
-        v-model="lowEmp"
-        :placeholder="t('admin.searchEmployeePlaceholder')"
-        style="width: 200px"
-      >
-      <label class="muted">{{ t('admin.low.scoreLabel') }}</label>
-      <select v-model="lowScore">
-        <option value="">{{ t('admin.low.allScores') }}</option>
-        <option value="2">{{ t('admin.low.scoreLte2') }}</option>
-        <option value="3">{{ t('admin.low.scoreValue', { score: 3 }) }}</option>
-        <option value="4">{{ t('admin.low.scoreValue', { score: 4 }) }}</option>
+      <select v-model="lowStatus" @change="lowFilterChanged">
+        <option value="pending">{{ t('admin.low.statusPending') }}</option>
+        <option value="handled">{{ t('admin.low.statusHandled') }}</option>
       </select>
       <label class="muted">{{ t('admin.dateRange') }}</label>
-      <input v-model="lowFrom" type="date"><span class="muted">{{ t('admin.dateTo') }}</span><input v-model="lowTo" type="date">
-      <span class="muted">{{ t('admin.totalItems', { count: lowList.length }) }}</span>
+      <input v-model="lowFrom" type="date" @change="lowFilterChanged">
+      <span class="muted">{{ t('admin.dateTo') }}</span>
+      <input v-model="lowTo" type="date" @change="lowFilterChanged">
+      <span class="muted">{{ t('admin.totalItems', { count: lowTotal }) }}</span>
+      <span v-if="lowLoading" class="muted">{{ t('admin.low.loading') }}</span>
     </div>
-    <!-- 低分回答表格：员工、问题、回答摘要、评分、时间与处理动作（补资料/核对/忽略） -->
-    <!-- 列宽按内容定死：英文操作按钮较长，等分列宽会把第二个按钮挤出表格右边缘 -->
+    <!-- 低分回答表格：员工、问题、回答、纠错反馈、评分、时间与复盘动作 -->
     <table class="lowTable">
       <thead>
         <tr>
           <th style="width: 90px">{{ t('admin.colEmployee') }}</th>
-          <th style="width: 19%">{{ t('admin.low.colQuestion') }}</th>
+          <th style="width: 18%">{{ t('admin.low.colQuestion') }}</th>
           <th>{{ t('admin.low.colAnswer') }}</th>
+          <th style="width: 16%">{{ t('admin.low.colFeedback') }}</th>
           <th style="width: 76px">{{ t('admin.low.scoreLabel') }}</th>
           <th style="width: 150px">{{ t('admin.colTime') }}</th>
-          <th style="width: 252px; text-align: right">{{ t('admin.low.colHandle') }}</th>
+          <th style="width: 150px; text-align: right">{{ t('admin.low.colHandle') }}</th>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="(r, i) in lowList" :key="r.who + r.q">
-          <td>{{ r.who }}</td>
-          <td>{{ r.q }}</td>
-          <td class="muted">{{ r.ans }}</td>
+        <tr v-for="r in lowRows" :key="r.messageId">
+          <td>
+            {{ r.user.name }}
+            <div class="muted">{{ r.conversationTitle }}</div>
+          </td>
+          <td>{{ r.question }}</td>
+          <td class="muted">{{ r.answer }}</td>
+          <td class="muted">{{ r.feedback || '—' }}</td>
           <td :style="{ color: r.score <= 3 ? '#dc2626' : '#ea580c', fontWeight: 700 }">
             {{ t('admin.low.scoreValue', { score: r.score }) }}
           </td>
-          <td>{{ r.time }}</td>
-          <!-- 操作按钮允许折行：窄窗口下按钮换到下一行，不溢出表格 -->
+          <td class="muted" style="white-space: nowrap">{{ formatDateTime(r.createdAt) }}</td>
+          <!-- 待复盘显示标记按钮（复用既有普通按钮样式）；已复盘显示处理人与说明 -->
           <td style="text-align: right">
-            <button v-if="!r.supplemented" @click="supplementLow(i)">
-              {{ t('admin.low.supplement') }}
+            <button v-if="r.status === 'pending'" @click="openLowHandle(r)">
+              {{ t('admin.low.handleBtn') }}
             </button>
-            <button v-else disabled>{{ t('admin.low.supplemented') }}</button>
-            <button
-              v-if="r.supplemented || r.score === 4"
-              style="margin-left: 6px"
-              @click="verifyLow(i)"
-            >
-              {{ t('admin.low.verify') }}
-            </button>
-            <button style="margin-left: 6px" @click="ignoreLow(i)">
-              {{ t('admin.low.ignore') }}
-            </button>
+            <span v-else class="muted">
+              {{ t('admin.low.statusHandled') }}
+              <span v-if="r.handledBy">· {{ r.handledBy }}</span>
+              <div v-if="r.handleNote">{{ r.handleNote }}</div>
+              <div v-if="r.handledAt">{{ formatDateTime(r.handledAt) }}</div>
+            </span>
           </td>
+        </tr>
+        <tr v-if="!lowRows.length && !lowLoading">
+          <td colspan="7" class="muted">{{ t('admin.low.empty') }}</td>
         </tr>
       </tbody>
     </table>
+    <Pager v-model:page="lowPage" v-model:per="lowPer" :total="lowTotal" />
     <p class="muted">{{ t('admin.low.footer') }}</p>
   </section>
 
-  <!-- 操作记录 -->
+  <!-- 操作记录（真实接口审计） -->
   <section v-else-if="sec === 'audit'" class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.audit.title') }}</h2>
-    <!-- 操作记录筛选行：操作人、操作类型、对象关键词、时间段与条数统计 -->
-    <div class="filterRow">
-      <input
-        v-model="auditWho"
-        :placeholder="t('admin.audit.whoPlaceholder')"
-        style="width: 150px"
-        @input="auditPage = 1"
-      >
-      <select v-model="auditOp" @change="auditPage = 1">
-        <option v-for="o in auditOps" :key="o" :value="o">{{ auditOpLabel(o) }}</option>
-      </select>
-      <input
-        v-model="auditObj"
-        :placeholder="t('admin.audit.objPlaceholder')"
-        style="width: 180px"
-        @input="auditPage = 1"
-      >
-      <input v-model="auditFrom" type="date" @change="auditPage = 1"><span class="muted">{{
-        t('admin.dateTo')
-      }}</span>
-      <input v-model="auditTo" type="date" @change="auditPage = 1">
-      <span class="muted">{{ t('admin.totalItems', { count: auditList.length }) }}</span>
+    <!-- 审计持久错误条：加载失败常驻提示 -->
+    <div v-if="auditError" class="errorBar" role="alert">
+      <span>{{ auditError }}</span>
+      <button @click="loadAuditLogs">{{ t('common.retry') }}</button>
+      <button @click="auditError = ''">{{ t('common.close') }}</button>
     </div>
-    <!-- 操作记录表格：时间、操作人、操作、对象（只读审计） -->
+    <!-- 操作记录筛选行：操作人、动作、来源端、时间段与条数统计 -->
+    <div class="filterRow">
+      <select v-model="auditUserId" @change="auditFilterChanged">
+        <option value="">{{ t('admin.audit.allOperators') }}</option>
+        <option v-for="u in allUsers" :key="u.id" :value="u.id">{{ u.name }}</option>
+      </select>
+      <select v-model="auditAction" @change="auditFilterChanged">
+        <option value="">{{ t('admin.audit.allOps') }}</option>
+        <option v-for="o in auditActionOptions" :key="o" :value="o">
+          {{ auditActionLabel(o) }}
+        </option>
+      </select>
+      <select v-model="auditPlatform" @change="auditFilterChanged">
+        <option value="">{{ t('admin.audit.allPlatforms') }}</option>
+        <option value="desktop">{{ t('admin.stats.platformDesktop') }}</option>
+        <option value="web">{{ t('admin.stats.platformWeb') }}</option>
+        <option value="mobile">{{ t('admin.stats.platformMobile') }}</option>
+      </select>
+      <input v-model="auditFrom" type="date" @change="auditFilterChanged">
+      <span class="muted">{{ t('admin.dateTo') }}</span>
+      <input v-model="auditTo" type="date" @change="auditFilterChanged">
+      <span class="muted">{{ t('admin.totalItems', { count: auditTotal }) }}</span>
+      <span v-if="auditLoading" class="muted">{{ t('admin.audit.loading') }}</span>
+    </div>
+    <!-- 操作记录表格：时间、操作人、操作、对象、来源端（只读审计） -->
     <table>
       <thead>
         <tr>
-          <th style="width: 20%">{{ t('admin.colTime') }}</th>
-          <th style="width: 15%">{{ t('admin.audit.colOperator') }}</th>
-          <th style="width: 22%">{{ t('admin.audit.colOp') }}</th>
+          <th style="width: 18%">{{ t('admin.colTime') }}</th>
+          <th style="width: 14%">{{ t('admin.audit.colOperator') }}</th>
+          <th style="width: 20%">{{ t('admin.audit.colOp') }}</th>
           <th>{{ t('admin.audit.colTarget') }}</th>
+          <th style="width: 10%">{{ t('admin.audit.colPlatform') }}</th>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="x in auditRows" :key="`${x[0]}-${x[3]}`">
-          <td class="muted" style="white-space: nowrap">{{ x[0] }}</td>
-          <td>{{ x[1] }}</td>
+        <tr v-for="x in auditRows" :key="x.id">
+          <td class="muted" style="white-space: nowrap">{{ formatDateTime(x.createdAt) }}</td>
+          <td>{{ x.actor.name }}</td>
           <td>
-            <b>{{ auditOpLabel(x[2]!) }}</b>
+            <b>{{ auditActionLabel(x.action) }}</b>
           </td>
-          <td>{{ x[3] }}</td>
+          <td>{{ auditTargetText(x) }}</td>
+          <td class="muted">{{ platformLabel(x.platform) }}</td>
         </tr>
-        <tr v-if="!auditRows.length">
-          <td colspan="4" class="muted">{{ t('admin.audit.empty') }}</td>
+        <tr v-if="!auditRows.length && !auditLoading">
+          <td colspan="5" class="muted">{{ t('admin.audit.empty') }}</td>
         </tr>
       </tbody>
     </table>
-    <Pager v-model:page="auditPage" v-model:per="auditPer" :total="auditList.length" />
+    <Pager v-model:page="auditPage" v-model:per="auditPer" :total="auditTotal" />
     <p class="muted">{{ t('admin.audit.footer') }}</p>
   </section>
 
@@ -3762,6 +4155,31 @@ function exportReport(): void {
       <button @click="rejectOpen = false">{{ t('common.cancel') }}</button>
     </div>
   </Modal>
+  <!-- 低分复盘弹框：确认问答摘要并填写处理说明，确认后标记已复盘并留审计 -->
+  <Modal v-if="lowHandleOpen && lowHandleItem" @close="lowHandleOpen = false">
+    <b>{{ t('admin.low.handleTitle') }}</b>
+    <p style="margin: 10px 0">
+      {{ lowHandleItem.user.name }} · {{ t('admin.low.scoreValue', { score: lowHandleItem.score }) }}
+    </p>
+    <p class="muted">{{ lowHandleItem.question }}</p>
+    <p class="muted">{{ lowHandleItem.answer }}</p>
+    <p v-if="lowHandleItem.feedback" class="muted">{{ lowHandleItem.feedback }}</p>
+    <label class="flab">{{ t('admin.low.handleNoteLabel') }}</label>
+    <textarea
+      v-model="lowHandleNote"
+      rows="3"
+      maxlength="500"
+      :placeholder="t('admin.low.handleNotePlaceholder')"
+    />
+    <div class="modalBtns">
+      <button class="primary" :disabled="lowHandling" @click="confirmLowHandle">
+        {{ lowHandling ? t('admin.low.handling') : t('admin.low.handleConfirm') }}
+      </button>
+      <button :disabled="lowHandling" @click="lowHandleOpen = false">
+        {{ t('common.cancel') }}
+      </button>
+    </div>
+  </Modal>
   <!-- 添加/编辑企业模型弹框：共用 ModelFormModal（无协议选择，Key 留空不改，含真实测试连通） -->
   <ModelFormModal
     v-if="adminModelOpen"
@@ -3913,6 +4331,25 @@ function exportReport(): void {
   min-width: 128px;
   // 英文长文案按钮收窄左右内边距，保证完整落在操作列内
   padding: 8px 12px;
+}
+// 用量总览卡片行：六张指标卡横排折行，窄窗口自动换行不溢出
+.statsCards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px;
+  margin-bottom: 8px;
+}
+// 单张指标卡：白底细边框与既有卡片口径一致，数字大字加粗
+.statsCard {
+  background: #fff;
+  border: 1px solid #eef0f3;
+  border-radius: 10px;
+  padding: 14px;
+  b {
+    display: block;
+    margin-top: 6px;
+    font-size: 22px;
+  }
 }
 // 低分回答表：操作按钮折行时上下留一点间距，不贴在一起
 .lowTable td:last-child button {

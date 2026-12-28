@@ -1,7 +1,8 @@
 """聊天附件分类与文本提取（chat.attachments）。
 
-第一版文本、Markdown、代码和脚本提取文本后分析；图片、
-Office、PDF 上传展示并明确暂未解析；可执行文件隔离存放，
+文本、Markdown、代码和脚本提取文本后分析；图片经视觉
+模型多模态分析；Office、PDF 上传后待 MinerU 解析（发送时
+同步解析回填，只供本会话、不自动入库）；可执行文件隔离，
 只作静态文本解读，绝不执行、绝不调用系统解释器。本模块
 只读字节做分类与提取，不落库、不执行任何附件内容；
 隔离判定同时复用知识库域业务层公开接口防改后缀。
@@ -28,13 +29,13 @@ CODE_EXTENSIONS = {
     "sh", "bash", "zsh", "ps1", "bat", "cmd", "sql", "html", "css",
     "scss", "less",
 }
-# 图片扩展名集合：第一版暂未解析
+# 图片扩展名集合：视觉模型可分析（bmp/ico/svg 除外见下）
 IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico"}
-# Office 扩展名集合：第一版暂未解析
+# Office 扩展名集合：发送时经 MinerU 解析
 OFFICE_EXTENSIONS = {
     "doc", "docx", "ppt", "pptx", "xls", "xlsx", "odt", "odp", "ods",
 }
-# PDF 扩展名集合：第一版暂未解析
+# PDF 扩展名集合：发送时经 MinerU 解析
 PDF_EXTENSIONS = {"pdf"}
 # 二进制可执行扩展名集合：隔离且只静态解读
 EXECUTABLE_EXTENSIONS = {
@@ -52,7 +53,7 @@ class AttachmentAnalysis:
     category: str
     # 解析状态：ready/not_parsed/failed
     parse_status: str
-    # 分析方式：text/static_text/none
+    # 分析方式：text/static_text/vision/mineru/none
     analysis_mode: str
     # 提取文本，无可分析文本时为空字符串
     extracted_text: str
@@ -186,8 +187,9 @@ def analyze_attachment(
 
     入参：filename 文件名、client_mime_type 客户端 MIME、
     data 原始字节、max_chars 提取上限、quarantined 隔离标记。
-    返回值：AttachmentAnalysis。图片、Office、PDF 明确
-    not_parsed；可执行只 static_text；脚本归 code 且静态分析。
+    返回值：AttachmentAnalysis。图片 ready+vision 待视觉
+    分析；Office、PDF pending_parse+mineru 待发送时解析；
+    可执行只 static_text；脚本归 code 且静态分析。
     """
     # 扩展名小写不带点
     extension = file_extension(filename)
@@ -218,31 +220,51 @@ def analyze_attachment(
             ),
             mime_type=mime_type,
         )
-    # 图片第一版暂未解析，不假装看懂
+    # 图片经视觉模型分析：常见位图 ready+vision，发送时以
+    # 多模态消息送模型；svg 是文本标记走文本提取；bmp/ico
+    # 视觉模型普遍不支持，明确暂未解析不假装看懂
     if extension in IMAGE_EXTENSIONS or mime_type.startswith("image/"):
+        if extension in ("png", "jpg", "jpeg", "gif", "webp"):
+            return AttachmentAnalysis(
+                category="image", parse_status="ready",
+                analysis_mode="vision", extracted_text="",
+                truncated=False, parse_error_code="",
+                parse_error_message="", mime_type=mime_type,
+            )
+        if extension == "svg":
+            # SVG 文本解码后静态分析标记结构
+            decoded_svg = decode_text(data)
+            if decoded_svg is not None:
+                return AttachmentAnalysis(
+                    category="image", parse_status="ready",
+                    analysis_mode="static_text",
+                    extracted_text=decoded_svg[:max_chars],
+                    truncated=len(decoded_svg) > max_chars,
+                    parse_error_code="", parse_error_message="",
+                    mime_type=mime_type,
+                )
         return AttachmentAnalysis(
             category="image", parse_status="not_parsed",
             analysis_mode="none", extracted_text="", truncated=False,
-            parse_error_code="IMAGE_NOT_PARSED",
-            parse_error_message="图片附件第一版暂未解析，暂不能分析图片内容。",
+            parse_error_code="IMAGE_FORMAT_UNSUPPORTED",
+            parse_error_message="该图片格式暂不支持视觉分析，请转成 PNG/JPG/WebP 后重新上传。",
             mime_type=mime_type,
         )
-    # Office 第一版暂未解析
+    # Office 待 MinerU 解析：上传只登记，发送时同步解析
+    # 回填 extracted_text，只供本会话、不自动入库
     if extension in OFFICE_EXTENSIONS:
         return AttachmentAnalysis(
-            category="office", parse_status="not_parsed",
-            analysis_mode="none", extracted_text="", truncated=False,
-            parse_error_code="OFFICE_NOT_PARSED",
-            parse_error_message="Office 附件第一版暂未解析，暂不能分析文档内容。",
+            category="office", parse_status="pending_parse",
+            analysis_mode="mineru", extracted_text="", truncated=False,
+            parse_error_code="", parse_error_message="",
             mime_type=mime_type,
         )
-    # PDF 第一版暂未解析
+    # PDF 待 MinerU 解析，同 Office 口径
     if extension in PDF_EXTENSIONS or mime_type == "application/pdf":
         return AttachmentAnalysis(
-            category="pdf", parse_status="not_parsed",
-            analysis_mode="none", extracted_text="", truncated=False,
-            parse_error_code="PDF_NOT_PARSED",
-            parse_error_message="PDF 附件第一版暂未解析，暂不能分析文档内容。",
+            category="pdf", parse_status="pending_parse",
+            analysis_mode="mineru", extracted_text="", truncated=False,
+            parse_error_code="", parse_error_message="",
             mime_type=mime_type,
         )
     # 文本与代码脚本提取文本；未知类型尝试文本解码
@@ -255,7 +277,7 @@ def analyze_attachment(
                 category="other", parse_status="not_parsed",
                 analysis_mode="none", extracted_text="", truncated=False,
                 parse_error_code="BINARY_NOT_PARSED",
-                parse_error_message="该附件不是可识别文本，第一版暂未解析。",
+                parse_error_message="该附件不是可识别文本，暂未解析。",
                 mime_type=mime_type,
             )
         # 类别：代码脚本归 code，其余文本归 text
@@ -276,6 +298,6 @@ def analyze_attachment(
         category="other", parse_status="not_parsed",
         analysis_mode="none", extracted_text="", truncated=False,
         parse_error_code="TYPE_NOT_PARSED",
-        parse_error_message="该附件类型第一版暂未解析。",
+        parse_error_message="该附件类型暂未解析。",
         mime_type=mime_type,
     )

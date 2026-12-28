@@ -93,6 +93,12 @@ class Settings(BaseSettings):
     chat_attachment_expire_hours: int = 24
     # 单个聊天附件提取文本最多保存字符数，超过标记截断
     chat_attachment_extracted_text_max_chars: int = 500000
+    # Office/PDF 附件经 MinerU 同步解析超时秒数，发送时等待上限
+    chat_attachment_parse_timeout_seconds: int = 600
+    # 图片附件视觉分析单图大小上限 MB，超过明确提示不送模型
+    chat_attachment_image_max_mb: int = 10
+    # 长附件会话内临时检索选块字符预算，超预算按问题选块
+    chat_attachment_retrieval_budget_chars: int = 24000
     # 聊天单次输入上下文默认预算 token 数，模型窗口更小时按比例收紧
     chat_context_budget_tokens: int = 32000
     # 上下文达到预算的触发压缩百分比，第一版默认 70

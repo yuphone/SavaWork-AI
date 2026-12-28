@@ -1150,14 +1150,14 @@ components:
         category:
           type: string
           enum: [text, code, image, office, pdf, executable, other]
-        # 解析状态：ready 可分析、pending_parse 待解析、not_parsed 第一版暂未解析、failed 解析失败。
+        # 解析状态：ready 可分析、pending_parse 待解析、not_parsed 暂未解析、failed 解析失败。
         parseStatus:
           type: string
           enum: [ready, pending_parse, not_parsed, failed]
-        # 分析方式：text 文本提取、static_text 静态文本解读、none 第一版不分析。
+        # 分析方式：text 文本提取、static_text 静态文本解读、vision 图片视觉、mineru Office/PDF 发送时解析、none 不分析。
         analysisMode:
           type: string
-          enum: [text, static_text, none]
+          enum: [text, static_text, vision, mineru, none]
         # 是否隔离：可执行文件为 true，只静态解读，绝不执行。
         quarantined:
           type: boolean

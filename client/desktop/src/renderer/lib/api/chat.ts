@@ -31,7 +31,7 @@ export type AttachmentCategory =
 /** 附件解析状态（契约 ChatAttachment.parseStatus）。 */
 export type AttachmentParseStatus = 'ready' | 'pending_parse' | 'not_parsed' | 'failed'
 /** 附件分析方式（契约 ChatAttachment.analysisMode）。 */
-export type AttachmentAnalysisMode = 'text' | 'static_text' | 'none'
+export type AttachmentAnalysisMode = 'text' | 'static_text' | 'vision' | 'mineru' | 'none'
 /** 本地权限档位（契约 SendMessageRequest.permissionMode）：第一版只记界面状态与审计。 */
 export type PermissionMode = 'readonly' | 'default' | 'full'
 /** 回答流事件类型（契约 StreamEvent.type）：固定七种。 */

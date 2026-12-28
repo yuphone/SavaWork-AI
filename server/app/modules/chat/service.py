@@ -72,6 +72,12 @@ from app.modules.models.service import (
     model_supports_deep_thinking,
     validate_saved_model_base_url,
 )
+# 聊天附件完善解析：MinerU 同步解析、表格结构化与临时检索
+from app.modules.chat.attachment_parse import (
+    parse_via_mineru,
+    select_relevant_chunks,
+    structure_table_text,
+)
 # 聊天附件分类与文本提取
 from app.modules.chat.attachments import (
     analyze_attachment,
@@ -1466,6 +1472,22 @@ async def list_messages(
     return MessageListOut(items=items, nextCursor=next_cursor, hasMore=has_more)
 
 
+
+def _attachment_analyzable(
+    # 附件行
+    attachment: ChatAttachment,
+) -> bool:
+    """判定附件是否可分析：文本、图片视觉或待 MinerU 解析。
+
+    入参：attachment 附件行。返回值：可分析为 True。
+    说明：图片无提取文本但走视觉多模态；Office/PDF
+    pending_parse 发送时同步解析，均不得按未解析拦截。
+    """
+    if attachment.extracted_text and attachment.extracted_text.strip():
+        return True
+    return attachment.analysis_mode in ("vision", "mineru")
+
+
 async def upload_attachment(
     # 数据库会话
     session: AsyncSession,
@@ -1488,8 +1510,8 @@ async def upload_attachment(
     original_name 文件名、client_mime_type 客户端 MIME、
     platform 来源端、ip 操作 IP。
     返回值：ChatAttachmentOut，未绑定 24 小时过期。
-    文本代码脚本提取文本，图片 Office PDF 暂未解析，
-    可执行隔离只静态解读绝不执行。
+    文本代码脚本提取文本，图片待视觉分析，Office/PDF
+    待 MinerU 解析（不自动入库），可执行隔离绝不执行。
     """
     # 首次改密门禁
     _ensure_can_use_chat(user)
@@ -2178,8 +2200,9 @@ async def send_message(
         )
     ).scalar_one_or_none()
     # 附件可分析判定：任一附件有提取文本
+    # 可分析：有提取文本、图片视觉或待 MinerU 解析均可
     has_analyzable = any(
-        attachment.extracted_text and attachment.extracted_text.strip()
+        _attachment_analyzable(attachment)
         for attachment, _ in attachment_rows
     ) or bool(reused_attachment_ids)
     # 五路语义意图路由：只发给企业已授权默认 embedding 模型
@@ -2911,6 +2934,8 @@ async def _run_generation(
             )
             # 附件文本片段
             attachment_parts: list[str] = []
+            # 图片附件 data URI 列表，无图片为空
+            attachment_images: list[str] = []
             if attachment_ids:
                 # 附件分析进度事件
                 event_id += 1
@@ -2929,24 +2954,128 @@ async def _run_generation(
                     )
                     .order_by(ChatAttachment.sort_order, ChatAttachment.created_at)
                 )
-                # 逐个拼附件数据段，截断与未解析明确标注
+                # 逐个处理附件：图片视觉、Office/PDF MinerU
+                # 解析回填、表格结构化、长文临时检索选块
                 for attachment, file_record in attachment_result.all():
                     # 文件名与类别
                     header = (
                         f"附件《{file_record.original_name or ''}》"
                         f"（类别 {attachment.category}）"
                     )
-                    if attachment.extracted_text and attachment.extracted_text.strip():
-                        # 截断提示
-                        truncated_note = (
-                            "\n[提取文本已截断，只分析前一部分]"
-                            if attachment.extracted_text_truncated else ""
+                    # 图片视觉：读原图组 data URI，超限明示
+                    if attachment.analysis_mode == "vision":
+                        # 单图大小上限字节
+                        image_max = max(
+                            1, settings.chat_attachment_image_max_mb
+                        ) * 1024 * 1024
+                        if (file_record.size_bytes or 0) > image_max:
+                            attachment_parts.append(
+                                header + "\n[图片超过视觉分析上限 "
+                                f"{settings.chat_attachment_image_max_mb}MB，"
+                                "本次未分析图片内容]"
+                            )
+                            continue
+                        try:
+                            # 读图片原字节
+                            image_data = Path(
+                                local_path(file_record.storage_key)
+                            ).read_bytes()
+                        except OSError:
+                            attachment_parts.append(
+                                header + "\n[图片文件读取失败，"
+                                "本次未分析图片内容]"
+                            )
+                            continue
+                        # base64 编码进 data URI
+                        encoded = base64.b64encode(image_data).decode("ascii")
+                        attachment_images.append(
+                            f"data:{file_record.mime_type or 'image/png'}"
+                            f";base64,{encoded}"
                         )
                         attachment_parts.append(
-                            header + truncated_note + "\n"
-                            + attachment.extracted_text
+                            header + "\n[图片已随本消息发送，请结合"
+                            "图中可见内容回答]"
                         )
-                    else:
+                        continue
+                    # Office/PDF 待解析：同步调 MinerU，结果只
+                    # 回填本附件供本会话使用，不自动入库
+                    if (
+                        attachment.analysis_mode == "mineru"
+                        and not (
+                            attachment.extracted_text
+                            and attachment.extracted_text.strip()
+                        )
+                    ):
+                        try:
+                            # 读原文件字节送解析服务
+                            file_data = Path(
+                                local_path(file_record.storage_key)
+                            ).read_bytes()
+                        except OSError:
+                            file_data = b""
+                        if file_data:
+                            # 同步解析等待完成
+                            parsed = await parse_via_mineru(
+                                file_record.original_name or "unnamed",
+                                file_data,
+                                file_record.mime_type
+                                or "application/octet-stream",
+                            )
+                        else:
+                            parsed = None
+                        if parsed is not None and parsed.ok:
+                            # 解析 Markdown 回填附件，后续追问复用
+                            max_chars = max(
+                                1,
+                                settings.chat_attachment_extracted_text_max_chars,
+                            )
+                            attachment.extracted_text = parsed.markdown[:max_chars]
+                            attachment.extracted_text_chars = len(
+                                attachment.extracted_text
+                            )
+                            attachment.extracted_text_truncated = (
+                                1 if len(parsed.markdown) > max_chars else 0
+                            )
+                            attachment.parse_status = "ready"
+                            attachment.parse_error_code = None
+                            attachment.parse_error_message = None
+                            attachment.updated_at = _now()
+                            await session.commit()
+                        else:
+                            # 解析失败明示并落状态，不假装看懂
+                            attachment.parse_status = "failed"
+                            attachment.parse_error_code = (
+                                parsed.error_code if parsed else "FILE_READ_FAILED"
+                            )
+                            attachment.parse_error_message = (
+                                parsed.error_message if parsed
+                                else "附件文件读取失败，暂未解析。"
+                            )
+                            attachment.updated_at = _now()
+                            await session.commit()
+                    if attachment.extracted_text and attachment.extracted_text.strip():
+                        # 表格结构化：CSV/TSV 转 Markdown 表格
+                        body_text = structure_table_text(
+                            file_record.original_name or "",
+                            attachment.extracted_text,
+                        )
+                        # 会话内临时检索：长附件按问题选块，
+                        # 不只截头部；短附件全文使用
+                        body_text, partial = select_relevant_chunks(
+                            context["content"], body_text,
+                            max(1000, settings.chat_attachment_retrieval_budget_chars),
+                        )
+                        # 截断与选块提示
+                        notes = ""
+                        if attachment.extracted_text_truncated:
+                            notes += "\n[提取文本已截断，只分析前一部分]"
+                        if partial:
+                            notes += (
+                                "\n[附件较长，已按问题在会话内临时"
+                                "检索相关片段，未自动入库]"
+                            )
+                        attachment_parts.append(header + notes + "\n" + body_text)
+                    elif attachment.analysis_mode != "vision":
                         # 未解析明确标注，不假装看懂
                         attachment_parts.append(
                             header + "\n[暂未解析出可分析文本："
@@ -3206,12 +3335,27 @@ async def _run_generation(
                 general_disclaimer=decision.general_disclaimer,
                 knowledge_text=knowledge_text,
                 web_text=web_text,
+                attachment_images=attachment_images,
             )
             # 输入 token 估算兜底
-            estimated_input_tokens = sum(
-                estimate_tokens(str(item.get("content") or ""))
-                for item in model_messages
-            )
+            # 输入 token 估算：多模态只算文本段，图片按张估算，
+            # 不把 base64 长串当文本计数
+            estimated_input_tokens = 0
+            for item in model_messages:
+                content_value = item.get("content")
+                if isinstance(content_value, list):
+                    for part in content_value:
+                        if isinstance(part, dict) and part.get("type") == "text":
+                            estimated_input_tokens += estimate_tokens(
+                                str(part.get("text") or "")
+                            )
+                        elif isinstance(part, dict):
+                            # 每张图片固定估算视觉 token
+                            estimated_input_tokens += 1000
+                else:
+                    estimated_input_tokens += estimate_tokens(
+                        str(content_value or "")
+                    )
         # 确定性无依据回答：不调用大模型，直接落完成终态
         if deterministic_content:
             event_id += 1
@@ -3891,8 +4035,7 @@ async def regenerate_message(
     original_attachments = list(attachment_result.scalars().all())
     attachment_ids = [item.id for item in original_attachments]
     has_analyzable = any(
-        item.extracted_text and item.extracted_text.strip()
-        for item in original_attachments
+        _attachment_analyzable(item) for item in original_attachments
     )
     # 重新语义路由原问题，确认承接沿用原选项不重复调用
     decision, semantic_result = await _route_with_semantic(
@@ -4103,7 +4246,7 @@ async def edit_message(
     )
     # 路由修改后问题
     has_analyzable = any(
-        attachment.extracted_text and attachment.extracted_text.strip()
+        _attachment_analyzable(attachment)
         for attachment, _ in attachment_rows
     )
     decision, semantic_result = await _route_with_semantic(

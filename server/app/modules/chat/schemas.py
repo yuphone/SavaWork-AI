@@ -43,7 +43,7 @@ AttachmentCategory = Literal[
 # 附件解析状态枚举
 AttachmentParseStatus = Literal["ready", "pending_parse", "not_parsed", "failed"]
 # 附件分析方式枚举
-AttachmentAnalysisMode = Literal["text", "static_text", "none"]
+AttachmentAnalysisMode = Literal["text", "static_text", "vision", "mineru", "none"]
 # 本地权限档位枚举，第一版只记状态与审计
 PermissionMode = Literal["readonly", "default", "full"]
 # SSE 事件类型枚举，固定七种

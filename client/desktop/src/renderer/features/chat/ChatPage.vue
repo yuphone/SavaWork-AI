@@ -228,6 +228,8 @@ function attachmentStatus(attachment: ChatAttachment): string {
   else if (attachment.parseStatus === 'not_parsed') parts.push(t('chat.attachmentNotParsed'))
   else parts.push(t('chat.attachmentFailed'))
   if (attachment.analysisMode === 'static_text') parts.push(t('chat.attachmentStaticText'))
+  if (attachment.analysisMode === 'vision') parts.push(t('chat.attachmentVision'))
+  if (attachment.analysisMode === 'mineru') parts.push(t('chat.attachmentMineru'))
   if (attachment.extractedTextTruncated) parts.push(t('chat.attachmentTruncated'))
   if (attachment.parseMessage) parts.push(attachment.parseMessage)
   return parts.join(' · ')

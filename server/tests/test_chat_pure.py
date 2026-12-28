@@ -399,12 +399,15 @@ class AttachmentTest(unittest.TestCase):
         self.assertEqual(script.category, "code")
         self.assertEqual(script.analysis_mode, "static_text")
 
-    def test_image_office_pdf_not_parsed(self) -> None:
-        """图片 Office PDF 明确暂未解析。"""
-        for name in ("a.png", "a.docx", "a.pdf"):
+    def test_image_office_pdf_enhanced(self) -> None:
+        """图片视觉可分析，Office/PDF 待 MinerU 解析。"""
+        image = analyze_attachment("a.png", None, b"data", 500000, False)
+        self.assertEqual(image.parse_status, "ready")
+        self.assertEqual(image.analysis_mode, "vision")
+        for name in ("a.docx", "a.pdf"):
             result = analyze_attachment(name, None, b"data", 500000, False)
-            self.assertEqual(result.parse_status, "not_parsed")
-            self.assertEqual(result.analysis_mode, "none")
+            self.assertEqual(result.parse_status, "pending_parse")
+            self.assertEqual(result.analysis_mode, "mineru")
 
     def test_executable_static_strings_and_truncation(self) -> None:
         """可执行只静态提取字符串，超长截断标记。"""

@@ -204,8 +204,8 @@ class ChatAttachment(Base):
     """聊天附件表模型，对应 chat_attachments 表：先上传后绑定。
 
     上传时 conversation_id 与 message_id 为空，发送时在同一事务
-    绑定。文本、代码和脚本提取文本；图片、Office、PDF 第一版
-    暂未解析；可执行文件隔离且只静态文本解读，绝不执行。
+    绑定。文本、代码和脚本提取文本；图片视觉分析；Office、PDF
+    发送时 MinerU 解析回填不自动入库；可执行隔离绝不执行。
     提取文本只供服务端组装上下文，不通过附件接口下发。
     """
 
@@ -225,7 +225,7 @@ class ChatAttachment(Base):
     category: Mapped[str] = mapped_column(String(32), nullable=False, default="other")
     # 解析状态：ready/pending_parse/not_parsed/failed
     parse_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending_parse")
-    # 分析方式：text 文本提取/static_text 静态文本解读/none 不分析
+    # 分析方式：text/static_text/vision 图片视觉/mineru 解析/none
     analysis_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="none")
     # 附件提取文本，只供服务端组装上下文，不下发客户端
     extracted_text: Mapped[str | None] = mapped_column(LongText, nullable=True)

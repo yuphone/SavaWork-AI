@@ -369,6 +369,23 @@ VOICE_USER_CONCURRENCY=1
 - `Cannot assign requested address`（绑 10.66.0.2 失败）：
   WireGuard 没起、wg0 无此 IP。先恢复 wg0 再
   `systemctl restart savawork-asr`，禁止改绑 0.0.0.0 绕过。
+- 主服务日志 `POST /api/v1/voice/transcriptions 400`：先看
+  桌面端 multipart 字段名。契约与后端固定为 `file`，前端曾
+  误写 `audio` 致 2026-12-28 真机转写 400（录音根本没到
+  ASR 服务）；已改 `client/desktop/src/renderer/lib/api/voice.ts`
+  为 `file` 并加测试断言无 `audio` 字段。字段名无误仍 400
+  再查录音为空、格式魔数、超大小/超 120 秒。
+- 健康检查与模型列表通、首次转写 ASR 返回 503（主服务
+  502）、健康检查 `modelLoaded:false`：模型懒加载失败，
+  先看 `journalctl -u savawork-asr` 的「语音转写失败」
+  堆栈。2026-12-28 真机根因为代码字段名写错：
+  `voice-service/app/engine.py` 引用不存在的
+  `asr_model_dir_cache_dir`（配置字段为
+  `asr_model_cache_dir`），首次加载必抛 AttributeError
+  被入口转 503，与 Key、权重、显存无关；已修复并加
+  懒加载回归测试。拉新代码后 `systemctl restart
+  savawork-asr` 再录音验证，成功后 `modelLoaded:true`。
+  堆栈若为权重缺失/CUDA 库/显存不足，按本节对应条目处置。
 - 健康检查通但转写 401：Key 不一致。核对 GPU 机
   `/etc/savawork-asr.env` 与模型登记里填的是同一串，
   改完重启语音服务、重新连通测试。

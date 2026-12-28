@@ -161,7 +161,7 @@ def _load_model():
             settings.asr_model_dir,
             device=settings.asr_device,
             compute_type=settings.asr_compute_type,
-            download_root=settings.asr_model_dir_cache_dir or None,
+            download_root=settings.asr_model_cache_dir or None,
             local_files_only=settings.asr_local_files_only,
         )
         # 加载完成日志

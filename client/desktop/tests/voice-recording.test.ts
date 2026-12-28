@@ -1,7 +1,7 @@
 /**
  * 语音录音前端测试：钉死录音纯逻辑与转写接口口径——
  * 120 秒上限、webm/opus 优先编码、时长 m:ss 展示、转写追加回填不覆盖已有文字、
- * 上传 POST /voice/transcriptions 的 multipart 字段名为 audio 且文件名随格式，
+ * 上传 POST /voice/transcriptions 的 multipart 字段名为 file（契约口径）且文件名随格式，
  * 响应缺 text 时明确抛错不假装成功。接口层以 mock 替身注入，不发真实请求。
  */
 import { describe, expect, it, vi } from 'vitest'
@@ -91,7 +91,7 @@ describe('语音录音纯逻辑', () => {
 })
 
 describe('transcribeVoice 转写接口', () => {
-  it('以 multipart 字段 audio 上传到 /voice/transcriptions，文件名随格式', async () => {
+  it('以 multipart 字段 file 上传到 /voice/transcriptions，文件名随格式', async () => {
     api.calls = []
     api.response = { text: '你好', language: 'zh', durationSeconds: 3 }
     /** audio：模拟 webm/opus 录音 Blob。 */
@@ -104,11 +104,12 @@ describe('transcribeVoice 转写接口', () => {
     expect(api.calls).toHaveLength(1)
     expect(api.calls[0].path).toBe('/voice/transcriptions')
     expect(api.calls[0].init?.method).toBe('POST')
-    /** form：实际发送的 multipart 表单，字段名必须为 audio。 */
+    /** form：实际发送的 multipart 表单，字段名必须为 file（曾误写 audio 致服务端 400）。 */
     const form = api.calls[0].init?.body as FormData
     expect(form).toBeInstanceOf(FormData)
-    /** sent：表单中 audio 字段的文件，文件名应为 voice.webm。 */
-    const sent = form.get('audio') as File
+    expect(form.get('audio')).toBeNull()
+    /** sent：表单中 file 字段的文件，文件名应为 voice.webm。 */
+    const sent = form.get('file') as File
     expect(sent).toBeInstanceOf(File)
     expect(sent.name).toBe('voice.webm')
   })

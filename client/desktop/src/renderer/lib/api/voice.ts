@@ -1,7 +1,7 @@
 /**
  * 语音转写 API 封装：聊天输入框录音上传转写。
  *
- * 接口 POST /api/v1/voice/transcriptions，multipart 字段名固定为 audio，
+ * 接口 POST /api/v1/voice/transcriptions，multipart 字段名固定为 file（与契约、后端一致），
  * 响应 { text, language, durationSeconds }；语言由服务端自动识别，
  * 前端不传语言参数。录音只用于本次转写，服务端转写后删除（界面提示口径）。
  * 统一经 apiFetch 发出（自动带 access 令牌与 X-Client-Platform 来源端标记，
@@ -31,9 +31,9 @@ export interface VoiceTranscription {
  *         响应缺 text 字段时抛 ApiError 明确报转写结果异常，不假装成功。
  */
 export async function transcribeVoice(audio: Blob): Promise<VoiceTranscription> {
-  /** form：multipart 表单，契约字段名固定为 audio，带文件名供服务端判格式。 */
+  /** form：multipart 表单，契约字段名固定为 file，带文件名供服务端判格式。 */
   const form = new FormData()
-  form.append('audio', audio, voiceFileName(audio.type))
+  form.append('file', audio, voiceFileName(audio.type))
   /** result：服务端转写响应，先校验 text 为字符串再交给调用方回填。 */
   const result = await apiFetch<VoiceTranscription>('/voice/transcriptions', {
     method: 'POST',

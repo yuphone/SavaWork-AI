@@ -57,6 +57,11 @@ from app.modules.plugins import service as plugin_service
 from app.modules.plugins.builtin import BUILTIN_SKILLS
 from app.modules.plugins.mcp_client import McpCallResult, McpClient, McpTool
 from app.modules.plugins.models import Plugin, UserPlugin
+# 技能已注入时移除 apply 工具的编排纯逻辑
+from app.modules.plugins.orchestration import (
+    _ToolEntry,
+    _drop_applied_skill_tools,
+)
 from app.modules.plugins.oauth import (
     build_authorization_url,
     code_challenge_s256,
@@ -651,6 +656,48 @@ class ChatToolRouteTest(unittest.TestCase):
             semantic_status="available", tool_available=False,
         )
         self.assertEqual(unavailable.action, "unavailable")
+
+
+class AppliedSkillToolTest(unittest.TestCase):
+    """已注入技能不再呈现 apply 工具，防反复调用耗轮次。"""
+
+    def test_drop_applied_skill_apply_keep_run_and_mcp(self):
+        """周报技能已注入时只移除其 apply，脚本与 MCP 保留。"""
+        # 三个工具条目：技能 apply、技能脚本、MCP 只读
+        entries = {
+            "skill_apply_1": _ToolEntry(
+                function_name="skill_apply_1",
+                plugin_id="plg_weekly", plugin_name="周报生成",
+                tool_name="apply_skill", kind="skill_apply",
+                risk_level="read",
+            ),
+            "skill_run_1": _ToolEntry(
+                function_name="skill_run_1",
+                plugin_id="plg_weekly", plugin_name="周报生成",
+                tool_name="run_skill_script", kind="skill_run",
+                risk_level="high",
+            ),
+            "mcp_2_query": _ToolEntry(
+                function_name="mcp_2_query",
+                plugin_id="plg_mcp", plugin_name="连接器",
+                tool_name="query", kind="mcp",
+                risk_level="read",
+            ),
+        }
+        # 与条目对应的工具定义
+        tool_defs = [
+            {"type": "function", "function": {"name": name}}
+            for name in entries
+        ]
+        kept = _drop_applied_skill_tools(
+            tool_defs, entries, {"plg_weekly"}
+        )
+        # 只剩脚本与 MCP，apply 条目同步移除
+        self.assertEqual(
+            [item["function"]["name"] for item in kept],
+            ["skill_run_1", "mcp_2_query"],
+        )
+        self.assertNotIn("skill_apply_1", entries)
 
 
 if __name__ == "__main__":

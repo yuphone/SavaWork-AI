@@ -178,6 +178,43 @@ async def _semantic_skill_matches(
     return scored[:3]
 
 
+def _drop_applied_skill_tools(
+    # OpenAI tools 定义列表
+    tool_defs: list[dict],
+    # 工具条目映射，函数名到条目
+    entries: dict[str, _ToolEntry],
+    # 已注入说明的技能插件 ID 集合
+    injected_ids: set[str],
+) -> list[dict]:
+    """移除已注入技能的 apply 虚拟工具，防反复调用耗轮次。
+
+    入参：tool_defs 工具定义、entries 条目映射、
+    injected_ids 已注入技能 ID。返回值：过滤后工具定义，
+    entries 同步移除对应条目。技能说明已注入系统提示
+    视为已应用，再呈现 apply 工具会让小模型反复调用
+    同一技能、耗尽编排轮次仍不给最终回答（2026-12-28
+    周报技能实测教训）；技能脚本 run 工具保留。
+    """
+    # 待移除函数名：已注入技能的 apply 条目
+    removed_names = {
+        name
+        for name, entry in entries.items()
+        if entry.kind == "skill_apply"
+        and entry.plugin_id in injected_ids
+    }
+    # 无可移除直接原样返回
+    if not removed_names:
+        return tool_defs
+    # 条目映射同步移除，模型幻觉调用也找不到
+    for name in removed_names:
+        entries.pop(name, None)
+    # 工具定义过滤掉已应用技能
+    return [
+        item for item in tool_defs
+        if item["function"]["name"] not in removed_names
+    ]
+
+
 async def run_tool_orchestration(
     # 数据库会话
     session: AsyncSession,
@@ -355,6 +392,11 @@ async def run_tool_orchestration(
         if plugin.id not in seen_ids:
             seen_ids.add(plugin.id)
             inject_plugins.append(plugin)
+    # 已注入技能视为已应用，移除其 apply 虚拟工具，
+    # 防模型反复调用同一技能耗尽轮次不给最终回答
+    tool_defs = _drop_applied_skill_tools(
+        tool_defs, entries, seen_ids
+    )
     # 编排消息副本，系统提示追加工具规则与技能说明
     messages = [dict(item) for item in model_messages]
     tool_rules = (
@@ -377,11 +419,35 @@ async def run_tool_orchestration(
     messages.append({"role": "system", "content": tool_rules})
     # 编排轮次封顶
     max_rounds = max(1, get_settings().plugin_tool_max_rounds)
-    # 工具调用展示与用量
-    shown_calls: list[dict] = []
+    # 工具调用展示与用量，已注入技能记为已应用一步
+    shown_calls: list[dict] = [
+        {
+            "pluginName": plugin.name,
+            "toolName": "apply_skill",
+            "status": "succeeded",
+            "summary": f"已应用技能「{plugin.name}」",
+        }
+        for plugin in inject_plugins
+    ]
     usage: dict | None = None
     # 是否已回落 JSON 选工具
     json_fallback = False
+    # 已执行调用签名集合，相同调用不重复执行防打转
+    seen_call_signatures: set[str] = set()
+    # 只剩已注入技能、无其他工具时直接按技能说明生成，
+    # 不再让模型选工具，避免反复应用同一技能
+    if not tool_defs:
+        text, final_usage = await collect_model_text(
+            model, validated_url, api_key, messages
+        )
+        # 模型若仍按 JSON 回落格式输出，提取 answer 正文
+        final_text = text
+        if text.strip().startswith(("{", "```")):
+            final_text = parse_json_tool_selection(text).text or text
+        return OrchestrationOutcome(
+            text=final_text, tool_calls=shown_calls,
+            usage=final_usage,
+        )
     for _round in range(max_rounds):
         # 模型选工具一轮
         if json_fallback:
@@ -420,6 +486,41 @@ async def run_tool_orchestration(
                     "content": f"工具 {request.name} 不存在，请改用已提供的工具。",
                 })
                 continue
+            # 相同调用防打转：同工具同参数不重复执行，
+            # 移除该工具并要求模型基于已有结果直接回答
+            signature = request.name + json.dumps(
+                request.arguments, ensure_ascii=False, sort_keys=True
+            )
+            if signature in seen_call_signatures:
+                tool_defs = [
+                    item for item in tool_defs
+                    if item["function"]["name"] != request.name
+                ]
+                messages.append({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": request.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": request.name,
+                            "arguments": json.dumps(
+                                request.arguments,
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }],
+                })
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": request.call_id,
+                    "content": (
+                        "相同调用已执行过，不要重复调用。"
+                        "请基于已有结果直接给出最终回答。"
+                    ),
+                })
+                continue
+            seen_call_signatures.add(signature)
             # 进度回调
             if on_progress is not None:
                 await on_progress(
@@ -515,7 +616,35 @@ async def run_tool_orchestration(
                     + result_text
                 ),
             })
-    # 轮次用尽明示，不无限循环
+    # 轮次用尽不无限循环，也不停在半路：强制无工具
+    # 生成最终回答，基于已注入技能与已返回结果交付
+    try:
+        text, final_usage = await collect_model_text(
+            model, validated_url, api_key,
+            messages + [{
+                "role": "system",
+                "content": (
+                    "工具调用轮次已用完，不要再调用任何工具。"
+                    "请基于已注入的技能说明与已返回的工具结果"
+                    "直接给出最终回答；未实际执行的外部动作"
+                    "不得声称已执行，缺失信息用【待确认】占位。"
+                    "只输出最终回答正文，不要输出 JSON。"
+                ),
+            }],
+        )
+        # 模型若仍按 JSON 回落格式输出，提取 answer 正文
+        final_text = text
+        if text.strip().startswith(("{", "```")):
+            final_text = parse_json_tool_selection(text).text or text
+        if final_text.strip():
+            return OrchestrationOutcome(
+                text=final_text, tool_calls=shown_calls,
+                usage=final_usage or usage,
+            )
+    except Exception:
+        # 最终生成失败只记类别，下面明示轮次上限
+        logger.warning("plugin orchestration final answer failed")
+    # 最终生成也失败时明示，不冒充交付
     return OrchestrationOutcome(
         text=(
             "工具调用轮次已达上限，本次先停在这里。"

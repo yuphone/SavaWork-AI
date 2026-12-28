@@ -2757,6 +2757,200 @@ def validate_graph_extraction(
     return entities, relations
 
 
+# 型号类词形：字母与数字混排（如 1212C、S7-1200、Q06HCPU），
+# 短元素含此类词形可能是实体，不按短文本跳过
+_GRAPH_MODEL_TOKEN_RE = re.compile(
+    r"(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9][A-Za-z0-9\-/]{2,}"
+)
+# 全大写缩略词（如 PROFINET、CC-Link 中的大写段），短元素实体信号
+_GRAPH_ACRONYM_RE = re.compile(r"[A-Z]{3,}")
+
+
+def graph_skip_reason(
+    # 元素抽取文本
+    text: str,
+    # 元素类型：heading/text/table/image/formula/list
+    element_type: str,
+    # 有意义字符下限，少于此值且无实体信号才跳过
+    min_chars: int = 12,
+) -> str | None:
+    """判断无实体短元素是否跳过抽取直接标记完成。
+
+    入参：text 文本、element_type 类型、min_chars 下限。
+    返回值：跳过原因字符串（empty/no_meaningful/too_short），
+    不跳过返回 None。口径保守宁可多抽不可漏实体：空文本、
+    纯符号页码、过短且无型号词形与大写缩略词才跳过；标题
+    元素不按长度跳过（章节名本身常是概念实体，合并后成本
+    可忽略）；表格图片有摘要图注时文本通常不短，同样适用。
+    跳过不等于丢弃：调用方仍写空图清旧边并标记 done。
+    """
+    # 去空白后为空：无内容可抽
+    stripped = (text or "").strip()
+    if not stripped:
+        return "empty"
+    # 有意义字符：汉字、字母、数字；纯标点符号分隔线无实体
+    meaningful = re.findall(r"[一-鿿A-Za-z0-9]", stripped)
+    if not meaningful:
+        return "no_meaningful"
+    # 纯数字加标点（页码、序号、尺寸碎片）无实体
+    if not re.search(r"[一-鿿A-Za-z]", stripped):
+        return "no_meaningful"
+    # 标题不按长度跳过
+    if element_type == "heading":
+        return None
+    # 过短且无型号词形、无大写缩略词：注意/警告类标签碎片
+    if len(meaningful) < max(1, min_chars):
+        if _GRAPH_MODEL_TOKEN_RE.search(stripped):
+            return None
+        if _GRAPH_ACRONYM_RE.search(stripped):
+            return None
+        return "too_short"
+    return None
+
+
+def build_graph_chunks(
+    # 待抽取条目：每条含 element 元素对象与 text 抽取文本
+    entries: list[dict],
+    # 合并块文本上限字符
+    max_chars: int = 6000,
+    # 合并块最多元素数
+    max_elements: int = 20,
+) -> list[list[dict]]:
+    """同资料相邻元素合并成抽取块，一次模型调用抽多元素。
+
+    入参：entries 按资料与顺序号排好的条目、块上限。
+    返回值：块列表，每块为条目列表。只合并同一资料同一
+    版本的相邻元素，跨资料不合并防权限与归属串扰；单元素
+    超长拆成多片分属不同块（条目带 piece 序号），调用方
+    按元素汇总各片结果后一次写图，不截断丢内容。
+    """
+    # 块上限钳制防配置误填
+    max_chars = max(500, max_chars)
+    max_elements = max(1, max_elements)
+    chunks: list[list[dict]] = []
+    # 当前块与当前块字符数
+    current: list[dict] = []
+    current_chars = 0
+
+    def _flush() -> None:
+        """收尾当前块。"""
+        nonlocal current, current_chars
+        if current:
+            chunks.append(current)
+        current = []
+        current_chars = 0
+
+    for entry in entries:
+        # 元素对象与文本
+        element = entry["element"]
+        text = entry["text"] or ""
+        # 超长元素拆片：每片独立成块，汇总时按元素合并
+        if len(text) > max_chars:
+            _flush()
+            for piece_index, start in enumerate(
+                range(0, len(text), max_chars)
+            ):
+                chunks.append([{
+                    "element": element,
+                    "text": text[start:start + max_chars],
+                    "piece": piece_index,
+                }])
+            continue
+        # 跨资料或跨版本先收尾，绝不跨资料合并
+        if current:
+            first = current[0]["element"]
+            if (
+                first.document_id != element.document_id
+                or first.document_version_id
+                != element.document_version_id
+            ):
+                _flush()
+        # 块满（字符或元素数）先收尾
+        if current and (
+            current_chars + len(text) > max_chars
+            or len(current) >= max_elements
+        ):
+            _flush()
+        current.append(
+            {"element": element, "text": text, "piece": 0}
+        )
+        current_chars += len(text)
+    _flush()
+    return chunks
+
+
+def attribute_graph_extraction(
+    # 校验后实体列表
+    entities: list[dict],
+    # 校验后关系列表
+    relations: list[dict],
+    # 本块条目：element 与 text
+    entries: list[dict],
+) -> dict[str, tuple[list[dict], list[dict]]]:
+    """把合并块抽取结果按原文出现位置归属到具体元素。
+
+    入参：entities、relations、entries。
+    返回值：元素标识到 (实体列表, 关系列表) 的字典，块内
+    每元素都有键。实体归属到名称或别名实际出现的每个元素
+    （提及边准确，不整块乱挂）；关系归属到证据所在元素，
+    证据跨元素时退到主体客体同现元素，再退主体所在元素，
+    只挂一处防重复边。名称只出现在章节路径等块外文本的
+    实体无归属直接丢弃，宁可漏不可串。
+    """
+    # 每元素结果与去重集合
+    result: dict[str, tuple[list[dict], list[dict]]] = {
+        entry["element"].id: ([], []) for entry in entries
+    }
+    seen_entities: dict[str, set] = {
+        entry["element"].id: set() for entry in entries
+    }
+    seen_relations: dict[str, set] = {
+        entry["element"].id: set() for entry in entries
+    }
+    # 实体按名称别名出现位置归属
+    for entity in entities:
+        # 名称与别名候选
+        names = [entity["name"], *(entity.get("aliases") or [])]
+        for entry in entries:
+            element_id = entry["element"].id
+            if not any(name and name in entry["text"] for name in names):
+                continue
+            key = (entity["key"], entity["type"])
+            if key in seen_entities[element_id]:
+                continue
+            seen_entities[element_id].add(key)
+            result[element_id][0].append(entity)
+    # 关系按证据位置归属一处
+    for relation in relations:
+        # 归属候选按优先级：证据同现、主客同现、主体出现
+        target_id: str | None = None
+        for predicate in (
+            lambda text: relation["evidence"] in text,
+            lambda text: (
+                relation["subject"] in text
+                and relation["object"] in text
+            ),
+            lambda text: relation["subject"] in text,
+        ):
+            for entry in entries:
+                if predicate(entry["text"]):
+                    target_id = entry["element"].id
+                    break
+            if target_id:
+                break
+        if target_id is None:
+            continue
+        key = (
+            relation["subject"], relation["object"],
+            relation["relText"],
+        )
+        if key in seen_relations[target_id]:
+            continue
+        seen_relations[target_id].add(key)
+        result[target_id][1].append(relation)
+    return result
+
+
 def _neo4j_driver():
     """建 Neo4j 同步驱动，只在线程池调用。
 
@@ -2802,6 +2996,125 @@ async def neo4j_health() -> bool:
         return False
 
 
+def _write_graph_one_sync(
+    # Neo4j 会话，调用方批量共用
+    session,
+    # 资料标识
+    document_id: str,
+    # 版本标识
+    version_id: str,
+    # 元素标识
+    element_id: str,
+    # 页码
+    page_no: int,
+    # 章节路径
+    section_path: str | None,
+    # 元素类型
+    element_type: str,
+    # 校验后实体
+    entities: list[dict],
+    # 校验后关系
+    relations: list[dict],
+) -> None:
+    """在既有会话写单个元素图谱：先删旧边再建新边。
+
+    入参：session 与资料/版本/元素标识、校验后实体关系。
+    返回值：无。实体按归一键加类型合并，别名并入；边带
+    documentId、elementId、versionId 供权限过滤与删除清理。
+    空实体关系也写：清旧边并留元素节点，跳过元素同样适用。
+    """
+    # 删本元素旧提及与关系边，版本切换不留旧边
+    session.run(
+        "MATCH ()-[r:MENTIONS|RELATES]->() "
+        "WHERE r.elementId = $elementId DELETE r",
+        elementId=element_id,
+    )
+    # 资料与元素节点
+    session.run(
+        "MERGE (d:Document {id: $documentId}) "
+        "SET d.versionId = $versionId "
+        "MERGE (e:Element {id: $elementId}) "
+        "SET e.documentId = $documentId, e.versionId = $versionId, "
+        "e.page = $page, e.sectionPath = $sectionPath, "
+        "e.elementType = $elementType "
+        "MERGE (d)-[:CONTAINS {versionId: $versionId}]->(e)",
+        documentId=document_id, versionId=version_id,
+        elementId=element_id, page=page_no,
+        sectionPath=section_path or "", elementType=element_type,
+    )
+    # 实体合并与提及边
+    for entity in entities:
+        session.run(
+            "MERGE (n:Entity {key: $key, type: $type}) "
+            "ON CREATE SET n.name = $name, n.aliases = $aliases "
+            "ON MATCH SET n.aliases = "
+            "[a IN coalesce(n.aliases, []) + $aliases "
+            "WHERE a <> ''] "
+            "WITH n MATCH (e:Element {id: $elementId}) "
+            "MERGE (e)-[:MENTIONS {documentId: $documentId, "
+            "elementId: $elementId, versionId: $versionId}]->(n)",
+            key=entity["key"], type=entity["type"],
+            name=entity["name"], aliases=entity["aliases"],
+            elementId=element_id, documentId=document_id,
+            versionId=version_id,
+        )
+    # 关系边，端点按名称匹配本元素实体
+    by_name = {item["name"]: item for item in entities}
+    for relation in relations:
+        subject = by_name[relation["subject"]]
+        obj = by_name[relation["object"]]
+        session.run(
+            "MATCH (a:Entity {key: $sKey, type: $sType}), "
+            "(b:Entity {key: $oKey, type: $oType}) "
+            "MERGE (a)-[r:RELATES {documentId: $documentId, "
+            "elementId: $elementId, relText: $relText}]->(b) "
+            "SET r.relType = $relType, r.versionId = $versionId, "
+            "r.confidence = $confidence",
+            sKey=subject["key"], sType=subject["type"],
+            oKey=obj["key"], oType=obj["type"],
+            documentId=document_id, elementId=element_id,
+            relText=relation["relText"],
+            relType=relation["relType"], versionId=version_id,
+            confidence=relation["confidence"],
+        )
+
+
+def _write_graph_batch_sync(
+    # 待写条目：每条为 _write_graph_one_sync 的入参元组
+    # (资料, 版本, 元素, 页码, 章节, 类型, 实体, 关系)
+    items: list[tuple],
+) -> None:
+    """批量写图：共用一个驱动与会话，约束只建一次。
+
+    入参：items 条目列表。返回值：无。旧口径每元素新建
+    驱动并重复建三条约束，存量补齐时连接与约束开销与
+    元素数成正比；批量后只剩边本身的写入。
+    """
+    if not items:
+        return
+    driver = _neo4j_driver()
+    try:
+        with driver.session() as session:
+            # 约束幂等创建，整批只建一次
+            session.run(
+                "CREATE CONSTRAINT document_id IF NOT EXISTS "
+                "FOR (d:Document) REQUIRE d.id IS UNIQUE"
+            )
+            session.run(
+                "CREATE CONSTRAINT element_id IF NOT EXISTS "
+                "FOR (e:Element) REQUIRE e.id IS UNIQUE"
+            )
+            session.run(
+                "CREATE CONSTRAINT entity_key IF NOT EXISTS "
+                "FOR (e:Entity) REQUIRE (e.key, e.type) IS UNIQUE"
+            )
+            # 逐元素写边，共用会话
+            for item in items:
+                _write_graph_one_sync(session, *item)
+    finally:
+        driver.close()
+
+
 def _write_graph_sync(
     # 资料标识
     document_id: str,
@@ -2820,84 +3133,14 @@ def _write_graph_sync(
     # 校验后关系
     relations: list[dict],
 ) -> None:
-    """写单个元素图谱：先删旧边再建新边，溯源强制带齐。
+    """写单个元素图谱，兼容入口转批量写。
 
     入参：资料/版本/元素标识与校验后实体关系。返回值：无。
-    实体按归一键加类型合并，别名并入；边带 documentId、
-    elementId、versionId 供权限过滤与删除清理。
     """
-    driver = _neo4j_driver()
-    try:
-        with driver.session() as session:
-            # 约束幂等创建
-            session.run(
-                "CREATE CONSTRAINT document_id IF NOT EXISTS "
-                "FOR (d:Document) REQUIRE d.id IS UNIQUE"
-            )
-            session.run(
-                "CREATE CONSTRAINT element_id IF NOT EXISTS "
-                "FOR (e:Element) REQUIRE e.id IS UNIQUE"
-            )
-            session.run(
-                "CREATE CONSTRAINT entity_key IF NOT EXISTS "
-                "FOR (e:Entity) REQUIRE (e.key, e.type) IS UNIQUE"
-            )
-            # 删本元素旧提及与关系边，版本切换不留旧边
-            session.run(
-                "MATCH ()-[r:MENTIONS|RELATES]->() "
-                "WHERE r.elementId = $elementId DELETE r",
-                elementId=element_id,
-            )
-            # 资料与元素节点
-            session.run(
-                "MERGE (d:Document {id: $documentId}) "
-                "SET d.versionId = $versionId "
-                "MERGE (e:Element {id: $elementId}) "
-                "SET e.documentId = $documentId, e.versionId = $versionId, "
-                "e.page = $page, e.sectionPath = $sectionPath, "
-                "e.elementType = $elementType "
-                "MERGE (d)-[:CONTAINS {versionId: $versionId}]->(e)",
-                documentId=document_id, versionId=version_id,
-                elementId=element_id, page=page_no,
-                sectionPath=section_path or "", elementType=element_type,
-            )
-            # 实体合并与提及边
-            for entity in entities:
-                session.run(
-                    "MERGE (n:Entity {key: $key, type: $type}) "
-                    "ON CREATE SET n.name = $name, n.aliases = $aliases "
-                    "ON MATCH SET n.aliases = "
-                    "[a IN coalesce(n.aliases, []) + $aliases "
-                    "WHERE a <> ''] "
-                    "WITH n MATCH (e:Element {id: $elementId}) "
-                    "MERGE (e)-[:MENTIONS {documentId: $documentId, "
-                    "elementId: $elementId, versionId: $versionId}]->(n)",
-                    key=entity["key"], type=entity["type"],
-                    name=entity["name"], aliases=entity["aliases"],
-                    elementId=element_id, documentId=document_id,
-                    versionId=version_id,
-                )
-            # 关系边，端点按名称匹配本元素实体
-            by_name = {item["name"]: item for item in entities}
-            for relation in relations:
-                subject = by_name[relation["subject"]]
-                obj = by_name[relation["object"]]
-                session.run(
-                    "MATCH (a:Entity {key: $sKey, type: $sType}), "
-                    "(b:Entity {key: $oKey, type: $oType}) "
-                    "MERGE (a)-[r:RELATES {documentId: $documentId, "
-                    "elementId: $elementId, relText: $relText}]->(b) "
-                    "SET r.relType = $relType, r.versionId = $versionId, "
-                    "r.confidence = $confidence",
-                    sKey=subject["key"], sType=subject["type"],
-                    oKey=obj["key"], oType=obj["type"],
-                    documentId=document_id, elementId=element_id,
-                    relText=relation["relText"],
-                    relType=relation["relType"], versionId=version_id,
-                    confidence=relation["confidence"],
-                )
-    finally:
-        driver.close()
+    _write_graph_batch_sync([(
+        document_id, version_id, element_id, page_no,
+        section_path, element_type, entities, relations,
+    )])
 
 
 async def delete_document_graph(
@@ -3066,6 +3309,10 @@ async def _extract_graph_payload(
                 "model": model.model_name,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0,
+                # 输出上限防长篇拖慢整批，截断时拆块重试
+                "max_tokens": max(
+                    256, settings.graph_extract_max_output_tokens
+                ),
             },
             headers=headers,
         )
@@ -3116,26 +3363,75 @@ async def _refresh_graph_counts(
     document.updated_at = _now()
 
 
+async def _extract_graph_chunk(
+    # 公司指定大模型行
+    model: ModelConfig,
+    # 合并块条目：element 与 text
+    chunk: list[dict],
+    # 并发信号量，限制同时调用模型数
+    semaphore: asyncio.Semaphore,
+) -> dict[str, tuple[list[dict], list[dict]]]:
+    """抽取一个合并块，失败自动拆半重试到单元素。
+
+    入参：model、chunk、semaphore。
+    返回值：元素标识到 (实体, 关系) 归属结果。
+    合并块输出截断或超时整块失败时拆半重试，毒块不拖垮
+    整批；单元素仍失败才抛错由调用方标记 failed。
+    """
+    # 合并文本：相邻元素以空行分隔，证据子串校验对合并文本
+    merged_text = "\n\n".join(entry["text"] for entry in chunk)
+    try:
+        async with semaphore:
+            payload = await _extract_graph_payload(model, merged_text)
+        entities, relations = validate_graph_extraction(
+            payload, merged_text, settings.graph_confidence_threshold
+        )
+        return attribute_graph_extraction(entities, relations, chunk)
+    except Exception:
+        # 单元素块无可再拆，抛错标记失败
+        if len(chunk) <= 1:
+            raise
+        # 拆半并发重试，两半结果合并
+        middle = len(chunk) // 2
+        left, right = await asyncio.gather(
+            _extract_graph_chunk(model, chunk[:middle], semaphore),
+            _extract_graph_chunk(model, chunk[middle:], semaphore),
+        )
+        merged: dict[str, tuple[list[dict], list[dict]]] = {}
+        for part in (left, right):
+            for element_id, (entities, relations) in part.items():
+                if element_id in merged:
+                    merged[element_id][0].extend(entities)
+                    merged[element_id][1].extend(relations)
+                else:
+                    merged[element_id] = (list(entities), list(relations))
+        return merged
+
+
 async def process_graph_batch(
     # 数据库会话
     session: AsyncSession,
 ) -> dict:
-    """处理一批待抽取元素，存量全量后台串行抽取。
+    """处理一批待抽取元素：合并、跳过短元素、并发抽取。
 
-    入参：session。返回值：统计字典。无公司指定大模型或
-    Neo4j 不可达保持 pending 明示；批次内逐元素复查删除，
-    迟到结果丢弃。
+    入参：session。返回值：统计字典，含 busy 标记供循环
+    判断有无积压。优化口径（存量 13979 元素逐个串行太慢）：
+    同资料相邻元素合并成块一次调用抽多元素；无实体短元素
+    直接标记完成不调模型；多块并发调用与模型服务序列上限
+    对齐；写图整批共用一个 Neo4j 连接。无公司指定大模型
+    或 Neo4j 不可达保持 pending 明示；写图前复查删除，
+    迟到结果丢弃不复活。
     """
     if not settings.graph_enabled:
         logger.warning("图抽取跳过：GRAPH_ENABLED 未启用")
-        return {"done": 0, "failed": 0, "skipped": 0}
+        return {"done": 0, "failed": 0, "skipped": 0, "busy": False}
     model = await pick_company_model(session, "chat")
     if model is None:
         logger.warning("图抽取跳过：无公司指定对话模型")
-        return {"done": 0, "failed": 0, "skipped": 1}
+        return {"done": 0, "failed": 0, "skipped": 1, "busy": False}
     if not await neo4j_health():
         logger.warning("图抽取跳过：Neo4j 不可达 uri=%s", settings.neo4j_uri)
-        return {"done": 0, "failed": 0, "skipped": 1}
+        return {"done": 0, "failed": 0, "skipped": 1, "busy": False}
     result = await session.execute(
         select(DocumentElement)
         .join(Document, Document.id == DocumentElement.document_id)
@@ -3146,64 +3442,186 @@ async def process_graph_batch(
             Document.status == "ready",
             Document.deleted_at.is_(None),
         )
-        .order_by(DocumentElement.document_id, DocumentElement.sort_order)
+        # pending 优先于 failed：失败元素不堵队头，存量先推进
+        .order_by(
+            DocumentElement.graph_status.desc(),
+            DocumentElement.document_id,
+            DocumentElement.sort_order,
+        )
         .limit(max(1, settings.graph_extract_batch_size))
     )
     elements = list(result.scalars().all())
-    logger.info("图抽取本批元素数=%s model=%s", len(elements), model.model_name)
+    if not elements:
+        return {"done": 0, "failed": 0, "skipped": 0, "busy": False}
+    # 分流：无实体短元素跳过，其余进合并块
+    entries: list[dict] = []
+    skipped_elements: list[tuple[DocumentElement, str]] = []
+    for element in elements:
+        # 抽取文本不截断，超长由合并拆片处理
+        text = element_index_text(element)
+        reason = graph_skip_reason(
+            text, element.element_type,
+            settings.graph_extract_min_chars,
+        )
+        if reason:
+            skipped_elements.append((element, reason))
+        else:
+            entries.append({"element": element, "text": text})
+    chunks = build_graph_chunks(
+        entries,
+        settings.graph_extract_chunk_max_chars,
+        settings.graph_extract_chunk_max_elements,
+    )
+    # 并发上限钳制 1 到 8，防配置误填打爆模型服务
+    concurrency = max(1, min(8, settings.graph_extract_concurrency))
+    logger.info(
+        "图抽取本批元素数=%s 跳过短元素=%s 合并块=%s 并发=%s model=%s",
+        len(elements), len(skipped_elements), len(chunks),
+        concurrency, model.model_name,
+    )
+    # 并发抽块：信号量限流，单块失败只记该块元素
+    semaphore = asyncio.Semaphore(concurrency)
+    chunk_results = await asyncio.gather(
+        *(
+            _extract_graph_chunk(model, chunk, semaphore)
+            for chunk in chunks
+        ),
+        return_exceptions=True,
+    )
+    # 按元素汇总各块各片结果；任一片失败整元素失败重试
+    aggregated: dict[str, tuple[list[dict], list[dict]]] = {}
+    failed_ids: dict[str, str] = {}
+    for chunk, outcome in zip(chunks, chunk_results):
+        if isinstance(outcome, Exception):
+            logger.warning(
+                "图抽取块失败 elements=%s %s",
+                len(chunk), outcome,
+            )
+            for entry in chunk:
+                failed_ids[entry["element"].id] = str(outcome)[:500]
+            continue
+        for element_id, (entities, relations) in outcome.items():
+            if element_id in aggregated:
+                aggregated[element_id][0].extend(entities)
+                aggregated[element_id][1].extend(relations)
+            else:
+                aggregated[element_id] = (
+                    list(entities), list(relations)
+                )
+    # 汇总去重：超长元素多片结果实体关系可能重复
+    for entities, relations in aggregated.values():
+        seen_entity_keys: set = set()
+        entities[:] = [
+            item for item in entities
+            if (item["key"], item["type"]) not in seen_entity_keys
+            and not seen_entity_keys.add((item["key"], item["type"]))
+        ]
+        seen_relation_keys: set = set()
+        relations[:] = [
+            item for item in relations
+            if (item["subject"], item["object"], item["relText"])
+            not in seen_relation_keys
+            and not seen_relation_keys.add(
+                (item["subject"], item["object"], item["relText"])
+            )
+        ]
+    # 写图前复查删除：资料已删迟到结果丢弃不写不标记
+    document_ids = {element.document_id for element in elements}
+    deleted_document_ids: set[str] = set()
+    for document_id in document_ids:
+        document = await session.get(Document, document_id)
+        if document is None or document.deleted_at is not None:
+            deleted_document_ids.add(document_id)
+    # 组装批量写图条目：抽取成功元素加跳过元素（空图清旧边）
+    write_items: list[tuple] = []
+    element_by_id = {element.id: element for element in elements}
+    for element_id, (entities, relations) in aggregated.items():
+        element = element_by_id[element_id]
+        if element.document_id in deleted_document_ids:
+            continue
+        if element_id in failed_ids:
+            continue
+        write_items.append((
+            element.document_id, element.document_version_id,
+            element.id, element.page_no or 0,
+            element.section_path, element.element_type,
+            entities, relations,
+        ))
+    for element, _reason in skipped_elements:
+        if element.document_id in deleted_document_ids:
+            continue
+        write_items.append((
+            element.document_id, element.document_version_id,
+            element.id, element.page_no or 0,
+            element.section_path, element.element_type,
+            [], [],
+        ))
+    # 整批共用一个 Neo4j 连接写图；写失败整批标记失败重试
+    write_error: str | None = None
+    try:
+        await asyncio.to_thread(_write_graph_batch_sync, write_items)
+    except Exception as exc:  # noqa: BLE001 写图失败不拖垮 worker
+        logger.warning("图抽取批量写图失败 %s", exc)
+        write_error = str(exc)[:500]
+    # 回写元素状态
     done_count = 0
     failed_count = 0
     for element in elements:
-        # 抽取文本：正文原文、表格图片摘要加原文截断
-        text = element_index_text(element)[:settings.graph_extract_max_chars]
-        try:
-            if text:
-                payload = await _extract_graph_payload(model, text)
-                entities, relations = validate_graph_extraction(
-                    payload, text, settings.graph_confidence_threshold
-                )
-            else:
-                entities, relations = [], []
-            # 写图前复查删除，迟到丢弃
-            document = await session.get(Document, element.document_id)
-            if document is None or document.deleted_at is not None:
-                continue
-            await asyncio.to_thread(
-                _write_graph_sync,
-                element.document_id, element.document_version_id,
-                element.id, element.page_no or 0,
-                element.section_path, element.element_type,
-                entities, relations,
-            )
-            element.graph_status = "done"
-            element.graph_model = f"{model.id}:{model.model_name}"[:200]
-            element.graph_schema_version = GRAPH_SCHEMA_VERSION
-            element.graph_error = None
-            element.graph_extracted_at = _now()
-            element.graph_entity_count = len(entities)
-            element.graph_relation_count = len(relations)
-            element.updated_at = _now()
-            done_count += 1
-        except Exception as exc:  # noqa: BLE001 单元素失败不拖垮 worker
-            logger.warning("图抽取元素失败 elementId=%s %s", element.id, exc)
+        if element.document_id in deleted_document_ids:
+            continue
+        if element.id in failed_ids or write_error:
             element.graph_status = "failed"
-            element.graph_error = str(exc)[:500]
+            element.graph_error = (
+                failed_ids.get(element.id) or write_error
+            )
             failed_count += 1
-    for document_id in {element.document_id for element in elements}:
+            continue
+        entities, relations = aggregated.get(element.id, ([], []))
+        element.graph_status = "done"
+        element.graph_model = f"{model.id}:{model.model_name}"[:200]
+        element.graph_schema_version = GRAPH_SCHEMA_VERSION
+        element.graph_error = None
+        element.graph_extracted_at = _now()
+        element.graph_entity_count = len(entities)
+        element.graph_relation_count = len(relations)
+        element.updated_at = _now()
+        done_count += 1
+    # 跳过元素模型标识记跳过原因，便于审计为何无实体
+    for element, reason in skipped_elements:
+        if element.graph_status == "done":
+            element.graph_model = f"skipped:{reason}"[:200]
+    for document_id in document_ids - deleted_document_ids:
         await _refresh_graph_counts(session, document_id)
     await session.commit()
-    logger.info("图抽取本批完成 done=%s failed=%s", done_count, failed_count)
-    return {"done": done_count, "failed": failed_count, "skipped": 0}
+    logger.info(
+        "图抽取本批完成 done=%s failed=%s skipped=%s",
+        done_count, failed_count, len(skipped_elements),
+    )
+    return {
+        "done": done_count,
+        "failed": failed_count,
+        "skipped": len(skipped_elements),
+        # 取满一批说明还有积压，循环不等间隔连续处理
+        "busy": len(elements) >= max(
+            1, settings.graph_extract_batch_size
+        ),
+    }
 
 
 async def run_graph_loop() -> None:
-    """图抽取 worker 循环，串行低优先级后台补存量。"""
+    """图抽取 worker 循环：有积压连续处理，空闲才等间隔。"""
     while True:
+        # 本轮是否有积压
+        busy = False
         try:
             async with async_session_factory() as session:
-                await process_graph_batch(session)
+                outcome = await process_graph_batch(session)
+                busy = bool(outcome.get("busy"))
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("图抽取 worker 本轮失败")
-        await asyncio.sleep(max(1, settings.graph_extract_interval_seconds))
+        if not busy:
+            await asyncio.sleep(
+                max(1, settings.graph_extract_interval_seconds)
+            )

@@ -59,7 +59,7 @@ GRAPH_ENABLED=true
 
 ## 三、重启主服务验证
 
-腾讯云重启主服务后健康检查应含 `"neo4j":"ok"`；日志出现「图谱抽取 worker 已启动」，存量元素 graph_status 逐步 pending→done（串行抽取以小时计，期间双路照常）。
+腾讯云重启主服务后健康检查应含 `"neo4j":"ok"`；日志出现「图谱抽取 worker 已启动」，存量元素 graph_status 逐步 pending→done（相邻合并加 4 路并发抽取，日志每批记元素数/跳过短元素/合并块/并发与 done/failed/skipped，期间双路照常；聊天变慢在腾讯云 `server/.env` 调小 `GRAPH_EXTRACT_CONCURRENCY` 后重启）。
 
 验证清单：跨文档多跳题带引用答对；别名提问能链接；只授权一份资料问不到另一份关系；删资料图路问不到、恢复重抽、物理删无残留；停 Neo4j 回答明示图关系召回未生效。
 

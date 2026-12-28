@@ -556,6 +556,101 @@ class GraphPureTest(unittest.TestCase):
         self.assertEqual(len(relations), 1)
         self.assertEqual(relations[0]["relType"], "支持")
 
+    def test_skip_short_without_entity_signal(self):
+        """无实体短元素跳过；型号词形与标题不跳过。"""
+        from app.modules.knowledge.retrieval import graph_skip_reason
+        self.assertEqual(graph_skip_reason("", "text"), "empty")
+        self.assertEqual(graph_skip_reason("— 12 —", "text"),
+                         "no_meaningful")
+        self.assertEqual(graph_skip_reason("注意", "text"), "too_short")
+        # 含型号词形的短元素可能是实体，不跳过
+        self.assertIsNone(graph_skip_reason("CPU 1212C", "text"))
+        self.assertIsNone(graph_skip_reason("PROFINET 接口", "text"))
+        # 标题不按长度跳过
+        self.assertIsNone(graph_skip_reason("安装", "heading"))
+        # 正常长文本不跳过
+        self.assertIsNone(graph_skip_reason(
+            "报销流程需要部门负责人审批后提交财务。", "text"))
+
+    def test_build_chunks_merges_adjacent_same_document(self):
+        """相邻同资料合并；跨资料不合并；超长拆片。"""
+        from types import SimpleNamespace
+
+        from app.modules.knowledge.retrieval import build_graph_chunks
+
+        def entry(doc, idx, text):
+            """造条目：元素桩加文本。"""
+            return {
+                "element": SimpleNamespace(
+                    id=f"elm_{doc}_{idx}", document_id=doc,
+                    document_version_id="v1",
+                ),
+                "text": text,
+            }
+
+        chunks = build_graph_chunks(
+            [entry("d1", 1, "甲" * 100), entry("d1", 2, "乙" * 100),
+             entry("d2", 3, "丙" * 100)],
+            max_chars=500, max_elements=20,
+        )
+        self.assertEqual([len(c) for c in chunks], [2, 1])
+        # 元素数上限切块
+        chunks = build_graph_chunks(
+            [entry("d1", i, "甲") for i in range(5)],
+            max_chars=500, max_elements=2,
+        )
+        self.assertEqual([len(c) for c in chunks], [2, 2, 1])
+        # 超长元素拆片，每片独立成块
+        chunks = build_graph_chunks(
+            [entry("d1", 1, "甲" * 1200)],
+            max_chars=500, max_elements=20,
+        )
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual(
+            "".join(c[0]["text"] for c in chunks), "甲" * 1200)
+
+    def test_attribute_to_containing_elements(self):
+        """实体归属出现元素；关系归属证据元素不整块乱挂。"""
+        from types import SimpleNamespace
+
+        from app.modules.knowledge.retrieval import (
+            attribute_graph_extraction,
+        )
+
+        def entry(idx, text):
+            """造条目：元素桩加文本。"""
+            return {
+                "element": SimpleNamespace(id=f"elm_{idx}"),
+                "text": text,
+            }
+
+        entries = [
+            entry(1, "CPU 1212C 支持 PROFINET 通信。"),
+            entry(2, "1214C 工作存储器 50 KB。"),
+        ]
+        entities = [
+            {"name": "CPU 1212C", "type": "Product",
+             "key": "cpu1212c", "aliases": []},
+            {"name": "PROFINET", "type": "Concept",
+             "key": "profinet", "aliases": []},
+            {"name": "1214C", "type": "Product",
+             "key": "1214c", "aliases": []},
+        ]
+        relations = [{
+            "subject": "CPU 1212C", "object": "PROFINET",
+            "relType": "支持", "relText": "支持",
+            "evidence": "CPU 1212C 支持 PROFINET",
+            "confidence": 0.9,
+        }]
+        result = attribute_graph_extraction(entities, relations, entries)
+        self.assertEqual(
+            {e["name"] for e in result["elm_1"][0]},
+            {"CPU 1212C", "PROFINET"})
+        self.assertEqual(
+            {e["name"] for e in result["elm_2"][0]}, {"1214C"})
+        self.assertEqual(len(result["elm_1"][1]), 1)
+        self.assertEqual(len(result["elm_2"][1]), 0)
+
     def test_weighted_fuse_and_graph_prefilter(self):
         """图路权重 0.8；图命中候选过预过滤送精排。"""
         from app.modules.knowledge.retrieval import fuse_weighted_rankings

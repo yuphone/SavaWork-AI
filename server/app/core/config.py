@@ -211,12 +211,27 @@ class Settings(BaseSettings):
     neo4j_password: str = ""
     # 是否启用图关系召回与抽取 worker（拍板全 A）
     graph_enabled: bool = True
-    # 图抽取 worker 轮询间隔秒数，串行低优先级
+    # 图抽取 worker 空闲轮询间隔秒数；有积压时连续处理不等间隔，
+    # 只有无待抽取或服务不可达才按此间隔等待防日志刷屏
     graph_extract_interval_seconds: int = 10
-    # 图抽取单批元素数，串行调用大模型防抢 GPU
-    graph_extract_batch_size: int = 4
-    # 单元素抽取文本上限字符，超长截断防上下文溢出
-    graph_extract_max_chars: int = 1500
+    # 图抽取单轮取元素数：相邻元素合并成块后一次调用抽多元素，
+    # 单轮取够多元素凑满并发波次，存量全量补齐不再逐元素串行
+    graph_extract_batch_size: int = 256
+    # 单元素抽取文本上限字符，超长拆片分块抽取不截断丢内容
+    graph_extract_max_chars: int = 6000
+    # 合并块文本上限字符：同资料相邻元素拼到此长度一次抽取，
+    # 太大输出 JSON 易截断、太小调用次数降不下来，测评后校准
+    graph_extract_chunk_max_chars: int = 6000
+    # 合并块最多元素数，防大量短元素拼成一块归属与输出失控
+    graph_extract_chunk_max_elements: int = 20
+    # 图抽取并发调用数：与 LLM 服务 max-num-seqs 对齐初值 4，
+    # 聊天明显变慢时调小给聊天留算力，调大先确认模型服务序列上限
+    graph_extract_concurrency: int = 4
+    # 无实体短元素跳过下限：有意义字符少于此值且无型号类词形
+    # 直接标记完成不调模型；标题元素不跳过，合并后成本可忽略
+    graph_extract_min_chars: int = 12
+    # 单次抽取输出 token 上限，防模型长篇输出拖慢整批
+    graph_extract_max_output_tokens: int = 2048
     # 抽取置信度下限，低于丢弃
     graph_confidence_threshold: float = 0.6
     # 图遍历跳数初值 2，可配置

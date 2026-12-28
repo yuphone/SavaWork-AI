@@ -569,8 +569,21 @@ async function openResultConversation(run: AutomationRun): Promise<void> {
     const list = await chat.loadConversations('')
     // conversation：目标结果会话条目；找不到（已删除/无权）时为 undefined
     const conversation = list.find((c) => c.id === run.conversationId)
-    if (conversation) await chat.openConv(conversation)
-    else demo.toast(t('automation.conversationNotFound'))
+    if (!conversation) {
+      demo.toast(t('automation.conversationNotFound'))
+      return
+    }
+    await chat.openConv(conversation)
+    // 结果会话先建、指令消息随后写入：刚跳转时消息可能
+    // 还没落库，页面会空白。短轮询重开同一会话等消息
+    // 出现，生成中回答出现后 openConv 自动订阅流式输出；
+    // 用户切走其他会话立即停等，不抢页面。
+    for (let attempt = 0; attempt < 60 && chat.messages.length === 0; attempt += 1) {
+      if (chat.currentId !== conversation.id) break
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      if (chat.currentId !== conversation.id) break
+      await chat.openConv(conversation)
+    }
   } catch (err) {
     demo.toast(apiErrorMessage(err, t))
   }

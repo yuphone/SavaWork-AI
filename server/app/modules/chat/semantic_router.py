@@ -42,7 +42,7 @@ from app.modules.models.service import (
 logger = logging.getLogger(__name__)
 
 # 原型样本版本，样本或聚合口径变化时递增使进程缓存失效
-PROTOTYPE_VERSION = "semantic-route-v6"
+PROTOTYPE_VERSION = "semantic-route-v7"
 # 单批 embeddings 最大文本数，兼容常见供应商批量上限
 EMBEDDING_BATCH_SIZE = 10
 # 多语种原型样本：每类覆盖中英日韩西法德等表达与组合语义。
@@ -115,6 +115,24 @@ PROTOTYPES: dict[str, tuple[str, ...]] = {
         "Crée une tâche et assigne-la à Marie",
         "Aktualisiere den Bestand im System",
     ),
+    # 立即执行工具或技能：原型只表达本轮调用已添加能力并
+    # 直接交付，不表达以后重复执行；与 automation_create
+    # 对照，避免报告、表格等周期性产物被误判为创建定时任务
+    "immediate_tool": (
+        "现在调用我已添加的技能，马上完成这份报告",
+        "这次直接用报告生成技能写一篇报告给我",
+        "立即运行这个插件处理当前表格并返回结果",
+        "用我安装的工具现在完成本次任务，不要安排以后执行",
+        "马上调用技能生成这一次的结果",
+        "Run the installed skill now and produce this report",
+        "Use the plugin right away to process the current spreadsheet",
+        "Execute this skill immediately for the current request, do not schedule it",
+        "今すぐスキルを実行して今回の報告書を作ってください",
+        "지금 스킬을 실행해서 이번 보고서를 만들어 주세요",
+        "Ejecuta la habilidad ahora y genera este informe",
+        "Lance le skill maintenant et produis ce rapport",
+        "Führe die Fähigkeit jetzt aus und erstelle diesen Bericht",
+    ),
     "attachment_reference": (
         "分析我刚上传的这份文件",
         "我上传的附件里写了什么",
@@ -178,6 +196,8 @@ PROTOTYPES: dict[str, tuple[str, ...]] = {
         "每三十分钟看一下有没有新的客户消息",
         "以后每天晚上十点把今天的会议纪要发我一份",
         "帮我建一个定时任务，每周五下午五点汇总本周工单",
+        "以后每周五下午五点自动调用报告技能生成周报",
+        "Schedule the report skill to run every Friday at 5pm",
         "Schedule a daily report for me at 9am every weekday",
         "Remind me every Monday morning to review the budget",
         "Check the dashboard every hour and summarize changes",

@@ -1,0 +1,9 @@
+# 随应AI GPU 机服务组：一条命令启停三模型加 MinerU 本体与适配层。
+# 语音 savawork-asr 已有独立单元，不并入本组，避免重复管理。
+[Unit]
+Description=SavaWork GPU services group
+Wants=savawork-llm.service savawork-embedding.service savawork-reranker.service savawork-mineru.service savawork-mineru-adapter.service
+After=network-online.target wg-quick@wg0.service
+
+[Install]
+WantedBy=multi-user.target

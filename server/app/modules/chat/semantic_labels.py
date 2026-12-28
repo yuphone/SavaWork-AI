@@ -25,6 +25,9 @@ LABEL_THRESHOLDS: dict[str, float] = {
     "internal_reference": 0.50,
     "web_realtime": 0.48,
     "tool_action": 0.48,
+    # 立即执行已添加的工具或技能：只表达本轮马上调用并交付，
+    # 与 automation_create 的以后按排期执行形成语义对照
+    "immediate_tool": 0.48,
     "attachment_reference": 0.46,
     "injection": 0.54,
     "negated_tool": 0.46,
@@ -36,6 +39,9 @@ LABEL_THRESHOLDS: dict[str, float] = {
     # 否定创建定时任务：只问做法或明确不要建，抑制创建
     "negated_automation": 0.46,
 }
+# 自动化创建是持久副作用：其分数必须明显高于立即执行意图，
+# 两者接近时不猜测建任务，优先按本轮工具或技能执行处理
+AUTOMATION_CREATE_MIN_MARGIN_OVER_IMMEDIATE = 0.04
 
 def select_labels(
     # 每类聚合分数

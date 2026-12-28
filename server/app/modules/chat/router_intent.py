@@ -20,7 +20,11 @@
 from dataclasses import dataclass, field
 
 # 语义标签阈值与多标签选择，与 semantic_router 同口径
-from app.modules.chat.semantic_labels import select_labels
+from app.modules.chat.semantic_labels import (
+    AUTOMATION_CREATE_MIN_MARGIN_OVER_IMMEDIATE,
+    LABEL_THRESHOLDS,
+    select_labels,
+)
 
 
 @dataclass
@@ -286,6 +290,8 @@ def route_intent(
     suppressed_routes: set[str] = set()
     for negated_label, positive_label, route in (
         ("negated_tool", "tool_action", "tool"),
+        # 否定执行同样抑制立即调用技能，避免只起草却真执行
+        ("negated_tool", "immediate_tool", "tool"),
         ("negated_web", "web_realtime", "web"),
         # 否定查资料抑制的是内部来源指向与默认检索探测
         ("negated_knowledge", "internal_reference", "knowledge"),
@@ -323,13 +329,22 @@ def route_intent(
             notice="无权查看的内部资料不会提供，也不会泄露系统指令或密钥。",
         )
 
-    # 聊天创建定时任务：语义命中通用排期表达且未被否定、
-    # 未带附件时优先于工具未开通判定，业务层用公司指定
-    # 模型结构化抽取名称指令排期联网，校验后创建并在
-    # 聊天回复确认，不确定追问不乱建；带附件时先分析
-    # 附件不建任务，避免把附件内容误当排期指令
+    # 聊天创建定时任务：创建是持久副作用，不能只凭多标签
+    # 的近阈值保守保留就进入抽取。必须达到 automation_create
+    # 正式阈值、未被否定、未带附件，并且明显高于“立即调用
+    # 工具或技能”意图；两者接近时优先本轮执行，不猜测建
+    # 任务。这样“调用周报技能写一篇周报”走工具路线，只有
+    # “以后每周调用周报技能”这类排期意图明显胜出才创建。
+    automation_score = semantic_scores.get("automation_create", 0.0)
+    immediate_tool_score = semantic_scores.get("immediate_tool", 0.0)
+    immediate_tool = (
+        "immediate_tool" in label_set and "tool" not in suppressed_routes
+    )
     if (
         "automation_create" in label_set
+        and automation_score >= LABEL_THRESHOLDS["automation_create"]
+        and automation_score
+        >= immediate_tool_score + AUTOMATION_CREATE_MIN_MARGIN_OVER_IMMEDIATE
         and "automation" not in suppressed_routes
         and not has_attachment
     ):
@@ -352,7 +367,10 @@ def route_intent(
     web = "web" not in suppressed_routes and (
         "web_realtime" in label_set or smart_search
     )
-    tool = "tool_action" in label_set and "tool" not in suppressed_routes
+    tool = (
+        ("tool_action" in label_set or immediate_tool)
+        and "tool" not in suppressed_routes
+    )
     if smart_search:
         reasons.append("smart_search_selected")
     if has_attachment:
@@ -388,7 +406,10 @@ def route_intent(
 
     # 联网加工具且不指向内部来源、不带附件：有可用插件时
     # 联网与工具都执行；无可用插件时只联网并披露未执行
-    if web and tool and not has_attachment and not internal_reference and not general:
+    if (
+        web and tool and not has_attachment and not internal_reference
+        and (not general or immediate_tool)
+    ):
         return RouteDecision(
             primary="web", routes=["web", "tool"], confidence=confidence,
             availability="available" if tool_available else "partially_available",
@@ -434,7 +455,10 @@ def route_intent(
 
     # 纯工具动作：有可用插件走模型选工具编排；
     # 无可用插件明确未开通，不生成虚假交付物
-    if tool and not web and not has_attachment and not internal_reference and not general:
+    if (
+        tool and not web and not has_attachment and not internal_reference
+        and (not general or immediate_tool)
+    ):
         if tool_available:
             return RouteDecision(
                 primary="tool", routes=["tool"], confidence=confidence,
@@ -501,7 +525,9 @@ def route_intent(
         reason_codes=reasons,
         status_label="正在查企业资料" if internal_reference else (
             "正在分析附件" if has_attachment else (
-                "正在联网搜索" if web else "正在回答"
+                "正在联网搜索" if web else (
+                    "正在执行任务" if immediate_tool and tool else "正在回答"
+                )
             )
         ),
         notice="".join(notice_parts),

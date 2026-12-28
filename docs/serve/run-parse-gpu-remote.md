@@ -303,6 +303,10 @@ bash scripts/start-mineru.sh --check
 若判定 cpu 并提示缺 libvulkan，回第六节装库后重查，不要带病启动
 （CPU 跑大文件正是这次要避开的问题）。
 
+2026-12-28 起本体与适配层改 systemd 守护（SSH 断开杀前台进程），
+安装与运维见 `docs/serve/run-gpu-systemd.md`；下面终端命令只作
+参数口径对照与临时排障，日常用 `systemctl restart savawork-gpu.target`。
+
 判定正确后启动本体（终端保持开启，只监听回环口 127.0.0.1:8100）：
 
 ```bash

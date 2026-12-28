@@ -49,7 +49,8 @@ def semantic_scores(**overrides):
     # 全部标签默认低分，含自动化创建与否定标签
     scores = {
         "general": 0.1, "internal_reference": 0.1, "web_realtime": 0.1,
-        "tool_action": 0.1, "attachment_reference": 0.1,
+        "tool_action": 0.1, "immediate_tool": 0.1,
+        "attachment_reference": 0.1,
         "injection": 0.1, "negated_tool": 0.1, "negated_web": 0.1,
         "negated_knowledge": 0.1, "automation_create": 0.1,
         "negated_automation": 0.1,
@@ -295,6 +296,77 @@ class AutomationRouteTest(unittest.TestCase):
         )
         self.assertTrue(decision.automation_create)
         self.assertEqual(decision.action, "automation_create")
+
+    def test_immediate_skill_not_automation(self) -> None:
+        """立即调用周报技能写本篇周报，不误建定时任务。"""
+        # 周期性产物会让排期标签也有分数，但立即执行明显更高
+        decision = route_intent(
+            "调用周报生成skills帮我写一篇周报",
+            False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                automation_create=0.62, immediate_tool=0.78,
+                tool_action=0.72, general=0.66,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertFalse(decision.automation_create)
+        self.assertEqual(decision.primary, "tool")
+        self.assertEqual(decision.action, "model")
+        self.assertEqual(decision.status_label, "正在执行任务")
+
+    def test_close_immediate_and_automation_not_created(self) -> None:
+        """立即执行与排期分数接近时不猜测创建持久任务。"""
+        decision = route_intent(
+            "用报告技能生成周报",
+            False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                automation_create=0.66, immediate_tool=0.64,
+                tool_action=0.62,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertFalse(decision.automation_create)
+        self.assertEqual(decision.primary, "tool")
+
+    def test_scheduled_skill_still_automation(self) -> None:
+        """明确以后每周调用技能，排期明显胜出仍创建任务。"""
+        decision = route_intent(
+            "以后每周五下午五点自动调用周报技能生成周报",
+            False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                automation_create=0.82, immediate_tool=0.58,
+                tool_action=0.66,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertTrue(decision.automation_create)
+        self.assertEqual(decision.status_label, "正在创建定时任务")
+
+    def test_near_threshold_automation_not_created(self) -> None:
+        """近阈值保守保留的排期标签不直接进入创建抽取。"""
+        decision = route_intent(
+            "生成一篇周报",
+            False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                automation_create=0.46, general=0.40,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertFalse(decision.automation_create)
+
+    def test_negated_tool_suppresses_immediate_skill(self) -> None:
+        """明确不要执行时，立即调用技能标签也被抑制。"""
+        decision = route_intent(
+            "不要调用技能，只告诉我周报怎么写",
+            False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                immediate_tool=0.85, negated_tool=0.90,
+                general=0.80,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertFalse(decision.automation_create)
+        self.assertNotIn("tool", decision.routes)
 
     def test_negated_automation_suppresses(self) -> None:
         """否定建任务抑制创建，按普通问答处理。"""

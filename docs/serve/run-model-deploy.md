@@ -66,7 +66,12 @@ ls /data/models/*/LICENSE 2>/dev/null; du -sh /data/models/*
 注：LLM 用官方 AWQ 的 Qwen2.5-VL-7B（Qwen3-VL-8B 官方暂无 AWQ，
 见方案第十二节）。下载后核对各目录 LICENSE。
 
-## 四、启动三服务（各开一个窗口，顺序 LLM→Embedding→Reranker）
+## 四、启动三服务（systemd 守护，勿再开窗口前台跑）
+
+2026-12-28 起三服务改 systemd 守护：SSH 断开会杀前台进程，窗口跑法
+已弃用。安装与运维见 `docs/serve/run-gpu-systemd.md`，单元在
+`deploy/gpu-systemd/`。下面窗口命令只作参数口径对照与临时排障，
+日常启动用 `systemctl restart savawork-gpu.target`。
 
 显存分配（24G 总量，含 MinerU 约 0.3~2G）：LLM 上限 55%、
 Embedding 12%、Reranker 12%，留余量防 OOM。API Key 三服务共用一个

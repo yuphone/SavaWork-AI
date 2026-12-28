@@ -1,0 +1,22 @@
+# 随应AI MinerU 本体服务单元：只绑回环口 127.0.0.1:8100，不开公网。
+# 注释必须独立成行：systemd 不支持行尾注释。
+[Unit]
+Description=SavaWork MinerU api-server service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/data/savawork/mineru-service
+# GPU 机档位与页数护栏，与适配层 .env 的封顶口径一致。
+Environment=SAVA_MINERU_TIER=standard
+Environment=SAVA_MINERU_MAX_MODEL_PAGES=1000
+# 经兼容启动脚本启动：自动判定 GPU/CPU，脚本内 exec 本体，前台常驻由 systemd 守护。
+ExecStart=/bin/bash /data/savawork/mineru-service/scripts/start-mineru.sh
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

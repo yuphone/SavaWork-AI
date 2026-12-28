@@ -74,6 +74,8 @@ class StreamChunk:
     text: str = ""
     # 是否内部推理增量，只显示状态不保存正文
     reasoning: bool = False
+    # 推理增量原文，仅深度思考时由服务层下发展示，不落库
+    reasoning_text: str = ""
     # 供应商用量字典，未返回时为 None
     usage: dict | None = None
     # 是否流结束标记
@@ -129,11 +131,14 @@ def parse_openai_sse_line(
     # 正文增量，只认字符串
     content = delta.get("content")
     text = content if isinstance(content, str) else ""
-    # 推理增量只标记不作正文
+    # 推理增量单独保存，不混入正文
     reasoning_content = delta.get("reasoning_content")
-    reasoning = isinstance(reasoning_content, str) and bool(reasoning_content)
+    reasoning_text = reasoning_content if isinstance(reasoning_content, str) else ""
+    reasoning = bool(reasoning_text)
     # 组装归一化增量
-    return StreamChunk(text=text, reasoning=reasoning, usage=usage)
+    return StreamChunk(
+        text=text, reasoning=reasoning, reasoning_text=reasoning_text, usage=usage
+    )
 
 
 def _payload(

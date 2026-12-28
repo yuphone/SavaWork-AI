@@ -1294,6 +1294,10 @@ components:
         # 正文增量，仅 delta 事件有，前端拼接渲染。
         text:
           type: string
+        # 思考增量原文，仅深度思考真实推理时 tool_progress 事件带；
+        # 前端生成中展开、完成后折叠，不落库，普通模型不下发。
+        reasoningText:
+          type: string
         # 正文快照，事件过期重连时校正本地拼接结果；与 delta 二选一使用。
         snapshotText:
           type: string

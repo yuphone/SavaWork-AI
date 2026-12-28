@@ -233,6 +233,8 @@ export interface ChatMessage {
   modelId?: string
   /** 本次是否真实启用深度思考。 */
   deepThinking?: boolean
+  /** 本地累积的真实思考内容，仅深度思考流式下发，不落库；刷新后省略。 */
+  reasoningContent?: string
   /** 本次发送时智能搜索开关状态；选中不等于已经联网。 */
   smartSearch?: boolean
   /** 意图路由结果；用户消息和尚未路由的生成中回答可省略。 */
@@ -357,6 +359,8 @@ export interface StreamEvent {
   progressLabel?: string
   /** 正文增量，仅 delta 事件有。 */
   text?: string
+  /** 思考增量原文，仅深度思考真实推理时有，前端拼接后折叠展示。 */
+  reasoningText?: string
   /** 正文快照，事件过期重连时校正本地拼接结果。 */
   snapshotText?: string
   /** 出处列表，仅 sources 事件有。 */

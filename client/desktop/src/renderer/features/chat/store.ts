@@ -640,6 +640,10 @@ export const useChatStore = defineStore('chat', () => {
       const next: ChatMessage = { ...current }
       if (event.snapshotText !== undefined) next.content = event.snapshotText
       else if (event.type === 'delta' && event.text) next.content += event.text
+      // 思考增量本地累积：仅服务端真实下发才有，普通模型不冒充
+      if (event.reasoningText) {
+        next.reasoningContent = (next.reasoningContent ?? '') + event.reasoningText
+      }
       if (event.route) next.route = event.route
       if (event.sources) next.sources = event.sources
       if (event.confirmation) next.confirmation = event.confirmation
@@ -648,7 +652,14 @@ export const useChatStore = defineStore('chat', () => {
         next.errorCode = event.code ?? next.errorCode
         next.errorMessage = event.errorMessage ?? next.errorMessage
       }
-      messages.value.splice(index, 1, event.message ?? next)
+      // 终态完整消息不带思考内容，保留本地累积供完成折叠展开
+      messages.value.splice(
+        index,
+        1,
+        event.message
+          ? { ...event.message, reasoningContent: next.reasoningContent }
+          : next,
+      )
     } else if (event.message) {
       upsertMessage(event.message)
     }

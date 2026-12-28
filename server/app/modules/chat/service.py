@@ -2398,6 +2398,8 @@ async def _emit_event(
     progress_label: str | None = None,
     # 正文增量，可为空
     text: str | None = None,
+    # 思考增量原文，仅深度思考真实推理时下发
+    reasoning_text: str | None = None,
     # 正文快照，可为空
     snapshot_text: str | None = None,
     # 完整消息出参字典，终态事件带
@@ -2431,6 +2433,8 @@ async def _emit_event(
         event["progressLabel"] = progress_label
     if text is not None:
         event["text"] = text
+    if reasoning_text:
+        event["reasoningText"] = reasoning_text
     if snapshot_text is not None:
         event["snapshotText"] = snapshot_text
     if message_dict is not None:
@@ -3241,14 +3245,17 @@ async def _run_generation(
             # 用量末帧记录
             if chunk.usage:
                 usage = chunk.usage
-            # 推理增量只发状态不作正文
-            if chunk.reasoning and not chunk.text:
+            # 推理增量：仅真实深度思考时下发原文供折叠展示，
+            # 普通模型不冒充；不拼正文、不落库
+            if chunk.reasoning and context["deepThinking"]:
                 event_id += 1
                 await _emit_event(
                     assistant_id, event_id, "tool_progress", decision,
                     stage="generating", progress_label="正在深度思考",
+                    reasoning_text=chunk.reasoning_text,
                 )
-                continue
+                if not chunk.text:
+                    continue
             # 无正文增量跳过
             if not chunk.text:
                 continue

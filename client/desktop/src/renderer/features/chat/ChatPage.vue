@@ -24,6 +24,7 @@ import type {
 import ChatInput from './components/ChatInput.vue'
 import ConversationList from './components/ConversationList.vue'
 import { useChatStore } from './store'
+import { isThinkingOpen, isThinkingVisible } from './thinking'
 import { useModelsStore } from './modelStore'
 
 /** 国际化取词函数与当前语言：切换语言刷新列表文案但不丢会话与消息。 */
@@ -44,6 +45,8 @@ const inputRef = ref<InstanceType<typeof ChatInput> | null>(null)
 const nearBottom = ref(true)
 /** 评分反馈草稿：按消息标识保存，点分后展开可选填写。 */
 const feedbackDrafts = ref<Record<string, string>>({})
+/** 思考区块手动展开状态：未切换时生成中展开、完成自动折叠。 */
+const thinkingOpen = ref<Record<string, boolean>>({})
 /** 正在展开反馈输入的回答标识集合。 */
 const feedbackOpen = ref<Record<string, boolean>>({})
 /** 上下文摘要弹窗是否打开。 */
@@ -72,7 +75,7 @@ onMounted(() => void initialize())
 watch(locale, () => void initialize())
 // 消息正文变化时贴近底部才自动滚动；用户上看历史不强制拉回
 watch(
-  () => chat.messages.map((m) => `${m.id}:${m.content.length}:${m.status ?? ''}`).join('|'),
+  () => chat.messages.map((m) => `${m.id}:${m.content.length}:${m.reasoningContent?.length ?? 0}:${m.status ?? ''}`).join('|'),
   async () => {
     if (nearBottom.value) await scrollToBottom()
   },
@@ -121,6 +124,13 @@ function switchModel(): void {
   demo.toast(
     next ? t('chat.switchedModelToast', { model: next.modelName }) : t('chat.noOtherModelToast'),
   )
+}
+/**
+ * 切换思考区块展开状态：记录用户手动选择，覆盖自动折叠默认。
+ * @param msg 回答消息。
+ */
+function toggleThinking(msg: ChatMessage): void {
+  thinkingOpen.value[msg.id] = !isThinkingOpen(msg, thinkingOpen.value[msg.id])
 }
 /**
  * 判断回答是否可评分：已完成，或已停止且有正文；生成中/失败不可评分。
@@ -349,6 +359,26 @@ function summaryStateLabel(): string {
           <div class="msgCol">
             <div class="who">{{ msg.role === 'user' ? t('chat.meName') : t('chat.aiName') }}</div>
             <div class="body">
+              <!-- 思考过程：真实深度思考才显示，生成中展开、完成自动折叠留入口 -->
+              <div v-if="isThinkingVisible(msg)" class="thinkingBox">
+                <button class="ghostBtn thinkingHead" @click="toggleThinking(msg)">
+                  {{
+                    msg.status === 'generating' ? t('chat.thinking') : t('chat.thinkingDone')
+                  }}
+                  ·
+                  {{
+                    isThinkingOpen(msg, thinkingOpen[msg.id])
+                      ? t('chat.thinkingCollapse')
+                      : t('chat.thinkingExpand')
+                  }}
+                </button>
+                <div
+                  v-if="isThinkingOpen(msg, thinkingOpen[msg.id]) && msg.reasoningContent"
+                  class="thinkingBody"
+                >
+                  {{ msg.reasoningContent }}
+                </div>
+              </div>
               <!-- Markdown 安全渲染：renderMarkdown 已转义原始 HTML 并消毒，代码只显示不执行 -->
               <!-- eslint-disable-next-line vue/no-v-html -->
               <div v-if="msg.content" class="mdBody" v-html="renderMarkdown(msg.content)" />
@@ -662,6 +692,22 @@ function summaryStateLabel(): string {
     font-size: 12px;
     color: var(--sw-blue);
     margin-top: 9px;
+  }
+  .thinkingBox {
+    margin-bottom: 8px;
+  }
+  .thinkingHead {
+    font-size: 12px;
+    padding: 4px 10px;
+  }
+  .thinkingBody {
+    margin-top: 6px;
+    padding: 8px 10px;
+    border-left: 3px solid var(--sw-border);
+    color: var(--sw-muted);
+    font-size: 13px;
+    white-space: pre-wrap;
+    word-break: break-word;
   }
   .applyBtn {
     margin-top: 8px;

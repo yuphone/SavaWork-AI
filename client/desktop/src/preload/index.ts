@@ -25,6 +25,13 @@ const api: DesktopApi = {
   windowClose: () => ipcRenderer.invoke('window:close'),
   pickWorkspace: () => ipcRenderer.invoke('desktop:pick-workspace'),
   pickFiles: () => ipcRenderer.invoke('desktop:pick-files'),
+  listWorkspace: (relativePath) => ipcRenderer.invoke('desktop:workspace-list', relativePath),
+  readWorkspaceFile: (relativePath) => ipcRenderer.invoke('desktop:workspace-read', relativePath),
+  writeWorkspaceFile: (relativePath, content, overwrite) =>
+    ipcRenderer.invoke('desktop:workspace-write', relativePath, content, overwrite),
+  runCommand: (command, timeoutSeconds) =>
+    ipcRenderer.invoke('desktop:run-command', command, timeoutSeconds),
+  localNetworkRequest: (request) => ipcRenderer.invoke('desktop:local-network', request),
   showNotification: (title, body) =>
     ipcRenderer.invoke('desktop:show-notification', title, body),
   setBadge: (count) => ipcRenderer.invoke('desktop:set-badge', count),

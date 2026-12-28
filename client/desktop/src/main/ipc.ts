@@ -35,6 +35,13 @@ import {
 import { appIcon } from './icon'
 import { mainT } from './locale'
 import { checkUpdate, downloadAndInstall } from './updater'
+import {
+  listWorkspace,
+  localNetworkRequest,
+  readWorkspaceFile,
+  runCommand,
+  writeWorkspaceFile,
+} from './local-exec'
 
 /** 主进程入口（index.ts）注入的回调：IPC 层需要反向操作窗口与托盘时经此调用，避免循环依赖 */
 export interface IpcHooks {
@@ -125,7 +132,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, hooks: IpcHoo
     const win = getWindow()
     if (!win) return null
     const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
-    return r.canceled ? null : (r.filePaths[0] ?? null)
+    // picked：用户选定的工作区目录，选定即保存为 workDir，后续读写/命令都以它为边界
+    const picked = r.canceled ? null : (r.filePaths[0] ?? null)
+    if (picked) saveSettings({ ...loadSettings(), workDir: picked })
+    return picked
   })
   // 选择文件（可多选）：未授权返回空数组
   ipcMain.handle(IpcChannel.pickFiles, async () => {
@@ -135,6 +145,51 @@ export function registerIpc(getWindow: () => BrowserWindow | null, hooks: IpcHoo
     const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'] })
     return r.canceled ? [] : r.filePaths
   })
+
+  // 读工作区：列目录与读文件共用 read-workspace 授权，边界校验在 local-exec 内
+  ipcMain.handle(IpcChannel.workspaceList, (_e, relativePath: unknown) =>
+    allowed('read-workspace')
+      ? listWorkspace(relativePath)
+      : { ok: false, entries: [], truncated: false, error: 'read-workspace not authorized' },
+  )
+  ipcMain.handle(IpcChannel.workspaceRead, (_e, relativePath: unknown) =>
+    allowed('read-workspace')
+      ? readWorkspaceFile(relativePath)
+      : { ok: false, error: 'read-workspace not authorized' },
+  )
+  // 写工作区：write-workspace 授权 + 已存在文件覆盖须声明并弹窗确认
+  ipcMain.handle(
+    IpcChannel.workspaceWrite,
+    (_e, relativePath: unknown, content: unknown, overwrite: unknown) =>
+      allowed('write-workspace')
+        ? writeWorkspaceFile(getWindow(), relativePath, content, overwrite)
+        : {
+            ok: false,
+            path: typeof relativePath === 'string' ? relativePath : '',
+            error: 'write-workspace not authorized',
+          },
+  )
+  // 运行本地命令：run-command 授权（默认关）+ 逐次弹窗确认，缺一不执行
+  ipcMain.handle(IpcChannel.runCommand, (_e, command: unknown, timeoutSeconds: unknown) =>
+    allowed('run-command')
+      ? runCommand(getWindow(), command, timeoutSeconds)
+      : {
+          ok: false,
+          approved: false,
+          exitCode: null,
+          stdout: '',
+          stderr: '',
+          truncated: false,
+          timedOut: false,
+          error: 'run-command not authorized',
+        },
+  )
+  // 访问本地网络：local-network 授权（默认关）+ 只许私网/本机地址，POST 弹窗确认
+  ipcMain.handle(IpcChannel.localNetwork, (_e, request: unknown) =>
+    allowed('local-network')
+      ? localNetworkRequest(getWindow(), request)
+      : { ok: false, truncated: false, error: 'local-network not authorized' },
+  )
   // 系统通知：入参类型校验后、且已授权才真正弹出
   ipcMain.handle(IpcChannel.showNotification, (_e, title: unknown, body: unknown) => {
     if (typeof title !== 'string' || typeof body !== 'string') return

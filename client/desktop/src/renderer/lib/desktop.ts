@@ -57,6 +57,16 @@ const fallback: DesktopApi = {
   pickWorkspace: async () => null,
   /** 选择文件：同上返回空数组，表示未选任何文件。 */
   pickFiles: async () => [],
+  /** 列工作区：浏览器无本地文件系统，如实返回失败不冒充空目录。 */
+  listWorkspace: async () => ({ ok: false, entries: [], truncated: false, error: 'web preview has no workspace' }),
+  /** 读工作区文件：同上如实失败。 */
+  readWorkspaceFile: async () => ({ ok: false, error: 'web preview has no workspace' }),
+  /** 写工作区文件：同上如实失败，绝不假装写入。 */
+  writeWorkspaceFile: async (relativePath) => ({ ok: false, path: relativePath, error: 'web preview has no workspace' }),
+  /** 运行本地命令：浏览器做不到且绝不模拟执行，如实返回未批准。 */
+  runCommand: async () => ({ ok: false, approved: false, exitCode: null, stdout: '', stderr: '', truncated: false, timedOut: false, error: 'web preview cannot run commands' }),
+  /** 访问本地网络：浏览器预览不发内网请求，如实失败。 */
+  localNetworkRequest: async () => ({ ok: false, truncated: false, error: 'web preview cannot access local network' }),
   /** 系统通知：浏览器预览不弹，空操作，避免打扰调试。 */
   showNotification: async () => undefined,
   /** 任务栏/托盘角标：浏览器无此概念，空操作。 */

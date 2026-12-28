@@ -173,3 +173,32 @@ export function desensitizedLogTail(maxChars = 200_000): string {
   const all = readAllLogs()
   return desensitizeLog(all.slice(-maxChars), homedir())
 }
+
+/** 一次本地能力执行的审计记录：只记能力/动作/成败与摘要，绝不记文件内容、请求体与请求头 */
+export interface LocalExecutionAudit {
+  /** 能力标识，如 read-workspace、run-command */
+  capability: string
+  /** 动作名，如 list/read/write/run/request */
+  action: string
+  /** 是否成功（用户取消与拒绝均为 false） */
+  ok: boolean
+  /** 摘要：相对路径/命令原文（截断）/目标 origin 与状态码等 */
+  detail: string
+}
+
+/**
+ * 本地能力执行审计：每次读/写/命令/本地网络执行逐行 JSON 落盘到当天 audit 日志，
+ * 与授权变更审计同文件，供事后追溯「何时执行了什么、成功还是被取消」。
+ * @param record 本次执行记录，detail 不得含文件内容与凭据
+ */
+export function auditLocalExecution(record: LocalExecutionAudit): void {
+  try {
+    appendFileSync(
+      join(logsDir(), todayName('audit')),
+      `${JSON.stringify({ time: new Date().toISOString(), kind: 'execution', ...record })}\n`,
+      'utf8',
+    )
+  } catch {
+    logLine('error', `execution audit write failed: ${record.capability}/${record.action}`)
+  }
+}

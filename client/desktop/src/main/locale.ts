@@ -22,6 +22,16 @@ export type MainMessageKey =
   | 'diagnosticNoEndpoint'
   | 'diagnosticHttpError'
   | 'diagnosticNetworkError'
+  | 'runCommandTitle'
+  | 'runCommandMessage'
+  | 'runCommandDetail'
+  | 'runCommandConfirm'
+  | 'overwriteTitle'
+  | 'overwriteMessage'
+  | 'overwriteConfirm'
+  | 'localNetworkTitle'
+  | 'localNetworkMessage'
+  | 'localNetworkConfirm'
 
 /** 主进程中英文文案表：两套语言键一一对应，{status} 为运行时插值占位 */
 const MESSAGES: Record<'zh-CN' | 'en-US', Record<MainMessageKey, string>> = {
@@ -35,6 +45,16 @@ const MESSAGES: Record<'zh-CN' | 'en-US', Record<MainMessageKey, string>> = {
     diagnosticNoEndpoint: '未配置诊断报告接收端，报告未发送。可先导出日志交给服务方。',
     diagnosticHttpError: '诊断接收端返回 {status}，报告未发送。',
     diagnosticNetworkError: '网络不可达，诊断报告未发送。可先导出日志交给服务方。',
+    runCommandTitle: '运行本地命令？',
+    runCommandMessage: '随应AI 请求在本机运行以下命令，请确认内容无误再允许。',
+    runCommandDetail: '工作目录：{cwd}\n超时：{timeout} 秒后强制结束',
+    runCommandConfirm: '允许执行',
+    overwriteTitle: '覆盖已有文件？',
+    overwriteMessage: '随应AI 请求覆盖工作区文件 {path}，原内容将被替换。',
+    overwriteConfirm: '允许覆盖',
+    localNetworkTitle: '访问本地网络？',
+    localNetworkMessage: '随应AI 请求向以下本地网络地址发送数据，请确认。',
+    localNetworkConfirm: '允许发送',
   },
   'en-US': {
     trayOpen: 'Open SavaWork',
@@ -48,6 +68,16 @@ const MESSAGES: Record<'zh-CN' | 'en-US', Record<MainMessageKey, string>> = {
     diagnosticHttpError: 'The diagnostic endpoint returned {status}; the report was not sent.',
     diagnosticNetworkError:
       'Network unreachable, so the diagnostic report was not sent. You can export the logs and send them to the provider instead.',
+    runCommandTitle: 'Run a local command?',
+    runCommandMessage: 'SavaWork wants to run the following command on this computer. Check it before allowing.',
+    runCommandDetail: 'Working directory: {cwd}\nTimeout: force-stop after {timeout}s',
+    runCommandConfirm: 'Allow',
+    overwriteTitle: 'Overwrite existing file?',
+    overwriteMessage: 'SavaWork wants to overwrite workspace file {path}. The current content will be replaced.',
+    overwriteConfirm: 'Overwrite',
+    localNetworkTitle: 'Access local network?',
+    localNetworkMessage: 'SavaWork wants to send data to the following local-network address. Please confirm.',
+    localNetworkConfirm: 'Allow',
   },
 }
 

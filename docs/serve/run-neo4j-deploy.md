@@ -73,3 +73,17 @@ GRAPH_ENABLED=true
 | 回答明示图路未生效 | Neo4j 不可达透明降级，按上行排查 |
 
 停服不要删 `/data/neo4j` 数据目录；图谱可由 MySQL 全量重抽重建，不丢原始资料。Community 版 GPLv3，正式分发前逐条核对许可证义务。
+
+## 五、失败分类与重试（014）
+
+存量抽取出现较多 `failed` 时，先在腾讯云查失败分类分布再决定处理，不要直接全量重置重抽：
+
+```bash
+cd ~/savawork && git pull
+mysqldump -u savawork -p --no-tablespaces savawork > ~/savawork-before-014.sql
+mysql -u savawork -p savawork < docs/sql/014_graph_retry.sql
+mysql -u savawork -p savawork -e "SELECT graph_error_code, graph_attempt_count, COUNT(*) FROM document_elements WHERE graph_status='failed' AND deleted_at IS NULL GROUP BY graph_error_code, graph_attempt_count;"
+mysql -u savawork -p savawork -e "SELECT LEFT(graph_error, 80) AS err, COUNT(*) AS n FROM document_elements WHERE graph_status='failed' AND deleted_at IS NULL GROUP BY err ORDER BY n DESC LIMIT 20;"
+```
+
+重启主服务后存量 `failed` 按新口径自动退避重试：合并块逐次减半、最多尝试 3 次（`GRAPH_EXTRACT_MAX_ATTEMPTS`）、退避基数 300 秒（`GRAPH_EXTRACT_RETRY_BACKOFF_SECONDS`），达到上限停在 `failed` 不再无限重试；日志每批记 `failureCodes` 分类计数。分类处理：`OUTPUT_PARSE`/`MODEL_TIMEOUT` 等缩小块自动重试；`MODEL_AUTH` 查模型 Key 与登记；`MODEL_UNAVAILABLE` 查 GPU 机 LLM 8300 是否在跑；`GRAPH_WRITE` 查 Neo4j。修复配置后要重抽已封顶元素，管理员手动重置：`UPDATE document_elements SET graph_attempt_count=0, graph_next_retry_at=NULL WHERE graph_status='failed' AND deleted_at IS NULL;` 后等 worker 领取。

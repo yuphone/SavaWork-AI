@@ -651,6 +651,74 @@ class GraphPureTest(unittest.TestCase):
         self.assertEqual(len(result["elm_1"][1]), 1)
         self.assertEqual(len(result["elm_2"][1]), 0)
 
+    def test_parse_payload_tolerates_fence_preamble_trailing_comma(self):
+        """围栏、前后说明、尾随逗号宽容解析；无 JSON 抛分类错。"""
+        from app.modules.knowledge.retrieval import parse_graph_payload
+        payload = parse_graph_payload(
+            "以下是抽取结果：\n```json\n"
+            '{"entities": [{"name": "甲", "type": "Concept",'
+            ' "aliases": [],}], "relations": [],}\n```\n完成')
+        self.assertEqual(len(payload["entities"]), 1)
+        # 缺键补空是合法无实体结果
+        self.assertEqual(parse_graph_payload("{}"),
+                         {"entities": [], "relations": []})
+        with self.assertRaises(ValueError):
+            parse_graph_payload("模型没有输出 JSON")
+
+    def test_classify_graph_error(self):
+        """超时/解析可重试；鉴权不可重试停领等修配置。"""
+        import httpx
+
+        from app.modules.knowledge.retrieval import classify_graph_error
+        self.assertEqual(
+            classify_graph_error(httpx.ReadTimeout("t")),
+            ("MODEL_TIMEOUT", True))
+        self.assertEqual(
+            classify_graph_error(ValueError("OUTPUT_PARSE: x")),
+            ("OUTPUT_PARSE", True))
+        request = httpx.Request("POST", "http://model/v1")
+        auth = httpx.HTTPStatusError(
+            "401", request=request,
+            response=httpx.Response(401, request=request))
+        self.assertEqual(classify_graph_error(auth),
+                         ("MODEL_AUTH", False))
+        busy = httpx.HTTPStatusError(
+            "429", request=request,
+            response=httpx.Response(429, request=request))
+        self.assertEqual(classify_graph_error(busy),
+                         ("MODEL_HTTP_429", True))
+
+    def test_chunk_split_keeps_successful_half(self):
+        """拆半一半毒块失败，另一半成功元素不整块 failed。"""
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import app.modules.knowledge.retrieval as retrieval
+
+        async def fake_payload(model, text):
+            """含毒标记文本模拟解析失败，其余返回空抽取。"""
+            if "毒块" in text:
+                raise ValueError("OUTPUT_PARSE: 模拟")
+            return {"entities": [], "relations": []}
+
+        def entry(idx, text):
+            """造条目：元素桩加文本。"""
+            return {"element": SimpleNamespace(id=f"elm_{idx}"),
+                    "text": text}
+
+        chunk = [entry(1, "正常元素一"), entry(2, "正常元素二"),
+                 entry(3, "毒块元素"), entry(4, "正常元素四")]
+        with patch.object(retrieval, "_extract_graph_payload",
+                          fake_payload):
+            results, failures = asyncio.run(
+                retrieval._extract_graph_chunk(
+                    None, chunk, asyncio.Semaphore(2)))
+        # 成功三元素保留结果，只有毒块元素进失败字典
+        self.assertEqual(set(results), {"elm_1", "elm_2", "elm_4"})
+        self.assertEqual(set(failures), {"elm_3"})
+        self.assertEqual(failures["elm_3"][0], "OUTPUT_PARSE")
+
     def test_weighted_fuse_and_graph_prefilter(self):
         """图路权重 0.8；图命中候选过预过滤送精排。"""
         from app.modules.knowledge.retrieval import fuse_weighted_rankings

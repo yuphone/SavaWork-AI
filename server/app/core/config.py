@@ -238,6 +238,11 @@ class Settings(BaseSettings):
     graph_extract_min_chars: int = 12
     # 单次抽取输出 token 上限，防模型长篇输出拖慢整批
     graph_extract_max_output_tokens: int = 2048
+    # 单元素抽取最大尝试次数：失败按分类退避重试，达到上限
+    # 停在 failed 不再无限重试打爆模型，管理员修复后可重置重抽
+    graph_extract_max_attempts: int = 3
+    # 失败重试退避基数秒数：实际等待为基数乘 2 的已尝试次数减一次方
+    graph_extract_retry_backoff_seconds: int = 300
     # 抽取置信度下限，低于丢弃
     graph_confidence_threshold: float = 0.6
     # 图遍历跳数初值 2，可配置

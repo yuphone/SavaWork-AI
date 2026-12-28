@@ -378,6 +378,12 @@ class DocumentElement(Base):
     graph_entity_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # 本元素抽出关系数（008 加列）
     graph_relation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 图抽取已尝试次数，达到上限停在 failed 不再重试（014 加列）
+    graph_attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 图抽取失败分类代码，如 OUTPUT_PARSE/MODEL_TIMEOUT（014 加列）
+    graph_error_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 图抽取下次可重试时间 UTC，退避未到 worker 不领取（014 加列）
+    graph_next_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # 所属切片 ID，后续切片阶段写，本期为空
     chunk_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # 创建时间，UTC

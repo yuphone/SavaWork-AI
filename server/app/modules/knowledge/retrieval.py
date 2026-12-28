@@ -22,12 +22,12 @@ import unicodedata
 # re：引用编号校验与分词兜底
 import re
 # datetime/timezone：UTC 时间
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # httpx：向量与重排序模型 HTTP 调用
 import httpx
 # SQLAlchemy 查询与更新
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 # SQLAlchemy 异步会话类型
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -3086,33 +3086,40 @@ def _write_graph_batch_sync(
 ) -> None:
     """批量写图：共用一个驱动与会话，约束只建一次。
 
-    入参：items 条目列表。返回值：无。旧口径每元素新建
-    驱动并重复建三条约束，存量补齐时连接与约束开销与
-    元素数成正比；批量后只剩边本身的写入。
+    入参：items 条目列表。返回值：元素标识到错误消息的
+    字典，空字典表示全成功。旧口径每元素新建驱动并重复
+    建三条约束；批量共用连接。逐元素隔离失败：一个元素
+    写图出错只标记该元素，不整批 256 个一起 failed。
     """
     if not items:
-        return
+        return {}
+    # 逐元素写图失败记录
+    errors: dict[str, str] = {}
     driver = _neo4j_driver()
     try:
         with driver.session() as session:
-            # 约束幂等创建，整批只建一次
-            session.run(
+            # 约束幂等创建，整批只建一次；约束失败整批不可写
+            for statement in (
                 "CREATE CONSTRAINT document_id IF NOT EXISTS "
-                "FOR (d:Document) REQUIRE d.id IS UNIQUE"
-            )
-            session.run(
+                "FOR (d:Document) REQUIRE d.id IS UNIQUE",
                 "CREATE CONSTRAINT element_id IF NOT EXISTS "
-                "FOR (e:Element) REQUIRE e.id IS UNIQUE"
-            )
-            session.run(
+                "FOR (e:Element) REQUIRE e.id IS UNIQUE",
                 "CREATE CONSTRAINT entity_key IF NOT EXISTS "
-                "FOR (e:Entity) REQUIRE (e.key, e.type) IS UNIQUE"
-            )
-            # 逐元素写边，共用会话
+                "FOR (e:Entity) REQUIRE (e.key, e.type) IS UNIQUE",
+            ):
+                session.run(statement).consume()
+            # 逐元素写边隔离失败，共用会话
             for item in items:
-                _write_graph_one_sync(session, *item)
+                try:
+                    _write_graph_one_sync(session, *item)
+                except Exception as exc:  # noqa: BLE001 单元素隔离
+                    errors[item[2]] = str(exc)[:500]
+    except Exception as exc:  # noqa: BLE001 连接或约束失败整批
+        for item in items:
+            errors.setdefault(item[2], str(exc)[:500])
     finally:
         driver.close()
+    return errors
 
 
 def _write_graph_sync(
@@ -3272,6 +3279,85 @@ async def _graph_search(
         return [], True
 
 
+
+def parse_graph_payload(
+    # 模型原始输出文本
+    content: str,
+) -> dict:
+    """宽容解析模型抽取输出为 JSON 字典。
+
+    入参：content 模型原文。返回值：含 entities/relations
+    的字典，缺键补空列表（模型判定无实体是合法结果）。
+    7B 模型常带代码围栏、前后说明文字或尾随逗号，严格
+    json.loads 会整块失败；这里截取首个左花括号到末个右
+    花括号并修复尾随逗号。仍解析不了抛 ValueError 且
+    消息带 OUTPUT_PARSE 前缀，供失败分类与拆块重试。
+    """
+    # 去代码围栏后截取 JSON 对象主体
+    text = re.sub(r"^```(?:json)?|```$", "", (content or "").strip(),
+                  flags=re.M).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("OUTPUT_PARSE: 模型输出无 JSON 对象")
+    candidate = text[start:end + 1]
+    try:
+        payload = json.loads(candidate)
+    except json.JSONDecodeError:
+        # 修复尾随逗号后重试一次，仍失败按解析失败分类
+        repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+        try:
+            payload = json.loads(repaired)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"OUTPUT_PARSE: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("OUTPUT_PARSE: 模型输出不是 JSON 对象")
+    # 缺键补空：无实体无关系是合法抽取结果，不算失败
+    if not isinstance(payload.get("entities"), list):
+        payload["entities"] = []
+    if not isinstance(payload.get("relations"), list):
+        payload["relations"] = []
+    return payload
+
+
+def classify_graph_error(
+    # 抽取或写图异常
+    exc: BaseException,
+) -> tuple[str, bool]:
+    """图抽取失败分类：返回 (分类代码, 是否值得重试)。
+
+    入参：exc 异常。返回值：代码落 graph_error_code 供
+    分组统计，是否重试决定退避重领还是直接停在 failed。
+    输出解析/超时/连接/限流/服务端错误重试（重试时缩小
+    合并块）；鉴权与请求被拒重试无意义，停下等管理员修
+    配置，避免无限重试打爆模型服务。
+    """
+    # 模型调用超时：并发下 7B 生成慢，重试缩小块
+    if isinstance(exc, httpx.TimeoutException):
+        return "MODEL_TIMEOUT", True
+    # 连接失败：模型服务未启动或网络不通，退避后重试
+    if isinstance(exc, httpx.ConnectError):
+        return "MODEL_UNAVAILABLE", True
+    # HTTP 状态：429 限流与 5xx 重试，413 块太大缩小重试，
+    # 401/403 鉴权与其它 4xx 配置问题重试无意义
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in (401, 403):
+            return "MODEL_AUTH", False
+        if status == 413:
+            return "MODEL_TOO_LARGE", True
+        if status == 429 or status >= 500:
+            return f"MODEL_HTTP_{status}", True
+        return f"MODEL_HTTP_{status}", False
+    # 输出解析失败：拆块缩小后重试
+    if isinstance(exc, ValueError) and "OUTPUT_PARSE" in str(exc):
+        return "OUTPUT_PARSE", True
+    # 响应结构异常：choices 缺失等，按输出形态重试
+    if isinstance(exc, (KeyError, IndexError, TypeError)):
+        return "OUTPUT_SHAPE", True
+    # 未知异常保守重试，但受最大尝试次数封顶
+    return "UNKNOWN", True
+
+
 async def _extract_graph_payload(
     # 公司指定大模型行
     model: ModelConfig,
@@ -3317,12 +3403,13 @@ async def _extract_graph_payload(
             headers=headers,
         )
         response.raise_for_status()
-        content = (
-            response.json()["choices"][0]["message"]["content"] or ""
-        )
-    # 去代码围栏后解析
-    content = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.M)
-    return json.loads(content)
+        # 响应结构守卫：缺 choices 按输出形态失败分类，不裸抛 KeyError
+        choices = response.json().get("choices") or []
+        if not choices:
+            raise ValueError("OUTPUT_PARSE: 模型响应无 choices")
+        content = choices[0]["message"]["content"] or ""
+    # 宽容解析：围栏、前后说明、尾随逗号不整块失败
+    return parse_graph_payload(content)
 
 
 async def _refresh_graph_counts(
@@ -3370,13 +3457,16 @@ async def _extract_graph_chunk(
     chunk: list[dict],
     # 并发信号量，限制同时调用模型数
     semaphore: asyncio.Semaphore,
-) -> dict[str, tuple[list[dict], list[dict]]]:
-    """抽取一个合并块，失败自动拆半重试到单元素。
+) -> tuple[dict, dict]:
+    """抽取一个合并块，失败拆半重试且保留成功一半。
 
     入参：model、chunk、semaphore。
-    返回值：元素标识到 (实体, 关系) 归属结果。
-    合并块输出截断或超时整块失败时拆半重试，毒块不拖垮
-    整批；单元素仍失败才抛错由调用方标记 failed。
+    返回值：(归属结果字典, 失败字典)，失败字典为元素标识
+    到 (分类代码, 错误消息, 是否可重试)。旧口径拆半用
+    gather 不隔离，一半单元素毒块抛错会把另一半已成功
+    的元素整块标记 failed（存量 1677 failed 的放大器）；
+    现在一半成功一半失败只标记失败元素。不可重试失败
+    （鉴权等）不拆块，直接标记整块等管理员修配置。
     """
     # 合并文本：相邻元素以空行分隔，证据子串校验对合并文本
     merged_text = "\n\n".join(entry["text"] for entry in chunk)
@@ -3386,26 +3476,44 @@ async def _extract_graph_chunk(
         entities, relations = validate_graph_extraction(
             payload, merged_text, settings.graph_confidence_threshold
         )
-        return attribute_graph_extraction(entities, relations, chunk)
-    except Exception:
-        # 单元素块无可再拆，抛错标记失败
-        if len(chunk) <= 1:
-            raise
-        # 拆半并发重试，两半结果合并
+        return attribute_graph_extraction(entities, relations, chunk), {}
+    except Exception as exc:  # noqa: BLE001 分类后决定拆或标记
+        code, retryable = classify_graph_error(exc)
+        # 单元素或不可重试：标记本块全部元素（同元素多片去重）
+        if len(chunk) <= 1 or not retryable:
+            failures = {
+                entry["element"].id: (code, str(exc)[:500], retryable)
+                for entry in chunk
+            }
+            return {}, failures
+        # 拆半重试，两半隔离：一半失败不拖垮另一半成功结果
         middle = len(chunk) // 2
-        left, right = await asyncio.gather(
+        outcomes = await asyncio.gather(
             _extract_graph_chunk(model, chunk[:middle], semaphore),
             _extract_graph_chunk(model, chunk[middle:], semaphore),
+            return_exceptions=True,
         )
         merged: dict[str, tuple[list[dict], list[dict]]] = {}
-        for part in (left, right):
-            for element_id, (entities, relations) in part.items():
+        failures: dict[str, tuple[str, str, bool]] = {}
+        for half, outcome in zip(
+            (chunk[:middle], chunk[middle:]), outcomes
+        ):
+            if isinstance(outcome, Exception):
+                # 理论上子调用已自理失败，这里兜底分类标记
+                code, retryable = classify_graph_error(outcome)
+                for entry in half:
+                    failures[entry["element"].id] = (
+                        code, str(outcome)[:500], retryable)
+                continue
+            part_results, part_failures = outcome
+            failures.update(part_failures)
+            for element_id, (entities, relations) in part_results.items():
                 if element_id in merged:
                     merged[element_id][0].extend(entities)
                     merged[element_id][1].extend(relations)
                 else:
                     merged[element_id] = (list(entities), list(relations))
-        return merged
+        return merged, failures
 
 
 async def process_graph_batch(
@@ -3432,11 +3540,24 @@ async def process_graph_batch(
     if not await neo4j_health():
         logger.warning("图抽取跳过：Neo4j 不可达 uri=%s", settings.neo4j_uri)
         return {"done": 0, "failed": 0, "skipped": 1, "busy": False}
+    # 领取口径：pending 全领；failed 只领未达尝试上限且
+    # 退避到期的，达到上限停在 failed 不无限重试
+    max_attempts = max(1, settings.graph_extract_max_attempts)
     result = await session.execute(
         select(DocumentElement)
         .join(Document, Document.id == DocumentElement.document_id)
         .where(
-            DocumentElement.graph_status.in_(("pending", "failed")),
+            or_(
+                DocumentElement.graph_status == "pending",
+                and_(
+                    DocumentElement.graph_status == "failed",
+                    DocumentElement.graph_attempt_count < max_attempts,
+                    or_(
+                        DocumentElement.graph_next_retry_at.is_(None),
+                        DocumentElement.graph_next_retry_at <= _now(),
+                    ),
+                ),
+            ),
             DocumentElement.deleted_at.is_(None),
             Document.current_version_id == DocumentElement.document_version_id,
             Document.status == "ready",
@@ -3467,11 +3588,30 @@ async def process_graph_batch(
             skipped_elements.append((element, reason))
         else:
             entries.append({"element": element, "text": text})
+    # 首次元素正常合并；失败重试元素按尝试次数缩小合并块
+    # （字符与元素数逐次减半，下限 1000 字/1 元素），输出
+    # 截断与解析失败类毒块越重试块越小，不原样重撞
+    fresh_entries = [
+        entry for entry in entries
+        if not entry["element"].graph_attempt_count
+    ]
     chunks = build_graph_chunks(
-        entries,
+        fresh_entries,
         settings.graph_extract_chunk_max_chars,
         settings.graph_extract_chunk_max_elements,
     )
+    retry_by_attempt: dict[int, list[dict]] = {}
+    for entry in entries:
+        attempts = entry["element"].graph_attempt_count or 0
+        if attempts:
+            retry_by_attempt.setdefault(attempts, []).append(entry)
+    for attempts, retry_entries in sorted(retry_by_attempt.items()):
+        shrink = 2 ** min(attempts, 3)
+        chunks.extend(build_graph_chunks(
+            retry_entries,
+            max(1000, settings.graph_extract_chunk_max_chars // shrink),
+            max(1, settings.graph_extract_chunk_max_elements // shrink),
+        ))
     # 并发上限钳制 1 到 8，防配置误填打爆模型服务
     concurrency = max(1, min(8, settings.graph_extract_concurrency))
     logger.info(
@@ -3490,17 +3630,22 @@ async def process_graph_batch(
     )
     # 按元素汇总各块各片结果；任一片失败整元素失败重试
     aggregated: dict[str, tuple[list[dict], list[dict]]] = {}
-    failed_ids: dict[str, str] = {}
+    # 失败字典：元素标识到 (分类代码, 错误消息, 是否可重试)
+    failed_ids: dict[str, tuple[str, str, bool]] = {}
     for chunk, outcome in zip(chunks, chunk_results):
         if isinstance(outcome, Exception):
+            code, retryable = classify_graph_error(outcome)
             logger.warning(
-                "图抽取块失败 elements=%s %s",
-                len(chunk), outcome,
+                "图抽取块失败 elements=%s code=%s %s",
+                len(chunk), code, outcome,
             )
             for entry in chunk:
-                failed_ids[entry["element"].id] = str(outcome)[:500]
+                failed_ids[entry["element"].id] = (
+                    code, str(outcome)[:500], retryable)
             continue
-        for element_id, (entities, relations) in outcome.items():
+        chunk_results_map, chunk_failures = outcome
+        failed_ids.update(chunk_failures)
+        for element_id, (entities, relations) in chunk_results_map.items():
             if element_id in aggregated:
                 aggregated[element_id][0].extend(entities)
                 aggregated[element_id][1].extend(relations)
@@ -3556,24 +3701,53 @@ async def process_graph_batch(
             element.section_path, element.element_type,
             [], [],
         ))
-    # 整批共用一个 Neo4j 连接写图；写失败整批标记失败重试
-    write_error: str | None = None
+    # 整批共用一个 Neo4j 连接写图；逐元素隔离写失败，
+    # 一个元素写出错不整批标记 failed
+    write_errors: dict[str, str] = {}
     try:
-        await asyncio.to_thread(_write_graph_batch_sync, write_items)
+        write_errors = await asyncio.to_thread(
+            _write_graph_batch_sync, write_items)
     except Exception as exc:  # noqa: BLE001 写图失败不拖垮 worker
         logger.warning("图抽取批量写图失败 %s", exc)
-        write_error = str(exc)[:500]
+        write_errors = {
+            item[2]: str(exc)[:500] for item in write_items
+        }
+    if write_errors:
+        logger.warning(
+            "图抽取写图失败 elements=%s", len(write_errors))
     # 回写元素状态
     done_count = 0
     failed_count = 0
+    # 本批失败分类计数，日志与管理员分组统计对齐
+    failure_codes: dict[str, int] = {}
+    backoff_base = max(0, settings.graph_extract_retry_backoff_seconds)
     for element in elements:
         if element.document_id in deleted_document_ids:
             continue
-        if element.id in failed_ids or write_error:
+        # 抽取失败优先，写图失败次之（分类 GRAPH_WRITE 可重试）
+        failure = failed_ids.get(element.id)
+        if failure is None and element.id in write_errors:
+            failure = ("GRAPH_WRITE", write_errors[element.id], True)
+        if failure is not None:
+            code, message, retryable = failure
+            failure_codes[code] = failure_codes.get(code, 0) + 1
             element.graph_status = "failed"
-            element.graph_error = (
-                failed_ids.get(element.id) or write_error
+            element.graph_error_code = code
+            element.graph_error = message
+            # 尝试次数加一；不可重试直接封顶停领等修配置，
+            # 可重试按指数退避排下次，达到上限不再领取
+            element.graph_attempt_count = (
+                (element.graph_attempt_count or 0) + 1
+                if retryable else max_attempts
             )
+            if retryable and element.graph_attempt_count < max_attempts:
+                element.graph_next_retry_at = _now() + timedelta(
+                    seconds=backoff_base
+                    * (2 ** (element.graph_attempt_count - 1))
+                )
+            else:
+                element.graph_next_retry_at = None
+            element.updated_at = _now()
             failed_count += 1
             continue
         entities, relations = aggregated.get(element.id, ([], []))
@@ -3581,6 +3755,10 @@ async def process_graph_batch(
         element.graph_model = f"{model.id}:{model.model_name}"[:200]
         element.graph_schema_version = GRAPH_SCHEMA_VERSION
         element.graph_error = None
+        # 成功清失败分类与重试状态，后续重抽从零计
+        element.graph_error_code = None
+        element.graph_attempt_count = 0
+        element.graph_next_retry_at = None
         element.graph_extracted_at = _now()
         element.graph_entity_count = len(entities)
         element.graph_relation_count = len(relations)
@@ -3594,8 +3772,9 @@ async def process_graph_batch(
         await _refresh_graph_counts(session, document_id)
     await session.commit()
     logger.info(
-        "图抽取本批完成 done=%s failed=%s skipped=%s",
+        "图抽取本批完成 done=%s failed=%s skipped=%s failureCodes=%s",
         done_count, failed_count, len(skipped_elements),
+        failure_codes or "-",
     )
     return {
         "done": done_count,

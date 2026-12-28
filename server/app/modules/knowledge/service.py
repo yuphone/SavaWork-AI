@@ -2253,6 +2253,9 @@ async def restore_document(
             # 删除时向量已下线，恢复后索引回待重建
             index_status="pending",
             index_done_count=0,
+            # 删除时图谱已下线，恢复后回待重抽
+            graph_status="pending",
+            graph_done_count=0,
         )
     )
     # 已被并发恢复或物理删除
@@ -2265,7 +2268,7 @@ async def restore_document(
     await session.execute(
         update(DocumentElement)
         .where(DocumentElement.document_id == document_id, DocumentElement.deleted_at.is_(None))
-        .values(index_status="pending", updated_at=now)
+        .values(index_status="pending", graph_status="pending", updated_at=now)
     )
     # 名单复活时间窗口：与资料删除时间相同或相差不超过容差
     window_start = deleted_at - timedelta(

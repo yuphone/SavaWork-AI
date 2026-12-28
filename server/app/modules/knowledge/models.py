@@ -105,6 +105,12 @@ class Document(Base):
     index_done_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # 索引元素总数（007 加列）
     index_total_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 图谱状态 pending/extracting/done/failed（008 加列）
+    graph_status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    # 图谱已完成元素数（008 加列）
+    graph_done_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 图谱需抽取元素总数（008 加列）
+    graph_total_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # 当前版本解析完成时间 UTC，契约 parsedAt（006 加列）
     parsed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # 上传者 ID，关联 users.id，出参 uploadedBy 取此人当前姓名
@@ -358,6 +364,20 @@ class DocumentElement(Base):
     index_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 向量化完成时间 UTC（007 加列）
     indexed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 图谱抽取状态 pending/extracting/done/failed（008 加列）
+    graph_status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    # 抽取所用公司指定大模型标识（008 加列）
+    graph_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # 抽取 Schema 版本，升级按版本重抽（008 加列）
+    graph_schema_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 图谱抽取失败原因（008 加列）
+    graph_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 图谱抽取完成时间 UTC（008 加列）
+    graph_extracted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 本元素抽出实体数（008 加列）
+    graph_entity_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 本元素抽出关系数（008 加列）
+    graph_relation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # 所属切片 ID，后续切片阶段写，本期为空
     chunk_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # 创建时间，UTC

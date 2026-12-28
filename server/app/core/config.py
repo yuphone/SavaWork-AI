@@ -160,7 +160,7 @@ class Settings(BaseSettings):
     # 是否启用回收站自动清理 worker；多实例部署只开一台，防多台同时清理
     document_recycle_worker_enabled: bool = True
 
-    # 是否启用知识库检索：向量化 worker、双路召回与问答
+    # 是否启用知识库检索：向量化 worker、三路召回与问答
     retrieval_enabled: bool = True
     # Milvus 向量库主机，单独服务放 GPU 机时填 WireGuard 内网地址
     milvus_host: str = "127.0.0.1"
@@ -203,12 +203,32 @@ class Settings(BaseSettings):
     retrieval_model_timeout_seconds: float = 60.0
     # Milvus 调用超时秒数
     retrieval_milvus_timeout_seconds: float = 30.0
-    # Neo4j 图数据库连接地址，后续检索阶段启用
+    # Neo4j 图数据库连接地址，GPU 机只绑 WireGuard 内网
     neo4j_uri: str = "bolt://127.0.0.1:7687"
     # Neo4j 账号
     neo4j_user: str = "neo4j"
     # Neo4j 密码，只从环境变量读
     neo4j_password: str = ""
+    # 是否启用图关系召回与抽取 worker（拍板全 A）
+    graph_enabled: bool = True
+    # 图抽取 worker 轮询间隔秒数，串行低优先级
+    graph_extract_interval_seconds: int = 10
+    # 图抽取单批元素数，串行调用大模型防抢 GPU
+    graph_extract_batch_size: int = 4
+    # 单元素抽取文本上限字符，超长截断防上下文溢出
+    graph_extract_max_chars: int = 1500
+    # 抽取置信度下限，低于丢弃
+    graph_confidence_threshold: float = 0.6
+    # 图遍历跳数初值 2，可配置
+    graph_traversal_hops: int = 2
+    # 每实体最多展开边数防爆炸
+    graph_max_edges_per_entity: int = 20
+    # 图路 RRF 权重初值 0.8，向量与 BM25 为 1.0
+    graph_rrf_weight: float = 0.8
+    # 图路召回元素上限
+    graph_recall_top_k: int = 40
+    # Neo4j 查询超时秒数
+    graph_query_timeout_seconds: float = 2.0
 
     # SMTP 服务器地址，验证码邮件发送；为空表示未配置邮件，发送走占位日志
     smtp_host: str = ""

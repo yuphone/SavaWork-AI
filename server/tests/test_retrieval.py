@@ -518,3 +518,51 @@ class RetrievalPureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GraphPureTest(unittest.TestCase):
+    """图谱纯逻辑用例：归一、校验、加权融合、图路预过滤。"""
+
+    def test_normalize_and_validate(self):
+        """归一合并写法；证据不在原文与低置信关系丢弃。"""
+        from app.modules.knowledge.retrieval import (
+            normalize_entity_name, validate_graph_extraction,
+        )
+        self.assertEqual(
+            normalize_entity_name("S7-1200"), normalize_entity_name("s7 1200")
+        )
+        source = "CPU 1212C 支持 PROFINET 通信。"
+        payload = {
+            "entities": [
+                {"name": "CPU 1212C", "type": "Product", "aliases": []},
+                {"name": "PROFINET", "type": "Concept", "aliases": []},
+                {"name": "不存在实体", "type": "Product", "aliases": []},
+                {"name": "CPU 1212C", "type": "Wrong", "aliases": []},
+            ],
+            "relations": [
+                {"subject": "CPU 1212C", "object": "PROFINET",
+                 "relText": "支持", "evidence": "CPU 1212C 支持 PROFINET",
+                 "confidence": 0.9},
+                {"subject": "CPU 1212C", "object": "PROFINET",
+                 "relText": "依赖", "evidence": "编造证据",
+                 "confidence": 0.9},
+                {"subject": "CPU 1212C", "object": "PROFINET",
+                 "relText": "依赖", "evidence": "支持 PROFINET",
+                 "confidence": 0.3},
+            ],
+        }
+        entities, relations = validate_graph_extraction(payload, source)
+        self.assertEqual(len(entities), 2)
+        self.assertEqual(len(relations), 1)
+        self.assertEqual(relations[0]["relType"], "支持")
+
+    def test_weighted_fuse_and_graph_prefilter(self):
+        """图路权重 0.8；图命中候选过预过滤送精排。"""
+        from app.modules.knowledge.retrieval import fuse_weighted_rankings
+        fused = fuse_weighted_rankings([(["a"], 1.0), (["b"], 0.8)])
+        self.assertEqual(fused[0][0], "a")
+        kept = prefilter_candidates(
+            [{"vectorScore": 0.0, "bm25Norm": 0.0,
+              "bm25Score": 0.0, "graphScore": 0.8}], 0.45,
+        )
+        self.assertEqual(len(kept), 1)

@@ -113,6 +113,9 @@ async def lifespan(
         # 向量化 worker：存量 ready 资料自动补索引
         tasks.append(asyncio.create_task(retrieval.run_index_loop()))
         logger.info("向量化索引 worker 已启动")
+        # 图抽取 worker：存量全量后台串行抽取
+        tasks.append(asyncio.create_task(retrieval.run_graph_loop()))
+        logger.info("图谱抽取 worker 已启动")
     if settings.document_recycle_worker_enabled:
         # 回收站清理循环：启动先跑一轮，之后按间隔巡检到期资料
         tasks.append(
@@ -294,6 +297,8 @@ async def health_check() -> dict[str, Any]:
     parse_health = await parse_service.fetch_parse_service_health()
     # Milvus 健康，检索不可用时明示不拖垮主服务
     milvus_ok = await retrieval.milvus_health()
+    # Neo4j 健康，图路降级明示不拖垮主服务
+    neo4j_ok = await retrieval.neo4j_health()
     # 两者都通才算 ok，否则 degraded
     overall = "ok" if (mysql_ok and redis_ok) else "degraded"
     # 组装健康状态响应，字段小驼峰与契约风格一致
@@ -303,6 +308,7 @@ async def health_check() -> dict[str, Any]:
         "redis": "ok" if redis_ok else "unavailable",
         "parseService": "ok" if parse_health.get("ok") else "unavailable",
         "milvus": "ok" if milvus_ok else "unavailable",
+        "neo4j": "ok" if neo4j_ok else "unavailable",
         "appName": settings.app_name,
         "env": settings.app_env,
     }

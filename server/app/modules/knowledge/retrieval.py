@@ -8,13 +8,17 @@ docs/serve/knowledge-routing-arch.md 路由整改：聊天默认先
 40 精排取 8、语义缓存本期不做。MySQL 为唯一事实来源，
 Milvus 与 BM25 为可重建派生索引；权限过滤在召回层前置，
 无权内容不进大模型上下文；表格图片摘要加整表原文入
-索引、原件供引用，出处只挂实际引用片段。Neo4j 本期不用。
+索引、原件供引用，出处只挂实际引用片段。图谱八项拍板全 A：Neo4j 第三路召回、公司指定大模型抽取、通用七类实体、2 跳遍历权重 0.8、降级明示。
 """
 
 # asyncio：同步 Milvus SDK 放线程池、worker 循环
 import asyncio
+# json：图抽取结构化输出解析
+import json
 # logging：检索与索引日志只记标识与计数，不记资料正文与密钥
 import logging
+# unicodedata：实体名称归一全半角
+import unicodedata
 # re：引用编号校验与分词兜底
 import re
 # datetime/timezone：UTC 时间
@@ -1428,13 +1432,26 @@ def fuse_rankings(
     """
     # 融合分累加表
     scores: dict[str, float] = {}
-    # 各路分别按名次计分，常数 60 为 RRF 通用平滑值
-    for ranking in rankings:
+    return fuse_weighted_rankings([(ranking, 1.0) for ranking in rankings])
+
+
+def fuse_weighted_rankings(
+    # 各路召回及权重：向量/BM25 为 1.0，图路初值 0.8
+    weighted_rankings: list[tuple[list[str], float]],
+) -> list[tuple[str, float]]:
+    """加权 RRF 融合，图路权重略低防噪声压过原文路。
+
+    入参：(有序标识列表, 权重) 列表。返回值：(标识, 融合分)
+    降序。权重可配置，测评集校准。
+    """
+    # 融合分累加表
+    scores: dict[str, float] = {}
+    # 各路按权重乘名次分计分，常数 60 为 RRF 平滑值
+    for ranking, weight in weighted_rankings:
         for index, element_id in enumerate(ranking):
-            scores[element_id] = scores.get(element_id, 0.0) + 1.0 / (
+            scores[element_id] = scores.get(element_id, 0.0) + weight / (
                 60 + index + 1
             )
-    # 按分降序返回
     return sorted(scores.items(), key=lambda item: item[1], reverse=True)
 
 
@@ -1484,6 +1501,8 @@ def prefilter_candidates(
             float(item.get("bm25Norm") or 0.0) >= 0.9
             and float(item.get("bm25Score") or 0.0) >= 12.0
         )
+        # 图路命中：实体链接加可见边遍历确证，送精排裁决
+        or float(item.get("graphScore") or 0.0) > 0.0
     ]
 
 
@@ -1548,6 +1567,7 @@ def evidence_gate(
         item for item in candidates
         if float(item.get("vectorScore") or 0.0)
         >= degraded_vector_min_score
+        or float(item.get("graphScore") or 0.0) >= 0.5
     ]
     if strong:
         # 降级同理：已有强片段时纳入下限减 0.10 的支持
@@ -1556,6 +1576,7 @@ def evidence_gate(
             item for item in candidates
             if float(item.get("vectorScore") or 0.0)
             >= degraded_vector_min_score - 0.10
+            or float(item.get("graphScore") or 0.0) >= 0.4
         ][:final_top_k]
         return "ok", hits, "strong", top_score
     if top_score >= degraded_vector_min_score - 0.15:
@@ -1999,6 +2020,8 @@ async def delete_document_index(
     Milvus 不可达 False，调用方记日志靠权限复核兜底，
     恢复或重建时重新向量化。
     """
+    # 图谱同步删该资料节点边，失败靠权限过滤兜底
+    await delete_document_graph(document_id)
     if not settings.retrieval_enabled:
         return True
     try:
@@ -2466,6 +2489,8 @@ async def search_knowledge(
         rankings: list[list[str]] = []
         vector_scores: dict[str, float] = {}
         bm25_scores: dict[str, float] = {}
+        graph_scores: dict[str, float] = {}
+        graph_degraded = False
         for variant in query_variants(query):
             vector_hits = await _vector_search(
                 model, visible_ids, variant,
@@ -2491,10 +2516,17 @@ async def search_knowledge(
         return {"status": "unavailable", "hits": [], "reranked": False,
                 "evidenceLevel": "none", "topScore": 0.0,
                 "notice": "知识库检索暂不可用，请稍后重试。"}
+    # 图路召回：权限前置遍历，失败透明降级双路并明示
+    graph_hits, graph_degraded = await _graph_search(visible_ids, query)
+    for element_id, score in graph_hits:
+        graph_scores[element_id] = max(score, graph_scores.get(element_id, 0.0))
     # BM25 归一化（除以全部路最高分）
     bm25_max = max(bm25_scores.values(), default=0.0)
-    # 多路融合去重取候选上限，融合只看名次
-    fused = fuse_rankings(*rankings)
+    # 三路加权融合：向量/BM25 权重 1.0，图路 0.8
+    fused = fuse_weighted_rankings(
+        [(ranking, 1.0) for ranking in rankings]
+        + [([item[0] for item in graph_hits], settings.graph_rrf_weight)]
+    )
     candidate_ids = [
         item[0] for item in fused[:settings.retrieval_candidate_top_k]
     ]
@@ -2543,6 +2575,8 @@ async def search_knowledge(
             ),
             # BM25 原始分，预过滤极强精确命中例外用
             "bm25Score": bm25_scores.get(element_id, 0.0),
+            # 图路分数，预过滤与降级门槛用
+            "graphScore": graph_scores.get(element_id, 0.0),
             "summaryComplete": document.summary_status == "done",
         })
     # 预过滤：无关候选不送精排，普通问题在此判无证据
@@ -2606,6 +2640,8 @@ async def search_knowledge(
     notices: list[str] = []
     if not reranked:
         notices.append("重排序未生效，本次按召回融合排序。")
+    if graph_degraded:
+        notices.append("图关系召回未生效，本次按向量与关键词双路召回。")
     if any(not hit["summaryComplete"] for hit in hits):
         notices.append("部分资料摘要未完整，回答可能不完整。")
     return {
@@ -2615,4 +2651,547 @@ async def search_knowledge(
         "evidenceLevel": level,
         "topScore": top_score,
         "notice": " ".join(notices),
+        "graphDegraded": graph_degraded,
     }
+
+
+# =====================================================================
+# 图谱第三路（graph-plan 八项拍板全 A）
+# =====================================================================
+# 实体通用七类，换领域不改代码
+GRAPH_ENTITY_TYPES = {
+    "Person", "Organization", "Product", "Concept",
+    "Process", "Location", "Event",
+}
+# 关系受控词表，自由短语存 relText
+GRAPH_RELATION_TYPES = {
+    "属于", "支持", "适用于", "位于", "负责", "依赖",
+    "替代", "包含", "关联", "前置", "导致", "使用",
+}
+# 抽取 Schema 版本，升级按版本重抽
+GRAPH_SCHEMA_VERSION = "v1"
+
+
+def normalize_entity_name(
+    # 实体原始名称
+    name: str,
+) -> str:
+    """实体名称归一：全半角、大小写、空白连字符统一。
+
+    入参：name 原始名。返回值：归一键，同名同类型合并用。
+    """
+    # NFKC 全半角归一后小写去空白与连字符
+    text = unicodedata.normalize("NFKC", name or "").lower()
+    return re.sub(r"[\s\-_·]+", "", text).strip()
+
+
+def validate_graph_extraction(
+    # 模型结构化输出字典
+    payload: dict,
+    # 元素原文，证据子串核对用
+    source_text: str,
+    # 置信度下限
+    confidence_threshold: float = 0.6,
+) -> tuple[list[dict], list[dict]]:
+    """校验抽取结果：类型白名单、证据子串、置信度过滤。
+
+    入参：payload 模型 JSON、source_text 原文、阈值。
+    返回值：(实体列表, 关系列表)，不合格条目丢弃不整批失败。
+    关系主体客体必须是已校验实体，证据必须逐字出自原文。
+    """
+    # 实体校验与归一键集合
+    entities: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in payload.get("entities") or []:
+        if not isinstance(item, dict):
+            continue
+        # 名称与类型
+        name = str(item.get("name") or "").strip()
+        entity_type = str(item.get("type") or "").strip()
+        if not name or entity_type not in GRAPH_ENTITY_TYPES:
+            continue
+        if name not in source_text:
+            continue
+        key = (normalize_entity_name(name), entity_type)
+        if key in seen:
+            continue
+        seen.add(key)
+        # 别名只留原文出现过的
+        aliases = [
+            str(alias).strip()
+            for alias in (item.get("aliases") or [])
+            if str(alias).strip() and str(alias).strip() in source_text
+        ]
+        entities.append({
+            "name": name, "type": entity_type,
+            "key": key[0], "aliases": aliases,
+        })
+    # 实体名集合，关系端点校验用
+    names = {item["name"] for item in entities}
+    relations: list[dict] = []
+    for item in payload.get("relations") or []:
+        if not isinstance(item, dict):
+            continue
+        # 主体、客体、关系短语、证据、置信度
+        subject = str(item.get("subject") or "").strip()
+        obj = str(item.get("object") or "").strip()
+        rel_text = str(item.get("relText") or item.get("relation") or "").strip()
+        evidence = str(item.get("evidence") or "").strip()
+        try:
+            confidence = float(item.get("confidence") or 0)
+        except (TypeError, ValueError):
+            continue
+        if subject not in names or obj not in names or subject == obj:
+            continue
+        if not evidence or evidence not in source_text:
+            continue
+        if confidence < confidence_threshold:
+            continue
+        # 受控类型：词表内用原值，否则归关联、短语保留
+        rel_type = rel_text if rel_text in GRAPH_RELATION_TYPES else "关联"
+        relations.append({
+            "subject": subject, "object": obj,
+            "relType": rel_type, "relText": rel_text or rel_type,
+            "evidence": evidence, "confidence": confidence,
+        })
+    return entities, relations
+
+
+def _neo4j_driver():
+    """建 Neo4j 同步驱动，只在线程池调用。
+
+    返回值：GraphDatabase driver；密码只从配置读不记日志。
+    """
+    # 延迟导入，未启用图谱不拖累启动
+    from neo4j import GraphDatabase
+
+    return GraphDatabase.driver(
+        settings.neo4j_uri,
+        auth=(settings.neo4j_user, settings.neo4j_password),
+        connection_timeout=settings.graph_query_timeout_seconds,
+    )
+
+
+async def neo4j_health() -> bool:
+    """Neo4j 健康检查，未启用返回 False 明示。
+
+    返回值：连通 True，否则 False，不抛错。
+    """
+    if not settings.graph_enabled:
+        return False
+    try:
+        def _check() -> bool:
+            """同步探活，线程池执行。"""
+            driver = _neo4j_driver()
+            try:
+                driver.verify_connectivity()
+                return True
+            finally:
+                driver.close()
+
+        return await asyncio.wait_for(
+            asyncio.to_thread(_check),
+            timeout=settings.graph_query_timeout_seconds + 1,
+        )
+    except Exception:
+        return False
+
+
+def _write_graph_sync(
+    # 资料标识
+    document_id: str,
+    # 版本标识
+    version_id: str,
+    # 元素标识
+    element_id: str,
+    # 页码
+    page_no: int,
+    # 章节路径
+    section_path: str | None,
+    # 元素类型
+    element_type: str,
+    # 校验后实体
+    entities: list[dict],
+    # 校验后关系
+    relations: list[dict],
+) -> None:
+    """写单个元素图谱：先删旧边再建新边，溯源强制带齐。
+
+    入参：资料/版本/元素标识与校验后实体关系。返回值：无。
+    实体按归一键加类型合并，别名并入；边带 documentId、
+    elementId、versionId 供权限过滤与删除清理。
+    """
+    driver = _neo4j_driver()
+    try:
+        with driver.session() as session:
+            # 约束幂等创建
+            session.run(
+                "CREATE CONSTRAINT document_id IF NOT EXISTS "
+                "FOR (d:Document) REQUIRE d.id IS UNIQUE"
+            )
+            session.run(
+                "CREATE CONSTRAINT element_id IF NOT EXISTS "
+                "FOR (e:Element) REQUIRE e.id IS UNIQUE"
+            )
+            session.run(
+                "CREATE CONSTRAINT entity_key IF NOT EXISTS "
+                "FOR (e:Entity) REQUIRE (e.key, e.type) IS UNIQUE"
+            )
+            # 删本元素旧提及与关系边，版本切换不留旧边
+            session.run(
+                "MATCH ()-[r:MENTIONS|RELATES]->() "
+                "WHERE r.elementId = $elementId DELETE r",
+                elementId=element_id,
+            )
+            # 资料与元素节点
+            session.run(
+                "MERGE (d:Document {id: $documentId}) "
+                "SET d.versionId = $versionId "
+                "MERGE (e:Element {id: $elementId}) "
+                "SET e.documentId = $documentId, e.versionId = $versionId, "
+                "e.page = $page, e.sectionPath = $sectionPath, "
+                "e.elementType = $elementType "
+                "MERGE (d)-[:CONTAINS {versionId: $versionId}]->(e)",
+                documentId=document_id, versionId=version_id,
+                elementId=element_id, page=page_no,
+                sectionPath=section_path or "", elementType=element_type,
+            )
+            # 实体合并与提及边
+            for entity in entities:
+                session.run(
+                    "MERGE (n:Entity {key: $key, type: $type}) "
+                    "ON CREATE SET n.name = $name, n.aliases = $aliases "
+                    "ON MATCH SET n.aliases = "
+                    "[a IN coalesce(n.aliases, []) + $aliases "
+                    "WHERE a <> ''] "
+                    "WITH n MATCH (e:Element {id: $elementId}) "
+                    "MERGE (e)-[:MENTIONS {documentId: $documentId, "
+                    "elementId: $elementId, versionId: $versionId}]->(n)",
+                    key=entity["key"], type=entity["type"],
+                    name=entity["name"], aliases=entity["aliases"],
+                    elementId=element_id, documentId=document_id,
+                    versionId=version_id,
+                )
+            # 关系边，端点按名称匹配本元素实体
+            by_name = {item["name"]: item for item in entities}
+            for relation in relations:
+                subject = by_name[relation["subject"]]
+                obj = by_name[relation["object"]]
+                session.run(
+                    "MATCH (a:Entity {key: $sKey, type: $sType}), "
+                    "(b:Entity {key: $oKey, type: $oType}) "
+                    "MERGE (a)-[r:RELATES {documentId: $documentId, "
+                    "elementId: $elementId, relText: $relText}]->(b) "
+                    "SET r.relType = $relType, r.versionId = $versionId, "
+                    "r.confidence = $confidence",
+                    sKey=subject["key"], sType=subject["type"],
+                    oKey=obj["key"], oType=obj["type"],
+                    documentId=document_id, elementId=element_id,
+                    relText=relation["relText"],
+                    relType=relation["relType"], versionId=version_id,
+                    confidence=relation["confidence"],
+                )
+    finally:
+        driver.close()
+
+
+async def delete_document_graph(
+    # 资料标识
+    document_id: str,
+) -> bool:
+    """删资料全部图谱节点边，孤立实体一并清理。
+
+    入参：document_id。返回值：成功或未启用 True，
+    不可达 False 靠权限过滤兜底。
+    """
+    if not settings.graph_enabled:
+        return True
+    try:
+        def _delete() -> None:
+            """同步删图，线程池执行。"""
+            driver = _neo4j_driver()
+            try:
+                with driver.session() as session:
+                    session.run(
+                        "MATCH (d:Document {id: $id})-[:CONTAINS]->"
+                        "(e:Element) DETACH DELETE e, d",
+                        id=document_id,
+                    )
+                    session.run(
+                        "MATCH ()-[r:MENTIONS|RELATES]->() "
+                        "WHERE r.documentId = $id DELETE r",
+                        id=document_id,
+                    )
+                    session.run(
+                        "MATCH (n:Entity) WHERE NOT (n)<-[:MENTIONS]-() "
+                        "DETACH DELETE n"
+                    )
+            finally:
+                driver.close()
+
+        await asyncio.to_thread(_delete)
+        return True
+    except Exception:
+        logger.warning("删除资料图谱失败 documentId=%s", document_id)
+        return False
+
+
+async def _graph_search(
+    # 可见资料集合，权限前置
+    visible_ids: list[str],
+    # 查询文本
+    query: str,
+) -> tuple[list[tuple[str, float]], bool]:
+    """图路召回：实体链接加可见边遍历，权限前置过滤。
+
+    入参：visible_ids、query。返回值：(元素标识与图分列表,
+    是否降级)。遍历只走可见资料边，实体只能经可见提及
+    到达；Neo4j 不可达降级双路并明示，链接不到实体图路
+    自然为空不算降级。
+    """
+    if not settings.graph_enabled or not visible_ids:
+        return [], False
+    # 跳数钳制 1 到 3 防配置误填爆炸
+    hops = max(1, min(3, settings.graph_traversal_hops))
+
+    def _search() -> list[tuple[str, float]]:
+        """同步遍历，线程池执行。"""
+        driver = _neo4j_driver()
+        try:
+            with driver.session() as session:
+                # 种子实体：问题含实体名或别名，且经可见资料提及
+                records = session.run(
+                    "MATCH (el:Element)-[m:MENTIONS]->(seed:Entity) "
+                    "WHERE m.documentId IN $visible "
+                    "AND ($query CONTAINS seed.name OR any(a IN "
+                    "coalesce(seed.aliases, []) WHERE $query CONTAINS a)) "
+                    "WITH DISTINCT seed "
+                    f"OPTIONAL MATCH path = (seed)-[rels:RELATES*1..{hops}]"
+                    "-(neighbor:Entity) "
+                    "WHERE all(r IN rels WHERE r.documentId IN $visible) "
+                    "WITH seed, neighbor, rels "
+                    "OPTIONAL MATCH (el2:Element)-[m2:MENTIONS]->(neighbor) "
+                    "WHERE m2.documentId IN $visible "
+                    "RETURN collect(DISTINCT el2.id) AS elementIds, "
+                    "collect(DISTINCT [r IN rels | r.elementId]) "
+                    "AS relElementIds, "
+                    "max(size(rels)) AS maxHops",
+                    visible=visible_ids, query=query,
+                )
+                # 汇总元素与衰减分：关系溯源元素优先
+                scores: dict[str, float] = {}
+                for record in records:
+                    for element_id in record["elementIds"] or []:
+                        if element_id:
+                            scores[element_id] = max(
+                                scores.get(element_id, 0.0), 0.6
+                            )
+                    for group in record["relElementIds"] or []:
+                        for element_id in group or []:
+                            if element_id:
+                                scores[element_id] = max(
+                                    scores.get(element_id, 0.0), 0.8
+                                )
+                # 种子提及元素本身也召回
+                seed_records = session.run(
+                    "MATCH (el:Element)-[m:MENTIONS]->(seed:Entity) "
+                    "WHERE m.documentId IN $visible "
+                    "AND ($query CONTAINS seed.name OR any(a IN "
+                    "coalesce(seed.aliases, []) WHERE $query CONTAINS a)) "
+                    "RETURN DISTINCT el.id AS elementId LIMIT $limit",
+                    visible=visible_ids, query=query,
+                    limit=settings.graph_recall_top_k,
+                )
+                for record in seed_records:
+                    scores[record["elementId"]] = max(
+                        scores.get(record["elementId"], 0.0), 1.0
+                    )
+                ranked = sorted(
+                    scores.items(), key=lambda item: item[1], reverse=True
+                )
+                return ranked[:settings.graph_recall_top_k]
+        finally:
+            driver.close()
+
+    try:
+        hits = await asyncio.wait_for(
+            asyncio.to_thread(_search),
+            timeout=settings.graph_query_timeout_seconds + 1,
+        )
+        return hits, False
+    except Exception:
+        logger.warning("图路召回失败，透明降级双路")
+        return [], True
+
+
+async def _extract_graph_payload(
+    # 公司指定大模型行
+    model: ModelConfig,
+    # 元素文本
+    text: str,
+) -> dict:
+    """调用公司指定大模型结构化抽取实体关系。
+
+    入参：model、text。返回值：解析后 JSON 字典。
+    只抽原文明确出现内容，证据逐字出自原文。
+    """
+    base_url = await validate_saved_model_base_url(model)
+    api_key = decrypt_model_key(model)
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    # 对话接口地址拼装
+    root = base_url.rstrip("/")
+    url = root + "/chat/completions" if root.endswith("/v1") else root + "/v1/chat/completions"
+    prompt = (
+        "从以下企业资料片段抽取实体与关系，只抽原文明确出现的，"
+        "不推测不补全。实体类型只能是 Person/Organization/Product/"
+        "Concept/Process/Location/Event。关系短语用原文说法。"
+        "只输出 JSON：{\"entities\":[{\"name\":\"\",\"type\":\"\","
+        "\"aliases\":[]}],\"relations\":[{\"subject\":\"\","
+        "\"object\":\"\",\"relText\":\"\",\"evidence\":\"逐字原文片段\","
+        "\"confidence\":0.0}]}。\n\n" + text
+    )
+    async with httpx.AsyncClient(
+        timeout=settings.retrieval_model_timeout_seconds
+    ) as client:
+        response = await client.post(
+            url,
+            json={
+                "model": model.model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+            },
+            headers=headers,
+        )
+        response.raise_for_status()
+        content = (
+            response.json()["choices"][0]["message"]["content"] or ""
+        )
+    # 去代码围栏后解析
+    content = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.M)
+    return json.loads(content)
+
+
+async def _refresh_graph_counts(
+    # 数据库会话
+    session: AsyncSession,
+    # 资料标识
+    document_id: str,
+) -> None:
+    """刷新资料图谱计数与徽标状态，口径同索引徽标。
+
+    入参：session、document_id。返回值：无。
+    """
+    document = await session.get(Document, document_id)
+    if document is None or not document.current_version_id:
+        return
+    result = await session.execute(
+        select(DocumentElement.graph_status, func.count())
+        .where(
+            DocumentElement.document_id == document_id,
+            DocumentElement.document_version_id == document.current_version_id,
+            DocumentElement.deleted_at.is_(None),
+        )
+        .group_by(DocumentElement.graph_status)
+    )
+    counts = {row[0]: row[1] for row in result.all()}
+    total = sum(counts.values())
+    done = counts.get("done", 0)
+    document.graph_total_count = total
+    document.graph_done_count = done
+    if total and done == total:
+        document.graph_status = "done"
+    elif counts.get("failed"):
+        document.graph_status = "failed"
+    elif counts.get("extracting"):
+        document.graph_status = "extracting"
+    else:
+        document.graph_status = "pending"
+    document.updated_at = _now()
+
+
+async def process_graph_batch(
+    # 数据库会话
+    session: AsyncSession,
+) -> dict:
+    """处理一批待抽取元素，存量全量后台串行抽取。
+
+    入参：session。返回值：统计字典。无公司指定大模型或
+    Neo4j 不可达保持 pending 明示；批次内逐元素复查删除，
+    迟到结果丢弃。
+    """
+    if not settings.graph_enabled:
+        return {"done": 0, "failed": 0, "skipped": 0}
+    model = await pick_company_model(session, "chat")
+    if model is None or not await neo4j_health():
+        return {"done": 0, "failed": 0, "skipped": 1}
+    result = await session.execute(
+        select(DocumentElement)
+        .join(Document, Document.id == DocumentElement.document_id)
+        .where(
+            DocumentElement.graph_status.in_(("pending", "failed")),
+            DocumentElement.deleted_at.is_(None),
+            Document.current_version_id == DocumentElement.document_version_id,
+            Document.status == "ready",
+            Document.deleted_at.is_(None),
+        )
+        .order_by(DocumentElement.document_id, DocumentElement.sort_order)
+        .limit(max(1, settings.graph_extract_batch_size))
+    )
+    elements = list(result.scalars().all())
+    done_count = 0
+    failed_count = 0
+    for element in elements:
+        # 抽取文本：正文原文、表格图片摘要加原文截断
+        text = element_index_text(element)[:settings.graph_extract_max_chars]
+        try:
+            if text:
+                payload = await _extract_graph_payload(model, text)
+                entities, relations = validate_graph_extraction(
+                    payload, text, settings.graph_confidence_threshold
+                )
+            else:
+                entities, relations = [], []
+            # 写图前复查删除，迟到丢弃
+            document = await session.get(Document, element.document_id)
+            if document is None or document.deleted_at is not None:
+                continue
+            await asyncio.to_thread(
+                _write_graph_sync,
+                element.document_id, element.document_version_id,
+                element.id, element.page_no or 0,
+                element.section_path, element.element_type,
+                entities, relations,
+            )
+            element.graph_status = "done"
+            element.graph_model = f"{model.id}:{model.model_name}"[:200]
+            element.graph_schema_version = GRAPH_SCHEMA_VERSION
+            element.graph_error = None
+            element.graph_extracted_at = _now()
+            element.graph_entity_count = len(entities)
+            element.graph_relation_count = len(relations)
+            element.updated_at = _now()
+            done_count += 1
+        except Exception as exc:  # noqa: BLE001 单元素失败不拖垮 worker
+            logger.warning("图抽取元素失败 elementId=%s %s", element.id, exc)
+            element.graph_status = "failed"
+            element.graph_error = str(exc)[:500]
+            failed_count += 1
+    for document_id in {element.document_id for element in elements}:
+        await _refresh_graph_counts(session, document_id)
+    await session.commit()
+    return {"done": done_count, "failed": failed_count, "skipped": 0}
+
+
+async def run_graph_loop() -> None:
+    """图抽取 worker 循环，串行低优先级后台补存量。"""
+    while True:
+        try:
+            async with async_session_factory() as session:
+                await process_graph_batch(session)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("图抽取 worker 本轮失败")
+        await asyncio.sleep(max(1, settings.graph_extract_interval_seconds))

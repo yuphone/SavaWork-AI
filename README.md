@@ -57,6 +57,8 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [执行知识库检索接入增量 SQL](docs/serve/run-retrieval-sql.md) | 服务器拉代码、备份、执行 007 增量、验证资料与元素索引状态字段，存量 ready 资料落 pending 等向量化补一轮 |
 | [知识库检索部署与验证](docs/serve/run-retrieval.md) | 腾讯云拉代码、007、Milvus 地址配置、清华镜像装依赖、登记重排序模型与验证清单 |
 | [知识库路由架构](docs/serve/knowledge-routing-arch.md) | 默认检索探测加相关性分数裁决，语义路由只判通用意图不猜资料主题，证据门槛、降级与验收 |
+| [知识图谱与图关系召回实现说明](docs/serve/graph-plan.md) | Neo4j 部署落点与版本锁定、实体关系抽取与消歧、三路召回融合、图路权限过滤，八项拍板全 A |
+| [Neo4j 部署执行说明](docs/serve/run-neo4j-deploy.md) | GPU 机 Docker 部署 Neo4j 5.26.35-community，只绑 WireGuard 内网 7687，腾讯云执行 008 与图谱验证清单 |
 
 ## 目录结构
 

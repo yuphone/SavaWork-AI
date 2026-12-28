@@ -1,6 +1,6 @@
 # 安装服务端依赖
 
-在腾讯云开发机上执行。架构已定完（back-arch.md 12 项），依赖分两批装，版本由 uv.lock 锁死，不自动更新。走清华镜像。
+在腾讯云开发机上执行。架构已定完（back-arch.md 12 项），依赖分两批装，版本由 uv.lock 锁死，不自动更新。走腾讯云镜像（默认，实测快于清华源；慢或缺包时换清华源 `https://pypi.tuna.tsinghua.edu.cn/simple`）。
 
 ## 第一步：初始化项目
 
@@ -14,7 +14,7 @@ uv init --python 3.12 --name savawork-server
 ## 第二步：第一批依赖（接口层与主库缓存）
 
 ```bash
-uv add --index-url https://pypi.tuna.tsinghua.edu.cn/simple fastapi uvicorn pydantic pydantic-settings sqlalchemy greenlet aiomysql alembic redis httpx python-multipart pyjwt passlib bcrypt cryptography apscheduler
+uv add --index-url https://mirrors.cloud.tencent.com/pypi/simple fastapi uvicorn pydantic pydantic-settings sqlalchemy greenlet aiomysql alembic redis httpx python-multipart pyjwt passlib bcrypt cryptography apscheduler
 ```
 
 说明：fastapi/uvicorn 接口层，sqlalchemy/aiomysql/alembic 连 MySQL 8.0，redis 缓存队列，pyjwt 双令牌，passlib/cryptography 密码与密钥加密，apscheduler 自动化调度。
@@ -22,7 +22,7 @@ uv add --index-url https://pypi.tuna.tsinghua.edu.cn/simple fastapi uvicorn pyda
 ## 第三步：第二批依赖（Agent 与检索）
 
 ```bash
-uv add --index-url https://pypi.tuna.tsinghua.edu.cn/simple langchain langchain-core langgraph langchain-openai pymilvus neo4j rank-bm25 mcp
+uv add --index-url https://mirrors.cloud.tencent.com/pypi/simple langchain langchain-core langgraph langchain-openai pymilvus neo4j rank-bm25 mcp
 ```
 
 说明：langchain 优先、复杂流程 langgraph，pymilvus 向量库，neo4j 图谱，rank-bm25 字面检索，mcp 调 MinerU 与插件。

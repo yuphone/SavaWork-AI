@@ -13,13 +13,13 @@ install-redis-mysql.md、install-dependencies.md）。
 
 ## 一、加速通道（先设好，后面所有命令都受益）
 
-### 1. Python 包加速：清华镜像（默认就用）
+### 1. Python 包加速：腾讯云镜像（默认就用，清华源备选）
 
 每个新终端先执行一次，后续 `uv sync` 自动走镜像；
 锁文件哈希仍校验、版本不变，只是下载快：
 
 ```bash
-export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+export UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
 ```
 
 镜像不可用时去掉这个变量（`unset UV_INDEX_URL`）回官方源，命令不变。
@@ -52,7 +52,7 @@ cd ~/savawork && git status && git pull --ff-only
 ## 三、同步依赖（一次装齐，不补装）
 
 ```bash
-export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+export UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
 cd ~/savawork/server && uv sync --locked
 ```
 

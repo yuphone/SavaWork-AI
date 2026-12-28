@@ -55,7 +55,7 @@ GPU 机主动向腾讯云发起连接，GPU 机侧不需要开放任何入站端
 
 占位符说明：下文 `<腾讯云公网IP>`、`<GPU机公钥>`、`<腾讯云公钥>` 按实际值填；
 腾讯云侧命令在腾讯云服务器执行，GPU 侧命令在 GPU 机执行，每节都标明
-在哪台机器上跑。所有安装命令默认带国内加速（清华源），不等提醒。
+在哪台机器上跑。所有安装命令默认带国内加速（腾讯云镜像，清华源备选），不等提醒。
 
 ## 二、准备：腾讯云停掉本体与适配层，只留主服务
 
@@ -74,7 +74,7 @@ curl -s http://127.0.0.1:8000/health
 预期：8100、8200 无监听；8000、6379 有监听；Redis 返回 `PONG`；
 主服务 health 有返回（此时 `parseService` 不 ok 属正常，GPU 机还没接上）。
 
-## 三、安装 WireGuard 工具（两端，清华源加速）
+## 三、安装 WireGuard 工具（两端，腾讯云镜像加速，清华源备选）
 
 先查内核是否支持、工具是否已装，未装再装：
 
@@ -87,16 +87,16 @@ modinfo wireguard | head -3; which wg wg-quick
 `wireguard-tools`。安装时若弹内核升级提示，选确定、服务列表保持默认勾选
 回车即可，不必当场重启。
 
-GPU 机（root 执行；先把 Ubuntu 官方源换清华源再装）：
+GPU 机（root 执行；先把 Ubuntu 官方源换腾讯云镜像源再装（慢或缺包时换清华源备选））：
 
 ```bash
-sed -i 's|http://archive.ubuntu.com|https://mirrors.tuna.tsinghua.edu.cn|g; s|http://security.ubuntu.com|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list && apt-get update && apt-get install -y wireguard-tools
+sed -i 's|http://archive.ubuntu.com|https://mirrors.cloud.tencent.com|g; s|http://security.ubuntu.com|https://mirrors.cloud.tencent.com|g' /etc/apt/sources.list && apt-get update && apt-get install -y wireguard-tools
 ```
 
-腾讯云（ubuntu 用户，sudo 执行；同样换清华源）：
+腾讯云（ubuntu 用户，sudo 执行；同样换腾讯云镜像源（清华源备选））：
 
 ```bash
-sudo sed -i 's|http://archive.ubuntu.com|https://mirrors.tuna.tsinghua.edu.cn|g; s|http://security.ubuntu.com|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list && sudo apt-get update && sudo apt-get install -y wireguard-tools
+sudo sed -i 's|http://archive.ubuntu.com|https://mirrors.cloud.tencent.com|g; s|http://security.ubuntu.com|https://mirrors.cloud.tencent.com|g' /etc/apt/sources.list && sudo apt-get update && sudo apt-get install -y wireguard-tools
 ```
 
 ## 四、生成密钥（两端各一把，私钥不出本机）
@@ -193,7 +193,7 @@ ldconfig -p | grep libvulkan.so.1 || echo '缺 libvulkan，需要安装'
 
 预期：RTX 4090、驱动 560、内存约 114G、`/data` 有足够空间；
 `ldconfig` 有输出即 Vulkan 库在。缺失时按 `run-mineru-gpu.md` 第二节装：
-先停 apt 自动更新再换清华源 `apt-get update && apt-get install -y libvulkan1`。
+先停 apt 自动更新再换腾讯云镜像源（清华源备选） `apt-get update && apt-get install -y libvulkan1`。
 不要装 `mineru[full]`（torch 为 CUDA 13 构建，驱动 560 用不上）。
 
 代码同步：Mac 提交推送后，GPU 机经加速通道拉取（仅限公开代码测试机）：
@@ -395,7 +395,7 @@ mysql -u savawork -p savawork -e "SELECT status, summary_status, COUNT(*) FROM d
 | 仍报 `PAGE_LIMIT_EXCEEDED` | GPU 机 `.env` 护栏没改或适配层没重启 | 确认 `SAVA_MINERU_MAX_MODEL_PAGES=1000`、`SAVA_MINERU_TIER_CEILING=standard` 后重启适配层 |
 | `--check` 判定 cpu | 缺 libvulkan 或驱动异常 | 回第六节装 `libvulkan1`、`nvidia-smi` 复查，不要 CPU 带病跑大文件 |
 | 解析中途内网断开 | 网络抖动、GPU 机重启 | WireGuard 靠保活自动重握手；任务靠重试与巡检回收，恢复后观察徽标，必要时整份重新解析；重启后记得两端 `wg-quick up wg0`（或设开机自启） |
-| uv sync 极慢或缺包 | 镜像问题 | 换清华镜像重试（`UV_INDEX_URL`），不要降 MinerU 版本凑包 |
+| uv sync 极慢或缺包 | 镜像问题 | 换腾讯云镜像重试（`UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple`；仍慢或缺包再换清华源备选 `https://pypi.tuna.tsinghua.edu.cn/simple`），不要降 MinerU 版本凑包 |
 
 ## 十一、回滚与收尾
 

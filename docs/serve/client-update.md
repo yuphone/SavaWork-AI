@@ -53,7 +53,7 @@ export SAVAWORK_UPDATE_URL_PUBLIC=https://updates.example.com/savawork/
 ## 三、打包产物（各平台更新包）
 
 在 `client/desktop/` 执行（Node 22.x、pnpm 9.15.0，依赖已锁版；
-国内安装依赖走清华镜像 `UV_INDEX_URL` 同理给 pnpm 配 registry 镜像）：
+国内安装依赖走腾讯云镜像 `UV_INDEX_URL`（清华源备选） 同理给 pnpm 配 registry 镜像）：
 
 ```bash
 pnpm install --frozen-lockfile   # 按锁文件装依赖，不漂移版本

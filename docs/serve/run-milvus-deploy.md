@@ -26,20 +26,20 @@ docker --version            # Docker 引擎版本
 docker compose version      # Compose 插件版本，须为 v2.x
 ```
 
-未装时在 GPU 机执行（Ubuntu 22.04，root 用户；apt 走清华镜像源）：
+未装时在 GPU 机执行（Ubuntu 22.04，root 用户；apt 走腾讯云镜像源（清华源备选））：
 
 ```bash
 # 1. 更新包索引并装基础依赖（ca-certificates 校验证书、curl 下载、gnupg 处理签名密钥）
 apt-get update
 apt-get install -y ca-certificates curl gnupg
 
-# 2. 建 apt 密钥目录，从清华镜像站下载 Docker 官方签名密钥
+# 2. 建 apt 密钥目录，从腾讯云镜像站下载 Docker 官方签名密钥（清华源备选）
 install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+curl -fsSL https://mirrors.cloud.tencent.com/docker-ce/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
 chmod a+r /etc/apt/keyrings/docker.asc
 
-# 3. 写入 Docker 软件源（清华镜像；代号自动取 jammy，架构自动取 amd64）
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/ubuntu $(. /etc/os-release && echo "$UBUNTU_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
+# 3. 写入 Docker 软件源（腾讯云镜像，清华源备选；代号自动取 jammy，架构自动取 amd64）
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://mirrors.cloud.tencent.com/docker-ce/linux/ubuntu $(. /etc/os-release && echo "$UBUNTU_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
 
 # 4. 装 Docker 引擎、命令行、containerd 与 Compose 插件
 apt-get update

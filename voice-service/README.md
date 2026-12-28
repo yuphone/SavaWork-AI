@@ -90,8 +90,8 @@ Python 精确锁定 3.12.16，与主服务、解析服务统一。
 ## 启动
 
 ```bash
-# 安装依赖（国内镜像加速，uv sync 一次装齐，禁止服务器上 uv add 补装）
-UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple uv sync --locked
+# 安装依赖（默认腾讯云镜像加速，慢或缺包换清华源 https://pypi.tuna.tsinghua.edu.cn/simple；uv sync 一次装齐，禁止服务器上 uv add 补装）
+UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple uv sync --locked
 
 # 本机验证：只听本机
 ./scripts/start-asr.sh
@@ -100,7 +100,7 @@ UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple uv sync --locked
 ./scripts/start-asr.sh 10.66.0.2 8330
 ```
 
-正式部署预下载 CTranslate2 格式权重到
+正式部署经 ModelScope（魔搭社区）预下载 CTranslate2 格式权重到
 `/data/models/faster-whisper-large-v3-turbo`，`ASR_MODEL_DIR` 填该目录；
 部署步骤、systemd 守护与显存实测见 `docs/serve/run-voice-deploy.md`。
 

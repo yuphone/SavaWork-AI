@@ -12,21 +12,21 @@
 
 技能沙箱批量 Excel 与图表新增两个精确锁定依赖，已写进 `server/pyproject.toml`：`openpyxl==3.1.5`、`matplotlib==3.10.8`。`server/uv.lock` 必须同步更新并提交，否则服务器 `uv sync --locked` 会因锁文件不一致失败。
 
-本地 Mac 在 `server/` 目录执行（清华镜像加速）：
+本地 Mac 在 `server/` 目录执行（腾讯云镜像加速，默认实测快于清华源；慢或缺包时换清华源 `https://pypi.tuna.tsinghua.edu.cn/simple`）：
 
 ```bash
 # 更新锁文件，只解析新增依赖版本不升级存量
-UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple uv lock
+UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple uv lock
 # 把 pyproject.toml 与 uv.lock 一起提交
 git add pyproject.toml uv.lock
 ```
 
-服务器拉取后安装（清华镜像，锁定安装不自动升级）：
+服务器拉取后安装（腾讯云镜像，锁定安装不自动升级；慢或缺包时换清华源 `https://pypi.tuna.tsinghua.edu.cn/simple`）：
 
 ```bash
 cd ~/savawork/server
-# 按锁文件一次装齐，国内镜像加速
-UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple uv sync --locked
+# 按锁文件一次装齐，腾讯云镜像加速
+UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple uv sync --locked
 ```
 
 不要在服务器用 `uv add` 补装依赖；缺包先回本地改 `pyproject.toml` 与锁文件再同步。
@@ -114,6 +114,7 @@ unshare -rn sh -c 'echo ok'
 
 | 现象 | 先查什么 |
 |---|---|
+| 013 报 ERROR 1064 近 `mcp` | 2026-12-28 踩坑：动态 DDL 字符串内 DEFAULT/COMMENT 单引号未转义，已改双单引号 `''mcp''` 并全文件 15 处同修；拉最新代码后重跑 013，幂等不重复建列 |
 | uv sync 锁文件不一致 | 本地 `uv lock` 后 pyproject 与 uv.lock 一起提交再拉取 |
 | OAuth 发起报未配置公开地址 | 配 `PLUGIN_PUBLIC_BASE_URL` 或 `SHARE_BASE_URL` 并重启 |
 | OAuth 回调失败 | 外部服务登记回调地址与基址拼路径是否一致、state 是否过期或重复使用 |

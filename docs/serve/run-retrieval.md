@@ -14,7 +14,7 @@
    # 核对只剩一行且为 10.66.0.2，再重启主服务
    grep '^MILVUS_HOST=' .env
    ```
-4. 腾讯云安装依赖带加速：`UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple uv sync --locked`。新增 jieba 后 `uv.lock` 须在本地生成并提交，服务器禁止临时补装改锁。
+4. 腾讯云安装依赖带加速：`UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple uv sync --locked`。新增 jieba 后 `uv.lock` 须在本地生成并提交，服务器禁止临时补装改锁。
 5. 重启主服务，健康检查应含 `milvus: ok`，日志含向量化索引 worker 已启动。
 6. 桌面端企业模型新增重排序模型：地址 `http://10.66.0.2:8320/v1`、模型名 `savawork-reranker`、标记公司指定，测试连通。
 7. 等存量资料索引状态变可检索，聊天问企业资料问题，回答带 [1] 引用与出处。

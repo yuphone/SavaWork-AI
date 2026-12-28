@@ -51,17 +51,17 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [MinerU 解析改走远程 GPU 机](docs/serve/run-parse-gpu-remote.md) | 腾讯云主服务经 WireGuard 内网连 muliao GPU 机解析，密钥与 wg0.conf、两端 .env、启动顺序、健康检查与失败对照 |
 | [主应用与 MinerU 交互说明](docs/serve/mineru-interaction.md) | 架构图、四条链路、派单领任务/签名下载/结果回推/元素落库/摘要异步、失败重试、安全与全部服务端口表 |
 | [模型部署方案](docs/serve/model-deploy-plan.md) | GPU 机部署大模型（含视觉）/向量/重排序模型：选型与 24G 显存预算、推理框架对比、端口与内网形态、主服务对接、十项拍板结果与具体型号核对 |
-| [模型部署执行说明](docs/serve/run-model-deploy.md) | GPU 机 vLLM 三服务（8300/8310/8320 绑 WireGuard 内网）：清华镜像装 cu126 版、ModelScope 下权重、显存分配、健康检查与登记企业模型步骤 |
+| [模型部署执行说明](docs/serve/run-model-deploy.md) | GPU 机 vLLM 三服务（8300/8310/8320 绑 WireGuard 内网）：腾讯云镜像装 cu126 版（清华源备选）、ModelScope 下权重、显存分配、健康检查与登记企业模型步骤 |
 | [知识库检索接入实现说明](docs/serve/retrieval-plan.md) | 元素向量化入库、Milvus 落点与版本锁定、BM25、重排序、权限前置过滤、引用校验、聊天问答链路、删除同步索引与待拍板清单 |
-| [Milvus 部署执行说明](docs/serve/run-milvus-deploy.md) | GPU 机 Docker 单独服务部署 Milvus v3.0.8 Standalone：清华源装 Docker 与镜像加速、compose 三容器逐项注释、只绑 WireGuard 内网 19530、数据落 /data、健康检查与腾讯云连通验证 |
+| [Milvus 部署执行说明](docs/serve/run-milvus-deploy.md) | GPU 机 Docker 单独服务部署 Milvus v3.0.8 Standalone：腾讯云镜像装 Docker 与镜像加速（清华源备选）、compose 三容器逐项注释、只绑 WireGuard 内网 19530、数据落 /data、健康检查与腾讯云连通验证 |
 | [执行知识库检索接入增量 SQL](docs/serve/run-retrieval-sql.md) | 服务器拉代码、备份、执行 007 增量、验证资料与元素索引状态字段，存量 ready 资料落 pending 等向量化补一轮 |
-| [知识库检索部署与验证](docs/serve/run-retrieval.md) | 腾讯云拉代码、007、Milvus 地址配置、清华镜像装依赖、登记重排序模型与验证清单 |
+| [知识库检索部署与验证](docs/serve/run-retrieval.md) | 腾讯云拉代码、007、Milvus 地址配置、腾讯云镜像装依赖（清华源备选）、登记重排序模型与验证清单 |
 | [知识库路由架构](docs/serve/knowledge-routing-arch.md) | 默认检索探测加相关性分数裁决，语义路由只判通用意图不猜资料主题，证据门槛、降级与验收 |
 | [知识图谱与图关系召回实现说明](docs/serve/graph-plan.md) | Neo4j 部署落点与版本锁定、实体关系抽取与消歧、三路召回融合、图路权限过滤，八项拍板全 A |
 | [Neo4j 部署执行说明](docs/serve/run-neo4j-deploy.md) | GPU 机 Docker 部署 Neo4j 5.26.35-community，只绑 WireGuard 内网 7687，腾讯云执行 008 与图谱验证清单 |
 | [智能搜索联网配置与验证](docs/serve/run-smart-search.md) | 选中智能搜索经 Serper 真联网带来源链接，SERPER_API_KEY 填服务器 server/.env，未配 Key 明示与验证清单 |
 | [语音识别实现说明](docs/serve/voice-plan.md) | Whisper large-v3-turbo 选型与显存预算、GPU 机 8330 独立服务、录音上传转写追加回填与删录音口径、七项拍板全 A |
-| [语音识别部署执行说明](docs/serve/run-voice-deploy.md) | GPU 机清华镜像装锁定版 faster-whisper（驱动 560 锁 ctranslate2 4.6.2）、ModelScope/镜像下 large-v3-turbo 权重、8330 只绑 WireGuard 内网 systemd 守护、健康检查与显存实测、腾讯云配置与语音模型登记、桌面验证与故障对照 |
+| [语音识别部署执行说明](docs/serve/run-voice-deploy.md) | GPU 机腾讯云镜像装锁定版 faster-whisper（清华源备选）（驱动 560 锁 ctranslate2 4.6.2）、ModelScope/镜像下 large-v3-turbo 权重、8330 只绑 WireGuard 内网 systemd 守护、健康检查与显存实测、腾讯云配置与语音模型登记、桌面验证与故障对照 |
 | [本地能力执行说明](docs/serve/local-capability-exec.md) | 读/写工作区边界校验、运行命令逐次弹窗确认、访问本地网络只许私网、执行审计与验证清单 |
 | [对话分享与导出部署验证](docs/serve/run-share-export.md) | 分享两档快照与令牌哈希、009 建表、SHARE_BASE_URL 与公开分享开关、导出三格式与逐项验证清单 |
 | [通知域实现说明](docs/serve/notifications-plan.md) | 站内通知与未读角标、SSE 实时推送补推、审批/任务/低分复盘/授权到期提醒触发点、010 增量与验证清单 |
@@ -69,7 +69,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [自动化定时任务实现说明](docs/serve/automation-plan.md) | 聊天建定时任务、排期五档含每 N 分钟、每人上限 20 管理员可调、暂停恢复删除立即运行、结果通知防重复、失败重试一次、012 增量与验证清单 |
 | [客户端更新与签名公证](docs/serve/client-update.md) | 双通道更新源（内网/公网 https）、不强制更新与下载进度、三平台打包产物、macOS Developer ID 签名公证与 Windows 代码签名配置、验证清单 |
 | [插件/MCP/Skills 实现说明](docs/serve/plugins-plan.md) | MCP 连接器与 Skills 技能 tab 选项卡、公司管理员上架下架与个人插件开关管控、高风险工具确认、聊天工具调用链路与九项拍板结果 |
-| [插件部署与验证](docs/serve/run-plugins.md) | 013 增量执行、依赖锁版与清华镜像、OAuth 回调基址、真实 MCP 上架连通、周报与 Excel 技能验证、沙箱检查与故障对照 |
+| [插件部署与验证](docs/serve/run-plugins.md) | 013 增量执行、依赖锁版与腾讯云镜像（清华源备选）、OAuth 回调基址、真实 MCP 上架连通、周报与 Excel 技能验证、沙箱检查与故障对照 |
 
 ## 目录结构
 

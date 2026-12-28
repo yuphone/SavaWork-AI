@@ -53,6 +53,35 @@ SSE 实现为长连接内数据库短轮询（2 秒）补推，不依赖进程�
 
 部署顺序：提交推送，腾讯云 git pull，备份后执行 docs/sql/010_notifications.sql，重启主服务，桌面端更新后逐项验证。
 
+在腾讯云服务器执行（命令可直接复制，密码在提示时输入，不要写进命令）：
+
+```bash
+# 进项目目录（按开发机实际路径调整）
+cd ~/savawork
+# 拉取最新代码，只允许快进，避免服务器本地改动被合并进来
+git pull --ff-only
+# 备份当前库，文件名带日期；--no-tablespaces 避开 PROCESS 权限报错
+mysqldump --no-tablespaces -u savawork -p savawork > ~/backup-before-010-$(date +%F).sql
+# 执行增量脚本，幂等，重复执行已存在的表与索引自动跳过
+mysql -u savawork -p savawork < docs/sql/010_notifications.sql
+```
+
+执行后核对（应返回 13 行列定义且注释非空；索引含主键、idx_noti_user、idx_noti_user_unread、idx_noti_related 共四个）：
+
+```bash
+mysql -u savawork -p savawork -e "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'notifications' ORDER BY ORDINAL_POSITION; SHOW INDEX FROM notifications;"
+```
+
+核对无误后重启主服务并健康检查：
+
+```bash
+# 按现有方式重启主服务（停旧进程后在 server/ 下启动，开发联调绑 0.0.0.0）
+cd ~/savawork/server
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+# 另开终端健康检查，应全 ok
+curl -s http://127.0.0.1:8000/health
+```
+
 1. 员工提交权限申请，管理员桌面端角标加一、弹系统通知，点通知直达管理页申请区，标已读后角标减一。
 2. 管理员批准与驳回各一次，申请人收到对应通知并能跳到我的申请。
 3. 撤销一份授权，被授权人收到授权撤销通知；造一份已到期授权，巡检后收到授权到期通知且不重复。

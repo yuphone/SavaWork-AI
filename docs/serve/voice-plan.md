@@ -43,7 +43,7 @@
 - 精度档位已拍板默认 int8_float16（第九节第 7 项）；显存充分时可切 float16（约 2.0～2.7GB）提高精度，只改配置不改代码，切换前须实测与大模型并发峰值并用同一测评集对照。
 - 中文准确率须用真实样本测：普通话提问、型号专名（如 S7-1200、Q06HCPU）、中英混说、带口音与环境噪声各一组，与 SenseVoiceSmall 同样本对照（模型已拍板 large-v3-turbo，第九节第 1 项，对照只作后续换型依据）。
 - 许可证：Whisper 权重与代码 MIT，可商用；faster-whisper MIT。SenseVoice 许可证另行核对后再考虑。
-- 版本锁定：faster-whisper、CTranslate2、模型权重全部精确锁版，权重走 ModelScope 或镜像加速下载，升级先真实样本回归，与三模型同一规矩；具体版本号已核对写死在部署执行说明 `docs/serve/run-voice-deploy.md` 第二节（驱动 560 决定 CTranslate2 锁版，勿装最新）。
+- 版本锁定：faster-whisper、CTranslate2、模型权重全部精确锁版，权重走 ModelScope（魔搭社区）下载，升级先真实样本回归，与三模型同一规矩；具体版本号已核对写死在部署执行说明 `docs/serve/run-voice-deploy.md` 第二节（驱动 560 决定 CTranslate2 锁版，勿装最新）。
 
 ## 四、部署落点
 
@@ -122,7 +122,7 @@
 ## 八、实施顺序
 
 1. 本文第九节七项已全部拍板选 A（2026-12-28）。
-2. 部署执行说明已写 `docs/serve/run-voice-deploy.md`：GPU 机装锁定版 faster-whisper（清华镜像）、下权重（ModelScope/镜像）、8330 守护启动、健康检查、显存实测、腾讯云配置与模型登记、桌面验证、故障对照。
+2. 部署执行说明已写 `docs/serve/run-voice-deploy.md`：GPU 机装锁定版 faster-whisper（默认腾讯云 PyPI 镜像、清华源备选）、下权重（ModelScope 魔搭社区）、8330 守护启动、健康检查、显存实测、腾讯云配置与模型登记、桌面验证、故障对照。
 3. 补接口契约与服务端转发接口、配置项与健康检查，详细中文注释同步。
 4. 桌面端录音交互与回填，复用既有按钮样式，中英文文案齐全。
 5. 真机联调与测评集验收，踩坑同步文档；通过后更新 PRD 与聊天实现说明口径。

@@ -36,7 +36,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'plugin_type'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN plugin_type varchar(16) NOT NULL DEFAULT 'mcp' COMMENT '插件类型：mcp连接器/skill技能' AFTER kind',
+    'ALTER TABLE plugins ADD COLUMN plugin_type varchar(16) NOT NULL DEFAULT ''mcp'' COMMENT ''插件类型：mcp连接器/skill技能'' AFTER kind',
     'SELECT ''plugins.plugin_type 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -51,7 +51,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'listed'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN listed tinyint NOT NULL DEFAULT 1 COMMENT '是否上架：1上架0下架，下架已添加立即不可调用' AFTER recommended',
+    'ALTER TABLE plugins ADD COLUMN listed tinyint NOT NULL DEFAULT 1 COMMENT ''是否上架：1上架0下架，下架已添加立即不可调用'' AFTER recommended',
     'SELECT ''plugins.listed 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -66,7 +66,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'auth_type'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN auth_type varchar(16) NOT NULL DEFAULT 'none' COMMENT '鉴权方式：none无/api_key密钥/oauth授权' AFTER transport',
+    'ALTER TABLE plugins ADD COLUMN auth_type varchar(16) NOT NULL DEFAULT ''none'' COMMENT ''鉴权方式：none无/api_key密钥/oauth授权'' AFTER transport',
     'SELECT ''plugins.auth_type 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -81,7 +81,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'oauth_config_encrypted'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN oauth_config_encrypted text NULL COMMENT 'OAuth配置加密文本含client_secret，不回显' AFTER config_encrypted',
+    'ALTER TABLE plugins ADD COLUMN oauth_config_encrypted text NULL COMMENT ''OAuth配置加密文本含client_secret，不回显'' AFTER config_encrypted',
     'SELECT ''plugins.oauth_config_encrypted 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -96,7 +96,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'tools_cache'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN tools_cache json NULL COMMENT 'MCP工具清单缓存含名称说明参数标注' AFTER oauth_config_encrypted',
+    'ALTER TABLE plugins ADD COLUMN tools_cache json NULL COMMENT ''MCP工具清单缓存含名称说明参数标注'' AFTER oauth_config_encrypted',
     'SELECT ''plugins.tools_cache 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -111,7 +111,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'tools_cached_at'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN tools_cached_at datetime(3) NULL COMMENT '工具清单缓存时间UTC' AFTER tools_cache',
+    'ALTER TABLE plugins ADD COLUMN tools_cached_at datetime(3) NULL COMMENT ''工具清单缓存时间UTC'' AFTER tools_cache',
     'SELECT ''plugins.tools_cached_at 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -126,7 +126,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'tool_risk_overrides'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN tool_risk_overrides json NULL COMMENT '管理员工具风险覆盖：工具名到read/high' AFTER tools_cached_at',
+    'ALTER TABLE plugins ADD COLUMN tool_risk_overrides json NULL COMMENT ''管理员工具风险覆盖：工具名到read/high'' AFTER tools_cached_at',
     'SELECT ''plugins.tool_risk_overrides 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -141,7 +141,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'skill_content'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN skill_content text NULL COMMENT '技能说明正文，skill类型用' AFTER tool_risk_overrides',
+    'ALTER TABLE plugins ADD COLUMN skill_content text NULL COMMENT ''技能说明正文，skill类型用'' AFTER tool_risk_overrides',
     'SELECT ''plugins.skill_content 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -156,7 +156,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'skill_version'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN skill_version varchar(50) NULL COMMENT '技能版本号，自动升级依据' AFTER skill_content',
+    'ALTER TABLE plugins ADD COLUMN skill_version varchar(50) NULL COMMENT ''技能版本号，自动升级依据'' AFTER skill_content',
     'SELECT ''plugins.skill_version 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -171,7 +171,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'skill_package'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN skill_package json NULL COMMENT '技能包：入口脚本文件触发例句网络申请' AFTER skill_version',
+    'ALTER TABLE plugins ADD COLUMN skill_package json NULL COMMENT ''技能包：入口脚本文件触发例句网络申请'' AFTER skill_version',
     'SELECT ''plugins.skill_package 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -186,7 +186,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'builtin_key'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN builtin_key varchar(64) NULL COMMENT '内置技能键，种子幂等与识别用' AFTER skill_package',
+    'ALTER TABLE plugins ADD COLUMN builtin_key varchar(64) NULL COMMENT ''内置技能键，种子幂等与识别用'' AFTER skill_package',
     'SELECT ''plugins.builtin_key 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -201,7 +201,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'last_test_message'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE plugins ADD COLUMN last_test_message varchar(1000) NULL COMMENT '最近连通测试结果说明人话' AFTER last_test_at',
+    'ALTER TABLE plugins ADD COLUMN last_test_message varchar(1000) NULL COMMENT ''最近连通测试结果说明人话'' AFTER last_test_at',
     'SELECT ''plugins.last_test_message 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -216,7 +216,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'oauth_tokens_encrypted'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE user_plugins ADD COLUMN oauth_tokens_encrypted text NULL COMMENT '本人OAuth令牌加密文本，按人保存不回显' AFTER enabled',
+    'ALTER TABLE user_plugins ADD COLUMN oauth_tokens_encrypted text NULL COMMENT ''本人OAuth令牌加密文本，按人保存不回显'' AFTER enabled',
     'SELECT ''user_plugins.oauth_tokens_encrypted 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -231,7 +231,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'oauth_status'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE user_plugins ADD COLUMN oauth_status varchar(16) NOT NULL DEFAULT 'none' COMMENT 'OAuth状态：none/pending/authorized/expired/failed' AFTER oauth_tokens_encrypted',
+    'ALTER TABLE user_plugins ADD COLUMN oauth_status varchar(16) NOT NULL DEFAULT ''none'' COMMENT ''OAuth状态：none/pending/authorized/expired/failed'' AFTER oauth_tokens_encrypted',
     'SELECT ''user_plugins.oauth_status 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;
@@ -246,7 +246,7 @@ SET @col_exists = (
       AND COLUMN_NAME = 'installed_version'
 );
 SET @ddl = IF(@col_exists = 0,
-    'ALTER TABLE user_plugins ADD COLUMN installed_version varchar(50) NULL COMMENT '已装技能版本，自动升级同步' AFTER oauth_status',
+    'ALTER TABLE user_plugins ADD COLUMN installed_version varchar(50) NULL COMMENT ''已装技能版本，自动升级同步'' AFTER oauth_status',
     'SELECT ''user_plugins.installed_version 已存在，跳过'' AS message'
 );
 PREPARE stmt FROM @ddl;

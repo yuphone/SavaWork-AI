@@ -9,7 +9,8 @@ Whisper large-v3-turbo、点击录音、追加回填、单次 120 秒、
 模型服务 `savawork-asr`，端口 8330，只绑 WireGuard 内网
 10.66.0.2，与三模型（8300/8310/8320）同形态、同 Key；
 腾讯云主服务经内网调用，公网不可达。所有安装走加速通道：
-Python 包清华镜像，权重 ModelScope 或镜像下载。所有变更本地
+Python 包默认腾讯云 PyPI 镜像（实测快于清华源），慢或缺包时
+换清华源备选；权重走 ModelScope（魔搭社区）下载。所有变更本地
 Mac 先行、提交 Git 后服务器拉取执行，不在服务器直接改代码；
 Key 只放两端服务器配置，不进 Git、不贴聊天。
 
@@ -17,7 +18,7 @@ Key 只放两端服务器配置，不进 Git、不贴聊天。
 faster-whisper，接口 `GET /health`、`GET /v1/models`、
 `POST /v1/audio/transcriptions`）与主服务、桌面端代码已提交
 并在两端 `git pull` 到同一版本；GPU 机代码目录下文以
-`/data/SavaWork-AI` 为例，实际路径不同只替换路径不改步骤。
+`/data/savawork`（GPU 机实际克隆目录），实际路径不同只替换路径不改步骤。
 
 ## 一、前置检查（GPU 机，先查后装）
 
@@ -36,7 +37,7 @@ ls /data/models       # 确认三模型权重目录在，语音权重将放同�
 足够；任一不符先处理再往下，不要带病安装。把基线显存数字
 记下来，第六节实测要对照。
 
-## 二、安装锁定版 faster-whisper（GPU 机，清华镜像）
+## 二、安装锁定版 faster-whisper（GPU 机，腾讯云镜像）
 
 版本口径（2026-12-28 核对，全部精确锁死不用范围写法）：
 
@@ -53,23 +54,33 @@ ls /data/models       # 确认三模型权重目录在，语音权重将放同�
   GPU 运行必需的 cuBLAS（CUDA 12）与 cuDNN 9，按 pip 包装进
   本服务 venv，不动系统 CUDA、不影响 vLLM 三服务环境。
 - `fastapi==0.168.4`、`uvicorn==0.58.0`、
-  `python-multipart==0.0.37`、`pydantic==2.14.4`：薄封装服务
+  `python-multipart==0.0.37`、`pydantic==2.14.4`、
+  `pydantic-settings==2.16.4`、`starlette==1.11.2`：薄封装服务
   框架，与主服务 `server/pyproject.toml` 同版本；
-  python-multipart 是 FastAPI 文件上传隐式依赖，缺了启动报错。
+  python-multipart 是 FastAPI 文件上传隐式依赖，缺了启动报错；
+  pydantic-settings 被 `app/config.py` 直接 import 读环境变量，
+  starlette 被 `app/main.py` 直接 import，两者都必须显式装，
+  缺了启动即报 `ModuleNotFoundError`（2026-12-28 GPU 机实测：
+  安装清单漏 pydantic-settings，systemd 反复重启失败）。
+- `onnxruntime==1.28.0`：faster-whisper 内置 Silero VAD 用；
+  必须显式锁 1.28.0，只装 faster-whisper 会带出最新版
+  （1.29.0 起官方 Linux 构建默认开启遥测，企业私有化不接受）。
 - `modelscope==1.40.3`：权重下载工具，与三模型部署同版本。
 
 ```bash
-cd /data/SavaWork-AI/voice-service   # 进语音服务代码目录（git pull 后应存在）
-export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple   # 清华镜像加速，全部包走它
+cd /data/savawork/voice-service   # 进语音服务代码目录（git pull 后应存在）
+export UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple   # 腾讯云镜像加速（默认，实测快于清华源），全部包走它；慢或缺包时换清华源 https://pypi.tuna.tsinghua.edu.cn/simple
 export UV_LINK_MODE=copy   # /data 与 uv 缓存不同文件系统时免硬链接警告
-which uv || pip install uv -i https://pypi.tuna.tsinghua.edu.cn/simple   # uv 未装才装，同样走清华镜像
+which uv || pip install uv -i https://mirrors.cloud.tencent.com/pypi/simple   # uv 未装才装，同样走腾讯云镜像
 uv venv --python 3.12 --seed   # 独立 venv，与 vLLM 环境隔离，互不污染版本
 source .venv/bin/activate      # 激活本服务 venv，后续命令都在它里面跑
-# 依赖一次装齐、全部锁死；不要只装 faster-whisper 让它带出最新 ctranslate2/av
+# 依赖一次装齐、全部锁死，与 voice-service/pyproject.toml 直接依赖逐项一致；不要只装 faster-whisper 让它带出最新 ctranslate2/av/onnxruntime
 uv pip install "faster-whisper==1.2.1" "ctranslate2==4.6.2" "av==18.1.1" \
-  "nvidia-cublas-cu12==12.4.5.8" "nvidia-cudnn-cu12==9.1.0.70" \
-  "fastapi==0.168.4" "uvicorn==0.58.0" "python-multipart==0.0.37" "pydantic==2.14.4" \
-  "modelscope==1.40.3"
+  "nvidia-cublas-cu12==12.4.5.8" "nvidia-cudnn-cu12==9.1.0.70" "onnxruntime==1.28.0" \
+  "fastapi==0.168.4" "starlette==1.11.2" "uvicorn==0.58.0" \
+  "python-multipart==0.0.37" "pydantic==2.14.4" "pydantic-settings==2.16.4" \
+  "modelscope==1.40.3" \
+  --reinstall-package onnxruntime   # 此前误装过新版 onnxruntime 时强制降回锁版；全新 venv 无副作用
 # 验证关键版本与 GPU 可见性：输出须与上面锁版一致、cuda 设备数须为 1
 python -c "import faster_whisper, ctranslate2, av; print(ctranslate2.__version__, av.__version__, ctranslate2.get_cuda_device_count())"
 uv pip freeze > /data/voice-requirements-lock.txt   # 锁死记录，带回本地提交，与仓库依赖声明核对
@@ -81,15 +92,15 @@ uv pip freeze > /data/voice-requirements-lock.txt   # 锁死记录，带回本�
 逐个降回锁版（方法同 `run-model-deploy.md` 第七节），降完
 重跑上面验证命令。
 
-## 三、下载权重 large-v3-turbo（GPU 机，ModelScope 优先）
+## 三、下载权重 large-v3-turbo（GPU 机，ModelScope 魔搭社区）
 
 权重是 CTranslate2 格式（`model.bin` 约 1.62GB 加几个 json/
 txt 小文件），不是原版 Whisper 的 `.pt` 文件，别下错格式。
 
 ```bash
-cd /data/SavaWork-AI/voice-service && source .venv/bin/activate   # 用本服务 venv 里的 modelscope 工具
+cd /data/savawork/voice-service && source .venv/bin/activate   # 用本服务 venv 里的 modelscope 工具
 mkdir -p /data/models   # 权重根目录，与三模型权重放一起
-# 首选 ModelScope 国内源下载 CTranslate2 格式权重到固定目录
+# ModelScope（魔搭社区）下载 CTranslate2 格式权重到固定目录；仓库 mobiuslabsgmbh/faster-whisper-large-v3-turbo 已核对在魔搭存在
 modelscope download --model mobiuslabsgmbh/faster-whisper-large-v3-turbo \
   --local_dir /data/models/faster-whisper-large-v3-turbo
 ls -lh /data/models/faster-whisper-large-v3-turbo   # 核对 model.bin 约 1.62GB 及 config/tokenizer 文件齐全
@@ -97,15 +108,8 @@ du -sh /data/models/faster-whisper-large-v3-turbo    # 记录权重总大小，�
 sha256sum /data/models/faster-whisper-large-v3-turbo/model.bin   # 记录校验值，换机/重下后比对防损坏
 ```
 
-ModelScope 无此仓库或下载失败时，改走 Hugging Face 镜像
-（二选一即可，不要两边混下同一目录）：
-
-```bash
-# 镜像加速下载同一仓库权重，目录与上面一致
-export HF_ENDPOINT=https://hf-mirror.com   # Hugging Face 国内镜像端点
-python -c "from huggingface_hub import snapshot_download; snapshot_download('mobiuslabsgmbh/faster-whisper-large-v3-turbo', local_dir='/data/models/faster-whisper-large-v3-turbo')"   # 下载整仓权重文件到固定目录
-ls -lh /data/models/faster-whisper-large-v3-turbo   # 同样核对 model.bin 大小与文件齐全
-```
+下载失败先重试同一条 ModelScope 命令（工具支持断点续传），
+不要换源混下同一目录；重试仍失败把报错回报再处理。
 
 验收：`model.bin` 约 1.62GB、`config.json`、`tokenizer.json`
 等小文件齐全；大小明显偏小说明下到一半或下错格式，删目录
@@ -117,18 +121,34 @@ ls -lh /data/models/faster-whisper-large-v3-turbo   # 同样核对 model.bin 大
 三模型共用同一个自设串（`VLLM_API_KEY` 的值），从三模型
 启动配置里抄，不新生成、不贴聊天：
 
+注意：systemd 单元文件与 `EnvironmentFile` 都不支持行尾注释，
+注释必须独立成行、以 `#` 开头；写在行尾会被当成参数或配置值
+的一部分解析（`After=` 把注释当依赖名、`Restart=`/`RestartSec=`
+解析失败、Key 值被注释污染导致鉴权对不上），2026-12-28
+GPU 机实测踩坑。下文两个 heredoc 均已按独立行注释写，
+复制时不要改回行尾注释。
+
 ```bash
-# 生成配置文件（逐项注释见每行行尾）；ASR_API_KEY 一行填三模型同串
+# 生成配置文件（逐项注释为独立行）；ASR_API_KEY 一行填三模型同串
 cat > /etc/savawork-asr.env <<'EOF'
-ASR_API_KEY=在此填三模型共用的Key   # 鉴权 Key：请求头 Bearer 校验，与三模型同串
-ASR_MODEL_DIR=/data/models/faster-whisper-large-v3-turbo   # 权重目录：第三节下载落点
-ASR_MODEL_NAME=savawork-asr   # 对外模型名：模型登记与转写请求填它
-ASR_DEVICE=cuda   # 推理设备：cuda 用 GPU；无 GPU 企业降级才改 cpu
-ASR_COMPUTE_TYPE=int8_float16   # 精度档位：默认省显存；显存充分可改 float16 提精度，只改此行重启
-ASR_HOST=10.66.0.2   # 监听地址：只绑 WireGuard 内网，禁止改 0.0.0.0 裸奔公网
-ASR_PORT=8330   # 监听端口：语音服务固定 8330
-ASR_MAX_CONCURRENCY=2   # 转写并发上限：小并发防与大模型抢显存峰值，可配置
-ASR_LANGUAGE=   # 语言：留空为自动检测（已拍板），不要写死 zh
+# 鉴权 Key：请求头 Bearer 校验，与三模型同串
+ASR_API_KEY=在此填三模型共用的Key
+# 权重目录：第三节下载落点
+ASR_MODEL_DIR=/data/models/faster-whisper-large-v3-turbo
+# 对外模型名：模型登记与转写请求填它
+ASR_MODEL_NAME=savawork-asr
+# 推理设备：cuda 用 GPU；无 GPU 企业降级才改 cpu
+ASR_DEVICE=cuda
+# 精度档位：默认省显存；显存充分可改 float16 提精度，只改此行重启
+ASR_COMPUTE_TYPE=int8_float16
+# 监听地址：只绑 WireGuard 内网，禁止改 0.0.0.0 裸奔公网
+ASR_HOST=10.66.0.2
+# 监听端口：语音服务固定 8330
+ASR_PORT=8330
+# 转写并发上限：小并发防与大模型抢显存峰值，可配置
+ASR_MAX_CONCURRENCY=2
+# 语言：留空为自动检测（已拍板），不要写死 zh
+ASR_LANGUAGE=
 EOF
 chmod 600 /etc/savawork-asr.env   # 含 Key，只 root 可读
 cat /etc/savawork-asr.env | sed 's/=.*Key.*/=<已填，不回显>/'   # 核对配置项齐全（Key 行不回显明文）
@@ -141,23 +161,30 @@ cat /etc/savawork-asr.env | sed 's/=.*Key.*/=<已填，不回显>/'   # 核对�
 # 写 systemd 单元：开机自启、崩溃自动拉起、日志进 journald
 cat > /etc/systemd/system/savawork-asr.service <<'EOF'
 [Unit]
-Description=SavaWork ASR faster-whisper service   # 服务说明：随应AI语音识别
-After=network-online.target wg-quick@wg0.service   # 等网络与 WireGuard 起来再绑 10.66.0.2
+# 服务说明：随应AI语音识别
+Description=SavaWork ASR faster-whisper service
+# 等网络与 WireGuard 起来再绑 10.66.0.2
+After=network-online.target wg-quick@wg0.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/data/SavaWork-AI/voice-service   # 代码目录：实际路径不同改这里
-EnvironmentFile=/etc/savawork-asr.env   # 配置与 Key 从上面文件读，不写进单元明文
+# 代码目录：实际路径不同改这里
+WorkingDirectory=/data/savawork/voice-service
+# 配置与 Key 从上面文件读，不写进单元明文
+EnvironmentFile=/etc/savawork-asr.env
 # cuBLAS/cuDNN 的 pip 库路径：CTranslate2 启动时要能找到 .so，必须在启动前设好
-Environment=LD_LIBRARY_PATH=/data/SavaWork-AI/voice-service/.venv/lib/python3.12/site-packages/nvidia/cublas/lib:/data/SavaWork-AI/voice-service/.venv/lib/python3.12/site-packages/nvidia/cudnn/lib
+Environment=LD_LIBRARY_PATH=/data/savawork/voice-service/.venv/lib/python3.12/site-packages/nvidia/cublas/lib:/data/savawork/voice-service/.venv/lib/python3.12/site-packages/nvidia/cudnn/lib
 # 启动命令：单 worker（模型常驻显存，多 worker 会重复占显存），只绑内网 8330
-ExecStart=/data/SavaWork-AI/voice-service/.venv/bin/uvicorn app.main:app --host 10.66.0.2 --port 8330 --workers 1
-Restart=on-failure   # 崩溃自动重启
-RestartSec=5   # 重启间隔 5 秒，防 wg0 未起时疯狂重试
+ExecStart=/data/savawork/voice-service/.venv/bin/uvicorn app.main:app --host 10.66.0.2 --port 8330 --workers 1
+# 崩溃自动重启
+Restart=on-failure
+# 重启间隔 5 秒，防 wg0 未起时疯狂重试
+RestartSec=5
 
 [Install]
-WantedBy=multi-user.target   # 开机自启
+# 开机自启
+WantedBy=multi-user.target
 EOF
 systemctl daemon-reload   # 让 systemd 重新读单元文件
 systemctl enable --now savawork-asr   # 设开机自启并立即启动
@@ -170,7 +197,7 @@ systemd 不可用时的临时兜底（nohup 后台守护，同样不许前台
 裸跑；恢复 systemd 后停掉它避免双跑占显存）：
 
 ```bash
-cd /data/SavaWork-AI/voice-service   # 进代码目录
+cd /data/savawork/voice-service   # 进代码目录
 set -a; source /etc/savawork-asr.env; set +a   # 载入配置与 Key 到当前 shell
 # cuBLAS/cuDNN 库路径，启动 Python 前必须设好
 export LD_LIBRARY_PATH=$PWD/.venv/lib/python3.12/site-packages/nvidia/cublas/lib:$PWD/.venv/lib/python3.12/site-packages/nvidia/cudnn/lib
@@ -261,11 +288,17 @@ nvidia-smi --query-gpu=memory.used,memory.total --format=csv   # 记录 float16 
 
 ```bash
 # 语音录入运行参数：开关、单次上限、超时、限流（已拍板口径）
-VOICE_ENABLED=true   # 语音总开关：false 时入口明示未开通，文字聊天不受影响
-VOICE_MAX_SECONDS=120   # 单次录音时长上限（秒），到限自动结束转写
-VOICE_MAX_MB=10   # 单次录音文件大小上限（MB）
-VOICE_TIMEOUT_SECONDS=60   # 主服务等转写结果超时（秒），超时明示失败不冒充
-VOICE_USER_CONCURRENCY=1   # 单用户同时转写数，防滥用占 GPU
+# 注释独立成行，不写行尾，避免配置解析把注释当值的一部分
+# 语音总开关：false 时入口明示未开通，文字聊天不受影响
+VOICE_ENABLED=true
+# 单次录音时长上限（秒），到限自动结束转写
+VOICE_MAX_SECONDS=120
+# 单次录音文件大小上限（MB）
+VOICE_MAX_MB=10
+# 主服务等转写结果超时（秒），超时明示失败不冒充
+VOICE_TIMEOUT_SECONDS=60
+# 单用户同时转写数，防滥用占 GPU
+VOICE_USER_CONCURRENCY=1
 ```
 
 填好后按既有方式重启主服务（先 `git pull` 同步含语音接口
@@ -304,6 +337,22 @@ VOICE_USER_CONCURRENCY=1   # 单用户同时转写数，防滥用占 GPU
 
 ## 九、故障对照
 
+- `Failed to add dependency on #` / `Failed to parse service
+  restart specifier` / `Failed to parse sec value`：systemd
+  单元或 `EnvironmentFile` 写了行尾注释。systemd 不支持行尾
+  注释，注释会被当参数或值的一部分。按第四节新版重写
+  `/etc/systemd/system/savawork-asr.service` 与
+  `/etc/savawork-asr.env`（注释独立成行；env 重写时 Key 重新
+  填三模型同串，旧文件里的 Key 值已被行尾注释污染不要照抄），
+  再 `systemctl daemon-reload && systemctl enable --now
+  savawork-asr`。
+
+- `ModuleNotFoundError: No module named 'pydantic_settings'`
+  （或 starlette 等）：安装清单漏装直接依赖，systemd 会
+  反复重启失败。按第二节新版安装命令整条重跑（清单与
+  `voice-service/pyproject.toml` 逐项一致、全部锁版，
+  走腾讯云镜像），装完 `systemctl restart savawork-asr`
+  再查第五节健康检查；不要在服务器上随手装最新版补洞。
 - `libcublas.so.12 / libcudnn.so.9 cannot open shared object
   file`：cuBLAS/cuDNN 库路径没设。确认 systemd 单元里
   `LD_LIBRARY_PATH` 指向本 venv 的 nvidia 库目录（第四节），

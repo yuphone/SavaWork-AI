@@ -90,7 +90,34 @@
 - enterprise_settings 加 automation_limit_per_user 默认 20，存量越界值归一为 20。
 - automation_runs 加 assistant_message_id、result_summary、trigger_key、attempt_count、next_retry_at、lease_until、notified_at；加触发唯一索引与重试、租约巡检索引；status 注释统一 success 口径。
 
-执行后按脚本末尾核对语句查新列、新索引与上限值，应为 20（或管理员已调值）。
+在腾讯云服务器执行（命令可直接复制，密码在提示时输入，不要写进命令）：
+
+```bash
+# 进项目目录（按开发机实际路径调整）
+cd ~/savawork
+# 拉取最新代码，只允许快进，避免服务器本地改动被合并进来
+git pull --ff-only
+# 备份当前库，文件名带日期；--no-tablespaces 避开 PROCESS 权限报错
+mysqldump --no-tablespaces -u savawork -p savawork > ~/backup-before-012-$(date +%F).sql
+# 执行增量脚本，幂等，重复执行已存在的列与索引自动跳过
+mysql -u savawork -p savawork < docs/sql/012_automation.sql
+```
+
+执行后核对新列、新索引与上限值（新列应返回 13 行、注释非空；新索引应返回 4 行；上限应为 20 或管理员已调值）：
+
+```bash
+mysql -u savawork -p savawork -e "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND ((TABLE_NAME = 'automations' AND COLUMN_NAME IN ('model_id','smart_search','interval_minutes','weekdays','last_status')) OR (TABLE_NAME = 'enterprise_settings' AND COLUMN_NAME = 'automation_limit_per_user') OR (TABLE_NAME = 'automation_runs' AND COLUMN_NAME IN ('assistant_message_id','result_summary','trigger_key','attempt_count','next_retry_at','lease_until','notified_at'))) ORDER BY TABLE_NAME, ORDINAL_POSITION; SELECT TABLE_NAME, INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME IN ('idx_auto_due_alive','uk_run_trigger','idx_run_retry','idx_run_lease') GROUP BY TABLE_NAME, INDEX_NAME; SELECT automation_limit_per_user FROM enterprise_settings;"
+```
+
+核对无误后重启主服务并健康检查，启动日志应含「自动化调度巡检 worker 已启动」：
+
+```bash
+# 按现有方式重启主服务（停旧进程后在 server/ 下启动，开发联调绑 0.0.0.0）
+cd ~/savawork/server
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+# 另开终端健康检查，应全 ok
+curl -s http://127.0.0.1:8000/health
+```
 
 ## 九、验证清单
 

@@ -3,17 +3,18 @@
  * 登录后主布局：左侧菜单栏 + 右侧内容区（子路由在此渲染）。
  *
  * 菜单分三段：上段是所有人可见的常用入口（新建任务/聊天、插件、
- * 自动化、我的申请）；中段「管理」仅管理员可见，带待处理数角标；
+ * 自动化、我的申请、通知，通知带未读数角标）；中段「管理」仅管理员可见，带待处理数角标；
  * 下段靠底的是当前用户（进个人信息）与设置。侧栏可收起为
  * 图标列（mini 态，由标题栏开关切换），收起时只留图标、
  * 悬停靠 title 提示名称。设置页用 query.tab 区分页签，
  * 因此用户行与设置行的选中态要连同 tab 一起判断。
  */
-import { onMounted } from 'vue'
+import { onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import AppIcon from '@/components/AppIcon.vue'
 import { useAuthStore } from '@/features/auth/store'
+import { useNotificationsStore } from '@/features/notifications/store'
 import { useDemoStore } from '@/lib/demo/store'
 
 // 国际化取词函数：品牌、菜单与角色文案走 shell 语言包，随语言切换刷新
@@ -26,8 +27,22 @@ const router = useRouter()
 const auth = useAuthStore()
 // 演示数据 store：侧栏收起状态
 const demo = useDemoStore()
+// 通知 store：未读角标数字与 SSE 实时订阅（登录后启动、退出后停止）
+const notifications = useNotificationsStore()
 // 进主布局时刷新管理员待审批角标（真实接口计数）
 onMounted(() => void auth.refreshPendingApplyCount())
+// 通知订阅随登录态启停：登录（或恢复登录态）后启动 SSE 长连接并校准未读角标，
+// 退出登录后立即断开并清角标，避免换账号串通知；immediate 覆盖进布局时已登录的情况
+watch(
+  () => auth.user?.id,
+  (userId) => {
+    if (userId) notifications.start()
+    else notifications.stop()
+  },
+  { immediate: true },
+)
+// 主布局卸载（退出到登录页等）时断开通知长连接，不留后台连接
+onUnmounted(() => notifications.stop())
 
 /**
  * 上段常用菜单项：path 为目标路由，icon 为 AppIcon 图标名，
@@ -78,6 +93,19 @@ function isOn(path: string): boolean {
         @click="go(n.path)"
       >
         <AppIcon :name="n.icon" /><span v-show="!demo.sidebarMini">{{ t(n.labelKey) }}</span>
+      </button>
+      <!-- 通知入口：所有人可见；有未读通知时显示未读数角标（与管理角标同一样式） -->
+      <button
+        class="nav"
+        :class="{ on: isOn('/notifications') }"
+        :title="t('shell.navNotifications')"
+        @click="go('/notifications')"
+      >
+        <AppIcon name="bell" />
+        <span v-show="!demo.sidebarMini">{{ t('shell.navNotifications') }}</span>
+        <span v-if="notifications.unreadCount" class="navBadge">
+          {{ notifications.unreadCount > 99 ? '99+' : notifications.unreadCount }}
+        </span>
       </button>
       <!-- 管理入口：仅管理员可见；有待处理事项时显示数量角标 -->
       <button

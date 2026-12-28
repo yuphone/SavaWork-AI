@@ -64,6 +64,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [语音识别部署执行说明](docs/serve/run-voice-deploy.md) | GPU 机清华镜像装锁定版 faster-whisper（驱动 560 锁 ctranslate2 4.6.2）、ModelScope/镜像下 large-v3-turbo 权重、8330 只绑 WireGuard 内网 systemd 守护、健康检查与显存实测、腾讯云配置与语音模型登记、桌面验证与故障对照 |
 | [本地能力执行说明](docs/serve/local-capability-exec.md) | 读/写工作区边界校验、运行命令逐次弹窗确认、访问本地网络只许私网、执行审计与验证清单 |
 | [对话分享与导出部署验证](docs/serve/run-share-export.md) | 分享两档快照与令牌哈希、009 建表、SHARE_BASE_URL 与公开分享开关、导出三格式与逐项验证清单 |
+| [通知域实现说明](docs/serve/notifications-plan.md) | 站内通知与未读角标、SSE 实时推送补推、审批/任务/低分复盘/授权到期提醒触发点、010 增量与验证清单 |
 
 ## 目录结构
 

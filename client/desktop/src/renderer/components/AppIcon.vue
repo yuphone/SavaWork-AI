@@ -33,6 +33,8 @@ const paths: Record<string, string> = {
   mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>',
   // 方块：停止生成 / 停止录音
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  // 铃铛：站内通知入口
+  bell: '<path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/>',
 }
 defineProps<{
   /** 图标名，须是 paths 中的键；传了不存在的名字时渲染为空，不报错 */

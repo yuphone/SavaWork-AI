@@ -36,6 +36,7 @@ export default {
       navPlugins: '插件 / 连接器 / 技能',
       navAutomation: '自动化定时任务',
       navApplications: '我的申请',
+      navNotifications: '通知',
       navAdmin: '管理',
       navSettings: '设置',
       // 当前用户行：姓名（演示数据）与角色拼装，角色文案随语言切换
@@ -109,6 +110,7 @@ export default {
       navPlugins: 'Plugins / Connectors / Skills',
       navAutomation: 'Scheduled automation',
       navApplications: 'My applications',
+      navNotifications: 'Notifications',
       navAdmin: 'Admin',
       navSettings: 'Settings',
       // Current-user row: name (demo data) combined with the localized role

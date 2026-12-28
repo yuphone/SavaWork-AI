@@ -2,8 +2,9 @@
 
 表模型与 docs/sql/001_init.sql 及增量 002_permissions.sql 一一对应：
 roles 部门角色、role_members 角色成员、access_requests 权限申请、
-access_grants 个人授权，并引用 notifications 通知表（本域写通知记录，
-推送与角标归通知域）。User、AuditLog 模型在账号域 models.py 已定义，
+access_grants 个人授权。notifications 通知表模型已迁回通知域
+notifications/models.py，本域 import 复用不重复映射，写通知经
+通知域业务层 create_notification。User、AuditLog 模型在账号域 models.py 已定义，
 本域 import 复用不重复映射。全表逻辑删除（deleted_at 标记）、来源端
 标记、时间 UTC 存储（naive datetime，库表 datetime(3)），ID 字符串不透明。
 """
@@ -18,6 +19,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 # 声明式基类，各表模型继承
 from app.core.database import Base
+# 通知表模型在通知域唯一定义，本域复用导出供存量引用不改路径
+from app.modules.notifications.models import Notification  # noqa: F401
 
 
 class Role(Base):
@@ -150,41 +153,6 @@ class AccessGrant(Base):
     # 更新时间，UTC
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     # 逻辑删除时间，NULL 未删除，撤销时同步打标记保留审计
-    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # 创建来源端：desktop / web / mobile
-    created_platform: Mapped[str] = mapped_column(String(16), nullable=False, default="desktop")
-    # 最后更新来源端：desktop / web / mobile
-    updated_platform: Mapped[str | None] = mapped_column(String(16), nullable=True)
-
-
-class Notification(Base):
-    """通知表模型，对应 notifications 表：本域只写记录，推送角标归通知域。"""
-
-    # 数据库表名
-    __tablename__ = "notifications"
-
-    # 主键，不透明字符串 ID
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    # 接收用户 ID，关联 users.id
-    user_id: Mapped[str] = mapped_column(String(36), nullable=False)
-    # 通知类型：access_request 申请 / access_approved 批准 /
-    # access_rejected 驳回 / grant_revoked 授权撤销等，契约枚举见建表注释
-    type: Mapped[str] = mapped_column(String(32), nullable=False)
-    # 通知标题
-    title: Mapped[str] = mapped_column(String(300), nullable=False)
-    # 通知内容，可为空
-    content: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 关联对象类型，如 access_request / access_grant，可为空
-    related_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # 关联对象 ID，可为空
-    related_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    # 已读时间，UTC，NULL 未读
-    read_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # 创建时间，UTC
-    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    # 更新时间，UTC
-    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    # 逻辑删除时间，NULL 未删除
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # 创建来源端：desktop / web / mobile
     created_platform: Mapped[str] = mapped_column(String(16), nullable=False, default="desktop")

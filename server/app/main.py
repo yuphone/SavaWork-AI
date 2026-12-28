@@ -57,6 +57,8 @@ from app.modules.knowledge import retrieval
 from app.modules.knowledge.parse_router import router as parse_internal_router
 from app.modules.models.router import router as models_router
 from app.modules.notifications.router import router as notifications_router
+# 通知域业务层：授权到期巡检后台 worker，补发 grant_expired 提醒
+from app.modules.notifications import service as notifications_service
 from app.modules.permissions.router import router as permissions_router
 from app.modules.plugins.router import router as plugins_router
 
@@ -101,6 +103,7 @@ async def lifespan(
     后台任务、yield 后取消。PARSE_WORKER_ENABLED 关闭时
     不启动解析巡检与摘要 worker，DOCUMENT_RECYCLE_WORKER_
     ENABLED 关闭时不启动回收站自动清理（多实例只开一台）；
+    授权到期巡检常开，补发到期通知幂等不重发；
     worker 异常不阻断主服务，存量 queued 任务由巡检启动
     恢复派发，到期回收站资料由清理 worker 物理删除。
     """
@@ -126,6 +129,13 @@ async def lifespan(
             )
         )
         logger.info("回收站自动清理 worker 已启动")
+    # 授权到期巡检：启动先扫一轮补齐停机期间到期授权，之后每小时一轮，
+    # 给被授权人补发 grant_expired 通知，幂等不重发；多实例部署时
+    # 各实例都会巡检靠已有通知去重，正式多实例应只在一台开启
+    tasks.append(
+        asyncio.create_task(notifications_service.run_grant_expiry_loop())
+    )
+    logger.info("授权到期巡检 worker 已启动")
     try:
         # 应用运行期间挂起
         yield

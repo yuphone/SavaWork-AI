@@ -72,6 +72,13 @@ from app.modules.models.service import (
     model_supports_deep_thinking,
     validate_saved_model_base_url,
 )
+# 通知域业务层：任务完成/失败提醒与低分复盘提醒经此落库，
+# 与回答终态、评分同一事务提交，在线端经通知 SSE 推送
+from app.modules.notifications.service import (
+    add_task_terminal_notification,
+    notify_admins,
+    should_notify_low_score,
+)
 # 聊天附件完善解析：MinerU 同步解析、表格结构化与临时检索
 from app.modules.chat.attachment_parse import (
     parse_via_mineru,
@@ -2374,6 +2381,13 @@ async def send_message(
                 "availability": decision.availability,
             },
         )
+    # 任务会话同步完成写完成提醒，与本轮问答同一事务提交；
+    # 等待确认未终态不提醒，普通聊天不打扰（通知域判定）
+    if not will_call_model and decision.action != "waiting_confirmation":
+        add_task_terminal_notification(
+            session, user.id, conversation.kind, conversation.id,
+            conversation.title, "completed", platform,
+        )
     # 提交问答与绑定
     await session.commit()
     # 未调用模型发布终态事件供订阅补发
@@ -2643,6 +2657,14 @@ async def _finalize_generation(
                 session, context["userId"], "chat.generation_failed", platform,
                 "message", assistant_id, context.get("ip"),
                 {"conversationId": conversation_id, "errorCode": error_code},
+            )
+        # 任务会话终态写完成/失败提醒，与终态同一事务提交；
+        # 用户停止不提醒、普通聊天不打扰（通知域判定），
+        # 终态条件更新保证只落一次，不会重复通知
+        if conversation is not None:
+            add_task_terminal_notification(
+                session, context["userId"], conversation.kind,
+                conversation_id, conversation.title, status, platform,
             )
         # 提交终态
         await session.commit()
@@ -4147,6 +4169,13 @@ async def regenerate_message(
                 "unavailableRoutes": decision.unavailable_routes,
             },
         )
+    # 任务会话同步完成写完成提醒，与本轮问答同一事务提交；
+    # 等待确认未终态不提醒，普通聊天不打扰（通知域判定）
+    if not will_call_model and decision.action != "waiting_confirmation":
+        add_task_terminal_notification(
+            session, user.id, conversation.kind, conversation.id,
+            conversation.title, "completed", platform,
+        )
     # 提交新分支
     await session.commit()
     # 未调用模型发终态事件，调用模型调度生成
@@ -4425,6 +4454,13 @@ async def edit_message(
                 "unavailableRoutes": decision.unavailable_routes,
             },
         )
+    # 任务会话同步完成写完成提醒，与本轮问答同一事务提交；
+    # 等待确认未终态不提醒，普通聊天不打扰（通知域判定）
+    if not will_call_model and decision.action != "waiting_confirmation":
+        add_task_terminal_notification(
+            session, user.id, conversation.kind, conversation.id,
+            conversation.title, "completed", platform,
+        )
     # 提交新分支
     await session.commit()
     # 未调用模型发事件，调用模型调度生成
@@ -4512,6 +4548,8 @@ async def rate_message(
             )
         )
     ).scalar_one_or_none()
+    # 评分前是否已在待复盘，决定低分提醒是否重复发送给管理员
+    was_pending_review = review is not None and review.status == "pending"
     # 是否低分
     is_low = body.score < threshold
     if is_low:
@@ -4553,6 +4591,16 @@ async def rate_message(
                 "threshold": threshold,
             },
         )
+        # 首次跌入低分给全部在职管理员发复盘提醒，与评分同一事务；
+        # 已在待复盘时重复低分不刷屏（通知域判定），正文只带
+        # 分数、阈值与会话标题，反馈全文在低分复盘记录里查看
+        if should_notify_low_score(body.score, threshold, was_pending_review):
+            await notify_admins(
+                session, "low_score_review", "低分回答待复盘",
+                f"会话「{conversation.title or '新对话'}」有回答被评 "
+                f"{body.score} 分，低于阈值 {threshold} 分，请复盘。",
+                "message", message_id, platform,
+            )
     elif review is not None and review.status == "pending":
         # 改到阈值以上退出待复盘保留痕迹
         review.status = "resolved"

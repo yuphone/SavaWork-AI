@@ -407,6 +407,26 @@ def route_intent(
         ("tool_action" in label_set or immediate_tool)
         and "tool" not in suppressed_routes
     )
+    # 上一轮工具任务延续：助手上一轮走工具路线追问补充时，
+    # 用户本轮补充内容本身可能只是陈述、语义像普通聊天，
+    # 单看本句会掉回普通回答、技能模板丢失。这是确定性
+    # 会话状态延续，不是关键词判断；本轮出现否定工具、
+    # 联网、内部指向、附件引用等新意图时不延续，新意图
+    # 与否定标签优先。2026-12-28 周报技能追问后补充
+    # 工作内容只被复述、未按四部分模板成文即此因。
+    if (
+        not tool
+        and previous_route == "tool"
+        and tool_available
+        and "tool" not in suppressed_routes
+        and not web
+        and not internal_reference
+        and not has_attachment
+        and "attachment_reference" not in label_set
+    ):
+        tool = True
+        immediate_tool = True
+        reasons.append("previous_tool_continuation")
     if smart_search:
         reasons.append("smart_search_selected")
     if has_attachment:

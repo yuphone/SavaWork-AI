@@ -378,12 +378,23 @@ async def run_tool_orchestration(
             session, user
         )
         return OrchestrationOutcome(text=summary["notice"])
+    # 技能触发文本：当前问题加最近两条用户消息。追问补充
+    # 轮次本身可能不含技能名，靠上一轮点名与语义延续
+    # 同一技能；只取最近两条，旧话题技能不长期黏住。
+    recent_user_texts = [
+        str(item.get("content") or "")
+        for item in model_messages
+        if item.get("role") == "user"
+    ][-2:]
+    skill_trigger_text = "\n".join(recent_user_texts + [content])
     # 技能语义匹配与点名触发注入说明
-    matched = await _semantic_skill_matches(session, content, skill_plugins)
+    matched = await _semantic_skill_matches(
+        session, skill_trigger_text, skill_plugins
+    )
     # 点名触发：问题含技能名是确定性用户选择
     named = [
         plugin for plugin in skill_plugins
-        if plugin.name and plugin.name in content
+        if plugin.name and plugin.name in skill_trigger_text
     ]
     # 注入技能说明集合去重
     inject_plugins = []

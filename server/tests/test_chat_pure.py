@@ -213,6 +213,38 @@ class IntentRouteTest(unittest.TestCase):
         self.assertEqual(web.action, "model")
         self.assertNotIn("web", web.routes)
 
+    def test_previous_tool_continuation_supplement(self) -> None:
+        """上一轮工具追问后补充陈述继续工具路线，否定则不延续。
+
+        周报技能先追问工作内容，用户补充的陈述句语义像
+        普通聊天，仍应延续工具路线按技能模板成文；用户
+        明确不要执行时否定标签优先，不延续。
+        """
+        decision = route_intent(
+            "本周主要跟进客户订单，下周展开方案评审",
+            False, False, False, "chat",
+            previous_route="tool",
+            semantic_scores=semantic_scores(general=0.82),
+            semantic_status="available",
+            tool_available=True,
+        )
+        self.assertEqual(decision.primary, "tool")
+        self.assertEqual(decision.action, "model")
+        self.assertIn(
+            "previous_tool_continuation", decision.reason_codes
+        )
+        negated = route_intent(
+            "不要执行，只按普通聊天说",
+            False, False, False, "chat",
+            previous_route="tool",
+            semantic_scores=semantic_scores(
+                general=0.82, tool_action=0.88, negated_tool=0.9
+            ),
+            semantic_status="available",
+            tool_available=True,
+        )
+        self.assertNotIn("tool", negated.routes)
+
     def test_attachment_referenced_but_missing(self) -> None:
         """显式提到附件但未上传时明确等待附件。"""
         decision = route_intent(

@@ -147,14 +147,19 @@ class IntentRouteTest(unittest.TestCase):
         self.assertEqual(semantic.action, "unavailable")
         self.assertFalse(semantic.knowledge_probe)
 
-    def test_realtime_needs_smart_search_then_unavailable(self) -> None:
-        """实时问题未选智能搜索先确认，已选仍明确未开通。"""
+    def test_realtime_needs_smart_search_then_web(self) -> None:
+        """实时问题未选智能搜索先确认，已选走联网路线。"""
         waiting = route_intent("实时问题", False, False, False, "chat", semantic_scores=semantic_scores(web_realtime=0.9), semantic_status="available")
         self.assertEqual(waiting.action, "waiting_confirmation")
         self.assertFalse(waiting.knowledge_probe)
-        unavailable = route_intent("实时问题", False, False, True, "chat", semantic_scores=semantic_scores(web_realtime=0.9), semantic_status="available")
-        self.assertEqual(unavailable.action, "unavailable")
-        self.assertEqual(unavailable.unavailable_routes, ["web"])
+        web = route_intent("实时问题", False, False, True, "chat", semantic_scores=semantic_scores(web_realtime=0.9), semantic_status="available")
+        self.assertEqual(web.action, "model")
+        self.assertEqual(web.primary, "web")
+        self.assertEqual(web.unavailable_routes, [])
+        # 待确认选中智能搜索同样走联网
+        confirmed = route_intent("实时问题", False, False, False, "chat", confirmation_option_id="enable_smart_search")
+        self.assertEqual(confirmed.action, "model")
+        self.assertEqual(confirmed.primary, "web")
 
     def test_tool_unavailable_and_general_tool_partial(self) -> None:
         """纯工具未开通，写作加发送只生成不执行。"""

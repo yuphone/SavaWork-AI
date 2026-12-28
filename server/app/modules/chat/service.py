@@ -7,7 +7,8 @@
 未开通明确提示、附件静态分析、普通聊天流式生成、上下文
 自动压缩、评分复盘、用量与审计均在本层收口；跨域只走
 auth、models、knowledge 业务层接口，不直查对方表。
-企业知识库、联网搜索、任务工具未开通时不调用模型冒充，
+企业知识库与联网搜索（Serper）真实检索带出处，
+任务工具未开通时不调用模型冒充，
 内部路线内容不发送给在线模型。
 """
 
@@ -114,6 +115,8 @@ from app.modules.chat.models import (
     MessageSource,
     UsageRecord,
 )
+# 联网搜索：选中智能搜索经 Serper 真联网，未配 Key 明示
+from app.modules.chat.web_search import search_web
 # 五路路由决定：语义分数为主，确定性状态与护栏为辅
 from app.modules.chat.router_intent import route_intent, route_result_dict
 # Embedding 语义分类：只调用企业已授权默认 embedding 模型
@@ -509,7 +512,7 @@ def _route_out(
     )] or [message.route]
     # 未开通路线从组合路线推导
     unavailable = [
-        route for route in routes if route in ("web", "tool")
+        route for route in routes if route == "tool"
     ]
     # 判断依据代码
     reasons = message.route_reason_codes
@@ -2507,6 +2510,10 @@ async def _finalize_generation(
         ):
             final_values["route"] = "knowledge"
             final_values["route_routes"] = list(decision.routes)
+        elif context.get("webHits"):
+            # 真联网命中主路线落 web，出处与历史口径一致
+            final_values["route"] = "web"
+            final_values["route_routes"] = list(decision.routes)
         # 条件更新：仍 generating 且未删除才写终态
         result = await session.execute(
             update(Message)
@@ -2554,6 +2561,22 @@ async def _finalize_generation(
                     page_no=hit.get("page"),
                     snippet=(hit.get("content") or "")[:2000],
                     sort_order=index, created_at=now, updated_at=now,
+                    deleted_at=None, created_platform=platform,
+                    updated_platform=platform,
+                ))
+            # 联网出处落库，标题链接摘要供前端展示来源
+            web_offset = len(context.get("knowledgeHits") or [])
+            for index, hit in enumerate(context.get("webHits") or []):
+                session.add(MessageSource(
+                    id=_new_id("src"), message_id=assistant_id,
+                    source_type="web", document_id=None,
+                    chunk_id=None, element_id=None,
+                    title=(hit.get("title") or "")[:500],
+                    url=(hit.get("url") or "")[:2000],
+                    page_no=None,
+                    snippet=(hit.get("snippet") or "")[:2000],
+                    sort_order=web_offset + index,
+                    created_at=now, updated_at=now,
                     deleted_at=None, created_platform=platform,
                     updated_platform=platform,
                 ))
@@ -2655,6 +2678,9 @@ async def _run_generation(
     estimated_input_tokens = 0
     # 检索探测结果：证据文本、披露文案与确定性无依据回答
     knowledge_text = ""
+    # 联网证据文本与披露文案
+    web_text = ""
+    web_notice = ""
     retrieval_notice = ""
     deterministic_content = ""
     try:
@@ -2789,6 +2815,41 @@ async def _run_generation(
                     )
                 # evidence_level=none 且未指向内部来源：探测无相
                 # 关资料，普通通用回答，不声称查过企业资料
+            # 联网搜索：路线含 web 且未指向内部来源才真联网，
+            # 只发送当前问题，不发送企业资料与附件内容；
+            # 指向内部来源时不外发，披露已在路由说明中
+            if "web" in decision.routes and not decision.internal_reference:
+                event_id += 1
+                await _emit_event(
+                    assistant_id, event_id, "tool_progress", decision,
+                    stage="searching_web",
+                    progress_label="正在联网搜索",
+                )
+                web_result = await search_web(context["content"])
+                context["webHits"] = web_result.get("hits") or []
+                if web_result.get("status") == "ok":
+                    # 联网命中可作答，清掉弱证据确定性明示
+                    deterministic_content = ""
+                    web_parts = []
+                    for index, hit in enumerate(context["webHits"], 1):
+                        web_parts.append(
+                            f"[W{index}] {hit.get('title') or ''}"
+                            f" {hit.get('date') or ''}\n"
+                            f"{hit.get('url') or ''}\n"
+                            + (hit.get("snippet") or "")[:2000]
+                        )
+                    web_text = "\n\n".join(web_parts)
+                elif decision.primary == "web" and not context.get(
+                    "knowledgeHits"
+                ) and not context.get("attachmentIds"):
+                    # 纯联网无结果/未配 Key：确定性明示，
+                    # 不调用模型用旧信息冒充实时结果
+                    deterministic_content = web_result.get("notice") or (
+                        "联网搜索未拿到结果，本次不编造实时信息。"
+                    )
+                else:
+                    # 混合路线联网失败透明披露，其余路线继续
+                    web_notice = web_result.get("notice") or ""
             # 个人记忆只读注入，关闭或为空返回空
             personal_memory = await get_personal_memory_for_chat(session, user)
             # 最新摘要行
@@ -2937,6 +2998,7 @@ async def _run_generation(
                 + estimate_tokens(attachment_text)
                 # 检索证据计入预算，超限先压缩较早轮次
                 + estimate_tokens(knowledge_text)
+                + estimate_tokens(web_text)
                 + 500
             )
             # 压缩计划
@@ -2951,7 +3013,9 @@ async def _run_generation(
             )
             # 路由说明，压缩失败时追加披露
             route_notice = " ".join(
-                part for part in (decision.notice, retrieval_notice) if part
+                part
+                for part in (decision.notice, retrieval_notice, web_notice)
+                if part
             )
             # 最近轮次默认计划结果
             recent_rounds = plan.recent_rounds
@@ -3137,6 +3201,7 @@ async def _run_generation(
                 route_notice=route_notice,
                 general_disclaimer=decision.general_disclaimer,
                 knowledge_text=knowledge_text,
+                web_text=web_text,
             )
             # 输入 token 估算兜底
             estimated_input_tokens = sum(
@@ -3363,6 +3428,17 @@ async def _run_generation(
             )
             context["knowledgeHits"] = cited_source_hits(
                 final_content, context["knowledgeHits"]
+            )
+        # 联网回答来源兜底：模型漏标 W 编号时文末附来源
+        # 链接，保证用户能核对；出处表另行落库展示
+        if context.get("webHits") and "[W" not in final_content:
+            source_lines = [
+                f"[W{index}] {hit.get('title') or ''} {hit.get('url') or ''}"
+                for index, hit in enumerate(context["webHits"], 1)
+            ]
+            final_content = (
+                final_content.rstrip() + "\n\n来源：\n"
+                + "\n".join(source_lines)
             )
         # 空正文视为模型异常明确失败
         if not final_content.strip():

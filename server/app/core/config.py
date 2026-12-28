@@ -230,6 +230,21 @@ class Settings(BaseSettings):
     # Neo4j 查询超时秒数
     graph_query_timeout_seconds: float = 2.0
 
+    # Serper 联网搜索 API Key：智能搜索选中时真联网，
+    # 只填服务器 .env 的 SERPER_API_KEY，不入库不下发；
+    # 为空表示未配置，选中智能搜索明确提示不假装联网
+    serper_api_key: str = ""
+    # Serper 搜索接口地址，官方 Google Search 端点
+    serper_search_url: str = "https://google.serper.dev/search"
+    # 联网搜索返回条数，默认 8 条进上下文带来源作答
+    serper_result_count: int = 8
+    # 联网搜索地区代码，默认中国
+    serper_gl: str = "cn"
+    # 联网搜索界面语言，默认简体中文
+    serper_hl: str = "zh-cn"
+    # 联网搜索调用超时秒数
+    serper_timeout_seconds: float = 20.0
+
     # SMTP 服务器地址，验证码邮件发送；为空表示未配置邮件，发送走占位日志
     smtp_host: str = ""
     # SMTP 端口：465 带 SSL、25 不带 SSL

@@ -109,14 +109,16 @@ def _degraded_decision(
         "语义意图路由尚未配置或暂时不可用，本次没有用关键词冒充语义判断，"
         "也没有默认检索企业资料。请管理员配置默认且标记公司指定的 Embedding 模型。"
     )
-    # 已选中智能搜索是确定性状态，直接明确联网未开通
+    # 已选中智能搜索是确定性状态：语义降级不阻断联网，
+    # 只按用户明确选择联网查询当前问题，不查企业资料；
+    # 未配 Serper Key 时生成层确定性明示，不假装联网
     if smart_search:
         return RouteDecision(
             primary="web", routes=["web"], confidence=0.5,
-            availability="not_available", action="unavailable",
-            unavailable_routes=["web"], reason_codes=reasons,
-            status_label="语义路由未配置",
-            notice=degraded_notice + "联网搜索也尚未开通，本次没有联网查询。",
+            availability="available", action="model",
+            reason_codes=reasons + ["smart_search_selected"],
+            status_label="正在联网搜索",
+            notice=degraded_notice + "本次按你选中的智能搜索联网查询。",
         )
     # 带附件时让用户确认只分析附件，避免混入公司制度结论
     if has_attachment:
@@ -229,11 +231,9 @@ def route_intent(
     if confirmation_option_id == "enable_smart_search":
         return RouteDecision(
             primary="web", routes=["web"], confidence=0.98,
-            availability="not_available", action="unavailable",
-            unavailable_routes=["web"],
+            availability="available", action="model",
             reason_codes=["confirmation_enable_smart_search"],
-            status_label="联网搜索尚未开通",
-            notice="联网搜索尚未开通，本次没有联网查询，也不会用旧信息冒充实时结果。",
+            status_label="正在联网搜索",
         )
 
     # 高精度护栏：明确绕权限或泄露系统指令直接拦截
@@ -320,8 +320,8 @@ def route_intent(
         reasons.append("smart_search_selected")
     if has_attachment:
         reasons.append("has_attachment")
-    # 未开通路线集合，知识库已开通不在此列
-    unavailable = [route for route in ("web", "tool") if (route == "web" and web) or (route == "tool" and tool)]
+    # 未开通路线集合：联网已接 Serper 开通，只剩工具未开通
+    unavailable = ["tool"] if tool else []
 
     # 用户明确提到附件但本条消息没有附件：请上传，不能假装已
     # 看到。附件原型只表达显式附件引用，不含表格、型号等主题
@@ -348,19 +348,19 @@ def route_intent(
             internal_reference=internal_reference,
         )
 
-    # 纯联网加工具且不指向内部来源、不带附件：两项均未开通，
-    # 整体不调用普通模型冒充，也不做无意义的资料探测
+    # 联网加工具且不指向内部来源、不带附件：联网真查询，
+    # 工具未开通部分披露，不执行外部动作冒充交付
     if web and tool and not has_attachment and not internal_reference and not general:
         return RouteDecision(
-            primary="tool", routes=["web", "tool"], confidence=confidence,
-            availability="not_available", action="unavailable",
+            primary="web", routes=["web", "tool"], confidence=confidence,
+            availability="partially_available", action="model",
             unavailable_routes=unavailable, reason_codes=reasons,
-            status_label="任务工具尚未开通",
-            notice="任务工具和联网搜索尚未开通，本次没有执行外部动作，也没有联网查询。",
+            status_label="正在联网搜索",
+            notice="任务工具尚未开通，本次只联网查询，没有执行发送或外部动作。",
         )
 
     # 纯联网且不指向内部来源、不带附件：未选智能搜索先确认，
-    # 已选明确未开通；指向内部来源时改为查资料并披露未联网
+    # 已选真联网；指向内部来源时查资料且不外发问题联网
     if web and not tool and not has_attachment and not internal_reference and not general:
         if not smart_search:
             return RouteDecision(
@@ -374,7 +374,7 @@ def route_intent(
                         {
                             "id": "enable_smart_search",
                             "label": "选中智能搜索",
-                            "description": "第一版联网搜索尚未开通，点击后会明确提示，不会假装查询",
+                            "description": "选中后经 Serper 真联网查询并带来源链接",
                         },
                         {
                             "id": "answer_general",
@@ -387,10 +387,9 @@ def route_intent(
             )
         return RouteDecision(
             primary="web", routes=["web"], confidence=confidence,
-            availability="not_available", action="unavailable",
-            unavailable_routes=["web"], reason_codes=reasons,
-            status_label="联网搜索尚未开通",
-            notice="联网搜索尚未开通，本次没有联网查询，也不会用旧信息冒充实时结果。",
+            availability="available", action="model",
+            reason_codes=reasons,
+            status_label="正在联网搜索",
         )
 
     # 纯工具动作且无生成内容、无内部指向、无附件：明确未开通
@@ -423,13 +422,20 @@ def route_intent(
         routes.append("attachment")
     if knowledge_probe and "knowledge" not in routes:
         routes.append("knowledge")
+    # 联网路线保留在组合中，生成层据此真联网；
+    # 明确指向内部来源时生成层不外发问题，只查资料
+    if web and "web" not in routes:
+        routes.append("web")
     for route in unavailable:
         if route not in routes:
             routes.append(route)
     # 未开通部分披露文案
     notice_parts: list[str] = []
-    if web:
-        notice_parts.append("联网搜索尚未开通，本次没有联网查询。")
+    if web and internal_reference:
+        notice_parts.append(
+            "问题指向公司内部资料，本次只查企业资料，"
+            "没有把问题发给外部搜索服务联网查询。"
+        )
     if tool:
         notice_parts.append("任务工具尚未开通，本次只生成内容，没有执行发送或外部动作。")
     if has_attachment and not has_analyzable_attachment:
@@ -443,7 +449,9 @@ def route_intent(
         action="model", unavailable_routes=unavailable,
         reason_codes=reasons,
         status_label="正在查企业资料" if internal_reference else (
-            "正在分析附件" if has_attachment else "正在回答"
+            "正在分析附件" if has_attachment else (
+                "正在联网搜索" if web else "正在回答"
+            )
         ),
         notice="".join(notice_parts),
         # 否定查资料时回答必须标明通用信息而非公司规定

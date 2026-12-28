@@ -17,8 +17,11 @@ import { useDemoStore } from '@/lib/demo/store'
 import { desktop } from '@/lib/desktop'
 import { renderMarkdown } from '@/lib/markdown'
 import { apiErrorMessage } from '@/lib/api/permissions'
+import { ApiError } from '@/lib/api/client'
+import { normalizeRiskLevel } from '@/lib/api/plugins'
 import {
   createShare,
+  isToolConfirmation,
   exportConversation,
   listShares,
   revokeShare,
@@ -267,6 +270,72 @@ function editQ(msg: ChatMessage): void {
  */
 async function chooseConfirmation(msg: ChatMessage, option: ConfirmationOption): Promise<void> {
   await inputRef.value?.submitConfirmation(msg.id, option.id, option.label)
+}
+
+// dismissedToolConfirmationId：用户点「稍后再说」暂时关掉的工具确认标识；
+// 新的工具确认到达时自动重新弹窗，逐次确认不因关过一次就漏掉下一次
+const dismissedToolConfirmationId = ref('')
+// visibleToolConfirmation：当前应弹窗展示的高风险工具确认，未被暂时关掉时有值
+const visibleToolConfirmation = computed(() => {
+  // pending：store 中待处理工具确认
+  const pending = chat.pendingToolConfirmation
+  if (!pending) return null
+  return pending.detail.confirmationId === dismissedToolConfirmationId.value ? null : pending
+})
+// 新工具确认到达时清掉暂时关闭标记，确保每次都弹窗
+watch(
+  () => chat.pendingToolConfirmation?.detail.confirmationId,
+  (id) => {
+    if (id && id !== dismissedToolConfirmationId.value) dismissedToolConfirmationId.value = ''
+  },
+)
+
+/**
+ * 工具风险文案：写入/高风险逐次确认，未标注如实展示。
+ * @param riskLevel 服务端下发风险等级原值，可缺省。
+ * @returns 当前语言风险文案。
+ */
+function toolRiskLabel(riskLevel: string | undefined): string {
+  // level：归一化风险等级
+  const level = normalizeRiskLevel(riskLevel)
+  if (level === 'read') return t('plugins.riskRead')
+  if (level === 'write') return t('plugins.riskWrite')
+  if (level === 'high') return t('plugins.riskHigh')
+  return t('plugins.riskUnknown')
+}
+
+/**
+ * 提交高风险工具确认：优先走扩展确认接口，允许才执行；
+ * 服务端未实现该接口（404/405）且下发了允许/拒绝选项时，
+ * 回落旧确认选项承接发送，两条口径只走一条不重复执行。
+ * @param approved true 允许执行、false 拒绝。
+ */
+async function decideToolConfirmation(approved: boolean): Promise<void> {
+  // pending：当前待处理工具确认
+  const pending = chat.pendingToolConfirmation
+  if (!pending) return
+  try {
+    await chat.submitToolConfirmation(approved)
+    demo.toast(
+      approved ? t('plugins.toolConfirmApprovedToast') : t('plugins.toolConfirmRejectedToast'),
+    )
+  } catch (err) {
+    // fallbackOption：旧口径允许/拒绝选项
+    const fallbackOption = pending.confirmation.options.find(
+      (option) => option.id === (approved ? 'approve_tool' : 'reject_tool'),
+    )
+    if (err instanceof ApiError && (err.status === 404 || err.status === 405) && fallbackOption) {
+      dismissedToolConfirmationId.value = pending.detail.confirmationId
+      await chooseConfirmation(pending.message, fallbackOption)
+      return
+    }
+    if (err instanceof ApiError && err.status === 409) {
+      dismissedToolConfirmationId.value = pending.detail.confirmationId
+      demo.toast(t('plugins.toolConfirmExpired'))
+      return
+    }
+    demo.toast(t('plugins.toolConfirmFailed', { message: apiErrorMessage(err, t) }))
+  }
 }
 /**
  * 附件状态文案：解析状态、静态解读、截断与服务端说明组合展示。
@@ -655,8 +724,26 @@ async function onExportConversation(): Promise<void> {
               <div v-if="summaryIncompleteLabel(msg)" class="summaryIncompleteNotice" role="note">
                 {{ summaryIncompleteLabel(msg) }}
               </div>
-              <!-- 待确认选项：点选承接发送，也可自由输入 -->
-              <div v-if="msg.confirmation" class="confirmation">
+              <!-- 工具调用过程：服务端下发才显示，明示用了哪个插件哪个工具 -->
+              <div v-if="msg.toolCalls?.length" class="toolCalls">
+                <div v-for="(call, i) in msg.toolCalls" :key="`${call.toolName}-${i}`">
+                  {{ call.pluginName ? `${call.pluginName} · ` : '' }}{{ call.toolName }}
+                  <span v-if="call.summary" class="muted"> · {{ call.summary }}</span>
+                </div>
+              </div>
+              <!-- 高风险工具确认入口：弹窗被暂时关掉时可从这里重新打开 -->
+              <div v-if="msg.confirmation && isToolConfirmation(msg.confirmation)" class="confirmation">
+                <div class="confirmationPrompt">
+                  {{ msg.confirmation.prompt || t('plugins.toolConfirmTitle') }}
+                </div>
+                <div class="confirmationBtns">
+                  <button class="primary" @click="dismissedToolConfirmationId = ''">
+                    {{ t('plugins.toolConfirmTitle') }}
+                  </button>
+                </div>
+              </div>
+              <!-- 待确认选项：普通澄清点选承接发送，也可自由输入 -->
+              <div v-else-if="msg.confirmation" class="confirmation">
                 <!-- 正文与待确认问题相同时只显示一次，避免同一句话出现两遍 -->
                 <div
                   v-if="(msg.content || '').trim() !== (msg.confirmation.prompt || '').trim()"
@@ -908,6 +995,64 @@ async function onExportConversation(): Promise<void> {
       <button class="ghostBtn" @click="exportOpen = false">{{ t('common.close') }}</button>
       <button class="primary" :disabled="exporting" @click="onExportConversation">
         {{ exporting ? t('chat.exporting') : t('chat.exportDownload') }}
+      </button>
+    </div>
+  </Modal>
+  <!-- 高风险工具确认弹窗：写入/发送/删除/审批/付款类逐次确认，允许才执行 -->
+  <Modal
+    v-if="visibleToolConfirmation"
+    :title="t('plugins.toolConfirmTitle')"
+    @close="dismissedToolConfirmationId = visibleToolConfirmation.detail.confirmationId"
+  >
+    <p class="modalDesc">{{ t('plugins.toolConfirmDesc') }}</p>
+    <p v-if="visibleToolConfirmation.confirmation.prompt" class="toolConfirmPrompt">
+      {{ visibleToolConfirmation.confirmation.prompt }}
+    </p>
+    <table>
+      <tbody>
+        <tr v-if="visibleToolConfirmation.detail.pluginName">
+          <td style="width: 110px" class="muted">{{ t('plugins.toolConfirmPlugin') }}</td>
+          <td>{{ visibleToolConfirmation.detail.pluginName }}</td>
+        </tr>
+        <tr>
+          <td style="width: 110px" class="muted">{{ t('plugins.toolConfirmTool') }}</td>
+          <td>{{ visibleToolConfirmation.detail.toolName }}</td>
+        </tr>
+        <tr>
+          <td style="width: 110px" class="muted">{{ t('plugins.toolConfirmRisk') }}</td>
+          <td>{{ toolRiskLabel(visibleToolConfirmation.detail.riskLevel) }}</td>
+        </tr>
+        <tr v-if="visibleToolConfirmation.detail.argumentsSummary">
+          <td style="width: 110px" class="muted">{{ t('plugins.toolConfirmArguments') }}</td>
+          <td class="toolConfirmArgs">{{ visibleToolConfirmation.detail.argumentsSummary }}</td>
+        </tr>
+        <tr v-if="visibleToolConfirmation.detail.impact">
+          <td style="width: 110px" class="muted">{{ t('plugins.toolConfirmImpact') }}</td>
+          <td>{{ visibleToolConfirmation.detail.impact }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="modalBtns">
+      <button
+        class="ghostBtn"
+        :disabled="chat.toolConfirming"
+        @click="dismissedToolConfirmationId = visibleToolConfirmation.detail.confirmationId"
+      >
+        {{ t('plugins.toolConfirmLater') }}
+      </button>
+      <button
+        class="ghostBtn danger"
+        :disabled="chat.toolConfirming"
+        @click="decideToolConfirmation(false)"
+      >
+        {{ t('plugins.toolConfirmReject') }}
+      </button>
+      <button
+        class="primary"
+        :disabled="chat.toolConfirming"
+        @click="decideToolConfirmation(true)"
+      >
+        {{ t('plugins.toolConfirmAllow') }}
       </button>
     </div>
   </Modal>
@@ -1199,6 +1344,20 @@ async function onExportConversation(): Promise<void> {
     font-size: 12px;
     color: var(--sw-muted);
   }
+}
+.toolCalls {
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--sw-muted);
+  line-height: 1.7;
+}
+.toolConfirmPrompt {
+  font-weight: 600;
+  line-height: 1.6;
+}
+.toolConfirmArgs {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .confirmation {
   margin-top: 12px;

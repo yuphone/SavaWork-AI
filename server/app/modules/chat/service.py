@@ -154,6 +154,7 @@ from app.modules.chat.schemas import (
     SendMessageOut,
     SourceOut,
     StructuredContextSummaryOut,
+    ToolCallInfoOut,
 )
 
 # 本模块日志器，只记标识与错误码不记正文密钥
@@ -523,10 +524,16 @@ def _route_out(
     routes = [str(item) for item in routes if item in (
         "general", "attachment", "knowledge", "web", "tool"
     )] or [message.route]
-    # 未开通路线从组合路线推导
-    unavailable = [
-        route for route in routes if route == "tool"
-    ]
+    # 未开通路线推导：工具已开通且可用时不算未开通，
+    # 部分可用或不可用且组合含工具时工具为未开通部分
+    unavailable = (
+        ["tool"]
+        if "tool" in routes
+        and message.route_availability in (
+            "partially_available", "not_available"
+        )
+        else []
+    )
     # 判断依据代码
     reasons = message.route_reason_codes
     reasons = (
@@ -554,6 +561,8 @@ def _message_out(
     attachments: list[ChatAttachmentOut] | None = None,
     # 回答出处出参列表，第一版通常为空
     sources: list[SourceOut] | None = None,
+    # 工具调用展示列表，插件工具执行后有
+    tool_calls: list | None = None,
 ) -> MessageOut:
     """把消息行转契约出参。
 
@@ -580,7 +589,8 @@ def _message_out(
         status=(
             message.status
             if message.role == "assistant" and message.status in (
-                "generating", "completed", "stopped", "failed"
+                "generating", "waiting_confirmation",
+                "completed", "stopped", "failed"
             )
             else None
         ),
@@ -599,6 +609,7 @@ def _message_out(
         ),
         route=_route_out(message) if message.role == "assistant" else None,
         confirmation=confirmation,
+        toolCalls=tool_calls or None,
         sources=sources or None,
         attachments=attachments or None,
         rating=message.score if message.role == "assistant" else None,
@@ -670,8 +681,35 @@ async def _message_out_full(
                     snippet=source.snippet,
                 )
             )
+    # 工具调用展示，回答关联插件调用记录
+    tool_call_outs: list[ToolCallInfoOut] = []
+    if message.role == "assistant":
+        # 延迟导入插件模型，避免聊天与插件编排循环引用
+        from app.modules.plugins.models import Plugin, PluginToolCall
+
+        call_result = await session.execute(
+            select(PluginToolCall, Plugin.name)
+            .join(Plugin, Plugin.id == PluginToolCall.plugin_id)
+            .where(
+                PluginToolCall.message_id == message.id,
+                PluginToolCall.deleted_at.is_(None),
+            )
+            .order_by(PluginToolCall.created_at)
+        )
+        tool_call_outs = [
+            ToolCallInfoOut(
+                pluginName=name,
+                toolName=call.tool_name,
+                status=call.status,
+                summary=(call.result_summary or call.error_message or "")[:200]
+                or None,
+            )
+            for call, name in call_result.all()
+        ]
     # 组装完整出参
-    return _message_out(message, attachment_outs, source_outs)
+    return _message_out(
+        message, attachment_outs, source_outs, tool_call_outs
+    )
 
 
 async def _messages_out_full(
@@ -734,12 +772,38 @@ async def _messages_out_full(
                 snippet=source.snippet,
             )
         )
+    # 工具调用按消息分组批量查询
+    tool_calls_by_message: dict[str, list[ToolCallInfoOut]] = {}
+    from app.modules.plugins.models import Plugin, PluginToolCall
+
+    call_result = await session.execute(
+        select(PluginToolCall, Plugin.name)
+        .join(Plugin, Plugin.id == PluginToolCall.plugin_id)
+        .where(
+            PluginToolCall.message_id.in_(message_ids),
+            PluginToolCall.deleted_at.is_(None),
+        )
+        .order_by(PluginToolCall.created_at)
+    )
+    for call, name in call_result.all():
+        if call.message_id:
+            tool_calls_by_message.setdefault(call.message_id, []).append(
+                ToolCallInfoOut(
+                    pluginName=name,
+                    toolName=call.tool_name,
+                    status=call.status,
+                    summary=(
+                        call.result_summary or call.error_message or ""
+                    )[:200] or None,
+                )
+            )
     # 按输入顺序组装
     return [
         _message_out(
             message,
             attachments_by_message.get(message.id),
             sources_by_message.get(message.id),
+            tool_calls_by_message.get(message.id),
         )
         for message in messages
     ]
@@ -2015,6 +2079,8 @@ async def _route_with_semantic(
     previous_route: str | None,
     # 待确认选项
     confirmation_option_id: str | None,
+    # 本人是否有可用插件工具或技能
+    tool_available: bool = False,
 ) -> tuple[object, SemanticRouteResult | None]:
     """异步语义分类后生成五路路由决定。
 
@@ -2031,6 +2097,7 @@ async def _route_with_semantic(
             smart_search=smart_search, conversation_kind=conversation_kind,
             previous_route=previous_route,
             confirmation_option_id=confirmation_option_id,
+            tool_available=tool_available,
         ), None
     # 调用语义分类，内部只选默认且公司指定 embedding
     semantic = await classify_semantic(session, content)
@@ -2042,6 +2109,7 @@ async def _route_with_semantic(
         previous_route=previous_route, confirmation_option_id=None,
         semantic_scores=semantic.scores, semantic_status=semantic.status,
         semantic_reason=semantic.unavailable_reason,
+        tool_available=tool_available,
     )
     return decision, semantic
 
@@ -2219,13 +2287,71 @@ async def send_message(
         _attachment_analyzable(attachment)
         for attachment, _ in attachment_rows
     ) or bool(reused_attachment_ids)
+    # 插件可用性：有可用工具或技能时工具路线开通，
+    # 无可用时按未添加/停用/全局关闭定制提示
+    from app.modules.plugins import service as plugin_service
+
+    plugin_summary = await plugin_service.plugin_availability_summary(
+        session, user
+    )
+    # 高风险工具确认回落选项：确认接口不可用时前端走
+    # confirmationOptionId，本处执行或拒绝且只走一条防重复
+    tool_reply = ""
+    if body.confirmationOptionId in ("approve_tool", "reject_tool"):
+        # 取待确认明细中的调用标识
+        reply_row = (
+            await session.execute(
+                select(Message).where(
+                    Message.id == body.replyToMessageId,
+                    Message.conversation_id == conversation_id,
+                    Message.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        detail = (
+            (reply_row.confirmation or {}).get("toolConfirmation")
+            if reply_row and isinstance(reply_row.confirmation, dict)
+            else None
+        )
+        if not detail or not detail.get("confirmationId"):
+            raise ApiError(
+                400, "invalid_argument", "待确认工具调用不存在，请重新发起。",
+                [{"field": "confirmationOptionId",
+                  "message": "待确认工具调用不存在"}],
+            )
+        # 技能脚本附件按原问题重新读取
+        skill_files = await _attachment_files_for_message(
+            session, reply_row.parent_message_id
+        )
+        # 确认执行或拒绝，状态机防重复
+        _call, outcome = await plugin_service.decide_pending_confirmation(
+            session, user, str(detail["confirmationId"]),
+            body.confirmationOptionId == "approve_tool",
+            platform, ip, attachment_files=skill_files,
+        )
+        # 结果正文：拒绝明示未执行，执行带工具结果
+        if outcome is None:
+            tool_reply = "已取消，未执行该高风险操作。"
+        elif outcome.ok:
+            tool_reply = "已确认并执行完成。\n\n" + outcome.text
+        else:
+            tool_reply = "已确认执行，但工具返回失败：\n\n" + outcome.text
+        # 原待确认回答收口为已完成，避免重复确认
+        reply_row.status = "completed"
+        reply_row.confirmation = None
+        reply_row.updated_at = _now()
+        await session.commit()
     # 五路语义意图路由：只发给企业已授权默认 embedding 模型
     decision, semantic_result = await _route_with_semantic(
         session, body.content,
         bool(attachment_rows or reused_attachment_ids), has_analyzable,
         body.smartSearch, conversation.kind,
         previous.route if previous else None, body.confirmationOptionId,
+        tool_available=bool(plugin_summary["hasUsable"]),
     )
+    # 工具未开通提示按插件状态定制，不笼统说未开通
+    if "tool" in decision.unavailable_routes and plugin_summary["notice"]:
+        decision.notice = plugin_summary["notice"]
     # 附件全不可分析时不调用模型假装看懂
     attachment_unparsed_only = bool(attachment_rows) and not has_analyzable
     # 聊天创建定时任务：语义命中后结构化抽取校验创建，
@@ -2304,7 +2430,10 @@ async def send_message(
     will_call_model = decision.action == "model" and not attachment_unparsed_only
     # 未调用模型时回答正文：待确认提示或未开通说明或附件未解析说明
     unavailable_content = ""
-    if automation_reply:
+    if tool_reply:
+        # 工具确认结果即为本轮回答正文
+        unavailable_content = tool_reply
+    elif automation_reply:
         # 自动化创建确认或追问即为本轮回答正文
         unavailable_content = automation_reply
     elif decision.action == "waiting_confirmation":
@@ -2534,6 +2663,12 @@ async def _emit_event(
     error_message: str | None = None,
     # 是否可重试，error 事件带
     retryable: bool | None = None,
+    # 待确认内容，waiting_confirmation 事件带
+    confirmation: dict | None = None,
+    # 高风险工具确认明细，waiting_confirmation 同步下发
+    tool_confirmation: dict | None = None,
+    # 当前工具调用进度，tool_progress 事件带
+    tool_call: dict | None = None,
 ) -> None:
     """发布一条 SSE 事件到短期保存。
 
@@ -2569,6 +2704,12 @@ async def _emit_event(
         event["errorMessage"] = error_message
     if retryable is not None:
         event["retryable"] = retryable
+    if confirmation is not None:
+        event["confirmation"] = confirmation
+    if tool_confirmation is not None:
+        event["toolConfirmation"] = tool_confirmation
+    if tool_call is not None:
+        event["toolCall"] = tool_call
     # 短期保存供订阅与重连
     await publish_event(message_id, event)
 
@@ -2596,6 +2737,9 @@ async def _finalize_generation(
     error_message: str | None = None,
     # 是否可重试，失败时有
     retryable: bool = True,
+    # 待确认内容，高风险工具待确认时有，状态落
+    # waiting_confirmation 等用户逐次确认
+    confirmation: dict | None = None,
 ) -> None:
     """落库生成终态、用量与审计，并发布终态事件。
 
@@ -2626,6 +2770,7 @@ async def _finalize_generation(
             "error_code": error_code,
             "error_message": error_message,
             "generation_finished_at": now,
+            "confirmation": confirmation,
             "last_event_id": next_event_id,
             "updated_at": now,
             "updated_platform": platform,
@@ -2672,7 +2817,9 @@ async def _finalize_generation(
             # 任务状态映射回答终态
             if conversation.kind == "task":
                 conversation.task_status = (
-                    "completed" if status in ("completed", "stopped")
+                    "waiting_confirmation"
+                    if status == "waiting_confirmation"
+                    else "completed" if status in ("completed", "stopped")
                     else "failed"
                 )
             conversation.last_message_at = now
@@ -2748,7 +2895,11 @@ async def _finalize_generation(
         # 任务会话终态写完成/失败提醒，与终态同一事务提交；
         # 用户停止不提醒、普通聊天不打扰（通知域判定），
         # 终态条件更新保证只落一次，不会重复通知
-        if conversation is not None and conversation.automation_id is None:
+        if (
+            conversation is not None
+            and conversation.automation_id is None
+            and status != "waiting_confirmation"
+        ):
             # 自动化执行会话抑制 task 通知，自动化域终态
             # 只发 automation_done/failed 一条防重复
             add_task_terminal_notification(
@@ -2764,8 +2915,21 @@ async def _finalize_generation(
             )
         ).scalar_one()
         message_out = await _message_out_full(session, message)
-    # 发布终态事件：停止也走 completed，失败走 error
-    if status == "failed":
+    # 发布事件：待确认走 waiting_confirmation 带明细，
+    # 停止也走 completed，失败走 error
+    if status == "waiting_confirmation":
+        await _emit_event(
+            assistant_id, next_event_id, "waiting_confirmation", decision,
+            stage="tool",
+            progress_label="等待你确认后执行",
+            snapshot_text=content,
+            message_dict=message_out.model_dump(exclude_none=True),
+            confirmation=confirmation,
+            tool_confirmation=(
+                (confirmation or {}).get("toolConfirmation")
+            ),
+        )
+    elif status == "failed":
         await _emit_event(
             assistant_id, next_event_id, "error", decision,
             stage="generating", snapshot_text=content,
@@ -3475,6 +3639,106 @@ async def _run_generation(
                 0, estimate_tokens(deterministic_content),
                 token_estimated=True, model_called=False,
             )
+            return
+        # 工具路线编排：有可用插件时模型选工具，只读直行、
+        # 高风险落待确认停下，技能语义触发与沙箱运行；
+        # 自动化会话同样走此路，高风险待确认由自动化层
+        # 按 confirmation 判失败通知本人，不无人值守执行
+        if "tool" in decision.routes:
+            # 延迟导入插件编排防循环引用
+            from app.modules.plugins.orchestration import (
+                run_tool_orchestration,
+            )
+
+            # 工具进度事件序号计数器，回调内递增
+            progress_counter = [event_id]
+
+            async def _tool_progress(
+                # 插件名称
+                plugin_name: str,
+                # 工具名称
+                tool_name: str,
+                # 调用状态
+                status: str,
+                # 结果摘要
+                summary: str,
+            ) -> None:
+                """发布工具调用进度事件。
+
+                入参：plugin_name、tool_name、status、summary。
+                返回值：无。
+                """
+                # 序号递增并发布 tool_progress 带 toolCall
+                progress_counter[0] += 1
+                await _emit_event(
+                    assistant_id, progress_counter[0],
+                    "tool_progress", decision,
+                    stage="tool",
+                    progress_label=(
+                        f"正在调用插件「{plugin_name}」的 {tool_name}"
+                        if status == "running"
+                        else f"插件「{plugin_name}」的 {tool_name} 已处理"
+                    ),
+                    tool_call={
+                        "pluginName": plugin_name,
+                        "toolName": tool_name,
+                        "status": status,
+                        "summary": summary or None,
+                    },
+                )
+
+            # 独立会话执行编排，附件字节作技能输入
+            model_called = True
+            async with async_session_factory() as tool_session:
+                # 当前用户重读，编排判权用
+                tool_user = (
+                    await tool_session.execute(
+                        select(User).where(User.id == user_id)
+                    )
+                ).scalar_one()
+                # 原问题附件文件
+                attachment_files = await _attachment_files_for_message(
+                    tool_session, context["userMessageId"]
+                )
+                # 执行编排循环
+                outcome = await run_tool_orchestration(
+                    tool_session, tool_user, model, validated_url,
+                    api_key, model_messages, context["content"],
+                    conversation_id, assistant_id, platform,
+                    context.get("ip"), attachment_files,
+                    on_progress=_tool_progress,
+                )
+            # 事件序号同步
+            event_id = progress_counter[0]
+            # 用量口径
+            tool_usage = outcome.usage or {}
+            input_tokens = int(
+                tool_usage.get("prompt_tokens") or estimated_input_tokens
+            )
+            output_tokens = int(
+                tool_usage.get("completion_tokens")
+                or estimate_tokens(outcome.text)
+            )
+            # 待确认落 waiting_confirmation，确认后执行
+            event_id += 1
+            if outcome.confirmation is not None:
+                await _finalize_generation(
+                    context, "waiting_confirmation", outcome.text,
+                    event_id, input_tokens, output_tokens,
+                    token_estimated=outcome.usage is None,
+                    model_called=True,
+                    confirmation=outcome.confirmation,
+                )
+            else:
+                # 完成终态，空正文明示
+                await _finalize_generation(
+                    context, "completed",
+                    outcome.text.strip()
+                    or "工具已处理，但没有生成说明文字。",
+                    event_id, input_tokens, output_tokens,
+                    token_estimated=outcome.usage is None,
+                    model_called=True,
+                )
             return
         # 等待模型事件
         event_id += 1
@@ -4716,4 +4980,130 @@ async def rate_message(
     # 提交评分
     await session.commit()
     # 返回更新后消息
+    return await _message_out_full(session, message)
+
+
+async def _attachment_files_for_message(
+    # 数据库会话
+    session: AsyncSession,
+    # 用户消息标识，可为空
+    message_id: str | None,
+) -> list[tuple[str, bytes]]:
+    """读取某条用户消息附件字节，技能脚本输入用。
+
+    入参：session、message_id。返回值：(文件名, 字节)
+    列表，读不到的文件跳过。内部接口：工具确认与
+    编排附件输入共用。
+    """
+    # 无消息无附件
+    if not message_id:
+        return []
+    # 查附件与文件元数据
+    result = await session.execute(
+        select(ChatAttachment, FileRecord)
+        .join(FileRecord, FileRecord.id == ChatAttachment.file_id)
+        .where(
+            ChatAttachment.message_id == message_id,
+            ChatAttachment.deleted_at.is_(None),
+            FileRecord.deleted_at.is_(None),
+        )
+        .order_by(ChatAttachment.sort_order, ChatAttachment.created_at)
+    )
+    # 逐个读字节，失败跳过不阻断
+    files: list[tuple[str, bytes]] = []
+    for _attachment, file_record in result.all():
+        try:
+            data = Path(local_path(file_record.storage_key)).read_bytes()
+        except OSError:
+            continue
+        files.append((file_record.original_name or "attachment", data))
+    return files
+
+
+async def decide_tool_confirmation(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 待确认回答消息标识
+    message_id: str,
+    # 待确认调用标识
+    confirmation_id: str,
+    # true 批准执行 false 拒绝
+    approved: bool,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> MessageOut:
+    """高风险工具逐次确认，确认后执行并更新回答。
+
+    入参：session、user、message_id、confirmation_id、
+    approved、platform、ip。返回值：更新后回答 MessageOut。
+    限本人会话消息与待确认状态，状态机防重复执行；
+    与 confirmationOptionId 回落二选一。
+    """
+    # 门禁与归一化
+    _ensure_can_use_chat(user)
+    platform = _normalize_platform(platform)
+    # 查本人回答消息
+    message = (
+        await session.execute(
+            select(Message)
+            .join(
+                Conversation,
+                Conversation.id == Message.conversation_id,
+            )
+            .where(
+                Message.id == message_id,
+                Message.role == "assistant",
+                Message.deleted_at.is_(None),
+                Conversation.owner_user_id == user.id,
+                Conversation.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if message is None:
+        raise _not_found("消息")
+    # 校验确认明细匹配
+    detail = (
+        (message.confirmation or {}).get("toolConfirmation")
+        if isinstance(message.confirmation, dict)
+        else None
+    )
+    if not detail or str(detail.get("confirmationId")) != confirmation_id:
+        raise ApiError(
+            409, "confirmation_not_pending", "该工具调用已处理或不存在。"
+        )
+    # 技能脚本附件按原问题读取
+    skill_files = await _attachment_files_for_message(
+        session, message.parent_message_id
+    )
+    # 延迟导入插件业务层防循环引用
+    from app.modules.plugins import service as plugin_service
+
+    # 确认执行或拒绝
+    _call, outcome = await plugin_service.decide_pending_confirmation(
+        session, user, confirmation_id, approved, platform, ip,
+        attachment_files=skill_files,
+    )
+    # 更新回答正文与状态，确认内容清空防重复
+    if outcome is None:
+        message.content = "已取消，未执行该高风险操作。"
+    elif outcome.ok:
+        message.content = "已确认并执行完成。\n\n" + outcome.text
+    else:
+        message.content = "已确认执行，但工具返回失败：\n\n" + outcome.text
+    message.status = "completed"
+    message.confirmation = None
+    message.updated_at = _now()
+    message.updated_platform = platform
+    # 审计确认决定，不记参数
+    _audit(
+        session, user.id, "chat.tool_confirmation_decided", platform,
+        "message", message_id, ip,
+        {"approved": approved, "confirmationId": confirmation_id},
+    )
+    await session.commit()
+    # 返回完整回答
     return await _message_out_full(session, message)

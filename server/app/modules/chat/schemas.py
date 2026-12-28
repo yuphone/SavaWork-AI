@@ -54,6 +54,7 @@ StreamEventType = Literal[
 # SSE 阶段代码枚举
 StreamStage = Literal[
     "routing", "compacting_context", "analyzing_attachment",
+    "searching_knowledge", "searching_web", "tool",
     "waiting_model", "generating", "unavailable",
 ]
 
@@ -252,13 +253,55 @@ class ConfirmationOptionOut(_CamelModel):
     description: str | None = None
 
 
+class ToolConfirmationOut(_CamelModel):
+    """高风险工具待确认明细，逐次确认展示影响范围。"""
+
+    # 待确认调用标识，确认接口路径参数
+    confirmationId: str
+    # 插件标识
+    pluginId: str | None = None
+    # 插件名称展示
+    pluginName: str | None = None
+    # 工具名称
+    toolName: str
+    # 风险等级 read/high，高风险才待确认
+    riskLevel: str | None = None
+    # 参数脱敏摘要文本，敏感值已打码
+    argumentsSummary: str | None = None
+    # 影响说明人话
+    impact: str | None = None
+    # 确认过期时间，ISO 8601 带时区
+    expiresAt: str | None = None
+
+
+class ToolCallInfoOut(_CamelModel):
+    """回答关联工具调用展示信息，进度与历史共用。"""
+
+    # 插件名称
+    pluginName: str | None = None
+    # 工具名称
+    toolName: str
+    # 调用状态 running/succeeded/failed/rejected/expired
+    status: str | None = None
+    # 结果或失败摘要
+    summary: str | None = None
+
+
 class ConfirmationOut(_CamelModel):
-    """待确认内容出参，只问一个问题并给可点选项。"""
+    """待确认内容出参，只问一个问题并给可点选项。
+
+    kind=clarification 为路线澄清，kind=tool 为高风险
+    工具逐次确认并带 toolConfirmation 明细。
+    """
 
     # 向用户提出的问题或确认说明
     prompt: str
-    # 可选项列表
+    # 可选项列表，工具确认含 approve_tool/reject_tool
     options: list[ConfirmationOptionOut]
+    # 确认类别，缺省 clarification 兼容旧前端
+    kind: Literal["clarification", "tool"] | None = None
+    # 高风险工具确认明细，kind=tool 时有
+    toolConfirmation: ToolConfirmationOut | None = None
 
 
 class SourceOut(_CamelModel):
@@ -340,6 +383,8 @@ class MessageOut(_CamelModel):
     route: RouteResultOut | None = None
     # 待用户选择或确认内容
     confirmation: ConfirmationOut | None = None
+    # 本回答关联工具调用，插件工具执行后下发
+    toolCalls: list[ToolCallInfoOut] | None = None
     # 回答引用出处，第一版普通聊天不伪造
     sources: list[SourceOut] | None = None
     # 提问附件，仅 user 消息有
@@ -528,6 +573,10 @@ class StreamEventOut(_CamelModel):
     sources: list[SourceOut] | None = None
     # 待确认内容，仅 waiting_confirmation 事件有
     confirmation: ConfirmationOut | None = None
+    # 高风险工具确认明细，waiting_confirmation 同步下发
+    toolConfirmation: ToolConfirmationOut | None = None
+    # 当前工具调用进度，tool_progress 事件下发
+    toolCall: ToolCallInfoOut | None = None
     # 完整消息，completed 与 error 事件带最终形态
     message: MessageOut | None = None
     # 错误码，仅 error 事件有
@@ -644,3 +693,10 @@ class ShareViewOut(_CamelModel):
     sharedAt: str
     # 过期时间，长期有效时省略
     expiresAt: str | None = None
+
+
+class ToolConfirmationDecisionIn(_CamelModel):
+    """高风险工具确认决定入参，逐次确认不批量放行。"""
+
+    # true 批准执行，false 拒绝不执行
+    approved: bool

@@ -86,6 +86,8 @@ paths:
     $ref: './paths/chat.yaml#/paths/~1messages~1{messageId}~1edit'
   /messages/{messageId}/rating:
     $ref: './paths/chat.yaml#/paths/~1messages~1{messageId}~1rating'
+  /messages/{messageId}/tool-confirmations/{confirmationId}:
+    $ref: './paths/chat.yaml#/paths/~1messages~1{messageId}~1tool-confirmations~1{confirmationId}'
   /chat/attachments:
     $ref: './paths/chat.yaml#/paths/~1chat~1attachments'
   /voice/transcriptions:
@@ -188,6 +190,32 @@ paths:
     $ref: './paths/plugins.yaml#/paths/~1admin~1plugins~1personal'
   /admin/plugins/personal/{pluginId}/disable:
     $ref: './paths/plugins.yaml#/paths/~1admin~1plugins~1personal~1{pluginId}~1disable'
+  /plugins/personal/oauth/start:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1personal~1oauth~1start'
+  /plugins/personal/skills:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1personal~1skills'
+  /plugins/personal/skills/upload:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1personal~1skills~1upload'
+  /plugins/personal/{pluginId}/oauth/start:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1personal~1{pluginId}~1oauth~1start'
+  /plugins/personal/{pluginId}/oauth/status:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1personal~1{pluginId}~1oauth~1status'
+  /plugins/oauth/callback:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1oauth~1callback'
+  /plugins/tool-calls:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1tool-calls'
+  /plugins/artifacts/{artifactId}/download:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1artifacts~1{artifactId}~1download'
+  /plugins/{pluginId}/refresh-tools:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1{pluginId}~1refresh-tools'
+  /plugins/{pluginId}/oauth/start:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1{pluginId}~1oauth~1start'
+  /plugins/{pluginId}/oauth/disconnect:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1{pluginId}~1oauth~1disconnect'
+  /plugins/{pluginId}/run:
+    $ref: './paths/plugins.yaml#/paths/~1plugins~1{pluginId}~1run'
+  /admin/plugins/personal/{pluginId}/enable:
+    $ref: './paths/plugins.yaml#/paths/~1admin~1plugins~1personal~1{pluginId}~1enable'
   /automations:
     $ref: './paths/automation.yaml#/paths/~1automations'
   /automations/{automationId}:

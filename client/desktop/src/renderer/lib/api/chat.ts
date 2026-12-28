@@ -167,12 +167,92 @@ export interface ConfirmationOption {
   description?: string
 }
 
-/** 待确认内容（契约 Confirmation）：模糊问题澄清或未开通路线下一步选择。 */
+/**
+ * 高风险工具确认明细（插件域拍板第 3 项，契约扩展字段）：
+ * 写入/发送/删除/审批/付款类工具逐次弹窗确认，只读直接执行。
+ * 服务端在 waiting_confirmation 事件与消息 confirmation 中
+ * 下发本结构；参数只给摘要、敏感值由服务端脱敏，不下发明文密钥。
+ */
+export interface ToolConfirmation {
+  /** 本次确认标识，提交允许/拒绝时原样传回；逐次确认不复用。 */
+  confirmationId: string
+  /** 插件标识；服务端下发时有。 */
+  pluginId?: string
+  /** 插件名称，弹窗展示让用户知道是哪个连接器/技能。 */
+  pluginName?: string
+  /** 工具名称，MCP 工具原名或技能脚本名。 */
+  toolName: string
+  /** 风险等级原值（write/high 等）；弹窗按归一化文案展示。 */
+  riskLevel?: string
+  /** 参数摘要（脱敏后的人话/键值摘要）；无参数时缺省。 */
+  argumentsSummary?: string
+  /** 影响说明，如将发送给谁、写入哪里；服务端下发时有。 */
+  impact?: string
+  /** 确认过期时间，ISO 8601 带时区；过期后须重新发起。 */
+  expiresAt?: string
+}
+
+/** 工具调用过程条目（契约扩展）：回答中明示用了哪个插件哪个工具。 */
+export interface ToolCallInfo {
+  /** 插件名称；服务端下发时有。 */
+  pluginName?: string
+  /** 工具名称。 */
+  toolName: string
+  /** 调用状态原值（running/success/failed/rejected 等）；未知原样保留。 */
+  status?: string
+  /** 结果摘要；失败时为失败原因摘要。 */
+  summary?: string
+}
+
+/** 待确认内容（契约 Confirmation）：模糊问题澄清、未开通路线选择或高风险工具确认。 */
 export interface Confirmation {
   /** 向用户提出的问题或确认说明。 */
   prompt: string
-  /** 可选项；也可自由输入。 */
+  /** 可选项；也可自由输入。高风险工具确认时选项可为允许/拒绝两项。 */
   options: ConfirmationOption[]
+  /**
+   * 确认类型（契约扩展）：clarification 普通澄清、
+   * tool 高风险工具确认；未下发时按 toolConfirmation 是否
+   * 存在与选项标识推断（见 isToolConfirmation）。
+   */
+  kind?: 'clarification' | 'tool'
+  /** 高风险工具确认明细，kind 为 tool 时有。 */
+  toolConfirmation?: ToolConfirmation
+}
+
+/**
+ * 判断待确认内容是否为高风险工具确认：显式 kind 为 tool、
+ * 带 toolConfirmation 明细、或选项含允许/拒绝工具标识时算。
+ * 普通澄清确认不弹窗、仍走消息内选项承接，避免打扰。
+ * @param confirmation 待确认内容，可缺省。
+ * @returns 是高风险工具确认返回 true。
+ */
+export function isToolConfirmation(
+  confirmation: Confirmation | null | undefined,
+): boolean {
+  if (!confirmation) return false
+  if (confirmation.kind === 'tool' || confirmation.toolConfirmation) return true
+  // ids：选项标识集合，兼容服务端只下发选项的旧口径
+  const ids = new Set(confirmation.options.map((option) => option.id))
+  return ids.has('approve_tool') || ids.has('reject_tool')
+}
+
+/**
+ * 取高风险工具确认明细：服务端只下发选项时用 prompt 与
+ * 选项组装最小明细（confirmationId 用选项标识承接），
+ * 弹窗不空白、不编造插件与参数。
+ * @param confirmation 待确认内容。
+ * @returns 工具确认明细；非工具确认返回 null。
+ */
+export function toolConfirmationOf(
+  confirmation: Confirmation | null | undefined,
+): ToolConfirmation | null {
+  if (!isToolConfirmation(confirmation) || !confirmation) return null
+  if (confirmation.toolConfirmation) return confirmation.toolConfirmation
+  return {
+    confirmationId: 'approve_tool',
+    toolName: confirmation.prompt,
+  }
 }
 
 /** 回答出处（契约 Source）：第一版普通聊天不伪造出处。 */
@@ -254,8 +334,10 @@ export interface ChatMessage {
   smartSearch?: boolean
   /** 意图路由结果；用户消息和尚未路由的生成中回答可省略。 */
   route?: RouteResult
-  /** 待用户选择或确认内容。 */
+  /** 待用户选择或确认内容；高风险工具确认时 kind 为 tool。 */
   confirmation?: Confirmation
+  /** 本次回答的工具调用过程（契约扩展）；未调用工具时缺省。 */
+  toolCalls?: ToolCallInfo[]
   /** 回答引用出处；第一版普通聊天不伪造。 */
   sources?: MessageSource[]
   /** 本次回答是否用到摘要未完成资料：true 时回答下明示
@@ -382,6 +464,10 @@ export interface StreamEvent {
   sources?: MessageSource[]
   /** 待确认内容，仅 waiting_confirmation 事件有。 */
   confirmation?: Confirmation
+  /** 高风险工具确认明细（契约扩展），waiting_confirmation 时也可直接下发。 */
+  toolConfirmation?: ToolConfirmation
+  /** 工具调用过程（契约扩展），tool_progress 事件下发当前调用。 */
+  toolCall?: ToolCallInfo
   /** 完整消息，completed 与 error 事件带落库后的最终形态。 */
   message?: ChatMessage
   /** 错误码，仅 error 事件有。 */
@@ -845,5 +931,33 @@ export async function exportConversation(
     `/conversations/${encodeURIComponent(conversationId)}/export?format=${encodeURIComponent(format)}`,
     {},
     onProgress,
+  )
+}
+
+/**
+ * 提交高风险工具确认结果
+ * （POST /messages/{messageId}/tool-confirmations/{confirmationId}，
+ * 插件域扩展接口）：用户点允许才执行该工具、拒绝则不执行，
+ * 逐次确认不记住选择。服务端若仍走旧的确认选项承接口径
+ * （404/405），调用方回落 confirmationOptionId 发送，
+ * 两条口径只走一条、不重复执行。
+ * @param messageId 带待确认内容的回答消息标识。
+ * @param confirmationId 本次确认标识，服务端下发原样传回。
+ * @param approved true 允许执行、false 拒绝。
+ * @returns 服务端返回的更新后回答消息；无响应体时为 undefined。
+ * @throws ApiError：404 确认不存在/已过期或接口未实现、
+ *         409 已处理、401 登录失效。
+ */
+export async function resolveToolConfirmation(
+  messageId: string,
+  confirmationId: string,
+  approved: boolean,
+): Promise<ChatMessage | undefined> {
+  return apiFetch<ChatMessage | undefined>(
+    `/messages/${encodeURIComponent(messageId)}/tool-confirmations/${encodeURIComponent(confirmationId)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ approved }),
+    },
   )
 }

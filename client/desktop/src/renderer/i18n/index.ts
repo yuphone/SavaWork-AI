@@ -3,7 +3,7 @@
  * 并按「本地偏好优先、否则跟随系统语言」决定启动语言。
  * 语言解析规则本身在 ./locale，这里只负责读环境并创建实例。
  *
- * 语言包按功能组拆在 ./messages/ 下（shell/auth/pages/chat/settings/admin/notifications），
+ * 语言包按功能组拆在 ./messages/ 下（shell/auth/pages/chat/settings/admin/notifications/plugins），
  * 每组片段同时给出 zh-CN 与 en-US 两套同结构文案；新增文案时在所属组
  * 片段里中英同步添加，界面用 t('组.键') 取词，禁止硬编码文案。
  */
@@ -13,6 +13,7 @@ import auth from './messages/auth'
 import chat from './messages/chat'
 import notifications from './messages/notifications'
 import pages from './messages/pages'
+import plugins from './messages/plugins'
 import settings from './messages/settings'
 import shell from './messages/shell'
 import { resolveLocale } from './locale'
@@ -25,7 +26,7 @@ import { resolveLocale } from './locale'
 export const LOCALE_STORAGE_KEY = 'savawork.locale'
 
 /** 全部语言包片段清单：合并顺序即覆盖顺序，后组同名键覆盖前组（common 只在 shell 组定义） */
-const FRAGMENTS = [shell, auth, pages, chat, settings, admin, notifications] as const
+const FRAGMENTS = [shell, auth, pages, chat, settings, admin, notifications, plugins] as const
 
 /**
  * 语言包文案树：叶子为文案字符串，中间节点为分组对象（与 vue-i18n 的 LocaleMessage 结构一致）。

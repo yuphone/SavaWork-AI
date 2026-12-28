@@ -302,6 +302,43 @@ class Settings(BaseSettings):
     # 执行失败自动重试一次前的延迟秒数，默认 60 秒
     automation_retry_delay_seconds: int = 60
 
+    # 插件 MCP 连接超时秒数：远程 HTTP/SSE 握手与单次请求连接阶段上限
+    plugin_mcp_connect_timeout_seconds: float = 5.0
+    # 插件 MCP 单次调用总超时秒数：含握手、拉工具与工具执行等待
+    plugin_mcp_total_timeout_seconds: float = 30.0
+    # 插件 MCP 单次响应大小上限字节：超限明确失败，防外部服务打满内存
+    plugin_mcp_max_response_bytes: int = 1048576
+    # 单个 MCP 服务最多缓存工具数：超限只取前 N 个并在连通结果明示截断
+    plugin_mcp_max_tools: int = 100
+    # 聊天单轮最多工具调用轮次：模型选工具、执行、回填为一轮，防死循环
+    plugin_tool_max_rounds: int = 5
+    # 高风险工具待确认有效分钟数：过期未确认自动作废，须重新发起
+    plugin_confirmation_expire_minutes: int = 10
+    # OAuth 授权 state 有效分钟数：回调超时或重复使用一律拒绝
+    plugin_oauth_state_expire_minutes: int = 10
+    # OAuth 回调对外基址：如 https://chat.example.com，回调地址以此拼装；
+    # 为空时回落 SHARE_BASE_URL，两者都空时 OAuth 启动明确报错不猜地址
+    plugin_public_base_url: str = ""
+    # Skills 技能包大小上限 KB：说明、脚本与模板文本合计，防超大包入库
+    plugin_skill_max_package_kb: int = 512
+    # Skills 语义触发余弦相似度阈值：问题与技能说明向量达到才自动注入
+    plugin_skill_semantic_threshold: float = 0.45
+    # Skills 沙箱脚本总超时秒数：超时杀整个进程组并明示失败
+    plugin_sandbox_timeout_seconds: int = 30
+    # Skills 沙箱脚本内存上限 MB：RLIMIT_AS 限制，超限脚本失败不拖垮主服务
+    plugin_sandbox_memory_mb: int = 512
+    # Skills 沙箱脚本 CPU 时间上限秒数：RLIMIT_CPU 限制
+    plugin_sandbox_cpu_seconds: int = 20
+    # Skills 沙箱标准输出与错误输出各保留上限 KB：超限截断并标记
+    plugin_sandbox_max_output_kb: int = 256
+    # Skills 沙箱单个产物大小上限 MB：超限产物不落库并明示
+    plugin_sandbox_max_artifact_mb: int = 20
+    # Skills 沙箱单次最多产物个数：超限只收前 N 个并明示
+    plugin_sandbox_max_artifacts: int = 10
+    # Skills 沙箱是否强制网络命名空间隔离：true 时 unshare 不可用即拒绝执行；
+    # false 时仍尝试 unshare 并叠加 socket 封堵，隔离强度在运行结果中明示
+    plugin_sandbox_require_netns: bool = False
+
     # SMTP 服务器地址，验证码邮件发送；为空表示未配置邮件，发送走占位日志
     smtp_host: str = ""
     # SMTP 端口：465 带 SSL、25 不带 SSL

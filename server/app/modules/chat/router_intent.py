@@ -206,6 +206,9 @@ def route_intent(
     semantic_status: str | None = None,
     # 语义不可用原因代码
     semantic_reason: str | None = None,
+    # 本人是否有可用插件工具或技能，业务层查插件域传入；
+    # 默认 False 保旧行为，无可用时工具路线明确未开通
+    tool_available: bool = False,
 ) -> RouteDecision:
     """按语义分数与确定性状态给出五路路由决定。
 
@@ -231,6 +234,16 @@ def route_intent(
             reason_codes=["confirmation_attachment_only"],
             status_label="正在分析附件",
             notice="本次只分析附件本身，不代表已核对公司制度。",
+        )
+    if confirmation_option_id in ("approve_tool", "reject_tool"):
+        # 高风险工具确认回落：业务层已执行或拒绝，
+        # 本轮只落结果说明不调用模型，防重复执行
+        return RouteDecision(
+            primary="tool", routes=["tool"], confidence=0.98,
+            availability="available", action="unavailable",
+            reason_codes=[f"confirmation_{confirmation_option_id}"],
+            status_label="工具确认已处理",
+            notice="工具确认已处理。",
         )
     if confirmation_option_id == "enable_smart_search":
         return RouteDecision(
@@ -344,8 +357,9 @@ def route_intent(
         reasons.append("smart_search_selected")
     if has_attachment:
         reasons.append("has_attachment")
-    # 未开通路线集合：联网已接 Serper 开通，只剩工具未开通
-    unavailable = ["tool"] if tool else []
+    # 未开通路线集合：有可用插件时工具路线开通，
+    # 无可用插件时工具未开通并由业务层定制提示原因
+    unavailable = ["tool"] if tool and not tool_available else []
 
     # 用户明确提到附件但本条消息没有附件：请上传，不能假装已
     # 看到。附件原型只表达显式附件引用，不含表格、型号等主题
@@ -372,15 +386,17 @@ def route_intent(
             internal_reference=internal_reference,
         )
 
-    # 联网加工具且不指向内部来源、不带附件：联网真查询，
-    # 工具未开通部分披露，不执行外部动作冒充交付
+    # 联网加工具且不指向内部来源、不带附件：有可用插件时
+    # 联网与工具都执行；无可用插件时只联网并披露未执行
     if web and tool and not has_attachment and not internal_reference and not general:
         return RouteDecision(
             primary="web", routes=["web", "tool"], confidence=confidence,
-            availability="partially_available", action="model",
+            availability="available" if tool_available else "partially_available",
+            action="model",
             unavailable_routes=unavailable, reason_codes=reasons,
             status_label="正在联网搜索",
-            notice="任务工具尚未开通，本次只联网查询，没有执行发送或外部动作。",
+            notice="" if tool_available else
+            "任务工具尚未开通，本次只联网查询，没有执行发送或外部动作。",
         )
 
     # 纯联网且不指向内部来源、不带附件：未选智能搜索先确认，
@@ -416,8 +432,16 @@ def route_intent(
             status_label="正在联网搜索",
         )
 
-    # 纯工具动作且无生成内容、无内部指向、无附件：明确未开通
+    # 纯工具动作：有可用插件走模型选工具编排；
+    # 无可用插件明确未开通，不生成虚假交付物
     if tool and not web and not has_attachment and not internal_reference and not general:
+        if tool_available:
+            return RouteDecision(
+                primary="tool", routes=["tool"], confidence=confidence,
+                availability="available", action="model",
+                unavailable_routes=[], reason_codes=reasons,
+                status_label="正在执行任务",
+            )
         return RouteDecision(
             primary="tool", routes=["tool"], confidence=confidence,
             availability="not_available", action="unavailable",
@@ -450,6 +474,9 @@ def route_intent(
     # 明确指向内部来源时生成层不外发问题，只查资料
     if web and "web" not in routes:
         routes.append("web")
+    # 工具路线保留在组合中，生成层据此选工具执行
+    if tool and "tool" not in routes:
+        routes.append("tool")
     for route in unavailable:
         if route not in routes:
             routes.append(route)
@@ -460,7 +487,7 @@ def route_intent(
             "问题指向公司内部资料，本次只查企业资料，"
             "没有把问题发给外部搜索服务联网查询。"
         )
-    if tool:
+    if tool and not tool_available:
         notice_parts.append("任务工具尚未开通，本次只生成内容，没有执行发送或外部动作。")
     if has_attachment and not has_analyzable_attachment:
         notice_parts.append("附件暂未解析出可分析文本。")

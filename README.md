@@ -68,6 +68,8 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [管理统计实现说明](docs/serve/admin-stats-plan.md) | 用量总览与按员工统计、CSV/XLSX 导出、低分复盘、员工对话查看、操作审计、011 索引增量部署与验证清单 |
 | [自动化定时任务实现说明](docs/serve/automation-plan.md) | 聊天建定时任务、排期五档含每 N 分钟、每人上限 20 管理员可调、暂停恢复删除立即运行、结果通知防重复、失败重试一次、012 增量与验证清单 |
 | [客户端更新与签名公证](docs/serve/client-update.md) | 双通道更新源（内网/公网 https）、不强制更新与下载进度、三平台打包产物、macOS Developer ID 签名公证与 Windows 代码签名配置、验证清单 |
+| [插件/MCP/Skills 实现说明](docs/serve/plugins-plan.md) | MCP 连接器与 Skills 技能 tab 选项卡、公司管理员上架下架与个人插件开关管控、高风险工具确认、聊天工具调用链路与九项拍板结果 |
+| [插件部署与验证](docs/serve/run-plugins.md) | 013 增量执行、依赖锁版与清华镜像、OAuth 回调基址、真实 MCP 上架连通、周报与 Excel 技能验证、沙箱检查与故障对照 |
 
 ## 目录结构
 

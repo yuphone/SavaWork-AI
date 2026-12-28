@@ -2282,6 +2282,19 @@ async def update_admin_settings(
         # 有变化才记入审计明细
         if old_value != new_value:
             changes[field_name] = {"old": old_value, "new": new_value}
+    # 个人插件由开变关：已有个人插件立即停用由插件域
+    # 可用性判定生效，此处同事务通知全部所有者
+    if before.allowPersonalPlugins and not after.allowPersonalPlugins:
+        from app.modules.plugins.service import (
+            on_personal_plugins_disabled,
+        )
+
+        notified = await on_personal_plugins_disabled(
+            session, admin, platform_value
+        )
+        changes.setdefault("allowPersonalPlugins", {})[
+            "notifiedOwners"
+        ] = notified
     # 有真实变更才刷新更新标记并记审计，无变化不刷审计噪音
     if changes:
         row.updated_at = now

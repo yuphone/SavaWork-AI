@@ -59,6 +59,7 @@ from app.modules.chat.schemas import (
     RenameConversationIn,
     SendMessageIn,
     SendMessageOut,
+    ToolConfirmationDecisionIn,
     ShareListOut,
     ShareOut,
     ShareViewOut,
@@ -777,4 +778,38 @@ async def export_conversation(
         headers={
             "Content-Disposition": share_export.content_disposition(filename),
         },
+    )
+
+
+@router.post(
+    "/messages/{message_id}/tool-confirmations/{confirmation_id}",
+    response_model=MessageOut,
+    response_model_exclude_none=True,
+)
+async def decide_tool_confirmation(
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 待确认回答消息标识
+    message_id: str,
+    # 待确认调用标识
+    confirmation_id: str,
+    # 确认决定入参
+    body: ToolConfirmationDecisionIn,
+    # 当前请求取 IP
+    request: Request,
+    # 来源端
+    platform: ClientPlatform = None,
+) -> MessageOut:
+    """高风险工具逐次确认，确认后执行并返回更新回答。
+
+    入参：session、current、message_id、confirmation_id、
+    body、request、platform。返回值：MessageOut。
+    与 confirmationOptionId 回落二选一防重复执行。
+    """
+    user, _device_id = current
+    return await service.decide_tool_confirmation(
+        session, user, message_id, confirmation_id, body.approved,
+        platform or "desktop", _client_ip(request),
     )

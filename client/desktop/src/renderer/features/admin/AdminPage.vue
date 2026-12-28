@@ -10,6 +10,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import CapSwitch from '@/components/CapSwitch.vue'
+import AdminPluginsPanel from '@/features/plugins/AdminPluginsPanel.vue'
 import Modal from '@/components/Modal.vue'
 import ModelFormModal from '@/components/ModelFormModal.vue'
 import Pager from '@/components/Pager.vue'
@@ -120,7 +121,7 @@ const { t, locale } = useI18n()
 const router = useRouter()
 // 当前路由：读 query.sec 决定进入管理页时先打开哪个子页面。
 const route = useRoute()
-// 当前子页面标识：home 管理首页 / stats 用量统计 / lib 资料库 / models 企业模型 /
+// 当前子页面标识：home 管理首页 / stats 用量统计 / lib 资料库 / models 企业模型 / plugins 插件管理 /
 // entSettings 企业设置 / low 低分回答 / audit 操作记录 / emp 员工对话列表 / empConv 员工对话详情 /
 // people 管人 / apply 权限审批（模板 v-else 兜底）；缺省 home。
 const sec = ref((route.query.sec as string) || 'home')
@@ -2598,8 +2599,24 @@ async function saveEntSettings(): Promise<void> {
             <button @click="show('entSettings')">{{ t('admin.home.entSettingsBtn') }}</button>
           </td>
         </tr>
+        <tr>
+          <td>
+            <b>{{ t('plugins.adminHomeTitle') }}</b>
+          </td>
+          <td class="muted">{{ t('plugins.adminHomeDesc') }}</td>
+          <td style="text-align: right">
+            <button @click="show('plugins')">{{ t('plugins.adminHomeBtn') }}</button>
+          </td>
+        </tr>
       </tbody>
     </table>
+  </section>
+
+  <!-- 插件管理（真实接口）：上架/上下架/删除、个人插件清单单独停用、个人插件全局开关 -->
+  <section v-else-if="sec === 'plugins'" class="page">
+    <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
+    <h2>{{ t('plugins.adminTitle') }}</h2>
+    <AdminPluginsPanel />
   </section>
 
   <!-- 企业资料库（真实接口）：列表筛选分页、上传、编辑范围、更新版本、重新处理、下载、删除 -->

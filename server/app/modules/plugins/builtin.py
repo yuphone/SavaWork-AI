@@ -1,0 +1,243 @@
+"""内置 Skills 技能定义（plugins.builtin）。
+
+拍板口径：首批一个真实 MCP 加周报技能验证。真实 MCP
+由管理员按企业环境上架配置，本模块不冒充已连外部
+服务；内置技能由 013 增量 SQL 种子上架市场：周报
+生成（纯说明工作流）与 Excel 批量处理与图表（沙箱
+脚本，批量改 Excel 并生成图表产物）。本模块是内置
+技能内容的单一定义处，013 种子与本文一致，管理员
+可在市场下架、删除或更新版本，删除后重跑 013 不
+复活。技能说明是公司上架内容按指令对待，技能内
+引用的外部资料与工具返回仍当数据。
+"""
+
+# 内置周报技能固定 ID，013 种子幂等依据
+WEEKLY_REPORT_ID = "plg_builtin_weekly_report"
+# 内置周报技能键
+WEEKLY_REPORT_KEY = "weekly_report"
+# 内置 Excel 技能固定 ID
+EXCEL_CHART_ID = "plg_builtin_excel_chart"
+# 内置 Excel 技能键
+EXCEL_CHART_KEY = "excel_chart"
+
+# 周报生成技能说明正文：适用场景、步骤与输出模板
+WEEKLY_REPORT_CONTENT = """# 周报生成
+
+## 适用场景
+用户要写周报、周工作总结、本周进展汇报时使用。
+
+## 执行步骤
+1. 先确认周报周期与汇报对象；用户已说明的不重复追问，缺失时按本周与直属上级处理并在开头标明假设。
+2. 汇总用户提供的工作内容；可结合企业资料与已启用 MCP 工具拉取的本人工作记录，拉不到时明示只按用户提供内容整理，不编造进展与数字。
+3. 按模板成文：本周完成、进行中与风险、下周计划、需要支持四部分，每条写清事项、结果与时间，不写空话。
+4. 数字、日期、客户与项目名称只用来源中出现的，未确认的标注待确认，不推测补全。
+5. 结尾给出可直接复制发送的完整周报正文，并提示用户核对后再发送；未经用户确认不调用发送类工具。
+
+## 输出模板
+【本周完成】逐条列事项与结果。
+【进行中与风险】逐条列进度、卡点与预计完成时间。
+【下周计划】逐条列计划事项与目标。
+【需要支持】列需要协调的事项，无则写无。
+"""
+
+# Excel 批量处理脚本：读 inputs 第一个 xlsx，按入参
+# 批量变换数值列、生成图表图片与修改后工作簿到 output。
+EXCEL_CHART_SCRIPT = '''"""Excel 批量处理与图表脚本，沙箱内运行。
+
+入参 input.json 约定：
+- fileName 输入文件名，缺省取 inputs 目录第一个 xlsx；
+- sheet 工作表名，缺省第一个工作表；
+- transforms 批量变换列表，每项 column 列名、
+  operation multiply/add、value 数值；
+- categoryColumn 分类列名、valueColumn 数值列名；
+- chartType 图表类型 bar/line/pie，缺省 bar；
+- title 图表标题，outputName 输出工作簿名。
+产物：修改后工作簿、chart.png 图表、summary.json 汇总。
+"""
+
+# json：入参与汇总读写
+import json
+# sys：脚本参数 argv[1] 入参文件、argv[2] 产物目录
+import sys
+# pathlib.Path：输入输出路径拼装
+from pathlib import Path
+
+# matplotlib 无头后端，沙箱环境已设 Agg 这里再固定
+import matplotlib
+
+matplotlib.use("Agg")
+# pyplot：图表绘制
+import matplotlib.pyplot as plt
+# openpyxl：Excel 读写
+from openpyxl import load_workbook
+
+# 入参文件与产物目录
+input_path = Path(sys.argv[1])
+output_dir = Path(sys.argv[2])
+# 读取入参
+params = json.loads(input_path.read_text(encoding="utf-8"))
+# 输入目录由沙箱注入
+inputs_dir = Path(params.get("_inputsDir") or ".")
+# 定位输入工作簿：指定文件名优先，否则第一个 xlsx
+file_name = params.get("fileName")
+if file_name:
+    source = inputs_dir / Path(str(file_name)).name
+else:
+    candidates = sorted(inputs_dir.glob("*.xlsx"))
+    if not candidates:
+        raise SystemExit("inputs 目录没有 xlsx 文件，请先上传 Excel 附件")
+    source = candidates[0]
+# 打开工作簿
+workbook = load_workbook(source)
+# 定位工作表
+sheet_name = params.get("sheet")
+sheet = workbook[sheet_name] if sheet_name else workbook.active
+# 表头行列名到列号映射
+headers = {}
+for cell in sheet[1]:
+    if cell.value is not None:
+        headers[str(cell.value).strip()] = cell.column
+# 批量变换数值列
+changed = 0
+for transform in params.get("transforms") or []:
+    column = headers.get(str(transform.get("column") or ""))
+    if column is None:
+        continue
+    operation = transform.get("operation")
+    value = float(transform.get("value") or 0)
+    for row in range(2, sheet.max_row + 1):
+        cell = sheet.cell(row=row, column=column)
+        if isinstance(cell.value, (int, float)):
+            if operation == "multiply":
+                cell.value = cell.value * value
+                changed += 1
+            elif operation == "add":
+                cell.value = cell.value + value
+                changed += 1
+# 保存修改后工作簿
+output_name = Path(str(params.get("outputName") or "result.xlsx")).name
+workbook.save(output_dir / output_name)
+# 生成图表：分类列与数值列齐全才画
+categories = []
+values = []
+category_column = headers.get(str(params.get("categoryColumn") or ""))
+value_column = headers.get(str(params.get("valueColumn") or ""))
+if category_column and value_column:
+    for row in range(2, sheet.max_row + 1):
+        category = sheet.cell(row=row, column=category_column).value
+        value = sheet.cell(row=row, column=value_column).value
+        if category is not None and isinstance(value, (int, float)):
+            categories.append(str(category))
+            values.append(float(value))
+chart_path = None
+if categories and values:
+    chart_type = str(params.get("chartType") or "bar")
+    plt.figure(figsize=(10, 6))
+    if chart_type == "line":
+        plt.plot(categories, values, marker="o")
+    elif chart_type == "pie":
+        plt.pie(values, labels=categories, autopct="%1.1f%%")
+    else:
+        plt.bar(categories, values)
+    plt.title(str(params.get("title") or "数据图表"))
+    if chart_type != "pie":
+        plt.xticks(rotation=30, ha="right")
+    plt.tight_layout()
+    chart_path = output_dir / "chart.png"
+    plt.savefig(chart_path, dpi=150)
+    plt.close()
+# 汇总结果
+summary = {
+    "sourceFile": source.name,
+    "sheet": sheet.title,
+    "rows": sheet.max_row - 1,
+    "changedCells": changed,
+    "outputFile": output_name,
+    "chartFile": chart_path.name if chart_path else None,
+    "categories": categories,
+    "values": values,
+}
+(output_dir / "summary.json").write_text(
+    json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+)
+print(json.dumps(summary, ensure_ascii=False))
+'''
+
+# Excel 技能说明正文
+EXCEL_CHART_CONTENT = """# Excel 批量处理与图表
+
+## 适用场景
+用户要批量修改 Excel 数值、汇总表格数据或根据表格生成图表时使用。
+
+## 执行步骤
+1. 确认用户已上传 xlsx 附件；没有附件时请用户先上传，不假装已看到表格。
+2. 从用户说明中确定工作表、分类列、数值列、批量变换（乘/加）与图表类型；不明确时先追问列名，不猜列。
+3. 调用本技能脚本在沙箱执行：入参 fileName、sheet、transforms、categoryColumn、valueColumn、chartType、title、outputName。
+4. 把脚本汇总与产物下载信息告诉用户：修改后工作簿、图表图片与 summary.json；数字只引用脚本实际输出，不自行估算。
+5. 脚本失败时如实说明原因与需要补充的信息，不编造处理结果。
+"""
+
+# 内置技能清单：013 种子与测试共用同一定义
+BUILTIN_SKILLS = [
+    {
+        # 固定 ID 与内置键
+        "id": WEEKLY_REPORT_ID,
+        "builtinKey": WEEKLY_REPORT_KEY,
+        # 展示名称与说明
+        "name": "周报生成",
+        "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
+        # 技能说明与版本
+        "skillContent": WEEKLY_REPORT_CONTENT,
+        "skillVersion": "1.0.0",
+        # 纯说明技能包：触发例句供语义触发
+        "skillPackage": {
+            "triggerExamples": [
+                "帮我写一份本周周报",
+                "把这周的工作整理成周工作总结",
+                "Write my weekly report for this week",
+            ],
+        },
+        # 推荐标记
+        "recommended": True,
+    },
+    {
+        # 固定 ID 与内置键
+        "id": EXCEL_CHART_ID,
+        "builtinKey": EXCEL_CHART_KEY,
+        # 展示名称与说明
+        "name": "Excel 批量处理与图表",
+        "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
+        # 技能说明与版本
+        "skillContent": EXCEL_CHART_CONTENT,
+        "skillVersion": "1.0.0",
+        # 带脚本技能包：入口脚本与文件清单
+        "skillPackage": {
+            "entryScript": "scripts/excel_chart.py",
+            "files": {"scripts/excel_chart.py": EXCEL_CHART_SCRIPT},
+            "allowNetwork": False,
+            "triggerExamples": [
+                "把这个 Excel 的金额列批量乘以汇率并画柱状图",
+                "根据上传的表格生成图表",
+                "Batch update this spreadsheet and make a chart",
+            ],
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fileName": {"type": "string"},
+                    "sheet": {"type": "string"},
+                    "categoryColumn": {"type": "string"},
+                    "valueColumn": {"type": "string"},
+                    "chartType": {
+                        "type": "string",
+                        "enum": ["bar", "line", "pie"],
+                    },
+                    "title": {"type": "string"},
+                    "outputName": {"type": "string"},
+                    "transforms": {"type": "array"},
+                },
+            },
+        },
+        # 推荐标记
+        "recommended": True,
+    },
+]

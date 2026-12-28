@@ -803,6 +803,51 @@ paths:
         '401':
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
 
+  /messages/{messageId}/tool-confirmations/{confirmationId}:
+    post:
+      tags: [聊天任务]
+      summary: 高风险工具逐次确认
+      description: |
+        高风险插件工具与技能脚本逐次确认，approved=true 执行一次、
+        false 拒绝不执行；返回更新后的回答消息。与发送消息的
+        confirmationOptionId 回落选项二选一，状态机防重复执行。
+        自动化无人值守时不自动确认，待确认回答使任务失败并通知本人。
+      operationId: decideToolConfirmation
+      parameters:
+        - name: messageId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: confirmationId
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approved]
+              properties:
+                approved: {type: boolean, description: true 批准执行 false 拒绝}
+      responses:
+        '200':
+          description: 更新后的回答消息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '409':
+          description: 该工具调用已处理或不存在
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
 components:
   parameters:
     # 会话标识路径参数，聊天域各接口共用。
@@ -999,7 +1044,29 @@ components:
         # 界面状态文案，如“正在分析附件”“企业知识库问答尚未开通”“语义路由未配置”。
         statusLabel:
           type: string
-    # 待确认内容：模糊问题澄清、未开通路线下一步选择或后续高风险动作确认。
+    # 高风险工具待确认明细：逐次确认展示插件、工具、参数摘要与影响。
+    ToolConfirmation:
+      type: object
+      required: [confirmationId, toolName]
+      properties:
+        confirmationId: {type: string, description: 待确认调用标识}
+        pluginId: {type: string, description: 插件标识}
+        pluginName: {type: string, description: 插件名称}
+        toolName: {type: string, description: 工具名称}
+        riskLevel: {type: string, enum: [read, high], description: 风险等级}
+        argumentsSummary: {type: string, description: 参数脱敏摘要文本}
+        impact: {type: string, description: 影响说明}
+        expiresAt: {type: string, description: 确认过期时间 ISO 8601 带时区}
+    # 工具调用展示信息：回答关联调用与进度事件共用。
+    ToolCallInfo:
+      type: object
+      required: [toolName]
+      properties:
+        pluginName: {type: string, description: 插件名称}
+        toolName: {type: string, description: 工具名称}
+        status: {type: string, description: running/succeeded/failed/rejected/expired/pending_confirmation}
+        summary: {type: string, description: 结果或失败摘要}
+    # 待确认内容：模糊问题澄清或高风险工具逐次确认。
     Confirmation:
       type: object
       required: [prompt, options]
@@ -1023,6 +1090,13 @@ components:
               # 选项补充说明，可选。
               description:
                 type: string
+        # 确认类别：clarification 路线澄清，tool 高风险工具确认。
+        kind:
+          type: string
+          enum: [clarification, tool]
+        # 高风险工具确认明细，kind=tool 时有，选项含 approve_tool/reject_tool。
+        toolConfirmation:
+          $ref: '#/components/schemas/ToolConfirmation'
     # 会话中的一条消息：用户提问与 AI 回答共用，回答可附出处、路线与评分。
     Message:
       type: object
@@ -1047,7 +1121,7 @@ components:
         # 回答状态，仅 assistant 有：generating 生成中、completed 已完成、stopped 已停止、failed 失败。
         status:
           type: string
-          enum: [generating, completed, stopped, failed]
+          enum: [generating, waiting_confirmation, completed, stopped, failed]
         # 父消息标识：回答指向对应提问；重新生成的新回答指向原回答；修改后的提问指向原提问。
         parentMessageId:
           type: string
@@ -1067,9 +1141,14 @@ components:
         # 意图路由结果；用户消息和尚未路由的生成中回答可省略。
         route:
           $ref: '#/components/schemas/RouteResult'
-        # 待用户选择或确认内容；模糊企业问题等场景有。
+        # 待用户选择或确认内容；模糊企业问题与高风险工具确认有。
         confirmation:
           $ref: '#/components/schemas/Confirmation'
+        # 本回答关联工具调用，插件工具执行后下发。
+        toolCalls:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolCallInfo'
         # 回答引用出处，命中知识库或联网搜索时有；第一版普通聊天不伪造出处。
         sources:
           type: array
@@ -1298,7 +1377,7 @@ components:
         # 阶段代码，如 routing、compacting_context、analyzing_attachment、waiting_model、generating、unavailable。
         stage:
           type: string
-          enum: [routing, compacting_context, analyzing_attachment, waiting_model, generating, unavailable]
+          enum: [routing, compacting_context, analyzing_attachment, searching_knowledge, searching_web, tool, waiting_model, generating, unavailable]
         # 阶段展示文案，如“正在分析附件”“企业知识库问答尚未开通”。
         progressLabel:
           type: string
@@ -1320,6 +1399,12 @@ components:
         # 待确认内容，仅 waiting_confirmation 事件有。
         confirmation:
           $ref: '#/components/schemas/Confirmation'
+        # 高风险工具确认明细，waiting_confirmation 同步下发。
+        toolConfirmation:
+          $ref: '#/components/schemas/ToolConfirmation'
+        # 当前工具调用进度，tool_progress 事件下发。
+        toolCall:
+          $ref: '#/components/schemas/ToolCallInfo'
         # 完整消息，completed 与 error 事件带落库后的最终形态；停止也走 completed。
         message:
           $ref: '#/components/schemas/Message'

@@ -245,6 +245,19 @@ class Settings(BaseSettings):
     # 联网搜索调用超时秒数
     serper_timeout_seconds: float = 20.0
 
+    # 语音录入总开关：false 时语音入口明示未开通，文字聊天不受影响；
+    # 地址与 Key 走模型域登记的 asr 模型，不在此重复存 Key
+    voice_enabled: bool = True
+    # 单次录音时长上限秒数，拍板 120；前端到限自动结束，
+    # 服务端以转写服务返回时长复核，超限明示不截断
+    voice_max_seconds: int = 120
+    # 单次录音文件大小上限 MB，默认 10，防异常大文件打满内存
+    voice_max_mb: int = 10
+    # 主服务等转写结果超时秒数，超时明示失败不冒充识别结果
+    voice_timeout_seconds: float = 60.0
+    # 单用户同时转写数，防滥用占 GPU；超出明示稍后再试
+    voice_user_concurrency: int = 1
+
     # SMTP 服务器地址，验证码邮件发送；为空表示未配置邮件，发送走占位日志
     smtp_host: str = ""
     # SMTP 端口：465 带 SSL、25 不带 SSL

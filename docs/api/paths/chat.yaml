@@ -1,4 +1,4 @@
-# 聊天/任务域：会话、消息、流式回答的发起与控制、评分、附件。
+# 聊天/任务域：会话、消息、流式回答的发起与控制、评分、附件、语音转写。
 # 聊天与任务是同一会话实体，用 kind 区分；任务多执行状态字段。
 # 第一版实现会话、历史、发送、两步 SSE、停止、重新生成、修改问题、评分、
 # 文本类附件分析、五路意图路由、长会话自动上下文压缩与本人查看摘要正文。
@@ -514,6 +514,71 @@ paths:
         '401':
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
 
+  /voice/transcriptions:
+    post:
+      tags: [聊天任务]
+      summary: 语音转写（点击录音，追加回填输入框）
+      description: |
+        点击开始/停止录音，单次上限 120 秒、文件上限默认 10MB（服务端配置
+        VOICE_MAX_SECONDS/VOICE_MAX_MB），语言自动识别。录音内存转发公司指定
+        asr 模型（模型域登记，默认启用且 companyDesignated=true）转写，不落盘、
+        不进知识库，转写后清缓冲。前端把 text 追加到输入框已有文字之后，
+        不自动发送，可修改后手动发送；text 为空表示没听清，前端明示不编造。
+        未开通（VOICE_ENABLED=false 或未登记公司指定 asr 模型）返回 503 明示，
+        不自动改走在线模型；超时 504、语音服务不可用 502、并发超限 429。
+        格式按文件头魔数判定：webm/ogg/mp4/wav/mp3/m4a/flac，其余 400。
+      operationId: transcribeVoice
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                # 录音文件，单次上限 120 秒。
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: 转写成功，text 追加回填输入框
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceTranscription'
+        '400':
+          description: 录音格式不支持、为空、超大小或超 120 秒
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthorized'
+        '429':
+          description: 上一段语音还在识别中（单用户并发上限）
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '502':
+          description: 语音服务暂时不可用
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '503':
+          description: 语音输入未开通（开关关闭或未登记公司指定语音模型）
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
+        '504':
+          description: 语音识别超时
+          content:
+            application/json:
+              schema:
+                $ref: '../openapi.yaml#/components/schemas/Error'
   /conversations/{conversationId}/shares:
     post:
       tags: [聊天任务]
@@ -1253,6 +1318,23 @@ components:
         retryable:
           type: boolean
 
+    # 语音转写结果：追加回填输入框，不自动发送。
+    VoiceTranscription:
+      type: object
+      required: [text]
+      properties:
+        # 转写文本；空字符串表示没听清，前端明示不编造。
+        text:
+          type: string
+          example: 报销流程怎么走
+        # 识别语言代码，自动识别结果；服务未返回时省略。
+        language:
+          type: string
+          example: zh
+        # 录音时长秒数；服务未返回时省略。
+        durationSeconds:
+          type: number
+          example: 3.2
     # 分享链接：可见范围由创建者选择，企业内部或公开链接。
     Share:
       type: object

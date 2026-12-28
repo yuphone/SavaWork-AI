@@ -29,8 +29,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 # 全局配置
 from app.core.config import get_settings
-# MySQL 连通性检查
-from app.core.database import check_mysql
+# MySQL 连通性检查与会话工厂（健康检查查 asr 登记用）
+from app.core.database import async_session_factory, check_mysql
 # 统一错误：业务异常、错误体构造、请求编号生成
 from app.core.errors import ApiError, build_error_body, new_request_id
 # 日志初始化
@@ -45,6 +45,8 @@ from app.modules.admin.router import router as admin_router
 from app.modules.auth.router import router as auth_router
 from app.modules.automation.router import router as automation_router
 from app.modules.chat.router import router as chat_router
+# 聊天域语音健康探活：asr 项状态
+from app.modules.chat import voice as chat_voice
 from app.modules.knowledge.router import router as knowledge_router
 # 知识库业务层：回收站自动清理后台 worker
 from app.modules.knowledge import service as knowledge_service
@@ -287,7 +289,9 @@ async def health_check() -> dict[str, Any]:
     """健康检查接口，查 MySQL 与 Redis 连通性。
 
     入参：无。
-    返回值：status 总状态（ok/degraded）、mysql 与 redis 各自状态字符串。
+    返回值：status 总状态（ok/degraded）及 mysql、redis、
+    parseService、milvus、neo4j、asr 各自状态字符串；
+    asr 未登记公司指定语音模型时为 not_configured。
     依赖连不上时返回 degraded 并如实标注，不抛错不崩进程。
     """
     # 分别探活两个基础依赖
@@ -299,6 +303,10 @@ async def health_check() -> dict[str, Any]:
     milvus_ok = await retrieval.milvus_health()
     # Neo4j 健康，图路降级明示不拖垮主服务
     neo4j_ok = await retrieval.neo4j_health()
+    # 语音 asr 健康：未登记 not_configured、不可达 unavailable，
+    # 不拖垮主服务健康口径；探活内部已兜底不抛错
+    async with async_session_factory() as session:
+        asr_status = await chat_voice.asr_health(session)
     # 两者都通才算 ok，否则 degraded
     overall = "ok" if (mysql_ok and redis_ok) else "degraded"
     # 组装健康状态响应，字段小驼峰与契约风格一致
@@ -309,6 +317,7 @@ async def health_check() -> dict[str, Any]:
         "parseService": "ok" if parse_health.get("ok") else "unavailable",
         "milvus": "ok" if milvus_ok else "unavailable",
         "neo4j": "ok" if neo4j_ok else "unavailable",
+        "asr": asr_status,
         "appName": settings.app_name,
         "env": settings.app_env,
     }

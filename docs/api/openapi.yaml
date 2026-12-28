@@ -88,6 +88,8 @@ paths:
     $ref: './paths/chat.yaml#/paths/~1messages~1{messageId}~1rating'
   /chat/attachments:
     $ref: './paths/chat.yaml#/paths/~1chat~1attachments'
+  /voice/transcriptions:
+    $ref: './paths/chat.yaml#/paths/~1voice~1transcriptions'
   /conversations/{conversationId}/shares:
     $ref: './paths/chat.yaml#/paths/~1conversations~1{conversationId}~1shares'
   /shares/{shareId}:

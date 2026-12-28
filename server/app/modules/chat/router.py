@@ -1,8 +1,9 @@
 """聊天任务域接口层（chat）。
 
-对应契约 docs/api/paths/chat.yaml 第一版 14 接口：会话列表、
-新建、详情、重命名、删除、本人只读上下文摘要、消息游标历史、
-发送、SSE 流、停止、重新生成、修改问题、评分、附件上传。
+对应契约 docs/api/paths/chat.yaml 第一版 14 接口加语音转写：
+会话列表、新建、详情、重命名、删除、本人只读上下文摘要、
+消息游标历史、发送、SSE 流、停止、重新生成、修改问题、
+评分、附件上传、语音转写（点击录音追加回填）。
 分享、导出与动态推荐后续实现，本层不挂对应路由。
 接口层只做参数与响应转换，业务在 service；成功直接返回数据，
 出错抛 ApiError 走统一 Error；本人隔离，非本人统一 404。
@@ -35,6 +36,8 @@ from app.modules.auth.models import User
 from app.modules.auth.router import get_current_user
 # 本域业务层
 from app.modules.chat import service
+# 语音转写业务层：内存转发公司指定 asr 模型，录音不落盘
+from app.modules.chat import voice
 # 本域出入参模型
 from app.modules.chat.schemas import (
     ChatAttachmentOut,
@@ -50,6 +53,7 @@ from app.modules.chat.schemas import (
     RenameConversationIn,
     SendMessageIn,
     SendMessageOut,
+    VoiceTranscriptionOut,
 )
 
 # 本域路由器，前缀与标签在 main 挂载时统一指定
@@ -564,3 +568,34 @@ async def upload_attachment(
         session, user, file, file.filename, file.content_type,
         platform or "desktop", _client_ip(request),
     )
+
+
+@router.post(
+    "/voice/transcriptions",
+    response_model=VoiceTranscriptionOut,
+    response_model_exclude_none=True,
+)
+async def transcribe_voice(
+    # 数据库会话，取 asr 模型登记
+    session: DbSession,
+    # 当前登录用户，未登录 401
+    current: CurrentUser,
+    # 上传录音文件，multipart 字段名 file
+    file: UploadFile = File(...),
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> VoiceTranscriptionOut:
+    """语音转写：点击录音后上传，文本追加回填输入框。
+
+    入参：session 会话、current 当前用户、file 录音、
+    platform 来源端。返回值：VoiceTranscriptionOut。
+    说明：单次上限 120 秒、语言自动识别；录音内存转发
+    公司指定 asr 模型不落盘；未开通、超时、不可用均明示，
+    不自动改走在线模型。platform 本接口只记来源不落库。
+    """
+    # 解包当前用户，登录鉴权已由依赖完成
+    user, _device_id = current
+    # 来源端参数保留与全域接口一致，本接口不落库不用
+    _ = platform
+    # 业务层校验格式大小并内存转发转写
+    return await voice.transcribe_voice(session, user, file)

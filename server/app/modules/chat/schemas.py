@@ -1,6 +1,7 @@
 """聊天任务域出入参模型（chat）。
 
 请求与响应结构按契约 docs/api/paths/chat.yaml 第一版 14 接口
+加语音转写接口
 定义，字段小驼峰、ID 字符串、时间 ISO 8601 带时区。分享、
 导出与动态推荐问题为后续能力，本文件不定义其出入参，服务端
 第一版不实现对应接口。未评分 rating、未调用模型 modelId 等
@@ -535,3 +536,18 @@ class StreamEventOut(_CamelModel):
     errorMessage: str | None = None
     # 是否可重新生成或切换模型重试，仅 error 事件有
     retryable: bool | None = None
+
+
+class VoiceTranscriptionOut(_CamelModel):
+    """语音转写出参，对应 POST /voice/transcriptions。
+
+    前端把 text 追加回填输入框已有文字之后，不自动发送，
+    可修改后手动发送；text 为空表示没听清，前端明示不编造。
+    """
+
+    # 转写文本，去首尾空格；纯静音或无语音时为空字符串
+    text: str
+    # 识别语言代码，如 zh/en；自动识别结果，服务未返回时省略
+    language: str | None = None
+    # 录音时长秒数，服务未返回时省略
+    durationSeconds: float | None = None

@@ -1,0 +1,57 @@
+# 随应AI SavaWork 语音识别独立服务项目配置
+# 版本锁定硬规则：全部直接依赖写精确版本，不用范围写法；uv.lock 必须提交 Git
+# 升级任何依赖先在测试环境用真实录音样本回归，再更新本文件与锁文件
+[project]
+# 项目名：独立语音服务，与主服务 savawork-server、解析服务分开部署、分开升级
+name = "savawork-voice-service"
+# 项目版本：首版 1.0.0
+version = "1.0.0"
+# 项目说明
+description = "随应AI SavaWork 语音识别独立服务：faster-whisper 转写，OpenAI 兼容接口"
+# Python 版本：与主服务和开发机统一 3.12.16，精确锁定
+requires-python = "==3.12.16"
+# 直接依赖清单，全部精确版本（2026-12-28 核对当前稳定版）
+dependencies = [
+    # 语音识别引擎：faster-whisper 当前 PyPI 稳定版 1.2.1（2025-10-31 发布，
+    # 截至核对日无更新稳定版），底层 CTranslate2 推理
+    "faster-whisper==1.2.1",
+    # CTranslate2 推理引擎：锁 4.6.2 不能装最新——4.6.3 起以 CUDA 12.8
+    # 编译、要求驱动 570 以上，GPU 机驱动 560 会报 PTX 版本不支持；
+    # 4.6.2 是 CUDA 12.4 编译的最后一版，升级驱动前不升它
+    "ctranslate2==4.6.2",
+    # cuBLAS/cuDNN pip 库：CTranslate2 GPU 运行必需，装进本服务 venv
+    # 不动系统 CUDA、不影响 vLLM 三服务环境；启动时 LD_LIBRARY_PATH 指向它们
+    "nvidia-cublas-cu12==12.4.5.8",
+    "nvidia-cudnn-cu12==9.1.0.70",
+    # 权重下载工具：ModelScope 国内源下载 large-v3-turbo 权重，与三模型部署同版本
+    "modelscope==1.40.3",
+    # PyAV 音频解码：faster-whisper 的传递依赖，必须显式锁 18.1.1——
+    # av 19 移除了 faster-whisper 1.2.1 仍在传的 metadata_errors 参数，
+    # 装 av 19 会在第一次转写时直接报错；等 faster-whisper 发修复版再评估升级
+    "av==18.1.1",
+    # ONNX Runtime：faster-whisper 内置 Silero VAD 用；锁 1.28.0，
+    # 1.29.0 起官方 Linux 构建默认开启遥测，企业私有化部署不接受，
+    # 升级前须确认遥测可关且默认关
+    "onnxruntime==1.28.0",
+    # Web 框架，与主服务同版本
+    "fastapi==0.168.4",
+    # starlette 被 app/main.py 直接 import（异常类型），须直接声明，与主服务同版本
+    "starlette==1.11.2",
+    # ASGI 服务器，与主服务同版本；监听地址由启动参数 --host 控制，只绑内网
+    "uvicorn==0.58.0",
+    # 数据模型，与主服务同版本
+    "pydantic==2.14.4",
+    # 环境变量配置读取，与主服务同版本
+    "pydantic-settings==2.16.4",
+    # 表单文件上传解析，multipart 录音上传用，与主服务同版本
+    "python-multipart==0.0.37",
+]
+
+[build-system]
+# 构建后端，与主服务一致用 hatchling
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# 打包包含的包目录：服务代码在 app 包里
+packages = ["app"]

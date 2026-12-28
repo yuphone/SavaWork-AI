@@ -610,6 +610,22 @@ def route_intent(
             notice="任务工具尚未开通，本次没有执行外部动作，也没有生成虚假交付物。",
         )
 
+    # 自动化执行直达交付：预设指令到点执行不是普通提问，
+    # 未明确指向内部来源、不带附件时不做知识探测，避免
+    # 提醒类指令被无关资料带偏引用；明确内部指向仍走
+    # 下方探测，联网开关仍保留 web 路线真联网。真机样本：
+    # “每天晚上七点半，提醒我点外卖”立即运行曾探测出
+    # S7 手册并复述排期。
+    if automation_execution and not internal_reference and not has_attachment:
+        return RouteDecision(
+            primary="web" if web else "general",
+            routes=["web"] if web else ["general"],
+            confidence=confidence, availability="available",
+            action="model", unavailable_routes=[],
+            reason_codes=reasons + ["automation_execution_direct"],
+            status_label="正在执行任务",
+        )
+
     # 其余情况一律默认先检索企业资料：问题主题是什么不预判，
     # 证据强弱由检索分数裁决。唯一例外是用户明确否定查资料，
     # 此时不探测、按通用知识回答并标明不是公司规定。

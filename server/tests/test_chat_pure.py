@@ -311,6 +311,27 @@ class IntentRouteTest(unittest.TestCase):
         self.assertTrue(decision.automation_create)
         self.assertEqual(decision.action, "automation_create")
 
+    def test_automation_execution_reminder_no_probe(self) -> None:
+        """提醒类预设指令到点执行不做知识探测、直达交付。
+
+        真机样本：立即运行曾探测企业资料、复述排期原句。
+        """
+        decision = route_intent(
+            "每天晚上七点半，提醒我点外卖。",
+            False, False, False, "task",
+            semantic_scores=semantic_scores(
+                automation_create=0.558, negated_automation=0.548,
+                tool_action=0.479, negated_tool=0.464,
+                general=0.441, immediate_tool=0.357,
+            ),
+            semantic_status="available",
+            tool_available=True,
+            automation_execution=True,
+        )
+        self.assertFalse(decision.knowledge_probe)
+        self.assertNotIn("knowledge", decision.routes)
+        self.assertEqual(decision.status_label, "正在执行任务")
+
     def test_attachment_referenced_but_missing(self) -> None:
         """显式提到附件但未上传时明确等待附件。"""
         decision = route_intent(

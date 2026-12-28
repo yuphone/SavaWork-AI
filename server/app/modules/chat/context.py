@@ -433,6 +433,8 @@ def build_model_messages(
     web_text: str = "",
     # 图片附件 data URI 列表，视觉模型多模态分析；无图片为空
     attachment_images: list[str] | None = None,
+    # 是否定时任务到点执行：预设指令直接交付，不复述排期
+    automation_execution: bool = False,
 ) -> list[dict]:
     """组装 OpenAI 兼容模型消息列表。
 
@@ -447,6 +449,21 @@ def build_model_messages(
     """
     # 系统指令固定首位
     messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    # 定时任务到点执行指令：现在就是执行时刻，直接交付
+    # 提醒或结果本身，不复述排期、不说将要提醒、不声称
+    # 已创建任务；指令里带排期表述也只执行其中要做的事
+    if automation_execution:
+        messages.append(
+            {
+                "role": "system",
+                "content": (
+                    "这是用户预先设定的定时任务，现在已经到执行时刻。"
+                    "直接交付本次提醒或执行结果本身：提醒类就明确提醒"
+                    "用户现在做这件事，不要复述每天几点等排期表述，"
+                    "不要说将要提醒或已创建任务，不要引用无关资料。"
+                ),
+            }
+        )
     # 个人记忆只读注入并标记为用户资料
     if personal_memory.strip():
         messages.append(

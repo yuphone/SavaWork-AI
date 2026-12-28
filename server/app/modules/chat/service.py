@@ -3616,6 +3616,7 @@ async def _run_generation(
                 knowledge_text=knowledge_text,
                 web_text=web_text,
                 attachment_images=attachment_images,
+                automation_execution=conversation.automation_id is not None,
             )
             # 输入 token 估算兜底
             # 输入 token 估算：多模态只算文本段，图片按张估算，

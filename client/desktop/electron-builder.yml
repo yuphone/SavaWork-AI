@@ -1,3 +1,5 @@
+# 随应AI桌面客户端打包与更新配置（electron-builder 25.1.8，版本锁见 package.json）
+# 完整发布流程、双通道更新源与签名公证凭据说明见 docs/serve/client-update.md
 appId: com.savawork.desktop
 productName: SavaWork
 directories:
@@ -6,26 +8,43 @@ files:
   - dist/**
   - dist-electron/**
   - package.json
-# 更新双通道：企业内网源或服务方公网源，构建/部署时以环境变量注入，
-# 管理员可关闭自动更新、可手动升级；更新包签名校验由 electron-updater 完成。
+# 更新双通道：企业内网源或服务方公网源，构建时以环境变量注入默认源，
+# 运行时通道与地址由主进程 updater 按设置与环境变量决定；
+# 管理员可关闭自动更新、可手动升级；不强制更新，更新包签名校验由
+# electron-updater 完成，校验不通过不安装。
+# 注意：publish 只决定构建产物 latest*.yml 的生成与默认源，
+# 本地打包用 --publish never（见 package.json 的 dist 脚本）不上传任何服务器。
 publish:
   provider: generic
   url: ${env.SAVAWORK_UPDATE_URL}
 win:
+  # NSIS 安装包支持 electron-updater 自动更新（latest.yml）
   target: [nsis]
   # Windows 图标：多尺寸 ico（SW 品牌标志，替代 Electron 默认图标）
   icon: build/icon.ico
-  # 代码签名：证书经 CI 密钥注入（CSC_LINK / CSC_KEY_PASSWORD），不在仓库存放
+  # 代码签名：证书经 CI 密钥注入（CSC_LINK / CSC_KEY_PASSWORD），不在仓库存放；
+  # 未注入证书时产出未签名包，Windows 会弹 SmartScreen 提示，正式发布必须签名
 mac:
   target:
+    # dmg 供首次安装下载；zip 是 electron-updater macOS 自动更新必需的包，缺一不可
     - target: dmg
+      arch: [x64, arm64]
+    - target: zip
       arch: [x64, arm64]
   # macOS 图标：icns（含 1024 源图，按 macOS 留白/圆角规范生成）
   icon: build/icon.icns
   category: public.app-category.business
+  # hardenedRuntime 是公证的硬性要求；entitlements 给 Electron 运行时必需权限
   hardenedRuntime: true
-  # 签名 + 公证：APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID 经 CI 注入
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  gatekeeperAssess: false
+  # 签名 + 公证：Developer ID 证书经 CSC_LINK / CSC_KEY_PASSWORD 注入，
+  # 公证凭据 APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID 经 CI 注入；
+  # notarize 为 true 时 electron-builder 自动提交 Apple 公证并装订票据
+  notarize: true
 linux:
+  # AppImage 支持 electron-updater 自动更新（latest-linux.yml）；deb 供企业包管理手动安装
   target: [AppImage, deb]
   # Linux 图标：多尺寸 PNG 目录
   icon: build/icons
@@ -33,3 +52,5 @@ linux:
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
+  # 升级时不删除 userData（设置、令牌保留），企业服务端地址不丢失
+  deleteAppDataOnUninstall: false

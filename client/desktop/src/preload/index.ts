@@ -42,6 +42,14 @@ const api: DesktopApi = {
     ipcRenderer.invoke('desktop:export-text', filename, content),
   checkUpdate: () => ipcRenderer.invoke('desktop:check-update'),
   downloadUpdate: () => ipcRenderer.invoke('desktop:download-update'),
+  // 订阅更新下载进度推送：只转发进度数据，返回取消订阅函数防监听泄漏
+  onUpdateProgress: (callback) => {
+    // listener：包装一层丢弃 IPC 事件对象，只把进度数据交给渲染层回调
+    const listener = (_event: unknown, progress: Parameters<typeof callback>[0]): void =>
+      callback(progress)
+    ipcRenderer.on('desktop:update-progress', listener)
+    return () => ipcRenderer.removeListener('desktop:update-progress', listener)
+  },
   getDeviceName: () => ipcRenderer.invoke('desktop:device-name'),
   setRefreshToken: (token) => ipcRenderer.invoke('credential:set-refresh-token', token),
   clearRefreshToken: () => ipcRenderer.invoke('credential:clear-refresh-token'),

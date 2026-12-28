@@ -30,6 +30,8 @@ export const IpcChannel = {
   checkUpdate: 'desktop:check-update',
   deviceName: 'desktop:device-name',
   downloadUpdate: 'desktop:download-update',
+  // 更新下载进度推送（主进程单向 send，非 invoke）：界面订阅刷新进度条
+  updateProgress: 'desktop:update-progress',
   credentialSet: 'credential:set-refresh-token',
   credentialClear: 'credential:clear-refresh-token',
   credentialRefresh: 'credential:refresh-session',
@@ -184,6 +186,16 @@ export interface LocalNetworkResult {
   error?: string
 }
 
+/** 更新下载进度：主进程经 updateProgress 通道推送，界面进度条展示用 */
+export interface UpdateProgress {
+  /** 下载百分比，0–100 整数 */
+  percent: number
+  /** 已下载字节数 */
+  transferredBytes: number
+  /** 更新包总字节数，未知时为 0 */
+  totalBytes: number
+}
+
 /**
  * 渲染进程可调用的桌面能力接口（经预加载脚本挂在 window.savawork 上）。
  * 每项本地能力调用都会在主进程先查授权：未授权时按各方法注释返回
@@ -242,6 +254,11 @@ export interface DesktopApi {
   checkUpdate(): Promise<UpdateCheckResult>
   /** 立即更新：下载并重启升级；无更新源/失败时返回 false */
   downloadUpdate(): Promise<boolean>
+  /**
+   * 订阅更新下载进度：回调收到百分比与字节数；返回取消订阅函数，
+   * 组件卸载时必须调用防泄漏。浏览器预览永不回调。
+   */
+  onUpdateProgress(callback: (progress: UpdateProgress) => void): () => void
   /**
    * 本机设备名（主进程 os.hostname，去掉 .local 后缀）：登录时作 deviceName
    * 记入服务端设备列表，显示真实机器名而非固定文案。取不到时返回 null，

@@ -248,7 +248,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null, hooks: IpcHoo
     const name = hostname().replace(/\.local$/i, '').trim()
     return name || null
   })
-  ipcMain.handle(IpcChannel.downloadUpdate, () => downloadAndInstall(loadSettings()))
+  // 立即更新：下载进度经 updateProgress 通道单向推送给当前窗口刷新进度条
+  ipcMain.handle(IpcChannel.downloadUpdate, () =>
+    downloadAndInstall(loadSettings(), (progress) =>
+      getWindow()?.webContents.send(IpcChannel.updateProgress, progress),
+    ),
+  )
 
   // 凭据：refresh token 只进不出——可写入/清除，没有读取通道，渲染层拿不到原文
   ipcMain.handle(IpcChannel.credentialSet, (_e, token: unknown) => {

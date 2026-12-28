@@ -6,6 +6,7 @@
  * 不落任何状态，下次打开应用会再提醒；「跳过此版本」把版本号
  * 写进设置，之后同一版本不再提醒（判断在 @shared/settings）。
  */
+import { onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Modal from '@/components/Modal.vue'
 import { desktop } from '@/lib/desktop'
@@ -29,16 +30,30 @@ const demo = useDemoStore()
 // 设置 store：写入「跳过的版本号」并持久化
 const store = useSettingsStore()
 
+// 下载进度百分比：null 表示尚未开始下载，0–100 表示下载中（进度条展示）
+const downloadPercent = ref<number | null>(null)
+// 取消进度订阅函数：下载结束或组件卸载时调用，防监听泄漏
+let unsubscribeProgress: (() => void) | null = null
+onBeforeUnmount(() => unsubscribeProgress?.())
+
 /**
- * 立即更新：先关弹框并提示，再调主进程下载更新包。
- * 下载成功后由主进程重启升级；失败（无更新源、网络问题等）
- * 返回 false，这里补一条失败提示，不让用户干等无反馈。
+ * 立即更新：弹框内显示下载进度条并禁用三个按钮防重复触发，
+ * 调主进程下载更新包；下载成功后由主进程重启升级（弹框随应用退出），
+ * 失败（无更新源、网络问题等）恢复按钮并补一条失败提示。
  */
 async function updateNow(): Promise<void> {
-  emit('close')
-  demo.toast(t('shell.toastUpdateDownloading'))
+  if (downloadPercent.value !== null) return
+  downloadPercent.value = 0
+  unsubscribeProgress = desktop.onUpdateProgress((progress) => {
+    downloadPercent.value = progress.percent
+  })
   const ok = await desktop.downloadUpdate()
-  if (!ok) demo.toast(t('shell.toastUpdateDownloadFailed'))
+  unsubscribeProgress?.()
+  unsubscribeProgress = null
+  if (!ok) {
+    downloadPercent.value = null
+    demo.toast(t('shell.toastUpdateDownloadFailed'))
+  }
 }
 /** 稍后再说：仅关弹框，不记录状态，下次启动检查到新版仍会提醒 */
 function later(): void {
@@ -64,16 +79,50 @@ async function skip(): Promise<void> {
       {{ t('shell.updateNotes', { notes: notes || t('shell.updateNotesFallback') }) }}<br>
       {{ t('shell.updateSignedNote') }}
     </p>
-    <!-- 三个操作：立即更新为主按钮，另两个为次级按钮 -->
+    <!-- 下载进度：点立即更新后显示，百分比随主进程推送刷新 -->
+    <div v-if="downloadPercent !== null" class="progressWrap">
+      <div class="progressBar">
+        <div class="progressFill" :style="{ width: `${downloadPercent}%` }" />
+      </div>
+      <p class="muted progressText">
+        {{ t('shell.updateDownloading', { percent: downloadPercent }) }}
+      </p>
+    </div>
+    <!-- 三个操作：立即更新为主按钮，另两个为次级按钮；下载中全部禁用防重复触发 -->
     <div class="modalBtns">
-      <button class="primary" @click="updateNow">{{ t('shell.updateNow') }}</button>
-      <button class="ghostBtn" @click="later">{{ t('shell.updateLater') }}</button>
-      <button class="ghostBtn" @click="skip">{{ t('shell.updateSkip') }}</button>
+      <button class="primary" :disabled="downloadPercent !== null" @click="updateNow">
+        {{ t('shell.updateNow') }}
+      </button>
+      <button class="ghostBtn" :disabled="downloadPercent !== null" @click="later">
+        {{ t('shell.updateLater') }}
+      </button>
+      <button class="ghostBtn" :disabled="downloadPercent !== null" @click="skip">
+        {{ t('shell.updateSkip') }}
+      </button>
     </div>
   </Modal>
 </template>
 
 <style scoped lang="scss">
+// 下载进度区：进度条与百分比文案，颜色跟随主题变量
+.progressWrap {
+  margin-top: 16px;
+}
+.progressBar {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--sw-selected);
+  overflow: hidden;
+}
+.progressFill {
+  height: 100%;
+  background: var(--sw-accent);
+  transition: width 0.3s ease;
+}
+.progressText {
+  margin-top: 8px;
+  text-align: center;
+}
 // 底部按钮行：居中横排
 .modalBtns {
   display: flex;

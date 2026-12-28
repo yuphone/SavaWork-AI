@@ -279,6 +279,14 @@ class Settings(BaseSettings):
     # 单用户同时转写数，防滥用占 GPU；超出明示稍后再试
     voice_user_concurrency: int = 1
 
+    # 分享链接基址：创建分享时拼完整链接用，如 https://chat.example.com；
+    # 为空时创建响应 url 只给相对路径，正式部署必须填对外可达地址
+    share_base_url: str = ""
+    # 是否允许创建公开分享链接：false 时创建 public 返回 403，
+    # 企业内部分享 internal 不受影响；默认关闭，管理员确认后再开，
+    # 已创建的公开链接不受开关影响、仍可查看与撤销
+    share_public_enabled: bool = False
+
     # SMTP 服务器地址，验证码邮件发送；为空表示未配置邮件，发送走占位日志
     smtp_host: str = ""
     # SMTP 端口：465 带 SSL、25 不带 SSL

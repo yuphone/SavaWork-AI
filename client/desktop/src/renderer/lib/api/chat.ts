@@ -1,14 +1,20 @@
 /**
  * 聊天/任务域 API 封装：会话、消息历史、两步 SSE、停止、重新生成、
- * 修改问题、评分、附件上传与本人上下文摘要查看。
+ * 修改问题、评分、附件上传、本人上下文摘要查看、分享链接与对话导出。
  *
  * 接口与字段严格按契约 docs/api/paths/chat.yaml；普通 JSON 请求统一经
  * apiFetch，附件经 apiUpload 报告真实上传进度，回答流经 apiFetchStream
- * 使用带 Authorization 与 X-Client-Platform 头的 fetch 读取。页面与 store
- * 只调用这里的函数，不各自拼路径、不直接处理令牌。分享、导出与动态推荐
- * 问题是后续能力，第一版前端不调用，故本文件不封装对应接口。
+ * 使用带 Authorization 与 X-Client-Platform 头的 fetch 读取，导出文件经
+ * apiFetchBlob 带鉴权下载。页面与 store 只调用这里的函数，不各自拼路径、
+ * 不直接处理令牌。动态推荐问题仍是后续能力，本文件不封装对应接口。
  */
-import { apiFetch, apiFetchStream, apiUpload, type TransferProgressCallback } from './client'
+import {
+  apiFetch,
+  apiFetchBlob,
+  apiFetchStream,
+  apiUpload,
+  type TransferProgressCallback,
+} from './client'
 
 /** 会话类型（契约 Conversation.kind）：chat 聊天、task 任务。 */
 export type ConversationKind = 'chat' | 'task'
@@ -45,6 +51,15 @@ export type StreamStage =
   | 'waiting_model'
   | 'generating'
   | 'unavailable'
+
+/** 分享可见范围（契约 Share.visibility）：internal 企业内部须登录，public 公开链接无需登录。 */
+export type ShareVisibility = 'internal' | 'public'
+/** 分享状态（契约 Share.status）：active 有效、expired 已过期、revoked 已撤销。 */
+export type ShareStatus = 'active' | 'expired' | 'revoked'
+/** 分享有效期天数（契约 createShare.expiresInDays）：只许 1、7、30，不传为长期有效。 */
+export type ShareExpiresInDays = 1 | 7 | 30
+/** 对话导出格式（契约 exportConversation.format）：Markdown、PDF、DOCX。 */
+export type ExportFormat = 'markdown' | 'pdf' | 'docx'
 
 /** 上下文摘要状态（契约 ContextSummaryStatus）：列表与详情只带状态和覆盖范围，不含正文。 */
 export interface ContextSummaryStatus {
@@ -375,6 +390,34 @@ export interface StreamEvent {
   errorMessage?: string
   /** 是否可重新生成或切换模型重试，仅 error 事件有。 */
   retryable?: boolean
+}
+
+/** 创建分享请求（契约 POST /conversations/{id}/shares 请求体）。 */
+export interface CreateShareRequest {
+  /** 可见范围：internal 企业内部（打开须登录本企业账号），public 公开链接（无需登录）。 */
+  visibility: ShareVisibility
+  /** 有效期天数，只许 1、7、30；不传为长期有效（仍可手动撤销）。 */
+  expiresInDays?: ShareExpiresInDays
+}
+
+/** 分享链接条目（契约 Share）：分享的是创建时刻的对话快照，之后的新消息不出现在分享里。 */
+export interface Share {
+  /** 分享唯一标识，撤销时以此定位。 */
+  id: string
+  /** 被分享的会话标识。 */
+  conversationId: string
+  /** 可见范围：internal 企业内部（须登录），public 公开链接（可发客户）。 */
+  visibility: ShareVisibility
+  /** 分享链接完整地址，直接复制发送。 */
+  url: string
+  /** 状态：active 有效、expired 已过期、revoked 已撤销。 */
+  status: ShareStatus
+  /** 过期时间，ISO 8601 带时区；长期有效时省略。 */
+  expiresAt?: string
+  /** 创建时间，ISO 8601 带时区。 */
+  createdAt: string
+  /** 创建来源端：desktop 桌面端、web 网页端、mobile 手机端。 */
+  platform: 'desktop' | 'web' | 'mobile'
 }
 
 /**
@@ -735,4 +778,72 @@ export async function subscribeMessageStream(
     }
   }
   return latest
+}
+
+/**
+ * 创建分享链接（POST /conversations/{id}/shares）：分享创建时刻的对话快照，
+ * 服务端创建时重新判权并记审计（含来源端与可见范围）；internal 打开须登录
+ * 本企业账号且只能看其本来有权看的内容，public 无需登录。
+ * @param conversationId 被分享的会话标识。
+ * @param input 可见范围与可选有效期天数，见 CreateShareRequest。
+ * @returns 已创建分享，含可直接复制发送的完整链接 url。
+ * @throws ApiError：400 参数不合法、401 登录失效、403 管理员已关闭公开分享、
+ * 404 非本人或会话不存在。
+ */
+export async function createShare(
+  conversationId: string,
+  input: CreateShareRequest,
+): Promise<Share> {
+  return apiFetch<Share>(`/conversations/${encodeURIComponent(conversationId)}/shares`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+/**
+ * 本会话的分享列表（GET /conversations/{id}/shares）：含已过期与已撤销条目，
+ * 界面据 status 展示状态、只对 active 条目提供复制与撤销。
+ * @param conversationId 会话标识。
+ * @returns 分享条目列表（已解包契约响应的 items 数组）。
+ * @throws ApiError：401 登录失效、404 非本人或会话不存在。
+ */
+export async function listShares(conversationId: string): Promise<Share[]> {
+  /** result：契约响应体，条目在 items 数组里。 */
+  const result = await apiFetch<{ items: Share[] }>(
+    `/conversations/${encodeURIComponent(conversationId)}/shares`,
+  )
+  return result.items ?? []
+}
+
+/**
+ * 撤销分享（DELETE /shares/{shareId}）：撤销后链接立即失效，
+ * 服务端记录逻辑删除保留审计。
+ * @param shareId 要撤销的分享标识。
+ * @throws ApiError：401 登录失效、404 非本人或分享不存在。
+ */
+export async function revokeShare(shareId: string): Promise<void> {
+  await apiFetch<void>(`/shares/${encodeURIComponent(shareId)}`, { method: 'DELETE' })
+}
+
+/**
+ * 导出对话（GET /conversations/{id}/export?format=...）：服务端导出前重新判权
+ * 并记审计（含来源端与格式），返回文件流；经 apiFetchBlob 带 Authorization 与
+ * X-Client-Platform 头下载，保存文件名由调用方决定（a 标签直链带不了鉴权头）。
+ * @param conversationId 要导出的会话标识。
+ * @param format 导出格式：markdown、pdf 或 docx。
+ * @param onProgress 可选真实下载进度回调。
+ * @returns 导出文件内容 blob，类型沿用服务端 Content-Type。
+ * @throws ApiError：400 格式不合法、401 登录失效、404 非本人或会话不存在、
+ * status 0 服务端不可达。
+ */
+export async function exportConversation(
+  conversationId: string,
+  format: ExportFormat,
+  onProgress?: TransferProgressCallback,
+): Promise<Blob> {
+  return apiFetchBlob(
+    `/conversations/${encodeURIComponent(conversationId)}/export?format=${encodeURIComponent(format)}`,
+    {},
+    onProgress,
+  )
 }

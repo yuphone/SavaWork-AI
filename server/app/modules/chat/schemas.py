@@ -2,9 +2,9 @@
 
 请求与响应结构按契约 docs/api/paths/chat.yaml 第一版 14 接口
 加语音转写接口
-定义，字段小驼峰、ID 字符串、时间 ISO 8601 带时区。分享、
-导出与动态推荐问题为后续能力，本文件不定义其出入参，服务端
-第一版不实现对应接口。未评分 rating、未调用模型 modelId 等
+定义，字段小驼峰、ID 字符串、时间 ISO 8601 带时区。分享与
+导出出入参在本文件末尾定义；动态推荐问题仍为后续能力，
+本文件不定义其出入参。未评分 rating、未调用模型 modelId 等
 可空字段由接口层 exclude_none 省略，0 分与未评分严格区分。
 """
 
@@ -551,3 +551,96 @@ class VoiceTranscriptionOut(_CamelModel):
     language: str | None = None
     # 录音时长秒数，服务未返回时省略
     durationSeconds: float | None = None
+
+
+# 分享可见范围枚举：internal 企业内部须登录、public 公开链接无需登录
+ShareVisibility = Literal["internal", "public"]
+# 分享状态枚举：active 有效、expired 已过期、revoked 已撤销
+ShareStatus = Literal["active", "expired", "revoked"]
+# 分享有效期天数枚举：1、7、30，不传长期有效
+ShareExpiresInDays = Literal[1, 7, 30]
+# 导出格式枚举
+ExportFormat = Literal["markdown", "pdf", "docx"]
+
+
+class CreateShareIn(_CamelModel):
+    """创建分享入参，对应 POST /conversations/{conversationId}/shares。"""
+
+    # 可见范围：internal 企业内部，public 公开链接
+    visibility: ShareVisibility
+    # 有效期天数，可选 1、7、30，不传长期有效仍可手动撤销
+    expiresInDays: ShareExpiresInDays | None = None
+
+
+class ShareOut(_CamelModel):
+    """分享出参，创建响应与分享列表共用。
+
+    url 只在创建响应出现：库里只存令牌 sha256 哈希，
+    列表拼不出完整链接故省略该字段，丢了只能撤销重建。
+    """
+
+    # 分享唯一标识，撤销时以此定位
+    id: str
+    # 被分享的会话标识
+    conversationId: str
+    # 可见范围：internal 企业内部，public 公开链接
+    visibility: ShareVisibility
+    # 分享链接完整地址，仅创建响应有，列表省略
+    url: str | None = None
+    # 状态：active 有效、expired 已过期、revoked 已撤销
+    status: ShareStatus
+    # 过期时间，长期有效时省略
+    expiresAt: str | None = None
+    # 创建时间，ISO 8601 带时区
+    createdAt: str
+    # 创建来源端
+    platform: PlatformName
+    # 累计查看次数
+    viewCount: int = Field(default=0, ge=0)
+
+
+class ShareListOut(_CamelModel):
+    """本会话分享列表出参，含已过期与已撤销条目。"""
+
+    # 分享条目列表，创建时间倒序
+    items: list[ShareOut]
+
+
+# 分享快照出处出参与回答出处同结构，复用 SourceOut 不重复定义
+ShareSourceOut = SourceOut
+
+
+class ShareMessageOut(_CamelModel):
+    """分享快照单条消息出参，只含查看所需字段。
+
+    不下发评分、路由、附件等内部字段；出处含标题、链接、
+    页码与引用片段，与创建时刻冻结内容一致。
+    """
+
+    # 发送方：user 员工本人，assistant AI
+    role: MessageRole
+    # 消息正文 Markdown 文本，渲染时转义不执行
+    content: str
+    # 发送时间，ISO 8601 带时区
+    createdAt: str
+    # 回答引用出处，无出处省略
+    sources: list[ShareSourceOut] | None = None
+
+
+class ShareViewOut(_CamelModel):
+    """打开分享链接查看出参，对应 GET /shares/view/{shareToken}。
+
+    public 无需登录，internal 须登录本企业账号；
+    返回创建时刻冻结的对话快照，之后的新消息不出现。
+    """
+
+    # 会话标题快照
+    title: str
+    # 可见范围：internal 企业内部，public 公开链接
+    visibility: ShareVisibility
+    # 快照消息列表，按时间正序
+    messages: list[ShareMessageOut]
+    # 分享创建时间，ISO 8601 带时区
+    sharedAt: str
+    # 过期时间，长期有效时省略
+    expiresAt: str | None = None

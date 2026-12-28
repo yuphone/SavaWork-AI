@@ -2,8 +2,9 @@
 # 聊天与任务是同一会话实体，用 kind 区分；任务多执行状态字段。
 # 第一版实现会话、历史、发送、两步 SSE、停止、重新生成、修改问题、评分、
 # 文本类附件分析、五路意图路由、长会话自动上下文压缩与本人查看摘要正文。
-# 分享、导出与动态推荐问题接口保留为后续能力：第一版前端隐藏分享和导出入口，
-# 推荐问题使用前端固定文案，不调用推荐问题接口；后续启用时仍须重新判权并记审计。
+# 分享（企业内部/公开链接两档、快照、过期撤销）与导出（Markdown/PDF/DOCX）
+# 已实现：创建/撤销/查看/导出均重新判权并记审计，令牌只存 sha256 哈希。
+# 动态推荐问题仍为后续能力，推荐问题使用前端固定文案，不调用推荐问题接口。
 paths:
   /conversations:
     get:
@@ -582,15 +583,17 @@ paths:
   /conversations/{conversationId}/shares:
     post:
       tags: [聊天任务]
-      summary: 创建分享链接（后续启用，第一版隐藏入口）
-      x-implementation-phase: later
+      summary: 创建分享链接
       description: |
-        【后续启用】第一版前端隐藏分享入口、服务端不实现本接口；保留契约避免后续重做。
-        后续分享分企业内部与公开链接两档，创建时重新判权并记审计。
-        分享时由用户选择可见范围：internal 企业内部（打开须登录本企业账号，
-        且只能看到其本来有权看的内容），public 公开链接（无需登录，可发给客户沟通）。
-        分享的是创建时刻的对话快照，之后的新消息不会出现在分享里。
-        链接可设有效期、可随时撤销；管理员可全局关闭公开分享。
+        分享分企业内部与公开链接两档，创建时重新判权（只能分享本人会话）并记审计。
+        分享时由用户选择可见范围：internal 企业内部（打开须登录本企业账号），
+        public 公开链接（无需登录，可发给客户沟通）。
+        分享的是创建时刻的对话快照（含出处标题、链接、页码、片段），
+        之后的新消息不会出现在分享里，生成中回答不进快照。
+        链接可设有效期 1/7/30 天或长期有效、可随时撤销；
+        管理员可用 SHARE_PUBLIC_ENABLED 全局关闭公开分享（默认关闭）。
+        令牌明文只在本次响应 url 中出现一次，服务端只存 sha256 哈希，
+        链接基址由 SHARE_BASE_URL 配置。
         创建分享记入审计，含来源端与可见范围。
       operationId: createShare
       parameters:
@@ -634,9 +637,10 @@ paths:
           $ref: '../openapi.yaml#/components/responses/NotFound'
     get:
       tags: [聊天任务]
-      summary: 本会话的分享列表（后续启用，第一版隐藏入口）
-      x-implementation-phase: later
-      description: 【后续启用】第一版前端隐藏分享入口、服务端不实现本接口。
+      summary: 本会话的分享列表
+      description: |
+        本人会话的全部分享，含已过期与已撤销状态，创建时间倒序。
+        条目不含 url：服务端只存令牌哈希拼不出链接，丢了只能撤销重建。
       operationId: listShares
       parameters:
         - $ref: '#/components/parameters/ConversationId'
@@ -661,9 +665,11 @@ paths:
   /shares/{shareId}:
     delete:
       tags: [聊天任务]
-      summary: 撤销分享（后续启用，第一版隐藏入口）
-      x-implementation-phase: later
-      description: 【后续启用】第一版不实现。后续撤销后链接立即失效，记录逻辑删除保留审计。
+      summary: 撤销分享
+      description: |
+        撤销后链接立即失效，查看返回 404；记录逻辑删除保留审计，
+        列表仍展示已撤销状态。重复撤销幂等返回 204。
+        只能撤销本人创建的分享，非本人统一 404。
       operationId: revokeShare
       parameters:
         - name: shareId
@@ -682,12 +688,13 @@ paths:
   /shares/view/{shareToken}:
     get:
       tags: [聊天任务]
-      summary: 打开分享链接查看对话（后续启用，第一版隐藏入口）
-      x-implementation-phase: later
+      summary: 打开分享链接查看对话
       description: |
-        【后续启用】第一版不实现。后续打开时按分享档位重新判权。
-        public 分享无需登录；internal 分享须登录本企业账号，未登录返回 401。
-        返回创建时刻的对话快照。链接过期或已撤销返回 404。
+        打开时按分享档位重新判权：public 分享无需登录；
+        internal 分享须带 Authorization 登录本企业账号，
+        未登录或登录无效返回 401。
+        返回创建时刻的对话快照。链接不存在、过期或已撤销统一 404。
+        成功与被拒查看均记审计，匿名查看操作人记 anonymous。
       operationId: viewShare
       security: []
       parameters:
@@ -713,13 +720,17 @@ paths:
                   visibility:
                     type: string
                     enum: [internal, public]
-                  # 快照消息列表，按时间正序。
+                  # 快照消息列表，按时间正序，只含角色正文时间出处。
                   messages:
                     type: array
                     items:
-                      $ref: '#/components/schemas/Message'
+                      $ref: '#/components/schemas/ShareSnapshotMessage'
                   # 分享创建时间，ISO 8601 带时区。
                   sharedAt:
+                    type: string
+                    format: date-time
+                  # 过期时间，长期有效时省略。
+                  expiresAt:
                     type: string
                     format: date-time
         '401':
@@ -737,11 +748,11 @@ paths:
   /conversations/{conversationId}/export:
     get:
       tags: [聊天任务]
-      summary: 导出对话（后续启用，第一版隐藏入口）
-      x-implementation-phase: later
+      summary: 导出对话
       description: |
-        【后续启用】第一版前端隐藏导出入口、服务端不实现本接口；保留契约避免后续重做。
-        后续支持 Markdown、PDF、DOCX，导出前重新判权，导出动作记入审计（含来源端与格式）。
+        支持 Markdown、PDF、DOCX，导出导出时刻当前分支全量消息含出处，
+        导出前重新判权本人会话，导出动作记入审计（含来源端与格式）。
+        响应为附件下载，文件名取会话标题；格式不支持返回 400。
       operationId: exportConversation
       parameters:
         - $ref: '#/components/parameters/ConversationId'
@@ -1342,7 +1353,7 @@ components:
     # 分享链接：可见范围由创建者选择，企业内部或公开链接。
     Share:
       type: object
-      required: [id, conversationId, visibility, url, status, createdAt, platform]
+      required: [id, conversationId, visibility, status, createdAt, platform]
       properties:
         # 分享唯一标识，撤销时以此定位。
         id:
@@ -1356,7 +1367,8 @@ components:
           type: string
           enum: [internal, public]
           example: public
-        # 分享链接完整地址，直接复制发送。
+        # 分享链接完整地址，直接复制发送。仅创建响应有此字段：
+        # 服务端只存令牌 sha256 哈希，列表拼不出链接故省略。
         url:
           type: string
           format: uri
@@ -1378,3 +1390,28 @@ components:
           type: string
           enum: [desktop, web, mobile]
           example: desktop
+        # 累计成功查看次数。
+        viewCount:
+          type: integer
+          example: 3
+    # 分享快照单条消息：只含查看所需字段，不下发评分路由附件等内部字段。
+    ShareSnapshotMessage:
+      type: object
+      required: [role, content, createdAt]
+      properties:
+        # 发送方：user 员工本人，assistant AI。
+        role:
+          type: string
+          enum: [user, assistant]
+        # 消息正文 Markdown 文本，渲染时转义不执行。
+        content:
+          type: string
+        # 发送时间，ISO 8601 带时区。
+        createdAt:
+          type: string
+          format: date-time
+        # 回答引用出处，无出处省略；结构同 Source。
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/Source'

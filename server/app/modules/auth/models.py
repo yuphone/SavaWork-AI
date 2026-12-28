@@ -181,6 +181,11 @@ class EnterpriseSettings(Base):
     allow_personal_model: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     # 低分阈值，默认 6 分以下，管理统计域使用
     low_score_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=6)
+    # 每人定时任务上限，默认 20，管理员可调 1 到 1000，
+    # 自动化域新建校验使用（012 加列）
+    automation_limit_per_user: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=20
+    )
     # 其他企业设置 JSON，本期预留，企业名称与开关走专列
     extra: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # 创建时间，UTC

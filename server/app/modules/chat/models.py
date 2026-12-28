@@ -57,7 +57,8 @@ class Conversation(Base):
     generating_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # 最近消息时间 UTC，列表排序优先依据
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # 自动化来源 ID，关联 automations.id，第一版不写
+    # 自动化来源 ID，关联 automations.id，定时执行会话写入；
+    # 非空时抑制 task 通知只发 automation 通知防重复
     automation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # 创建时间，UTC 存储
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)

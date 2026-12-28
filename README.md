@@ -66,6 +66,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [对话分享与导出部署验证](docs/serve/run-share-export.md) | 分享两档快照与令牌哈希、009 建表、SHARE_BASE_URL 与公开分享开关、导出三格式与逐项验证清单 |
 | [通知域实现说明](docs/serve/notifications-plan.md) | 站内通知与未读角标、SSE 实时推送补推、审批/任务/低分复盘/授权到期提醒触发点、010 增量与验证清单 |
 | [管理统计实现说明](docs/serve/admin-stats-plan.md) | 用量总览与按员工统计、CSV/XLSX 导出、低分复盘、员工对话查看、操作审计、011 索引增量部署与验证清单 |
+| [自动化定时任务实现说明](docs/serve/automation-plan.md) | 聊天建定时任务、排期五档含每 N 分钟、每人上限 20 管理员可调、暂停恢复删除立即运行、结果通知防重复、失败重试一次、012 增量与验证清单 |
 
 ## 目录结构
 

@@ -282,6 +282,9 @@ class AdminSettingsIn(_CamelModel):
     allowPersonalModels: bool | None = None
     # 低分阈值，1 到 10，未传不改；随管理统计域低分复盘执行
     lowScoreThreshold: int | None = Field(default=None, ge=1, le=10)
+    # 每人定时任务上限，1 到 1000，未传不改；默认 20，
+    # 调低后存量保留只拦新建，自动化域执行
+    automationLimitPerUser: int | None = Field(default=None, ge=1, le=1000)
 
 
 class AdminSettingsOut(_CamelModel):
@@ -299,6 +302,8 @@ class AdminSettingsOut(_CamelModel):
     allowPersonalModels: bool
     # 低分阈值，评分低于此值进复盘清单，默认 6
     lowScoreThreshold: int
+    # 每人定时任务上限，默认 20，管理员可调
+    automationLimitPerUser: int
 
 
 class PublicSettingsOut(_CamelModel):

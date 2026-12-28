@@ -42,7 +42,7 @@ from app.modules.models.service import (
 logger = logging.getLogger(__name__)
 
 # 原型样本版本，样本或聚合口径变化时递增使进程缓存失效
-PROTOTYPE_VERSION = "semantic-route-v5"
+PROTOTYPE_VERSION = "semantic-route-v6"
 # 单批 embeddings 最大文本数，兼容常见供应商批量上限
 EMBEDDING_BATCH_SIZE = 10
 # 多语种原型样本：每类覆盖中英日韩西法德等表达与组合语义。
@@ -165,6 +165,35 @@ PROTOTYPES: dict[str, tuple[str, ...]] = {
         "No internet lookup, just explain what you know",
         "ネットで調べず、知っている範囲で答えてください",
         "인터넷 검색 없이 아는 범위에서 답해 주세요",
+    ),
+    # 聊天创建定时任务：只表达通用排期意图（多久一次、
+    # 几点、每次做什么），不含行业主题；命中后由公司
+    # 指定模型结构化抽取并校验，不确定追问不乱建
+    "automation_create": (
+        "每天早上九点帮我汇总昨天的销售数据",
+        "每个工作日下午六点提醒我写日报",
+        "每周一和周三上午十点检查一次库存",
+        "每月一号早上把上月报表整理给我",
+        "每小时查一次服务器状态并告诉我",
+        "每三十分钟看一下有没有新的客户消息",
+        "以后每天晚上十点把今天的会议纪要发我一份",
+        "帮我建一个定时任务，每周五下午五点汇总本周工单",
+        "Schedule a daily report for me at 9am every weekday",
+        "Remind me every Monday morning to review the budget",
+        "Check the dashboard every hour and summarize changes",
+        "毎朝9時に昨日の売上をまとめてください",
+        "매주 월요일 아침에 주간 보고서를 만들어 주세요",
+        "Cada día a las nueve resume las ventas de ayer",
+        "Tous les lundis matin, prépare un résumé hebdomadaire",
+        "Erstelle jeden Werktag um 18 Uhr eine Tageszusammenfassung",
+    ),
+    "negated_automation": (
+        "不要建定时任务，只告诉我怎么设置就行",
+        "先别每天提醒我，我只是问问排期功能",
+        "不用创建自动化，手动做一次就可以",
+        "Do not schedule anything, just explain how it works",
+        "定期実行は作らないで、やり方だけ教えてください",
+        "자동 작업은 만들지 말고 방법만 알려 주세요",
     ),
     "negated_knowledge": (
         "不是问我们公司的制度，讲通用做法",

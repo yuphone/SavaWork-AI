@@ -59,7 +59,7 @@ export default {
         modelsDesc: '统一配置企业模型与默认模型，员工在聊天里切换使用；只支持 OpenAI 兼容协议',
         modelsBtn: '模型设置',
         entSettingsTitle: '企业设置',
-        entSettingsDesc: '企业名称、自注册、公开分享、个人插件、个人模型开关与低分阈值',
+        entSettingsDesc: '企业名称、自注册、公开分享、个人插件、个人模型开关、低分阈值与每人定时任务上限',
         entSettingsBtn: '企业设置',
       },
       // 用量统计子页面：总览、按来源端/模型/天/员工拆分与 CSV 导出（真实接口）
@@ -191,7 +191,7 @@ export default {
       // 企业设置子页面：企业名称、四开关与低分阈值，保存提示立即生效项
       entSettings: {
         title: '企业设置',
-        hint: '保存后记入审计。自注册与个人模型开关立即生效；公开分享、个人插件与低分阈值随对应功能上线生效。',
+        hint: '保存后记入审计。自注册、个人模型开关与每人定时任务上限立即生效；公开分享、个人插件与低分阈值随对应功能上线生效。',
         companyName: '企业名称',
         companyNameDesc: '展示在登录页与界面标题，最多 100 字',
         companyNamePlaceholder: '如：某某科技有限公司',
@@ -205,11 +205,14 @@ export default {
         allowPersonalModelsDesc: '关闭后不能新增个人模型，已有个人模型停用下发，重新开启恢复',
         lowScoreThreshold: '低分阈值',
         lowScoreThresholdDesc: '评分低于此值的回答进低分复盘清单（1–10 分）',
+        automationLimitPerUser: '每人定时任务上限',
+        automationLimitPerUserDesc: '每位员工最多可创建的定时任务数量，默认 20 个',
+        automationLimitPerUserInvalid: '每人定时任务上限须为 1–1000 的整数',
         effectiveNow: '立即生效',
         effectiveLater: '随功能上线生效',
         save: '保存企业设置',
         saving: '保存中…',
-        saved: '企业设置已保存（自注册与个人模型开关已立即生效）',
+        saved: '企业设置已保存（自注册、个人模型开关与每人定时任务上限已立即生效）',
         loading: '加载中…',
       },
       // 企业资料库：筛选、表格、上传/设置范围弹框与提示
@@ -648,7 +651,7 @@ export default {
         modelsBtn: 'Model settings',
         entSettingsTitle: 'Company settings',
         entSettingsDesc:
-          'Company name, self-registration, public sharing, personal plugins, personal models and the low-score threshold',
+          'Company name, self-registration, public sharing, personal plugins, personal models, the low-score threshold and the per-user scheduled task limit',
         entSettingsBtn: 'Company settings',
       },
       // Usage statistics sub-page: overview, breakdowns and CSV export (real API)
@@ -787,7 +790,7 @@ export default {
       // Company settings sub-page: company name, four switches and low-score threshold
       entSettings: {
         title: 'Company settings',
-        hint: 'Changes are written to the audit log. Self-registration and personal models take effect immediately; public sharing, personal plugins and the low-score threshold take effect when those features launch.',
+        hint: 'Changes are written to the audit log. Self-registration, personal models and the per-user scheduled task limit take effect immediately; public sharing, personal plugins and the low-score threshold take effect when those features launch.',
         companyName: 'Company name',
         companyNameDesc: 'Shown on the login page and in the window title, up to 100 characters',
         companyNamePlaceholder: 'e.g. Acme Technology Co., Ltd.',
@@ -803,12 +806,16 @@ export default {
           'When off, employees cannot add personal models and existing ones are disabled until turned back on',
         lowScoreThreshold: 'Low-score threshold',
         lowScoreThresholdDesc: 'Answers rated below this go to the low-score review list (1–10)',
+        automationLimitPerUser: 'Scheduled tasks per user',
+        automationLimitPerUserDesc: 'Maximum scheduled tasks each employee can create; default 20',
+        automationLimitPerUserInvalid:
+          'The per-user scheduled task limit must be a whole number between 1 and 1000',
         effectiveNow: 'Takes effect immediately',
         effectiveLater: 'Takes effect when the feature launches',
         save: 'Save company settings',
         saving: 'Saving…',
         saved:
-          'Company settings saved (self-registration and personal models are already in effect)',
+          'Company settings saved (self-registration, personal models and the per-user scheduled task limit are already in effect)',
         loading: 'Loading…',
       },
       // Company library: filters, table, upload/scope dialogs and toasts

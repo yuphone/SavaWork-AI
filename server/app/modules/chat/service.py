@@ -904,6 +904,8 @@ async def _cleanup_duplicate_empty_conversations(
                 Conversation.kind == kind,
                 Conversation.deleted_at.is_(None),
                 Conversation.last_message_at.is_(None),
+                # 自动化执行会话不参与空会话清理，保留执行痕迹
+                Conversation.automation_id.is_(None),
                 ~select(Message.id)
                 .where(
                     Message.conversation_id == Conversation.id,
@@ -1047,6 +1049,9 @@ async def create_conversation(
     platform: str,
     # 操作 IP
     ip: str | None,
+    # 自动化来源任务标识，定时执行建任务会话时传入，
+    # 普通新建为空；非空时不复用空会话且抑制 task 通知
+    automation_id: str | None = None,
 ) -> ConversationOut:
     """新建聊天或任务会话。
 
@@ -1065,7 +1070,7 @@ async def create_conversation(
     # 默认占位标题：首条提问生成正式标题后替换
     default_title = "新任务" if body.kind == "task" else "新对话"
     requested_title = (body.title or "").strip()
-    if not requested_title:
+    if not requested_title and automation_id is None:
         # 查本人同类型未删除且从未发消息的空会话，最新一条复用
         empty_result = await session.execute(
             select(Conversation)
@@ -1074,6 +1079,8 @@ async def create_conversation(
                 Conversation.kind == body.kind,
                 Conversation.deleted_at.is_(None),
                 Conversation.last_message_at.is_(None),
+                # 只复用普通空会话，不占用自动化执行会话
+                Conversation.automation_id.is_(None),
                 ~select(Message.id)
                 .where(
                     Message.conversation_id == Conversation.id,
@@ -1108,7 +1115,7 @@ async def create_conversation(
         model_id=None,
         generating_message_id=None,
         last_message_at=None,
-        automation_id=None,
+        automation_id=automation_id,
         created_at=now,
         updated_at=now,
         deleted_at=None,
@@ -2221,6 +2228,30 @@ async def send_message(
     )
     # 附件全不可分析时不调用模型假装看懂
     attachment_unparsed_only = bool(attachment_rows) and not has_analyzable
+    # 聊天创建定时任务：语义命中后结构化抽取校验创建，
+    # 回复确认或追问，不走普通生成；自动化执行会话内
+    # 不递归创建，指令像排期也只按本次执行处理
+    automation_reply = ""
+    if decision.automation_create:
+        if conversation.automation_id is not None:
+            automation_reply = (
+                "这是定时任务的执行会话，本次只执行已设定的指令，"
+                "不会再创建新的定时任务。如需新建，请在普通聊天里说明"
+                "或去自动化页手动新建。"
+            )
+        elif attachment_rows:
+            automation_reply = (
+                "这条消息带了附件，我先不创建定时任务，避免把附件内容"
+                "误当排期指令。请去掉附件后重新说明排期，或去自动化页手动新建。"
+            )
+        else:
+            # 延迟导入自动化域，避免与执行调聊天循环引用；
+            # 创建与本轮问答同一事务提交，超上限明示不乱建
+            from app.modules.automation.service import handle_chat_create
+
+            automation_reply = await handle_chat_create(
+                session, user, body.content, body.modelId, platform, ip
+            )
     # 当前时间与新消息标识
     now = _now()
     user_message_id = _new_id("msg")
@@ -2273,7 +2304,10 @@ async def send_message(
     will_call_model = decision.action == "model" and not attachment_unparsed_only
     # 未调用模型时回答正文：待确认提示或未开通说明或附件未解析说明
     unavailable_content = ""
-    if decision.action == "waiting_confirmation":
+    if automation_reply:
+        # 自动化创建确认或追问即为本轮回答正文
+        unavailable_content = automation_reply
+    elif decision.action == "waiting_confirmation":
         unavailable_content = (
             (decision.confirmation or {}).get("prompt") or decision.notice
         )
@@ -2383,7 +2417,14 @@ async def send_message(
         )
     # 任务会话同步完成写完成提醒，与本轮问答同一事务提交；
     # 等待确认未终态不提醒，普通聊天不打扰（通知域判定）
-    if not will_call_model and decision.action != "waiting_confirmation":
+    if (
+        not will_call_model
+        and decision.action != "waiting_confirmation"
+        and conversation.automation_id is None
+        and not getattr(decision, "automation_create", False)
+    ):
+        # 自动化会话只发 automation_done/failed 一条，
+        # 聊天创建确认不发 task 通知，避免重复打扰
         add_task_terminal_notification(
             session, user.id, conversation.kind, conversation.id,
             conversation.title, "completed", platform,
@@ -2418,6 +2459,52 @@ async def send_message(
         assistantMessage=await _message_out_full(session, assistant_message),
         assistantMessageId=assistant_message_id,
     )
+
+
+async def wait_message_terminal(
+    # 回答消息标识
+    message_id: str,
+    # 最长等待秒数，自动化执行超时口径传入
+    timeout_seconds: int,
+) -> dict:
+    """等待回答进入终态，供自动化执行收结果。
+
+    入参：message_id 回答标识、timeout_seconds 超时秒数。
+    返回值：字典含 status 终态、content 全文、errorMessage
+    失败原因、confirmation 待确认内容（非空表示需人工
+    确认不是交付）。超时抛 TimeoutError，调用方按执行
+    失败重试口径处理；生成本身不因等待超时被取消。
+    """
+    # 截止时刻单调时钟
+    deadline = asyncio.get_event_loop().time() + max(1, timeout_seconds)
+    while True:
+        # 独立短事务读回答最新状态
+        async with async_session_factory() as session:
+            message = (
+                await session.execute(
+                    select(Message).where(Message.id == message_id)
+                )
+            ).scalar_one_or_none()
+        # 回答不存在属数据异常，按失败返回不无限等
+        if message is None:
+            return {
+                "status": "failed", "content": "",
+                "errorMessage": "执行结果会话异常，请稍后重试。",
+                "confirmation": None,
+            }
+        # 非生成中即终态或待确认完成态
+        if message.status != "generating":
+            return {
+                "status": message.status,
+                "content": message.content or "",
+                "errorMessage": message.error_message,
+                "confirmation": message.confirmation,
+            }
+        # 超时抛错，生成任务继续不取消
+        if asyncio.get_event_loop().time() >= deadline:
+            raise TimeoutError("等待执行结果超时")
+        # 短轮询等终态，间隔 2 秒数据库压力可控
+        await asyncio.sleep(2)
 
 
 async def _emit_event(
@@ -2661,7 +2748,9 @@ async def _finalize_generation(
         # 任务会话终态写完成/失败提醒，与终态同一事务提交；
         # 用户停止不提醒、普通聊天不打扰（通知域判定），
         # 终态条件更新保证只落一次，不会重复通知
-        if conversation is not None:
+        if conversation is not None and conversation.automation_id is None:
+            # 自动化执行会话抑制 task 通知，自动化域终态
+            # 只发 automation_done/failed 一条防重复
             add_task_terminal_notification(
                 session, context["userId"], conversation.kind,
                 conversation_id, conversation.title, status, platform,
@@ -4171,7 +4260,14 @@ async def regenerate_message(
         )
     # 任务会话同步完成写完成提醒，与本轮问答同一事务提交；
     # 等待确认未终态不提醒，普通聊天不打扰（通知域判定）
-    if not will_call_model and decision.action != "waiting_confirmation":
+    if (
+        not will_call_model
+        and decision.action != "waiting_confirmation"
+        and conversation.automation_id is None
+        and not getattr(decision, "automation_create", False)
+    ):
+        # 自动化会话只发 automation_done/failed 一条，
+        # 聊天创建确认不发 task 通知，避免重复打扰
         add_task_terminal_notification(
             session, user.id, conversation.kind, conversation.id,
             conversation.title, "completed", platform,
@@ -4456,7 +4552,14 @@ async def edit_message(
         )
     # 任务会话同步完成写完成提醒，与本轮问答同一事务提交；
     # 等待确认未终态不提醒，普通聊天不打扰（通知域判定）
-    if not will_call_model and decision.action != "waiting_confirmation":
+    if (
+        not will_call_model
+        and decision.action != "waiting_confirmation"
+        and conversation.automation_id is None
+        and not getattr(decision, "automation_create", False)
+    ):
+        # 自动化会话只发 automation_done/failed 一条，
+        # 聊天创建确认不发 task 通知，避免重复打扰
         add_task_terminal_notification(
             session, user.id, conversation.kind, conversation.id,
             conversation.title, "completed", platform,

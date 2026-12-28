@@ -30,6 +30,11 @@ LABEL_THRESHOLDS: dict[str, float] = {
     "negated_tool": 0.46,
     "negated_web": 0.46,
     "negated_knowledge": 0.46,
+    # 聊天创建定时任务：通用排期表达，命中后结构化抽取
+    # 再校验创建，不确定追问不乱建，阈值偏保守防误建
+    "automation_create": 0.50,
+    # 否定创建定时任务：只问做法或明确不要建，抑制创建
+    "negated_automation": 0.46,
 }
 
 def select_labels(

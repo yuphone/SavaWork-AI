@@ -44,6 +44,8 @@ from app.core.security import validate_encryption_key
 from app.modules.admin.router import router as admin_router
 from app.modules.auth.router import router as auth_router
 from app.modules.automation.router import router as automation_router
+# 自动化业务层：定时任务调度巡检后台 worker
+from app.modules.automation import service as automation_service
 from app.modules.chat.router import router as chat_router
 # 聊天域语音健康探活：asr 项状态
 from app.modules.chat import voice as chat_voice
@@ -136,6 +138,19 @@ async def lifespan(
         asyncio.create_task(notifications_service.run_grant_expiry_loop())
     )
     logger.info("授权到期巡检 worker 已启动")
+    if settings.automation_worker_enabled:
+        # 自动化巡检：启动先恢复存量到期与中断记录，之后按
+        # 配置间隔捞到期执行；多实例只开一台，立即运行不受影响
+        tasks.append(
+            asyncio.create_task(automation_service.run_patrol_loop())
+        )
+        logger.info(
+            "自动化调度巡检 worker 已启动 interval=%ss",
+            settings.automation_patrol_interval_seconds,
+        )
+    else:
+        # 开关关闭明示日志，定时任务到期不执行、立即运行可用
+        logger.info("自动化调度巡检 worker 未启用（AUTOMATION_WORKER_ENABLED=false）")
     try:
         # 应用运行期间挂起
         yield

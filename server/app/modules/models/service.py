@@ -2143,6 +2143,7 @@ def _to_admin_settings_out(
             allowPersonalPlugins=True,
             allowPersonalModels=True,
             lowScoreThreshold=6,
+            automationLimitPerUser=20,
         )
     # 有记录按列值转布尔与整数
     return AdminSettingsOut(
@@ -2152,6 +2153,13 @@ def _to_admin_settings_out(
         allowPersonalPlugins=bool(row.allow_personal_plugin),
         allowPersonalModels=bool(row.allow_personal_model),
         lowScoreThreshold=row.low_score_threshold,
+        # 上限脏数据回落默认 20，与自动化域同一口径
+        automationLimitPerUser=(
+            row.automation_limit_per_user
+            if isinstance(row.automation_limit_per_user, int)
+            and 1 <= row.automation_limit_per_user <= 1000
+            else 20
+        ),
     )
 
 
@@ -2234,6 +2242,7 @@ async def update_admin_settings(
             allow_personal_plugin=1,
             allow_personal_model=1,
             low_score_threshold=6,
+            automation_limit_per_user=20,
             extra=None,
             created_at=now,
             updated_at=now,
@@ -2255,6 +2264,9 @@ async def update_admin_settings(
         row.allow_personal_model = 1 if body.allowPersonalModels else 0
     if "lowScoreThreshold" in fields and body.lowScoreThreshold is not None:
         row.low_score_threshold = body.lowScoreThreshold
+    if "automationLimitPerUser" in fields and body.automationLimitPerUser is not None:
+        # 每人定时任务上限立即生效：调低存量保留只拦新建
+        row.automation_limit_per_user = body.automationLimitPerUser
     # 修改后出参，与修改前逐字段比对出真实变更
     after = _to_admin_settings_out(row)
     # 变更明细：字段名到新旧值，开关阈值企业名称均非敏感
@@ -2262,6 +2274,7 @@ async def update_admin_settings(
     for field_name in (
         "companyName", "allowSelfRegister", "allowPublicShare",
         "allowPersonalPlugins", "allowPersonalModels", "lowScoreThreshold",
+        "automationLimitPerUser",
     ):
         # 旧值与新值
         old_value = getattr(before, field_name)

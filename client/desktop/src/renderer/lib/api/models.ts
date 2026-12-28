@@ -172,6 +172,11 @@ export interface AdminSettings {
   allowPersonalModels?: boolean
   /** 低分阈值，1–10 整数，默认 6；评分低于此值进复盘清单，随管理统计功能生效。 */
   lowScoreThreshold?: number
+  /**
+   * 每人定时任务上限，默认 20；管理员在企业设置里调整，
+   * 保存后立即生效，员工新建定时任务超过上限时服务端拒绝。
+   */
+  automationLimitPerUser?: number
 }
 
 /**
@@ -271,7 +276,9 @@ export async function updateAdminModel(
  * @throws ApiError：409 该模型是当前默认模型、404 模型不存在、403 非管理员。
  */
 export async function deleteAdminModel(modelId: string): Promise<void> {
-  await apiFetch<void>(`/admin/models/${encodeURIComponent(modelId)}`, { method: 'DELETE' })
+  await apiFetch<void>(`/admin/models/${encodeURIComponent(modelId)}`, {
+    method: 'DELETE',
+  })
 }
 
 /**

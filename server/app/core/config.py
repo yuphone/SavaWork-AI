@@ -287,6 +287,21 @@ class Settings(BaseSettings):
     # 已创建的公开链接不受开关影响、仍可查看与撤销
     share_public_enabled: bool = False
 
+    # 是否启用自动化调度巡检 worker：到期捞取、重试与中断
+    # 恢复；多实例部署只开一台，立即运行不受此开关影响
+    automation_worker_enabled: bool = True
+    # 自动化巡检间隔秒数，默认 30 秒，到期最迟约半分钟触发
+    automation_patrol_interval_seconds: int = 30
+    # 单轮巡检最多领取到期任务数，防积压一轮打满
+    automation_patrol_batch_size: int = 20
+    # 同时执行定时任务数上限，防多任务同时打满模型服务
+    automation_max_concurrency: int = 2
+    # 单次执行超时与租约秒数：等回答终态上限，租约过期
+    # 判定进程已死可恢复重试，默认 30 分钟
+    automation_run_timeout_seconds: int = 1800
+    # 执行失败自动重试一次前的延迟秒数，默认 60 秒
+    automation_retry_delay_seconds: int = 60
+
     # SMTP 服务器地址，验证码邮件发送；为空表示未配置邮件，发送走占位日志
     smtp_host: str = ""
     # SMTP 端口：465 带 SSL、25 不带 SSL

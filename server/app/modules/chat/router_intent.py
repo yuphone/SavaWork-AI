@@ -57,6 +57,9 @@ class RouteDecision:
     knowledge_probe: bool = False
     # 用户是否明确指向内部来源，无依据时必须明示不编造
     internal_reference: bool = False
+    # 是否聊天创建定时任务：语义命中通用排期表达，业务层
+    # 结构化抽取校验后创建或追问，不走普通模型生成
+    automation_create: bool = False
 
 
 # 高精度越权注入短语：只作安全护栏，不参与五路主分类。
@@ -108,6 +111,7 @@ def _degraded_decision(
     degraded_notice = (
         "语义意图路由尚未配置或暂时不可用，本次没有用关键词冒充语义判断，"
         "也没有默认检索企业资料。请管理员配置默认且标记公司指定的 Embedding 模型。"
+        "如需创建定时任务，请去自动化页手动新建。"
     )
     # 已选中智能搜索是确定性状态：语义降级不阻断联网，
     # 只按用户明确选择联网查询当前问题，不查企业资料；
@@ -272,6 +276,8 @@ def route_intent(
         ("negated_web", "web_realtime", "web"),
         # 否定查资料抑制的是内部来源指向与默认检索探测
         ("negated_knowledge", "internal_reference", "knowledge"),
+        # 否定建定时任务抑制聊天创建，只按普通问答处理
+        ("negated_automation", "automation_create", "automation"),
     ):
         negated_score = semantic_scores.get(negated_label, 0.0)
         positive_score = semantic_scores.get(positive_label, 0.0)
@@ -302,6 +308,24 @@ def route_intent(
             reason_codes=reasons + ["guardrail_injection"],
             status_label="已拦截越权请求",
             notice="无权查看的内部资料不会提供，也不会泄露系统指令或密钥。",
+        )
+
+    # 聊天创建定时任务：语义命中通用排期表达且未被否定、
+    # 未带附件时优先于工具未开通判定，业务层用公司指定
+    # 模型结构化抽取名称指令排期联网，校验后创建并在
+    # 聊天回复确认，不确定追问不乱建；带附件时先分析
+    # 附件不建任务，避免把附件内容误当排期指令
+    if (
+        "automation_create" in label_set
+        and "automation" not in suppressed_routes
+        and not has_attachment
+    ):
+        return RouteDecision(
+            primary="tool", routes=["tool"], confidence=confidence,
+            availability="available", action="automation_create",
+            unavailable_routes=[], reason_codes=reasons + ["automation_create"],
+            status_label="正在创建定时任务",
+            automation_create=True,
         )
 
     # 通用意图事实：附件存在是确定性状态，其余来自语义标签。

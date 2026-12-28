@@ -700,6 +700,12 @@ components:
           minimum: 1
           maximum: 10
           default: 6
+        # 每人定时任务上限，默认 20，管理员可调 1 到 1000；启用与暂停都计数、删除释放，调低后存量保留只拦新建，超限返回 400 明示。
+        automationLimitPerUser:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 20
     # 公开企业设置：未登录可读，只含企业名称与自注册开关两字段。
     PublicSettings:
       type: object

@@ -2361,7 +2361,7 @@ async function adminModelAction(command: string, model: ModelEntry): Promise<voi
   }
 }
 
-// —— 企业设置子页面（真实接口）：企业名称、四开关、低分阈值，保存记审计 ——
+// —— 企业设置子页面（真实接口）：企业名称、四开关、低分阈值、每人定时任务上限，保存记审计 ——
 // 企业设置常驻错误文案：加载/保存失败显示服务端 message，成功后清除；为空不显示。
 const entSettingsError = ref('')
 // 企业设置加载进行中标记：加载时表单上方显示占位文案。
@@ -2380,6 +2380,8 @@ const entAllowPersonalPlugins = ref(true)
 const entAllowPersonalModels = ref(true)
 // 企业设置表单：低分阈值，1–10 整数。
 const entLowScoreThreshold = ref(6)
+// 企业设置表单：每人定时任务上限，1–1000 整数，默认 20（保存后立即生效）。
+const entAutomationLimitPerUser = ref(20)
 // 企业设置最近加载/保存的表单快照（JSON）：与当前表单比对判断未保存改动，切语言重拉不覆盖。
 const entSettingsSnapshot = ref('')
 
@@ -2395,6 +2397,7 @@ function entSettingsFormSnapshot(): string {
     allowPersonalPlugins: entAllowPersonalPlugins.value,
     allowPersonalModels: entAllowPersonalModels.value,
     lowScoreThreshold: entLowScoreThreshold.value,
+    automationLimitPerUser: entAutomationLimitPerUser.value,
   })
 }
 
@@ -2422,6 +2425,7 @@ async function loadEntSettings(force = false): Promise<void> {
     entAllowPersonalPlugins.value = settings.allowPersonalPlugins ?? true
     entAllowPersonalModels.value = settings.allowPersonalModels ?? true
     entLowScoreThreshold.value = settings.lowScoreThreshold ?? 6
+    entAutomationLimitPerUser.value = settings.automationLimitPerUser ?? 20
     entSettingsSnapshot.value = entSettingsFormSnapshot()
     entSettingsError.value = ''
   } catch (err) {
@@ -2439,6 +2443,15 @@ async function loadEntSettings(force = false): Promise<void> {
  */
 async function saveEntSettings(): Promise<void> {
   if (entSettingsSaving.value) return
+  // 每人定时任务上限先本地校验 1–1000 整数，不合法常驻错误条提示、不发请求
+  if (
+    !Number.isInteger(entAutomationLimitPerUser.value) ||
+    entAutomationLimitPerUser.value < 1 ||
+    entAutomationLimitPerUser.value > 1000
+  ) {
+    entSettingsError.value = t('admin.entSettings.automationLimitPerUserInvalid')
+    return
+  }
   entSettingsSaving.value = true
   try {
     // settings：保存后的企业设置，以服务端返回为准回填
@@ -2449,6 +2462,7 @@ async function saveEntSettings(): Promise<void> {
       allowPersonalPlugins: entAllowPersonalPlugins.value,
       allowPersonalModels: entAllowPersonalModels.value,
       lowScoreThreshold: entLowScoreThreshold.value,
+      automationLimitPerUser: entAutomationLimitPerUser.value,
     })
     entCompanyName.value = settings.companyName ?? ''
     entAllowSelfRegister.value = settings.allowSelfRegister ?? true
@@ -2456,6 +2470,7 @@ async function saveEntSettings(): Promise<void> {
     entAllowPersonalPlugins.value = settings.allowPersonalPlugins ?? true
     entAllowPersonalModels.value = settings.allowPersonalModels ?? true
     entLowScoreThreshold.value = settings.lowScoreThreshold ?? 6
+    entAutomationLimitPerUser.value = settings.automationLimitPerUser ?? 20
     entSettingsSnapshot.value = entSettingsFormSnapshot()
     entSettingsError.value = ''
     demo.toast(t('admin.entSettings.saved'))
@@ -3015,7 +3030,7 @@ async function saveEntSettings(): Promise<void> {
     </table>
   </section>
 
-  <!-- 企业设置（真实接口）：企业名称、四开关、低分阈值，保存提示立即生效项 -->
+  <!-- 企业设置（真实接口）：企业名称、四开关、低分阈值、每人定时任务上限，保存提示立即生效项 -->
   <section v-else-if="sec === 'entSettings'" class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.entSettings.title') }}</h2>
@@ -3107,6 +3122,26 @@ async function saveEntSettings(): Promise<void> {
         <select v-model.number="entLowScoreThreshold" style="width: 120px">
           <option v-for="n in 10" :key="n" :value="n">{{ n }}</option>
         </select>
+      </div>
+      <div class="entRow">
+        <span>
+          {{ t('admin.entSettings.automationLimitPerUser') }}
+          <span class="badgeOn" style="margin-left: 6px">{{
+            t('admin.entSettings.effectiveNow')
+          }}</span>
+          <span class="muted entDesc">{{
+            t('admin.entSettings.automationLimitPerUserDesc')
+          }}</span>
+        </span>
+        <input
+          v-model.number="entAutomationLimitPerUser"
+          type="number"
+          min="1"
+          max="1000"
+          step="1"
+          style="width: 120px"
+          :aria-label="t('admin.entSettings.automationLimitPerUser')"
+        >
       </div>
       <p style="margin-top: 18px">
         <button class="primary" :disabled="entSettingsSaving" @click="saveEntSettings">
@@ -4536,6 +4571,17 @@ async function saveEntSettings(): Promise<void> {
     font-size: 12px;
     line-height: 1.5;
     margin-top: 3px;
+  }
+  // 数字输入（每人定时任务上限）：与全局文本输入同一边框圆角口径
+  input[type='number'] {
+    font-size: 14px;
+    color: var(--sw-text);
+    border: 1px solid var(--sw-border-strong);
+    border-radius: 10px;
+    padding: 8px 14px;
+    line-height: 1;
+    height: 36px;
+    background: #fff;
   }
 }
 .msg {

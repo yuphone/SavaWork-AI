@@ -69,7 +69,7 @@ GRAPH_ENABLED=true
 | --- | --- |
 | 容器反复重启 permission denied | `chmod -R 777 /data/neo4j` 后重起 |
 | 主服务 neo4j unavailable | 查 WireGuard ping 10.66.0.2、7687 监听、.env 密码一致 |
-| 抽取一直 pending | 查公司指定大模型已登记启用、健康 neo4j ok |
+| 抽取一直 pending | 看主服务日志「图抽取跳过」原因：无公司指定对话模型 / Neo4j 不可达 uri / GRAPH_ENABLED 未启用；uri 应为 bolt://10.66.0.2:7687 不是 127.0.0.1，密码含 # 须加引号写 .env |
 | 回答明示图路未生效 | Neo4j 不可达透明降级，按上行排查 |
 
 停服不要删 `/data/neo4j` 数据目录；图谱可由 MySQL 全量重抽重建，不丢原始资料。Community 版 GPLv3，正式分发前逐条核对许可证义务。

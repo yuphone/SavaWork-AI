@@ -2793,7 +2793,12 @@ async def neo4j_health() -> bool:
             asyncio.to_thread(_check),
             timeout=settings.graph_query_timeout_seconds + 1,
         )
-    except Exception:
+    except Exception as exc:
+        # 只记异常类型与地址不记密码，区分连不上/鉴权失败/超时
+        logger.warning(
+            "Neo4j 健康检查失败 uri=%s type=%s",
+            settings.neo4j_uri, type(exc).__name__,
+        )
         return False
 
 
@@ -3122,9 +3127,14 @@ async def process_graph_batch(
     迟到结果丢弃。
     """
     if not settings.graph_enabled:
+        logger.warning("图抽取跳过：GRAPH_ENABLED 未启用")
         return {"done": 0, "failed": 0, "skipped": 0}
     model = await pick_company_model(session, "chat")
-    if model is None or not await neo4j_health():
+    if model is None:
+        logger.warning("图抽取跳过：无公司指定对话模型")
+        return {"done": 0, "failed": 0, "skipped": 1}
+    if not await neo4j_health():
+        logger.warning("图抽取跳过：Neo4j 不可达 uri=%s", settings.neo4j_uri)
         return {"done": 0, "failed": 0, "skipped": 1}
     result = await session.execute(
         select(DocumentElement)
@@ -3140,6 +3150,7 @@ async def process_graph_batch(
         .limit(max(1, settings.graph_extract_batch_size))
     )
     elements = list(result.scalars().all())
+    logger.info("图抽取本批元素数=%s model=%s", len(elements), model.model_name)
     done_count = 0
     failed_count = 0
     for element in elements:
@@ -3181,6 +3192,7 @@ async def process_graph_batch(
     for document_id in {element.document_id for element in elements}:
         await _refresh_graph_counts(session, document_id)
     await session.commit()
+    logger.info("图抽取本批完成 done=%s failed=%s", done_count, failed_count)
     return {"done": done_count, "failed": failed_count, "skipped": 0}
 
 

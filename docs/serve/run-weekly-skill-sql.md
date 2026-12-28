@@ -40,3 +40,23 @@ cd ~/savawork/server && uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 2. 给真实内容：新发“用周报生成技能帮我写周报：本周
    完成了登录页联调，支付接口还在排查，下周做对账”。
    预期周报只写这三件事，不额外编造项目与数字。
+
+## 五、不重复追问增量（016）
+
+2026-12-28 实测：用户在追问后已补充具体工作内容，技能
+仍重复追问、没有按四部分模板成文。016 把技能正文升级
+到 1.0.2，编排层系统规则同步加“已提供具体事项必须直接
+成文、缺失标【待确认】、不得重复追问”。腾讯云执行：
+
+```bash
+cd ~/savawork && git pull
+mysqldump -u savawork -p --no-tablespaces savawork plugins > backup-before-016.sql
+mysql -u savawork -p savawork < docs/sql/016_weekly_skill_no_repeat_ask.sql
+cd ~/savawork/server && uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+SQL 输出应返回一行：周报生成、版本 1.0.2、
+`no_repeat_ask_ok` 为 1。重启主服务前先停旧进程。
+桌面端新开聊天测两轮：先调用周报技能，再补充具体工作
+内容。预期第二轮状态“正在执行任务”，直接按本周完成／
+进行中与风险／下周计划／需要支持四部分成文，不重复追问。

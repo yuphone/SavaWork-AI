@@ -452,10 +452,14 @@ export async function localNetworkRequest(
     // current：当前请求 URL，重定向时逐跳替换并复核
     let current = url
     for (let hop = 0; hop <= 3; hop++) {
+      // requestBody：仅首跳 POST 且请求体为文本时才有值；无请求体时不传 body 字段，
+      // 满足 exactOptionalPropertyTypes 下可选字段不许显式赋 undefined 的严格类型要求
+      const requestBody =
+        hop === 0 && method === 'POST' && typeof req.body === 'string' ? req.body : undefined
       const res = await fetch(current, {
         method: hop === 0 ? method : 'GET',
         headers,
-        body: hop === 0 && method === 'POST' && typeof req.body === 'string' ? req.body : undefined,
+        ...(requestBody !== undefined ? { body: requestBody } : {}),
         redirect: 'manual',
         signal: AbortSignal.timeout(LOCAL_NETWORK_TIMEOUT_MS),
       })

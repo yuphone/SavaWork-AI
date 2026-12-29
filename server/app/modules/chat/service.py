@@ -20,6 +20,8 @@ import base64
 import json
 # logging：生成失败日志只记标识与错误码
 import logging
+# 正则：未找到回答剥引用编号
+import re
 # uuid：不透明字符串 ID 生成
 import uuid
 # datetime/timedelta/timezone：UTC 时间与过期计算
@@ -3976,6 +3978,14 @@ async def _run_generation(
         # 回答只引用其中几条（或明示未找到依据一条未引）
         # 时出处随之收窄，不挂一堆未用资料冒充依据；
         # 路线与历史判权由 knowledgeUsed 标记保持不变
+        # 回答开头明示未找到/无依据：剥掉引用编号并清出处，
+        # 不挂无关资料冒充依据（报销问题曾挂 10 份 PLC 手册）
+        if context.get("knowledgeHits") and re.search(
+            r"未找到|没有找到|未查到|无足够依据|没有.{0,10}相关内容",
+            final_content[:200],
+        ):
+            final_content = re.sub(r"\[\d+\]", "", final_content)
+            context["knowledgeHits"] = []
         if context.get("knowledgeHits"):
             # 强证据回答必须带引用：小模型漏标编号时按句
             # 匹配证据兜底补齐，否则出处收窄为空不显示，

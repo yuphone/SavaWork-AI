@@ -3988,11 +3988,18 @@ def retrieval_diagnostics(
     return diagnostics
 
 
-# 单文档候选配额：融合候选进预过滤/精排前，同一资料最
-# 多保留 8 条。财务、行政等模板化资料彼此高度相似，一份
-# 资料的多个片段曾挤满候选池，目标资料根本进不了精排；
-# 配额保证候选池至少容纳多份资料，由精排分数再裁决。
-# 领域无关：只按 documentId 计数，不看资料主题
+# 单文档候选配额：融合候选进预过滤/精排前，第一轮同一
+# 资料至多保留 8 条。财务、行政等模板化资料彼此高度相
+# 似，一份资料的多个片段曾挤满候选池，目标资料根本进
+# 不了精排；配额保证候选池先容纳多份资料，由精排分数
+# 再裁决。第一轮后总池未满时按原序回填同资料候选（见
+# apply_document_quota 的 backfill）：手册类资料集中在少
+# 数文档时旧口径候选池被单文档上限砍到总上限的零头
+# （测评 2026-12-30 技术题 quotaCount 9~38、总上限 60，
+# 财务/行政多文档则满 60），答案片段排在同资料第 9 条
+# 之后即被配额丢弃、根本进不了预过滤与精排整题拒答。
+# 回填只补满既定总上限、不突破精排预算。领域无关：只
+# 按 documentId 计数，不看资料主题
 CANDIDATE_PER_DOCUMENT_LIMIT = 8
 # 单文档最终配额：进上下文的命中同一资料最多 4 条（最
 # 终上限默认 8 条的一半）。防一份沾边资料的多个片段占
@@ -4014,6 +4021,11 @@ def apply_document_quota(
     per_document_limit: int,
     # 用户问题原文，多强实体时做实体覆盖优先（可选）
     query: str = "",
+    # 是否回填：第一轮单文档配额后总池未满时，按原序
+    # 放宽单文档上限补满总上限。候选池阶段开启（保多
+    # 样性的同时不浪费精排预算），最终命中阶段关闭
+    # （单文档条数上限是上下文防挤满的硬口径，不回填）
+    backfill: bool = False,
 ) -> list[dict]:
     """按单文档配额截取已排序候选，保持原相对顺序。
 
@@ -4032,7 +4044,13 @@ def apply_document_quota(
     （如继电器输出表）会被另一型号表与通用表挤出候选
     池/最终命中，回答只剩一半实体。覆盖只换入选顺序、
     不放宽配额与证据门槛，入选后仍按原相对顺序返回。
-    只认实体形态，不看主题，领域无关。
+    backfill 为 True 时第一轮配额后总池未满则按原序
+    回填：单文档上限只保证多份资料先入选，不再把集
+    中在少数资料的候选池砍到总上限的零头（手册类问
+    题答案片段常排同资料第 9 条之后）；回填不突破总
+    上限，多样性保底顺序不变。最终命中调用不开启，
+    上下文单文档硬上限口径不变。只认实体形态与资料
+    标识，不看主题，领域无关。
     """
     # 总上限非正直接返回空，调用方配置错误时不猜
     if total_limit <= 0:
@@ -4046,8 +4064,17 @@ def apply_document_quota(
     def _try_keep(
         # 候选下标
         index: int,
+        # 是否放宽单文档上限（回填轮为 True，总上限
+        # 仍硬性把关，多样性保底已在第一轮完成）
+        relax_per_document: bool = False,
     ) -> bool:
-        """配额允许时选入该候选，返回是否选入。"""
+        """配额允许时选入该候选，返回是否选入。
+
+        入参：index 候选下标、relax_per_document 回填
+        轮放宽单文档上限标记。返回值：是否选入。已选
+        或总池已满恒不选；非回填轮同一资料达到单文档
+        上限不选，回填轮只受总上限约束。
+        """
         if index in kept_indexes or len(kept_indexes) >= total_limit:
             return False
         item = items[index]
@@ -4055,7 +4082,11 @@ def apply_document_quota(
         document_id = str(
             item.get("documentId") or item.get("elementId") or ""
         )
-        if document_id and counts.get(document_id, 0) >= per_doc:
+        if (
+            document_id
+            and not relax_per_document
+            and counts.get(document_id, 0) >= per_doc
+        ):
             return False
         if document_id:
             counts[document_id] = counts.get(document_id, 0) + 1
@@ -4141,11 +4172,24 @@ def apply_document_quota(
                     kept_for_entity += 1
                 elif index in kept_indexes:
                     kept_for_entity += 1
-    # 按原序填满剩余配额
+    # 按原序填满剩余配额（第一轮：单文档上限把关，
+    # 多份资料先各占保底名额，防一份资料挤满候选池）
     for index in range(len(items)):
         if len(kept_indexes) >= total_limit:
             break
         _try_keep(index)
+    # 回填轮（仅候选池阶段开启）：第一轮后总池仍未
+    # 满，说明候选集中在少数资料，单文档上限已完成
+    # 多样性保底；再按原序放宽单文档上限补满总上限，
+    # 同资料排在上限之后的答案片段仍进预过滤与精排
+    # 裁决，不被配额直接丢弃。总上限不突破，精排预
+    # 算与多文档问题同口径；最终命中不开启此轮，上
+    # 下文单文档硬上限不变
+    if backfill and len(kept_indexes) < total_limit:
+        for index in range(len(items)):
+            if len(kept_indexes) >= total_limit:
+                break
+            _try_keep(index, relax_per_document=True)
     # 按原相对顺序返回，排序口径不被覆盖优先打乱
     return [
         item for index, item in enumerate(items)
@@ -6692,15 +6736,21 @@ async def search_knowledge(
     # 名次靠后被模板相似资料挤出候选池；无字面信号时
     # 退化为原融合序，literalScore 随候选下传复用
     candidates = sort_candidates_for_quota(candidates, query)
-    # 单文档候选配额：同一资料最多 8 条进预过滤/精排，
-    # 总数收回候选上限，保证多份资料都有机会被精排裁决；
-    # 多强实体问题先做实体覆盖，并列型号各自规格表不被
-    # 同资料其它片段挤出候选池（见 apply_document_quota）
+    # 单文档候选配额：第一轮同一资料至多 8 条进预过
+    # 滤/精排，总数收回候选上限，保证多份资料都有机
+    # 会被精排裁决；多强实体问题先做实体覆盖，并列型
+    # 号各自规格表不被同资料其它片段挤出候选池。候选
+    # 集中在少数手册时第一轮后总池远未满（测评技术题
+    # quotaCount 9~38/60），开启回填按原序补满总上限，
+    # 答案片段不因同资料排名在 8 条之后被配额丢弃；
+    # 是否作证据仍由预过滤、精排与证据门槛裁决
+    # （见 apply_document_quota）
     candidates = apply_document_quota(
         candidates,
         settings.retrieval_candidate_top_k,
         CANDIDATE_PER_DOCUMENT_LIMIT,
         query=query,
+        backfill=True,
     )
     # 配额后条数，诊断区分配额挤出与预过滤拦截
     quota_count = len(candidates)

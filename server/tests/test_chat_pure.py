@@ -971,6 +971,10 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_missing_identifier_ranges",
             "_missing_salient_numeric_claims",
             "_deterministic_completion_suffix",
+            # 抽取兜底、抽取行过滤与耗时预算助手
+            "_extractive_evidence_answer",
+            "_filter_extractive_lines",
+            "_should_skip_optional_regeneration",
             # 检索诊断下发清洗助手
             "_public_retrieval_diagnostics",
             # 完整性/骨架判定依赖的实质行与模式常量
@@ -1238,12 +1242,14 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "AB12宽度为90mm，重量为2kg，功率为30W，说明完整。",
             ["AB12宽度90mm。"],
         ), [])
-        # 子问题拆分逐项清单
+        # 子问题拆分逐项清单：顿号并列实体含各时逐
+        # 项拆开，漏答某个实体才能报缺口（tech02）
         self.assertEqual(
             self.ns["_split_subquestions"](
                 "输入、输出继电器各多少点？系统最大合计多少点？"
             ),
-            ["输入、输出继电器各多少点", "系统最大合计多少点"],
+            ["输入", "输出继电器各多少点",
+             "系统最大合计多少点"],
         )
 
     def test_wrong_fragment_values_blocked(self) -> None:
@@ -1286,16 +1292,18 @@ class KnowledgeClaimTableTest(unittest.TestCase):
 
     def test_generation_wiring_uses_expanded_and_regen(self) -> None:
         """生成流程接线：展开校验、错配合并、骨架重生成。"""
-        # 合并校验六处调用加定义共七次出现：首答、重答、
-        # 挽救复核、重生成、重生成挽救复核、完整性重答
+        # 合并校验十处调用加定义共十一次出现：首答、
+        # 重答、挽救复核、强证据抽取兜底、挽救后抽取
+        # 兜底、重生成、重生成挽救复核、完整性重答、
+        # 常开补齐复核、抽取补齐复核
         self.assertEqual(
             self.service_text.count("_knowledge_claim_invalids("),
-            7,
+            11,
         )
         # 挽救走展开证据且骨架挽救不直接交付
         self.assertIn(
             "salvage_grounded_answer(\n"
-            "                        final_content, "
+            "                            final_content, "
             "expanded_evidence,",
             self.service_text,
         )
@@ -1306,7 +1314,7 @@ class KnowledgeClaimTableTest(unittest.TestCase):
         # 挽救句复核归属且省略说明单独成行，来源不清空
         self.assertIn("salvaged_invalid", self.service_text)
         self.assertIn(
-            "\\n（部分内容因企业资料中无足够",
+            '"\\n" + _PARTIAL_ANSWER_NOTE',
             self.service_text,
         )
         # 开头拒答只判首句，完整性缺口触发重生成
@@ -1629,7 +1637,8 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
         )
         self.assertIn("24VDC", suffix)
         self.assertIn("50mA", suffix)
-        # 接线：定义加生成流程调用共两次出现
+        # 接线：定义加生成流程两处调用共三次出现，
+        # 缺口内补齐与缺口外常开补齐各一处
         service_text = (
             Path(__file__).resolve().parents[1]
             / "app/modules/chat/service.py"
@@ -1638,7 +1647,7 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
             service_text.count(
                 "_deterministic_completion_suffix("
             ),
-            2,
+            3,
         )
         # 完整回答无补齐后缀
         self.assertEqual(
@@ -1992,6 +2001,172 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
                 evidence,
             ),
             "",
+        )
+
+    def test_extractive_evidence_fallback(self) -> None:
+        """校验链失败抽取证据原句兜底，无依据不硬凑。
+
+        测评 46/60 八道技术题整题拒答：模型多轮重答
+        仍被校验拦截后整答放弃，证据确有答案也答成
+        不知道。抽取兜底只照抄与问题高重叠的证据原
+        句原行带引用编号，无高重叠片段返回空串保持
+        整答拒答；型号与指标为测试假数据，逻辑只看
+        关键词重叠与实体形态，领域无关。
+        """
+        # 抽取兜底函数
+        extract = self.ns["_extractive_evidence_answer"]
+        # 规格证据：所问数值在原句中，抽取照抄带引用
+        evidence = [
+            "设备手册\n第3页\n规格\n"
+            "AB12系列运算处理速度为0.065微秒，"
+            "应用指令219种498个。\n"
+            "输入继电器248点，输出继电器256点。",
+            "设备手册\n第4页\n接线\n"
+            "接线时每8点为一组公共端，不要短接。",
+        ]
+        answer = extract(
+            "AB12系列的运算处理速度是多少？"
+            "应用指令有多少种、多少个？",
+            evidence,
+        )
+        self.assertIn("0.065", answer)
+        self.assertIn("219种", answer)
+        self.assertIn("[1]", answer)
+        # 表格行抽取：驱动电源行数值照抄
+        table_answer = extract(
+            "AB12的驱动电源和占用点数是多少？",
+            ["AB12手册\n第5页\n| 项目 | 规格 |\n"
+             "| 驱动电源 | 24VDC，50mA |\n"
+             "| 占用点数 | 8个 |"],
+        )
+        self.assertIn("24VDC", table_answer)
+        self.assertIn("50mA", table_answer)
+        # 无依据问题不抽取沾边片段，保持整答拒答
+        self.assertEqual(
+            extract("我们公司产品售价是多少？", evidence),
+            "",
+        )
+        # 非数值漏项抽取补齐：复核对象原句照抄
+        completion = extract(
+            "对公转账支付前要复核什么，"
+            "审批通过后多久支付？",
+            ["财务流程\n第1页\n"
+             "对公转账支付前复核收款人信息与金额，"
+             "审批通过后2个工作日内支付。"],
+            exclude_text=(
+                "支付前由财务经理复核，"
+                "审批通过后2个工作日内支付。"
+            ),
+            max_lines=2,
+        )
+        self.assertIn("收款人信息", completion)
+        # 抽取行过滤：只去掉含拦截声明的行
+        filtered = self.ns["_filter_extractive_lines"](
+            "- 驱动电源24VDC[1]\n- 内部电源5VDC[1]",
+            ["AB12+5VDC"],
+        )
+        self.assertIn("24VDC", filtered)
+        self.assertNotIn("5VDC", filtered)
+        # 接线：定义加三处调用共四次出现，强证据仍
+        # 拒答、挽救失败、完整性补齐各一处
+        service_text = (
+            Path(__file__).resolve().parents[1]
+            / "app/modules/chat/service.py"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(
+            service_text.count(
+                "_extractive_evidence_answer("
+            ),
+            4,
+        )
+
+    def test_denied_long_sentence_enumeration(self) -> None:
+        """长否认句称无证书时两项清单仍报漏项并补齐。
+
+        测评 hr09：回答称文档中没有提及任何与容器
+        与监控相关的证书，否认词与类目词间隔超过旧
+        窗口，证书两项漏答无人报缺口。窗口放宽到同
+        句十六字后确证漏项，确定性补齐照抄两项。
+        """
+        # 问题、证据与长否认句回答
+        question = "某人有哪些容器与监控相关技能和证书？"
+        evidence = [
+            "技能：Docker、Kubernetes、Prometheus、Grafana",
+            "证书：RHCE、CKA",
+        ]
+        answer = (
+            "技能包括Docker、Kubernetes、Prometheus。"
+            "关于证书方面，文档中没有提及任何与容器"
+            "与监控相关的证书。"
+        )
+        missing = self.ns["_missing_enumeration_items"](
+            question, answer, evidence, min_covered=2,
+        )
+        self.assertIn("RHCE", missing)
+        self.assertIn("CKA", missing)
+        suffix = self.ns["_deterministic_completion_suffix"](
+            question, answer, evidence,
+        )
+        self.assertIn("RHCE", suffix)
+        self.assertIn("CKA", suffix)
+
+    def test_enumeration_speeds_and_chinese_duration(
+        self,
+    ) -> None:
+        """枚举同量纲多值与中文数词时限确定性补齐。
+
+        测评 tech14 只答两种传输速度：同行同量纲多
+        值旧口径按整列歧义整组拦截，补齐补不回漏
+        值；admin05 回答半日响应漏半个工作日，中文
+        数词不进数值抽取。枚举问题同句多值按选项清
+        单补齐，中文数词时限照抄证据原文补齐。
+        """
+        # 传输速度枚举漏值补齐
+        suffix = self.ns["_deterministic_completion_suffix"](
+            "AB12作为主站支持哪些传输速度？"
+            "最多连接多少站？",
+            "支持156kbps、625kbps，最多连接64站。",
+            ["AB12传输速度规格：156kbps 625kbps "
+             "2.5Mbps 5Mbps 10Mbps，最多连接64站。"],
+        )
+        self.assertIn("10Mbps", suffix)
+        # 中文数词时限漏答补齐
+        suffix = self.ns["_deterministic_completion_suffix"](
+            "行政工单申请提交时要说明哪些内容，"
+            "行政主管多久内受理？",
+            "要说明用途、时间和数量，"
+            "行政主管半日响应、当日办结。",
+            ["行政工单申请提交时要说明用途、时间和"
+             "数量，行政主管半个工作日内受理。"],
+        )
+        self.assertIn("半个工作日", suffix)
+
+    def test_optional_regeneration_time_budget(self) -> None:
+        """可选重生成耗时超预算跳过，防整题超时。
+
+        测评 refuse-04 等待超过 300 秒无回答：校验
+        重答与完整性重答逐轮叠加耗时。已耗时超过预
+        算时跳过可选模型调用，走确定性补齐与抽取兜
+        底；预算内不跳过，正常重答口径不变。
+        """
+        # 耗时判定函数
+        should_skip = self.ns[
+            "_should_skip_optional_regeneration"
+        ]
+        self.assertTrue(should_skip(121.0))
+        self.assertTrue(should_skip(181.0, 180.0))
+        self.assertFalse(should_skip(60.0))
+        self.assertFalse(should_skip(120.0))
+        # 接线：完整性重答与挽救后重生成都查预算
+        service_text = (
+            Path(__file__).resolve().parents[1]
+            / "app/modules/chat/service.py"
+        ).read_text(encoding="utf-8")
+        self.assertGreaterEqual(
+            service_text.count(
+                "_should_skip_optional_regeneration("
+            ),
+            3,
         )
 
 

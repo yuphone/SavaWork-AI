@@ -2048,10 +2048,12 @@ def _missing_english_enumeration_items(
             denied_anchored = any(
                 word in block
                 and re.search(
-                    r"(?:无|没有|未持有|未取得|不具备|暂无|没)"
-                    r".{0,6}" + re.escape(word)
+                    r"(?:无|没有|未持有|未取得|不具备|暂无|没"
+                    r"|未提及|没有提及|未记载|没有记载"
+                    r"|未说明|没有说明)"
+                    r"[^。；;]{0,16}" + re.escape(word)
                     + r"|" + re.escape(word)
-                    + r".{0,6}(?:无|没有|未)",
+                    + r"[^。；;]{0,16}(?:无|没有|未)",
                     content or "",
                 )
                 for word in question_keywords
@@ -2144,10 +2146,12 @@ def _missing_enumeration_items(
         )
         label_denied = label_anchored and any(
             re.search(
-                r"(?:无|没有|未持有|未取得|不具备|暂无|没)"
-                r".{0,6}" + re.escape(run)
+                r"(?:无|没有|未持有|未取得|不具备|暂无|没"
+                r"|未提及|没有提及|未记载|没有记载"
+                r"|未说明|没有说明)"
+                r"[^。；;]{0,16}" + re.escape(run)
                 + r"|" + re.escape(run)
-                + r".{0,6}(?:无|没有|未)",
+                + r"[^。；;]{0,16}(?:无|没有|未)",
                 content or "",
             )
             for run in re.findall(
@@ -2494,14 +2498,63 @@ def _missing_salient_numeric_claims(
                         str(claim["unit"]).lower(), ("", 0)
                     )[0]
                 }
+                # 枚举/规格类问题同句同量纲多值是选项
+                # 清单而非整列归属歧义：问哪些传输速
+                # 度、高速计数规格时，同行列出的多个
+                # 同量纲数值正是答案集合，旧口径整组
+                # 拦截使确定性补齐补不回漏值（测评
+                # tech14 只答两种速度）。别实体绑定
+                # 数值已由上方绑定过滤排除，不硬塞
+                enumeration_question = bool(re.search(
+                    r"哪些|列出|列举|规格|范围",
+                    question_text or "",
+                ))
                 if len(same_dimension_values) >= 2 and not (
                     segment_models & question_entities
-                ) and not _bound_to_question(claim):
+                ) and not _bound_to_question(claim) \
+                        and not enumeration_question:
                     continue
                 if claim["raw"] not in {
                     raw for _overlap, raw in missing
                 }:
                     missing.append((overlap, claim["raw"]))
+    # 中文数词时限补齐：半个工作日、两天一类中文
+    # 数词不进阿拉伯数值抽取，回答改写成半日一类
+    # 近义表述时漏项无人补齐（测评 admin05）。只认
+    # 与问题同短语且高重叠证据句中的中文数词加时
+    # 间单位原文，照抄补齐不改写，领域无关
+    answer_text = "\n".join(_substantive_lines(content))
+    for text_item in evidence_texts or []:
+        row_text = re.sub(
+            r"</tr\s*>", "\n", text_item or "", flags=re.I
+        )
+        row_text = re.sub(r"<[^>]+>", " ", row_text)
+        for sentence in re.split(r"[。；;\n]", row_text):
+            if not any(
+                phrase in sentence
+                for phrase in question_phrases
+            ):
+                continue
+            overlap = len(
+                question_keywords
+                & _sentence_keywords(sentence)
+            )
+            if overlap < 3:
+                continue
+            for match in re.finditer(
+                r"(?:半|一|两|二|三|四|五|六|七|八|九|十)"
+                r"(?:个)?(?:工作日|天|小时|分钟|周|个月)",
+                sentence,
+            ):
+                raw = match.group()
+                if raw in answer_text or raw in (
+                    question_text or ""
+                ):
+                    continue
+                if raw not in {
+                    item for _overlap, item in missing
+                }:
+                    missing.append((overlap, raw))
     # 按重叠降序取前四项，问题所问行数值优先
     return [
         raw for _overlap, raw in sorted(
@@ -2561,6 +2614,247 @@ def _deterministic_completion_suffix(
         )
     return ("\n" + "".join(parts)) if parts else ""
 
+
+
+def _extractive_evidence_answer(
+    # 用户问题原文，相关性判定用
+    question_text: str,
+    # 证据原文列表，顺序与引用编号一致
+    evidence_texts: list[str],
+    # 已有回答正文，已覆盖片段不重复抽取
+    exclude_text: str = "",
+    # 最多抽取行数，完整性补齐时传小值
+    max_lines: int = 6,
+) -> str:
+    """从证据原文抽取与问题高相关的句子行作兜底回答。
+
+    入参：question_text 问题、evidence_texts 证据、
+    exclude_text 已有回答、max_lines 最多行数。返回值：
+    带引用编号的抽取行文本，无高相关片段返回空串。
+    模型多轮重答仍被数值校验拦截或骨架化时，旧口径
+    整答拒答，把证据中确有答案的问题答成不知道（测
+    评 46/60 中八道技术题整题拒答）。此处不生成新结
+    论，只按问题中文关键词重叠、问题点名实体命中与
+    数值声明密度挑证据原句/原行照抄交付，引用编号与
+    证据顺序一致，调用方仍过数值归属校验才放行。相
+    关性只看关键词重叠与实体形态，不硬编码任何领域
+    主题词；问题所问类目在证据中无高重叠片段时返回
+    空串，整答拒答口径不变，不拿沾边片段硬凑结论，
+    换工业/医学/法律资料同法适用。
+    """
+    # 问题中文关键词集合，片段相关性判定用
+    question_keywords = {
+        word for word in _sentence_keywords(question_text)
+        if re.search(r"[\u4e00-\u9fff]", word)
+    }
+    # 问题点名实体压紧集合，片段实体命中加分用
+    question_entities = {
+        _compact_claim_entity(token)
+        for _s, _e, token in _claim_model_tokens(question_text)
+    }
+    if not question_keywords and not question_entities:
+        return ""
+    # 已有回答压紧形态，已覆盖片段不重复抽取
+    exclude_compact = _compact_claim_entity(exclude_text or "")
+    # 候选片段收集：(负分, 证据序号, 片段序号, 展示行)
+    candidates: list[tuple[int, int, int, str]] = []
+    # 全局片段序号，保序与去重判定用
+    order = 0
+    for evidence_index, text in enumerate(
+        evidence_texts or [], 1
+    ):
+        # HTML 表按行拆分去标签，数值与行标签同行
+        row_text = re.sub(
+            r"</tr\s*>", "\n", text or "", flags=re.I
+        )
+        row_text = re.sub(r"<[^>]+>", " ", row_text)
+        # 证据行列表，标题页码行在下方逐行跳过
+        lines = row_text.splitlines()
+        # 上一短标签行：类别/表头行作下一行上下文，
+        # 数值行本身常不带类目词，归属靠标签行确证
+        previous_label = ""
+        for line_index, raw_line in enumerate(lines):
+            # 当前行去首尾空白
+            line = (raw_line or "").strip()
+            if not line:
+                continue
+            # 页码定位行不作候选，也不作标签上下文
+            if re.fullmatch(r"第[^页]{0,6}页", line):
+                continue
+            # 资料标题行：下一行是页码行时本行是标题，
+            # 标题含系列实体可作上下文但不作结论行
+            if line_index + 1 < len(lines) and re.fullmatch(
+                r"第[^页]{0,6}页",
+                (lines[line_index + 1] or "").strip(),
+            ):
+                previous_label = line[:60]
+                continue
+            # 表格分隔行不作候选
+            if re.fullmatch(r"[|\s:\-]+", line):
+                continue
+            # 表头行：竖线行无数值声明，整行作标签上下
+            # 文供后续数值行判归属，本身不作结论交付
+            if "|" in line and not _claim_numbers(line):
+                previous_label = re.sub(
+                    r"\s+", " ",
+                    line.replace("|", " "),
+                ).strip()[:60]
+                continue
+            # 候选单元：表格行整行一个单元，散文行按
+            # 句号分号拆句逐句判相关性
+            units = (
+                [line] if "|" in line
+                else [
+                    part.strip()
+                    for part in re.split(r"[。；;]", line)
+                    if part.strip()
+                ]
+            )
+            for unit in units:
+                order += 1
+                # 展示行：去列表符号与竖线，压空白
+                display = re.sub(
+                    r"\s+", " ",
+                    unit.replace("|", "；"),
+                ).strip(" -*•·#；")
+                if len(display) < 6 or len(display) > 220:
+                    continue
+                # 已在已有回答中出现的片段不重复抽取
+                if exclude_compact and _compact_claim_entity(
+                    display
+                ) in exclude_compact:
+                    continue
+                # 相关性上下文：片段加上一标签行，类目
+                # 词常只在标签行出现
+                context_text = (
+                    previous_label + " " + unit
+                    if previous_label else unit
+                )
+                # 中文关键词重叠数，相关性主信号
+                overlap = len(
+                    question_keywords
+                    & _sentence_keywords(context_text)
+                )
+                # 问题点名实体是否在本片段或标签中出现
+                entity_hit = bool(question_entities) and any(
+                    entity in _compact_claim_entity(
+                        context_text
+                    )
+                    for entity in question_entities
+                )
+                # 片段数值声明与编号区间，结论密度信号
+                claims = _claim_numbers(unit)
+                has_range = bool(re.search(
+                    r"[A-Za-z]{1,4}\d{1,5}\s*"
+                    r"(?:~|～|-|—|至)\s*"
+                    r"[A-Za-z]{1,4}\d{1,5}",
+                    unit,
+                ))
+                # 无数值无编号的片段只在高重叠时作候选，
+                # 防把流程套话行当结论硬塞
+                if not claims and not has_range and overlap < 4:
+                    continue
+                # 相关性门槛：中文重叠至少三个，或实体
+                # 命中且重叠至少两个；沾边片段不抽取，
+                # 无依据问题保持整答拒答不硬凑
+                if overlap < 3 and not (
+                    entity_hit and overlap >= 2
+                ):
+                    continue
+                # 候选分数：重叠为主，实体命中与数值
+                # 密度加分，编号区间同数值结论计
+                score = (
+                    overlap * 2
+                    + (3 if entity_hit else 0)
+                    + min(len(claims), 4)
+                    + (2 if has_range else 0)
+                )
+                # 标签前缀：片段本身不含问题类目词而标
+                # 签行含时带回标签，读者能判数值归属
+                if previous_label and not (
+                    question_keywords
+                    & _sentence_keywords(unit)
+                ) and (
+                    question_keywords
+                    & _sentence_keywords(previous_label)
+                ):
+                    display = previous_label + "：" + display
+                candidates.append((
+                    -score, evidence_index, order,
+                    display + f"[{evidence_index}]",
+                ))
+            # 短行作下一行标签上下文，长行不继承防串类目
+            if len(line) <= 30 and not _claim_numbers(line):
+                previous_label = line
+    # 按分数降序、证据顺序升序取候选，去重防同片段
+    # 在多份证据中重复出现占满行数
+    selected: list[str] = []
+    # 已选片段压紧集合，去重判定用
+    seen: set[str] = set()
+    for _neg_score, _index, _order, display in sorted(
+        candidates
+    ):
+        # 去引用编号后的压紧形态作去重键
+        key = _compact_claim_entity(
+            re.sub(r"\[\d+\]$", "", display)
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append("- " + display)
+        if len(selected) >= max(1, max_lines):
+            break
+    return "\n".join(selected)
+
+
+def _should_skip_optional_regeneration(
+    # 本次生成已耗时秒数
+    elapsed_seconds: float,
+    # 可选重生成耗时上限秒数
+    limit_seconds: float = 120.0,
+) -> bool:
+    """判可选重生成是否因耗时过长跳过，防整答超时。
+
+    入参：elapsed_seconds 已耗时、limit_seconds 上限。
+    返回值：超过上限为 True。校验重答、完整性重答等
+    可选模型调用逐轮叠加时，单题耗时可逼近客户端等
+    待上限整题超时无回答（测评 refuse-04 等待超过
+    300 秒）；已耗时过长时跳过可选重生成，改走确定
+    性补齐/抽取兜底或交付已有合格回答，领域无关。
+    """
+    return elapsed_seconds > limit_seconds
+
+
+def _filter_extractive_lines(
+    # 抽取兜底回答正文，逐行带引用编号
+    content: str,
+    # 数值归属校验返回的无依据/错配声明标签
+    invalid_labels: list[str],
+) -> str:
+    """去掉抽取行中含无依据声明的行，保留其余行。
+
+    入参：content 抽取正文、invalid_labels 校验标签。
+    返回值：过滤后正文，可能为空串。抽取片段照抄证
+    据原文仍可能因错行错类别被归属校验拦截，整段弃
+    用会回到整答拒答；只去掉含拦截声明的行、其余行
+    复核通过才交付，领域无关。标签形如型号+数值时
+    按数值部分匹配行内原文。
+    """
+    # 拦截声明核心串集合：标签加号后数值部分
+    cores = {
+        label.rsplit("+", 1)[-1].strip()
+        for label in invalid_labels or []
+        if label and label.rsplit("+", 1)[-1].strip()
+    }
+    if not cores:
+        return content or ""
+    # 保留行：行内不含任一拦截声明核心串
+    kept = [
+        line for line in (content or "").splitlines()
+        if line.strip()
+        and not any(core in line for core in cores)
+    ]
+    return "\n".join(kept)
 
 
 def _same_value_binding_gaps(
@@ -6669,6 +6963,10 @@ async def _run_generation(
     # 证据等级：检索探测后回填，强证据拒答纠正判定用；
     # 未探测时为 none，不触发纠正
     knowledge_evidence_level = "none"
+    # 生成开始时刻：可选重生成耗时预算基准，逐轮重答
+    # 叠加逼近客户端等待上限时跳过可选调用走确定性
+    # 补齐/抽取兜底，防整题超时无回答
+    generation_started_at = asyncio.get_event_loop().time()
     try:
         # 开始事件
         event_id += 1
@@ -7606,6 +7904,27 @@ async def _run_generation(
                         raise asyncio.CancelledError()
         # 最终正文，知识库回答先引用校验再数字型号校验
         final_content = "".join(content_parts)
+        # 证据原文与展开证据提前构建：强证据拒答纠正
+        # 失败后的抽取兜底、引用校验与数值校验共用一
+        # 份口径，标题页码章节正文与模型看到的出处一致
+        evidence_texts: list[str] = []
+        expanded_evidence: list[str] = []
+        if context.get("knowledgeHits"):
+            evidence_texts = [
+                "\n".join(
+                    part for part in (
+                        hit.get("title") or "",
+                        f"第{hit.get('page') or '-'}页",
+                        hit.get("sectionPath") or "",
+                        hit.get("content")
+                        or hit.get("summary") or "",
+                    ) if part
+                )
+                for hit in context.get("knowledgeHits") or []
+            ]
+            expanded_evidence = _expand_table_evidence_texts(
+                evidence_texts
+            )
         # 强证据拒答纠正先行：probe strong 且模型显式拒答
         # 与证据矛盾，带证据重生成一次；纠正成功后重答继续
         # 过下方引用与数字型号校验，仍拒答则明示已检索到
@@ -7636,37 +7955,47 @@ async def _run_generation(
                     ),
                 }
             if _refusal_still:
-                # 仍拒答：出处不落库冒充依据，路线与历史
-                # 判权由 knowledgeUsed 标记保持不变
-                context["knowledgeHits"] = []
+                # 仍拒答先抽取兜底：证据确有高相关片段
+                # 时照抄原句交付并过归属校验，不把有依
+                # 据问题答成生成失败；抽取无高相关片段
+                # 或校验不过才清出处明示，路线与历史判
+                # 权由 knowledgeUsed 标记保持不变
+                extractive_text = _extractive_evidence_answer(
+                    context["content"], evidence_texts,
+                )
+                extractive_invalid: list[str] = []
+                for _attempt in range(3):
+                    if not extractive_text:
+                        break
+                    extractive_invalid = \
+                        _knowledge_claim_invalids(
+                            extractive_text, expanded_evidence,
+                            evidence_texts, context["content"],
+                        )
+                    if not extractive_invalid:
+                        break
+                    extractive_text = _filter_extractive_lines(
+                        extractive_text, extractive_invalid,
+                    )
+                if extractive_text and not extractive_invalid \
+                        and not _is_skeleton_answer(
+                            extractive_text
+                        ):
+                    final_content = (
+                        extractive_text
+                        + "\n" + _PARTIAL_ANSWER_NOTE
+                    )
+                else:
+                    # 出处不落库冒充依据
+                    context["knowledgeHits"] = []
         if context.get("knowledgeHits"):
             final_content, _invalid = validate_citations(
                 final_content, len(context.get("knowledgeHits") or [])
             )
-            # 证据原文列表：标题、页码、章节与正文，和模型
-            # 实际看到的出处口径一致，校验与挽救共用一份；
-            # 各段换行分隔，旧口径无分隔拼接会把表题与
-            # 表格首行粘成一行，表格结构解析与型号共现
-            # 判定随之失效，合法数字整行被剥只剩骨架
-            evidence_texts = [
-                "\n".join(
-                    part for part in (
-                        hit.get("title") or "",
-                        f"第{hit.get('page') or '-'}页",
-                        hit.get("sectionPath") or "",
-                        hit.get("content")
-                        or hit.get("summary") or "",
-                    ) if part
-                )
-                for hit in context.get("knowledgeHits") or []
-            ]
-            # 展开证据：表题型号、表头单位带回数值行，
-            # 同资料拆散的表头与数值行拼回整表；校验、
-            # 补型号与挽救共用展开口径，原始证据留作
-            # 错行错型号错配判定按原表格结构解析
-            expanded_evidence = _expand_table_evidence_texts(
-                evidence_texts
-            )
+            # 证据原文与展开证据已在拒答纠正前构建，
+            # 此处复用同一口径：各段换行分隔防表题与
+            # 表格首行粘连，展开证据供校验补型号挽救
+            # 共用，原始证据供错配判定按原结构解析
             # 数值未写型号先确定性补限定：证据表格中数值
             # 所属型号补回句中（如 25KB 补 1212C），不靠
             # 重答；补完仍过下方校验，串型号会被拦下
@@ -7816,6 +8145,49 @@ async def _run_generation(
                         )
                         invalid_claims = []
                 if invalid_claims:
+                    # 挽救失败先抽取兜底：照抄证据高相关
+                    # 原句原行并逐行过归属校验，成功即交
+                    # 付部分回答并跳过再重生成模型调用，
+                    # 既救回整答拒答又少一轮耗时；无高相
+                    # 关片段或校验不过才走下方重生成
+                    extractive_text = \
+                        _extractive_evidence_answer(
+                            context["content"], evidence_texts,
+                        )
+                    extractive_invalid = []
+                    for _attempt in range(3):
+                        if not extractive_text:
+                            break
+                        extractive_invalid = \
+                            _knowledge_claim_invalids(
+                                extractive_text,
+                                expanded_evidence,
+                                evidence_texts,
+                                context["content"],
+                            )
+                        if not extractive_invalid:
+                            break
+                        extractive_text = \
+                            _filter_extractive_lines(
+                                extractive_text,
+                                extractive_invalid,
+                            )
+                    if extractive_text \
+                            and not extractive_invalid \
+                            and not _is_skeleton_answer(
+                                extractive_text
+                            ):
+                        final_content = (
+                            extractive_text
+                            + "\n" + _PARTIAL_ANSWER_NOTE
+                        )
+                        invalid_claims = []
+                if invalid_claims and not \
+                        _should_skip_optional_regeneration(
+                            asyncio.get_event_loop().time()
+                            - generation_started_at,
+                            180.0,
+                        ):
                     # 挽救骨架化或无可挽救句：带证据再重生成
                     # 一次，要求逐行照抄证据表格数值，仍
                     # 不合格才明示不知道，不交付骨架正文
@@ -7959,7 +8331,11 @@ async def _run_generation(
                 context["content"], final_content,
                 evidence_texts,
             )
-            if completeness_gaps:
+            if completeness_gaps and not \
+                    _should_skip_optional_regeneration(
+                        asyncio.get_event_loop().time()
+                        - generation_started_at,
+                    ):
                 # 只记缺口个数，不记问题与证据正文
                 logger.warning(
                     "knowledge answer completeness gaps "
@@ -8078,6 +8454,58 @@ async def _run_generation(
                 if completion_suffix:
                     final_content = (
                         final_content + completion_suffix
+                    )
+        if context.get("knowledgeHits") and \
+                not _is_opening_refusal(final_content):
+            # 确定性补齐常开：旧口径只在完整性缺口已
+            # 触发时追加后缀，缺口检测与补齐检测门槛
+            # 不同，缺口未报时漏项补齐也陪跑不到（测
+            # 评 hr09 证书、tech14 速度漏项交付）。补
+            # 齐函数本身只补确证漏项，完整回答返回空
+            # 串；追加前整答复核归属，校验不过不追加
+            always_suffix = _deterministic_completion_suffix(
+                context["content"], final_content,
+                evidence_texts,
+            )
+            if always_suffix and always_suffix not in \
+                    final_content and not \
+                    _knowledge_claim_invalids(
+                        final_content + always_suffix,
+                        expanded_evidence, evidence_texts,
+                        context["content"],
+                    ):
+                final_content = final_content + always_suffix
+            elif completeness_gaps:
+                # 有缺口但无确证补齐后缀：抽取证据高相
+                # 关原句补齐非数值漏项（如复核对象类漏
+                # 答），逐行过归属校验才追加，不硬塞沾
+                # 边片段；无高相关片段保持原回答交付
+                extractive_text = _extractive_evidence_answer(
+                    context["content"], evidence_texts,
+                    exclude_text=final_content, max_lines=2,
+                )
+                extractive_invalid = []
+                for _attempt in range(3):
+                    if not extractive_text:
+                        break
+                    extractive_invalid = \
+                        _knowledge_claim_invalids(
+                            final_content + "\n"
+                            + extractive_text,
+                            expanded_evidence,
+                            evidence_texts,
+                            context["content"],
+                        )
+                    if not extractive_invalid:
+                        break
+                    extractive_text = _filter_extractive_lines(
+                        extractive_text, extractive_invalid,
+                    )
+                if extractive_text and not extractive_invalid:
+                    final_content = (
+                        final_content
+                        + "\n证据原文还包括：\n"
+                        + extractive_text
                     )
         # 出处只挂实际引用片段：进上下文的命中可能多条，
         # 回答只引用其中几条（或明示未找到依据一条未引）

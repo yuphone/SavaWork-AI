@@ -2286,3 +2286,74 @@ class SpecBearingRegressionTest(unittest.TestCase):
         self.assertNotIn(
             "spec", [hit["elementId"] for hit in hits]
         )
+
+    def test_candidate_quota_backfills_concentrated_documents(self):
+        """候选集中在少数资料时回填补满总池，不砍到零头。
+
+        测评 2026-12-30（46/60，技术 6/15）形态：技术
+        题候选集中在少数手册，单文档配额 8 把候选池从
+        总上限 60 砍到 quotaCount 9~38，答案片段排在同
+        资料第 9 条之后即被配额丢弃、进不了预过滤与精
+        排整题拒答；财务/行政多文档题候选池则满 60。
+        修复后候选阶段第一轮单文档上限保多样性、总池
+        未满按原序回填补满总上限；多文档足够时回填不
+        触发、配额口径不变；默认不回填，最终命中单文
+        档硬上限不变。夹具只用通用文档标识，领域无关。
+        """
+        # 集中形态：主资料 30 条排前、次资料 2 条在后，
+        # 总上限 20、单文档上限 8。旧口径只留 8+2=10
+        # 条，主资料第 9 条之后的候选全被配额丢弃
+        concentrated = (
+            [{"documentId": "doc-main",
+              "elementId": f"main{index}"}
+             for index in range(30)]
+            + [{"documentId": "doc-side",
+                "elementId": f"side{index}"}
+               for index in range(2)]
+        )
+        # 默认不回填：最终命中阶段单文档硬上限口径不变
+        kept = apply_document_quota(concentrated, 20, 8)
+        self.assertEqual(len(kept), 10)
+        # 回填开启：补满总上限 20 条，次资料保底 2 条
+        # 不被主资料挤出，主资料回填到 18 条且保持原序
+        kept = apply_document_quota(
+            concentrated, 20, 8, backfill=True
+        )
+        kept_ids = [item["elementId"] for item in kept]
+        self.assertEqual(len(kept), 20)
+        self.assertIn("side0", kept_ids)
+        self.assertIn("side1", kept_ids)
+        self.assertIn("main17", kept_ids)
+        self.assertNotIn("main18", kept_ids)
+        self.assertEqual(
+            kept_ids,
+            [f"main{index}" for index in range(18)]
+            + ["side0", "side1"],
+        )
+        # 多文档足够时第一轮已填满总池，回填不触发：
+        # 两份资料各 20 条、总上限 16、单文档上限 8，
+        # 仍各保留 8 条，多样性口径与旧版一致
+        spread = (
+            [{"documentId": "doc-a", "elementId": f"a{index}"}
+             for index in range(20)]
+            + [{"documentId": "doc-b",
+                "elementId": f"b{index}"}
+               for index in range(20)]
+        )
+        kept = apply_document_quota(spread, 16, 8, backfill=True)
+        self.assertEqual(len(kept), 16)
+        self.assertEqual(
+            sum(1 for item in kept
+                if item["documentId"] == "doc-a"),
+            8,
+        )
+        self.assertEqual(
+            sum(1 for item in kept
+                if item["documentId"] == "doc-b"),
+            8,
+        )
+        # 候选总数不足总上限时回填全保留，不凭空造条目
+        kept = apply_document_quota(
+            concentrated[:5], 20, 8, backfill=True
+        )
+        self.assertEqual(len(kept), 5)

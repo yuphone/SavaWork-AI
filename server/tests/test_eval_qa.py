@@ -11,6 +11,11 @@
 另覆盖 2026-12-29
 两轮测评第 51 题后令牌过期整批 401 的容错回归：
 401 自动重登、连接错误退避重试、失败原因写入报告。
+另覆盖默认读 eval/reports 最新报告未通过题排前面、
+每 10 题写阶段报告、--failed-only 只测未通过题：
+最新报告选取（同批次最终优先、损坏/题集不一致跳过）、
+排序三档、阶段报告落盘与内容、只测未通过的筛选与
+无历史报告报错、中断时已测部分落盘。
 """
 
 # importlib.util：按文件路径加载 scripts/eval_qa.py，
@@ -22,6 +27,8 @@ import io
 import json
 # os：给 create_client 注入假环境变量凭据
 import os
+# tempfile：排序/阶段报告测试的临时题集与报告目录
+import tempfile
 # unittest：标准库测试框架
 import unittest
 # unittest.mock：假 urlopen 与假环境变量，不发真实请求
@@ -1215,6 +1222,487 @@ class EvalDiagnosticsTest(unittest.TestCase):
         self.assertEqual(
             result["diagnosticsStatus"], "sent_empty"
         )
+
+
+
+class _FakeEvalClient:
+    """假测评客户端：记录提问顺序，返回固定回答，不发请求。
+
+    说明：main 集成测试用它替代 create_client 的真实
+    客户端；回答不含拒答措辞，题目是否通过只看题集
+    expectedPoints 是否命中固定回答。
+    """
+
+    def __init__(self, interrupt_at: int = 0) -> None:
+        """初始化假客户端。
+
+        入参：interrupt_at 第几次提问时抛
+        KeyboardInterrupt 模拟用户中断，0 表示不中断。
+        返回值：无。
+        """
+        # asked_ids：实际提问的题号顺序，断言排序用
+        self.asked_ids: list[str] = []
+        # retry_count/reauth_count：与真实客户端同名
+        # 的累计计数，build_report 读取
+        self.retry_count = 0
+        self.reauth_count = 0
+        # interrupt_at：模拟中断的提问序号
+        self.interrupt_at = interrupt_at
+
+    def default_chat_model_id(self) -> str:
+        """返回假默认模型标识。入参：无。返回值：模型标识。"""
+        return "mdl_fake"
+
+    def ask(self, question: dict, model_id: str,
+            timeout: float) -> dict:
+        """记录题号并返回固定采集结果。
+
+        入参：question 题目字典；model_id 模型标识
+        （假客户端不用）；timeout 单题上限（不用）。
+        返回值：与真实 ask 同口径的采集结果字典。
+        异常：提问序号达到 interrupt_at 时抛
+        KeyboardInterrupt，模拟用户 Ctrl+C 中断。
+        """
+        # 记录实际提问顺序，排序断言以此为准
+        self.asked_ids.append(question["id"])
+        if self.interrupt_at \
+                and len(self.asked_ids) == self.interrupt_at:
+            raise KeyboardInterrupt
+        return {
+            "answer": "固定回答。",
+            "route": {"primary": "knowledge", "routes": ["knowledge"]},
+            "sources": [],
+            "confirmation": None,
+            "status": "completed",
+            "error": None,
+            "failureReason": "",
+            "retryCount": 0,
+            "reauthCount": 0,
+            "eventCount": 1,
+            "diagnostics": None,
+            "diagnosticsStatus": "not_sent_by_server",
+            "eventTypes": {"completed": 1},
+            "eventKeys": [],
+        }
+
+
+class EvalOrderingStageReportTest(unittest.TestCase):
+    """历史报告排序、阶段报告与 --failed-only 回归。
+
+    覆盖：默认读最新报告未通过排前面（不在报告中
+    居中、已通过在后）、每 10 题阶段报告落盘、
+    --failed-only 只测未通过及无历史报告报错、
+    中断时已测部分落盘。全部用临时目录与假客户端，
+    不发真实请求。
+    """
+
+    def _write_questions(self, directory: Path,
+                         rows: list[dict]) -> Path:
+        """把题目列表写成临时题集 JSONL 并返回路径。
+
+        入参：directory 临时目录；rows 题目字典列表。
+        返回值：题集文件路径（questions.jsonl）。
+        """
+        # path：临时题集路径，文件名与真实题集一致，
+        # 历史报告题集一致性校验比文件名
+        path = directory / "questions.jsonl"
+        path.write_text(
+            "\n".join(
+                json.dumps(row, ensure_ascii=False) for row in rows
+            ) + "\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def _write_previous_report(
+        self, out_dir: Path, name: str,
+        passed_by_id: dict, questions_file: str = "questions.jsonl",
+    ) -> Path:
+        """在报告目录写一份最小历史报告并返回路径。
+
+        入参：out_dir 报告目录；name 报告文件名（须符合
+        eval-时间戳[-stage-题数].json 约定）；
+        passed_by_id 题号到是否通过的映射；
+        questions_file 报告记录的题集文件名。
+        返回值：历史报告路径。
+        说明：只写排序逻辑要读的字段（questionsFile 与
+        items 的 id/judgement.passed），与真实报告同口径。
+        """
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # path：历史报告路径
+        path = out_dir / name
+        path.write_text(
+            json.dumps({
+                "questionsFile": questions_file,
+                "items": [
+                    {"id": item_id,
+                     "judgement": {"passed": passed}}
+                    for item_id, passed in passed_by_id.items()
+                ],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return path
+
+    def _run_main(self, argv: list[str],
+                  client: _FakeEvalClient) -> tuple[int, str, object]:
+        """以假客户端跑 main 并捕获标准输出。
+
+        入参：argv 命令行参数列表；client 假客户端。
+        返回值：(退出码, 标准输出文本, create_client
+        的 mock 对象，断言未登录时用)。
+        说明：环境变量清空，保证基址/模型走默认值、
+        不受运行机器真实环境影响。
+        """
+        # stdout：捕获的控制台输出
+        stdout = io.StringIO()
+        with mock.patch.object(
+            eval_qa, "create_client", return_value=client
+        ) as create_client_mock, mock.patch.dict(
+            os.environ, {}, clear=True
+        ), mock.patch("sys.stdout", stdout):
+            # exit_code：main 返回的退出码
+            exit_code = eval_qa.main(argv)
+        return exit_code, stdout.getvalue(), create_client_mock
+
+    def _final_report_json(self, out_dir: Path,
+                           exclude_names: set) -> dict:
+        """读本轮写出的最终报告 JSON（排除历史报告）。
+
+        入参：out_dir 报告目录；exclude_names 历史
+        报告文件名集合。返回值：解析后的报告字典。
+        说明：最终报告文件名不含 -stage-，且不在
+        历史报告集合里；应恰好一份。
+        """
+        # finals：本轮最终报告 JSON 路径列表
+        finals = [
+            path for path in out_dir.glob("eval-*.json")
+            if "-stage-" not in path.name
+            and path.name not in exclude_names
+        ]
+        self.assertEqual(len(finals), 1, f"最终报告应恰好一份：{finals}")
+        return json.loads(finals[0].read_text(encoding="utf-8"))
+
+    def test_find_latest_report_prefers_newest_final(self) -> None:
+        """最新报告选取：新批次优先，同批次最终报告优先。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            # out_dir：临时报告目录
+            out_dir = Path(tmp) / "reports"
+            self._write_previous_report(
+                out_dir, "eval-20200101-100000.json", {"q1": False}
+            )
+            self._write_previous_report(
+                out_dir, "eval-20200101-120000-stage-0010.json",
+                {"q1": True},
+            )
+            # latest_path：同批次最终报告，应被选中
+            latest_path = self._write_previous_report(
+                out_dir, "eval-20200101-120000.json", {"q2": False}
+            )
+            # 非报告命名的文件不参与选取
+            (out_dir / "notes.json").write_text("{}", encoding="utf-8")
+            # found：查找结果
+            found = eval_qa.find_latest_report(
+                out_dir, Path("questions.jsonl")
+            )
+            self.assertEqual(found["path"], latest_path)
+            self.assertEqual(found["skipped"], [])
+
+    def test_find_latest_report_skips_broken_and_mismatched(
+        self,
+    ) -> None:
+        """损坏、题集不一致、空报告都跳过并记原因。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "reports"
+            # usable_path：更旧但可用的报告，应被选中
+            usable_path = self._write_previous_report(
+                out_dir, "eval-20200101-100000.json", {"q1": False}
+            )
+            # 题集不一致的较新报告：跳过
+            self._write_previous_report(
+                out_dir, "eval-20200101-110000.json", {"q1": True},
+                questions_file="other.jsonl",
+            )
+            # 空报告：跳过，不洗掉未通过名单
+            self._write_previous_report(
+                out_dir, "eval-20200101-115000.json", {}
+            )
+            # 损坏 JSON 的最新报告：跳过
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "eval-20200101-120000.json").write_text(
+                "{损坏", encoding="utf-8"
+            )
+            found = eval_qa.find_latest_report(
+                out_dir, Path("questions.jsonl")
+            )
+            self.assertEqual(found["path"], usable_path)
+            # 三份不可用报告都记了跳过原因
+            self.assertEqual(len(found["skipped"]), 3)
+            # 报告目录不存在时无历史报告，不是错误
+            missing = eval_qa.find_latest_report(
+                Path(tmp) / "nope", Path("questions.jsonl")
+            )
+            self.assertIsNone(missing["path"])
+            self.assertIsNone(missing["report"])
+
+    def test_order_questions_three_tiers(self) -> None:
+        """排序三档：未通过在前、不在报告居中、已通过在后。"""
+        # questions：题集原顺序五题
+        questions = [{"id": f"q{index}", "question": "问题？"}
+                     for index in range(1, 6)]
+        # previous：上一轮 q2/q4 未通过、q1 已通过，
+        # q3/q5 不在报告中，另有已删题 q9 未通过
+        previous = {"items": [
+            {"id": "q1", "judgement": {"passed": True}},
+            {"id": "q2", "judgement": {"passed": False}},
+            {"id": "q4", "judgement": {"passed": False}},
+            {"id": "q9", "judgement": {"passed": False}},
+        ]}
+        # ordered/stats：排序结果与统计
+        ordered, stats = eval_qa.order_questions(questions, previous)
+        self.assertEqual(
+            [q["id"] for q in ordered],
+            ["q2", "q4", "q3", "q5", "q1"],
+        )
+        self.assertEqual(stats["failedCount"], 2)
+        self.assertEqual(stats["unknownCount"], 2)
+        self.assertEqual(stats["passedCount"], 1)
+        self.assertEqual(stats["missingFailedIds"], ["q9"])
+        # failed_only 只留未通过题，保持题集原顺序
+        only, _stats = eval_qa.order_questions(
+            questions, previous, failed_only=True
+        )
+        self.assertEqual([q["id"] for q in only], ["q2", "q4"])
+        # 无历史报告保持原顺序；failed_only 无报告为空，
+        # 由 main 报错，不猜名单
+        plain, _stats = eval_qa.order_questions(questions, None)
+        self.assertEqual(
+            [q["id"] for q in plain],
+            ["q1", "q2", "q3", "q4", "q5"],
+        )
+        empty, _stats = eval_qa.order_questions(
+            questions, None, failed_only=True
+        )
+        self.assertEqual(empty, [])
+
+    def test_main_failed_first_and_stage_report(self) -> None:
+        """默认未通过排前面，每 10 题写阶段报告 md/json。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            # directory/out_dir：临时根目录与报告目录
+            directory = Path(tmp)
+            out_dir = directory / "reports"
+            # rows：12 题，q11/q12 带假客户端答不出的
+            # 期望要点（本轮仍未通过），其余无要点通过
+            rows = [
+                {"id": f"q{index:02d}", "question": f"问题{index}？"}
+                for index in range(1, 13)
+            ]
+            rows[10]["expectedPoints"] = ["答不出的要点"]
+            rows[11]["expectedPoints"] = ["答不出的要点"]
+            questions_path = self._write_questions(directory, rows)
+            # previous_name：历史报告文件名，q11/q12
+            # 未通过、其余已通过
+            previous_name = "eval-20200101-120000.json"
+            self._write_previous_report(
+                out_dir, previous_name,
+                {f"q{index:02d}": index <= 10
+                 for index in range(1, 13)},
+            )
+            client = _FakeEvalClient()
+            exit_code, stdout, _mock = self._run_main(
+                ["--questions", str(questions_path),
+                 "--out-dir", str(out_dir)],
+                client,
+            )
+            # 有未通过题退出码 1；提问顺序未通过在前，
+            # 同档保持题集原顺序
+            self.assertEqual(exit_code, 1)
+            self.assertEqual(
+                client.asked_ids,
+                ["q11", "q12"]
+                + [f"q{index:02d}" for index in range(1, 11)],
+            )
+            self.assertIn("未通过 2 题排前面", stdout)
+            # 阶段报告：第 10 题后落盘 md 与 json 各一份，
+            # 含已测 10 题与进度标记
+            stage_jsons = list(out_dir.glob("*-stage-0010.json"))
+            stage_mds = list(out_dir.glob("*-stage-0010.md"))
+            self.assertEqual(len(stage_jsons), 1)
+            self.assertEqual(len(stage_mds), 1)
+            stage_report = json.loads(
+                stage_jsons[0].read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(stage_report["items"]), 10)
+            self.assertEqual(
+                stage_report["stage"],
+                {"done": 10, "planned": 12, "isFinal": False},
+            )
+            self.assertEqual(stage_report["summary"]["total"], 10)
+            stage_md = stage_mds[0].read_text(encoding="utf-8")
+            self.assertIn("阶段报告：已完成 10/12 题", stage_md)
+            self.assertIn(previous_name, stage_md)
+            # 最终报告：12 题全含，顺序与提问一致，
+            # 记录排序依据与非只测未通过
+            final_report = self._final_report_json(
+                out_dir, {previous_name}
+            )
+            self.assertEqual(
+                [item["id"] for item in final_report["items"]],
+                client.asked_ids,
+            )
+            self.assertTrue(
+                final_report["previousReport"].endswith(previous_name)
+            )
+            self.assertFalse(final_report["failedOnly"])
+            self.assertEqual(
+                final_report["stage"],
+                {"done": 12, "planned": 12, "isFinal": True},
+            )
+
+    def test_main_failed_only(self) -> None:
+        """--failed-only 只测最新报告未通过题。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            out_dir = directory / "reports"
+            rows = [
+                {"id": f"q{index}", "question": "问题？"}
+                for index in range(1, 5)
+            ]
+            questions_path = self._write_questions(directory, rows)
+            previous_name = "eval-20200101-120000.json"
+            self._write_previous_report(
+                out_dir, previous_name,
+                {"q1": True, "q2": False, "q3": True, "q4": False},
+            )
+            client = _FakeEvalClient()
+            exit_code, stdout, _mock = self._run_main(
+                ["--questions", str(questions_path),
+                 "--out-dir", str(out_dir), "--failed-only"],
+                client,
+            )
+            # 只问未通过的 q2/q4；假回答无要点判定，
+            # 本轮通过，退出码 0
+            self.assertEqual(client.asked_ids, ["q2", "q4"])
+            self.assertEqual(exit_code, 0)
+            self.assertIn("只测未通过 2 题", stdout)
+            final_report = self._final_report_json(
+                out_dir, {previous_name}
+            )
+            self.assertEqual(final_report["summary"]["total"], 2)
+            self.assertTrue(final_report["failedOnly"])
+
+    def test_main_failed_only_without_report_errors(self) -> None:
+        """--failed-only 无历史报告报错，不登录不提问。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            questions_path = self._write_questions(
+                directory, [{"id": "q1", "question": "问题？"}]
+            )
+            client = _FakeEvalClient()
+            exit_code, _stdout, create_mock = self._run_main(
+                ["--questions", str(questions_path),
+                 "--out-dir", str(directory / "reports"),
+                 "--failed-only"],
+                client,
+            )
+            self.assertEqual(exit_code, 2)
+            self.assertEqual(client.asked_ids, [])
+            # 报错发生在登录之前，不浪费一次登录
+            create_mock.assert_not_called()
+
+    def test_main_failed_only_all_passed_writes_nothing(self) -> None:
+        """--failed-only 上一轮全通过：无题可测不写新报告。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            out_dir = directory / "reports"
+            questions_path = self._write_questions(
+                directory,
+                [{"id": "q1", "question": "问题？"},
+                 {"id": "q2", "question": "问题？"}],
+            )
+            self._write_previous_report(
+                out_dir, "eval-20200101-120000.json",
+                {"q1": True, "q2": True},
+            )
+            # before：运行前报告目录文件集合
+            before = {path.name for path in out_dir.iterdir()}
+            client = _FakeEvalClient()
+            exit_code, stdout, create_mock = self._run_main(
+                ["--questions", str(questions_path),
+                 "--out-dir", str(out_dir), "--failed-only"],
+                client,
+            )
+            self.assertEqual(exit_code, 0)
+            self.assertIn("无题可测", stdout)
+            self.assertEqual(client.asked_ids, [])
+            create_mock.assert_not_called()
+            # 不写空报告，历史报告不被洗掉
+            self.assertEqual(
+                {path.name for path in out_dir.iterdir()}, before
+            )
+
+    def test_main_limit_after_ordering(self) -> None:
+        """--limit 在排序后截取，先测未通过题。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            out_dir = directory / "reports"
+            rows = [
+                {"id": f"q{index}", "question": "问题？"}
+                for index in range(1, 5)
+            ]
+            questions_path = self._write_questions(directory, rows)
+            # 上一轮只有 q3 未通过，其余不在报告中
+            self._write_previous_report(
+                out_dir, "eval-20200101-120000.json", {"q3": False}
+            )
+            client = _FakeEvalClient()
+            exit_code, _stdout, _mock = self._run_main(
+                ["--questions", str(questions_path),
+                 "--out-dir", str(out_dir), "--limit", "2"],
+                client,
+            )
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(client.asked_ids, ["q3", "q1"])
+
+    def test_main_interrupt_writes_stage_report(self) -> None:
+        """中断时已测部分落盘阶段报告，退出码 130。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            out_dir = directory / "reports"
+            rows = [
+                {"id": f"q{index}", "question": "问题？"}
+                for index in range(1, 6)
+            ]
+            questions_path = self._write_questions(directory, rows)
+            # 第 3 题提问时模拟 Ctrl+C，前 2 题已测完
+            client = _FakeEvalClient(interrupt_at=3)
+            exit_code, _stdout, _mock = self._run_main(
+                ["--questions", str(questions_path),
+                 "--out-dir", str(out_dir)],
+                client,
+            )
+            self.assertEqual(exit_code, 130)
+            # 阶段报告含已测 2 题，md/json 各一份；
+            # 没有最终报告
+            stage_jsons = list(out_dir.glob("*-stage-0002.json"))
+            self.assertEqual(len(stage_jsons), 1)
+            self.assertEqual(
+                len(list(out_dir.glob("*-stage-0002.md"))), 1
+            )
+            stage_report = json.loads(
+                stage_jsons[0].read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                [item["id"] for item in stage_report["items"]],
+                ["q1", "q2"],
+            )
+            self.assertFalse(stage_report["stage"]["isFinal"])
+            finals = [
+                path for path in out_dir.glob("eval-*.json")
+                if "-stage-" not in path.name
+            ]
+            self.assertEqual(finals, [])
+
 
 
 if __name__ == "__main__":

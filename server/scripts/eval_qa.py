@@ -30,6 +30,22 @@
   JSON 都有），并记本题重试次数与自动重登次数，
   路线为空、耗时为 0 时能直接看出是过期、限流还是连接问题。
 
+排序、阶段报告与只测未通过：
+- 默认先读报告目录（--out-dir，默认 eval/reports）最新
+  一份报告（最终报告与阶段报告都算，同批次最终报告
+  优先），上一轮未通过题排前面先测、不在上一轮报告中
+  的题居中、已通过题排后面，同档保持题集原顺序；
+  --no-failed-first 关掉、按题集原顺序测。损坏或题集
+  不一致的历史报告跳过并说明原因，继续找更旧的可用
+  报告。--limit 在排序后截取，先测问题题。
+- 每测完 10 题写一份阶段报告（eval-时间戳-stage-0010
+  .md/.json，与最终报告同结构），长测评中途就能看
+  结果；Ctrl+C 中断时已测部分同样落盘阶段报告，
+  下一轮默认按它排顺序。最终报告 eval-时间戳.md/.json。
+- --failed-only 只测最新报告里未通过的题，修完问题
+  快速复测不用全跑；没有历史报告时报错退出不猜名单，
+  上一轮全部通过时提示无题可测且不写新报告。
+
 题集格式：JSONL，每行一题，默认题集 eval/questions.jsonl
 （真实资料 60 题），字段见 eval/questions.example.jsonl：
 - id：题号（必填，报告里定位用）。
@@ -103,6 +119,18 @@ from urllib import error, request
 
 # 默认主服务接口基址：腾讯云本机回环，Mac 上跑时用环境变量改公网地址
 DEFAULT_BASE_URL = "http://127.0.0.1:8000/api/v1"
+# 阶段报告间隔题数：每测完这么多题落盘一份阶段报告，
+# 60 题长测评中途就能看结果，中断也不丢已测进度；
+# 最后一题不写阶段报告，最终报告即完整结果
+STAGE_REPORT_EVERY = 10
+# 历史报告文件名正则：最终报告 eval-YYYYMMDD-HHMMSS.json，
+# 阶段报告 eval-YYYYMMDD-HHMMSS-stage-已完成题数.json；
+# 第一组是批次时间戳、第二组是阶段已完成题数（最终
+# 报告无第二组），find_latest_report 靠它判新旧，
+# 不符合命名的文件不算测评报告、直接忽略
+_REPORT_FILENAME_PATTERN = re.compile(
+    r"^eval-(\d{8}-\d{6})(?:-stage-(\d+))?\.json$"
+)
 # 拒答措辞清单：只用于测评判定回答是否拒答，不参与产品路由与生成。
 # 含权限拒答措辞：无权查看、绕过权限拦截等回答本质是拒答，
 # 应拒答题拿到这类回答应判拒答正确，不能因没出现“未找到”
@@ -1981,6 +2009,30 @@ def render_markdown(report: dict) -> str:
         f"- 结果：共 {summary['total']} 题，通过 {summary['passed']}，"
         f"未通过 {summary['failed']}，接口错误 {summary['errors']}",
     ]
+    # stage：进度信息，阶段报告标明已完成/计划题数，
+    # 看报告的人不会把阶段结果误读为全集结果；
+    # 旧报告没有 stage 字段时不渲染这一行
+    stage = report.get("stage") or {}
+    if stage and not stage.get("isFinal", True):
+        lines.append(
+            f"- 阶段报告：已完成 {stage.get('done')}/"
+            f"{stage.get('planned')} 题，每 {STAGE_REPORT_EVERY} "
+            "题自动落盘；中断后下一轮默认按本报告"
+            "未通过题排前面（--failed-only 只测未通过）"
+        )
+    # previous_report：本轮排序/筛选依据的上一轮报告，
+    # 报告里可追溯顺序为什么是这样；未用历史报告
+    # （首轮或 --no-failed-first）时不渲染
+    previous_report = report.get("previousReport")
+    if previous_report:
+        lines.append(
+            f"- 上一轮报告：{previous_report}"
+            "（未通过题已排前面）"
+        )
+    if report.get("failedOnly"):
+        # 只测未通过的子集报告单独标明，通过率不是
+        # 全集通过率，避免误读
+        lines.append("- 本轮范围：只测上一轮未通过题（--failed-only）")
     # error_reasons：接口错误原因到题数的分布，
     # 整批同因失败（如令牌过期）一眼能看出来
     error_reasons = summary.get("errorReasons") or {}
@@ -2058,14 +2110,367 @@ def render_markdown(report: dict) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
-    """脚本入口：登录、逐题测、写 Markdown 与 JSON 报告。
+def _report_sort_key(path: Path) -> tuple | None:
+    """算历史报告文件的新旧排序键，非测评报告返回 None。
 
-    入参：无（命令行参数见 --help）。
-    返回值：进程退出码，0 全部通过、1 有未通过题、2 配置错误。
-    说明：客户端带 refresh 令牌与重登凭据，测评跑过
-    30 分钟令牌过期时自动重登续命；单题失败不中断整批，
-    失败原因、重试与重登次数都写进报告。
+    入参：path 报告目录下的一个文件路径。
+    返回值：(时间戳, 是否最终报告, 阶段已完成题数) 元组，
+    越大越新；文件名不符合 eval-时间戳[-stage-题数].json
+    约定时返回 None，调用方直接忽略该文件。
+    说明：按文件名里的时间戳判新旧，不看文件修改时间，
+    报告被复制、回传后修改时间会变，生成时间不会变。
+    同一批次最终报告与阶段报告时间戳相同，最终报告含
+    全部题目，排序键里排在阶段报告前面；同批次多个
+    阶段报告按已完成题数取最大的，即进度最靠后的。
+    """
+    # match：文件名与报告命名约定的匹配结果
+    match = _REPORT_FILENAME_PATTERN.match(path.name)
+    if not match:
+        return None
+    # stamp：报告批次时间戳，格式 YYYYMMDD-HHMMSS，
+    # 字符串字典序与时间先后一致，可直接比较
+    stamp = match.group(1)
+    # stage_done_text：阶段报告已完成题数的文本，
+    # 最终报告没有这一段，为 None
+    stage_done_text = match.group(2)
+    if stage_done_text is None:
+        # 最终报告：第二项 1 保证同批次排在阶段报告前
+        return (stamp, 1, 0)
+    # 阶段报告：第二项 0，同批次按已完成题数比进度
+    return (stamp, 0, int(stage_done_text))
+
+
+def find_latest_report(
+    out_dir: Path, questions_path: Path | None = None
+) -> dict:
+    """在报告目录里找最新一份可用历史报告。
+
+    入参：out_dir 报告目录（默认 eval/reports）；
+    questions_path 本轮题集路径，给了才校验历史报告
+    是不是同一题集跑的，只比文件名，相对/绝对路径
+    写法不同不误判。
+    返回值：字典含 path（选中的报告路径，无可用为
+    None）、report（解析后的报告字典，无可用为 None）、
+    skipped（跳过清单，每项为 (路径, 跳过原因)）。
+    说明：从新到旧逐份尝试，损坏的 JSON、没有题目的
+    空报告、题集不一致的报告都跳过并记原因，继续找
+    更旧的可用报告；绝不因一份坏报告让整轮测评跑不
+    起来，也绝不拿别的题集的未通过名单排本轮顺序。
+    阶段报告同样可用：上一轮中断时只有阶段报告，
+    其中未通过题照样排前面，没测到的题按不在报告中
+    处理（见 order_questions）。
+    """
+    # skipped：跳过的历史报告清单，(路径, 原因)，
+    # 主流程打印出来，用户知道为什么没用最新那份
+    skipped: list[tuple[Path, str]] = []
+    if not out_dir.is_dir():
+        # 报告目录还不存在（首轮测评）：无历史报告，
+        # 不是错误，主流程按题集原顺序测
+        return {"path": None, "report": None, "skipped": skipped}
+    # candidates：符合命名约定的报告文件及其排序键，
+    # 目录里其他文件（如人工备注）不参与
+    candidates: list[tuple[tuple, Path]] = []
+    for path in out_dir.glob("eval-*.json"):
+        # sort_key：本文件的新旧排序键，非报告为 None
+        sort_key = _report_sort_key(path)
+        if sort_key is not None:
+            candidates.append((sort_key, path))
+    # 从新到旧排序：时间戳大优先，同批次最终报告优先，
+    # 同批次阶段报告已完成题数大优先；文件名作最后
+    # 决胜项，保证结果确定不随目录遍历顺序变
+    candidates.sort(key=lambda entry: (entry[0], entry[1].name),
+                    reverse=True)
+    for _sort_key, path in candidates:
+        try:
+            # report：解析后的历史报告字典
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            # 读不了或 JSON 损坏（如中断时写了一半的旧
+            # 报告）：跳过找更旧的，不中断本轮测评
+            skipped.append((path, f"无法读取或 JSON 损坏：{exc}"))
+            continue
+        # items：历史报告逐题结果，结构不对视为不可用
+        items = report.get("items") if isinstance(report, dict) else None
+        if not isinstance(items, list) or not items:
+            # 空报告不采用：它不含任何通过/未通过信息，
+            # 采用会把上一轮未通过名单洗掉
+            skipped.append((path, "报告里没有题目结果"))
+            continue
+        if questions_path is not None:
+            # report_questions_name：历史报告记录的题集
+            # 文件名；只比文件名不比全路径，同一题集在
+            # 不同机器/目录下跑路径写法不同仍认同一题集
+            report_questions_name = Path(
+                str(report.get("questionsFile") or "")
+            ).name
+            if report_questions_name != questions_path.name:
+                skipped.append((
+                    path,
+                    f"题集不一致（报告为 {report_questions_name or '未记录'}，"
+                    f"本轮为 {questions_path.name}）",
+                ))
+                continue
+        # 找到最新可用报告：连同跳过清单一起返回
+        return {"path": path, "report": report, "skipped": skipped}
+    # 全部候选都不可用：无历史报告，跳过原因照样返回
+    return {"path": None, "report": None, "skipped": skipped}
+
+
+def order_questions(
+    questions: list[dict],
+    previous_report: dict | None,
+    failed_only: bool = False,
+) -> tuple[list[dict], dict]:
+    """按上一轮报告给本轮题目排序，或只留未通过题。
+
+    入参：questions 题集原顺序题目列表；previous_report
+    上一轮报告字典（find_latest_report 选中的），无
+    历史报告时为 None；failed_only 为 True 时只保留
+    上一轮未通过题（--failed-only）。
+    返回值：(排好序的题目列表, 统计字典)。统计含
+    failedCount（本轮题集中上一轮未通过题数）、
+    unknownCount（不在上一轮报告中的题数）、
+    passedCount（上一轮已通过题数）、
+    failedInReportCount（上一轮报告未通过总数）、
+    missingFailedIds（上一轮未通过但已不在本轮题集
+    的题号列表，题集改版删题时出现）。
+    说明：默认三档排序——上一轮未通过排前面、不在
+    上一轮报告中的居中（新题或上一轮中断没测到的
+    题）、上一轮已通过排后面；同档保持题集原顺序，
+    结果确定可预期。只测未通过的上一轮报告（如
+    --failed-only 跑出的报告）作历史时，没出现在
+    报告里的题进居中档，不会被误当已通过沉底。
+    failed_only 且无历史报告时返回空列表，由主流程
+    报错说明先完整跑一轮，这里不猜未通过名单。
+    """
+    # passed_by_id：上一轮题号到是否通过的映射；
+    # 报告条目结构异常（缺 id/judgement）直接忽略，
+    # 不让一份手改过的报告把排序带偏
+    passed_by_id: dict[str, bool] = {}
+    if previous_report:
+        for item in previous_report.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            # item_id/judgement：单题题号与判定字典
+            item_id = item.get("id")
+            judgement = item.get("judgement")
+            if item_id and isinstance(judgement, dict) \
+                    and isinstance(judgement.get("passed"), bool):
+                passed_by_id[str(item_id)] = judgement["passed"]
+    # failed_ids_in_report：上一轮报告里未通过的题号集合
+    failed_ids_in_report = {
+        item_id for item_id, passed in passed_by_id.items()
+        if not passed
+    }
+    # question_ids：本轮题集全部题号集合，算缺失题用
+    question_ids = {str(question["id"]) for question in questions}
+    # failed_questions：本轮题集中上一轮未通过的题，
+    # 保持题集原顺序
+    failed_questions = [
+        question for question in questions
+        if passed_by_id.get(str(question["id"])) is False
+    ]
+    # unknown_questions：不在上一轮报告中的题（新题、
+    # 上一轮中断没测到的题），保持题集原顺序
+    unknown_questions = [
+        question for question in questions
+        if str(question["id"]) not in passed_by_id
+    ]
+    # passed_questions：上一轮已通过的题，保持题集原顺序
+    passed_questions = [
+        question for question in questions
+        if passed_by_id.get(str(question["id"])) is True
+    ]
+    # stats：排序统计，主流程打印与报错判断用
+    stats = {
+        "failedCount": len(failed_questions),
+        "unknownCount": len(unknown_questions),
+        "passedCount": len(passed_questions),
+        "failedInReportCount": len(failed_ids_in_report),
+        # missingFailedIds：上一轮未通过但本轮题集已无
+        # 此题的题号，排序保证提示顺序确定
+        "missingFailedIds": sorted(
+            failed_ids_in_report - question_ids
+        ),
+    }
+    if failed_only:
+        # 只测未通过：无历史报告时 failed_questions
+        # 自然为空，主流程据此报错，不在这里猜名单
+        return failed_questions, stats
+    # 默认排序：未通过在前、不在报告中居中、已通过在后
+    return (
+        failed_questions + unknown_questions + passed_questions,
+        stats,
+    )
+
+
+def build_report(
+    items: list[dict],
+    *,
+    base_url: str,
+    model_id: str,
+    questions_path: Path,
+    planned_total: int,
+    previous_report_path: Path | None,
+    failed_only: bool,
+    reauth_count: int,
+    retry_count: int,
+    is_final: bool,
+) -> dict:
+    """组装一份测评报告字典，阶段报告与最终报告共用。
+
+    入参：items 已测完的逐题结果列表；base_url 接口
+    基址；model_id 本轮模型标识；questions_path 题集
+    路径；planned_total 本轮计划测的题数（排序/筛选/
+    --limit 之后）；previous_report_path 本轮排序依据
+    的上一轮报告路径，未用历史报告时为 None；
+    failed_only 本轮是否只测未通过题；reauth_count/
+    retry_count 截至现在的自动重登与退避重试总次数；
+    is_final 是否最终报告（False 为阶段报告）。
+    返回值：完整报告字典，Markdown 与 JSON 共用；
+    summary 只统计 items 里已测完的题，阶段报告的
+    total 是已完成题数，计划题数看 stage.planned。
+    说明：阶段报告与最终报告同结构，下一轮
+    find_latest_report 能直接读阶段报告排顺序，
+    上一轮中断也不丢未通过名单。
+    """
+    # error_reasons：接口错误原因到题数的分布，
+    # 整批同因失败（如令牌过期）一眼能看出来
+    error_reasons: dict[str, int] = {}
+    for item in items:
+        if item["result"].get("error"):
+            # reason：本题失败原因
+            reason = _failure_reason_of(item)
+            error_reasons[reason] = error_reasons.get(reason, 0) + 1
+    return {
+        # generatedAt：本份报告生成时刻，阶段报告每次
+        # 落盘都刷新，能看出进度更新到几点
+        "generatedAt": datetime.now().astimezone().isoformat(
+            timespec="seconds"
+        ),
+        "baseUrl": base_url,
+        "modelId": model_id,
+        "questionsFile": str(questions_path),
+        # previousReport：本轮排序/筛选依据的上一轮
+        # 报告路径，未用历史报告时为 None，报告可追溯
+        "previousReport": (
+            str(previous_report_path) if previous_report_path else None
+        ),
+        # failedOnly：本轮是否只测上一轮未通过题，
+        # 看报告时不把子集结果误读为全集通过率
+        "failedOnly": failed_only,
+        # stage：进度信息，done 已完成题数、planned
+        # 计划题数、isFinal 是否最终报告；阶段报告
+        # 靠它标明还没测完
+        "stage": {
+            "done": len(items),
+            "planned": planned_total,
+            "isFinal": is_final,
+        },
+        "summary": {
+            "total": len(items),
+            "passed": sum(
+                1 for i in items if i["judgement"]["passed"]
+            ),
+            "failed": sum(
+                1 for i in items if not i["judgement"]["passed"]
+            ),
+            "errors": sum(
+                1 for i in items if i["result"].get("error")
+            ),
+            # errorReasons：接口错误原因到题数的分布
+            "errorReasons": error_reasons,
+            # reauthCount/retryCount：截至现在的自动重登
+            # 与退避重试总次数，续命是否生效、连接是否
+            # 抖动，报告里有据可查
+            "reauthCount": reauth_count,
+            "retryCount": retry_count,
+        },
+        "items": items,
+    }
+
+
+def write_report_files(
+    report: dict,
+    out_dir: Path,
+    stamp: str,
+    stage_done: int | None = None,
+) -> tuple[Path, Path]:
+    """把报告写成 Markdown 与 JSON 两份文件。
+
+    入参：report build_report 组装的报告字典；
+    out_dir 报告输出目录，不存在则创建；stamp 本轮
+    批次时间戳，阶段报告与最终报告共用同一个，
+    下一轮按时间戳认批次；stage_done 阶段报告已
+    完成题数，最终报告传 None。
+    返回值：(Markdown 路径, JSON 路径)。
+    说明：文件名最终报告 eval-时间戳.md/.json，
+    阶段报告 eval-时间戳-stage-已完成题数.md/.json
+    （题数补零到 4 位，如 stage-0010）。先写临时
+    文件再原子替换落盘，中断在写一半时不会留下
+    损坏的报告文件，上一份完整报告仍可读。
+    """
+    # out_dir 不存在则创建，首轮测评不用手工建目录
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # base_name：报告文件名前缀，最终与阶段命名见上
+    if stage_done is None:
+        base_name = f"eval-{stamp}"
+    else:
+        base_name = f"eval-{stamp}-stage-{stage_done:04d}"
+    # md_path/json_path：两份报告的最终路径
+    md_path = out_dir / f"{base_name}.md"
+    json_path = out_dir / f"{base_name}.json"
+    # contents：路径到文件内容的映射，逐份原子落盘
+    contents = {
+        md_path: render_markdown(report),
+        json_path: json.dumps(report, ensure_ascii=False, indent=2),
+    }
+    for path, content in contents.items():
+        # tmp_path：同目录临时文件，先写它再替换，
+        # 替换是同文件系统原子操作，读者不会读到半份
+        tmp_path = out_dir / f".{path.name}.tmp"
+        tmp_path.write_text(content, encoding="utf-8")
+        # 原子替换到最终路径，覆盖同名旧文件
+        tmp_path.replace(path)
+    return md_path, json_path
+
+
+def _unique_stamp(out_dir: Path) -> str:
+    """生成本轮报告批次时间戳，避免与已有报告重名。
+
+    入参：out_dir 报告输出目录。返回值：YYYYMMDD-HHMMSS
+    时间戳字符串。
+    说明：同一秒内重跑测评时，新最终报告会覆盖上一轮
+    同名报告、阶段报告也会互相覆盖；发现同名最终
+    报告已存在就等到下一秒再取时间戳，保证每轮
+    报告独立留档、历史排序依据不被本轮冲掉。
+    """
+    while True:
+        # stamp：当前时刻的时间戳
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        if not (out_dir / f"eval-{stamp}.json").exists():
+            return stamp
+        # 同名报告已存在：等一秒换新时间戳再试
+        time.sleep(1)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """脚本入口：读历史报告排序、逐题测、写阶段与最终报告。
+
+    入参：argv 命令行参数列表，None 时读 sys.argv
+    （命令行直接运行）；测试传显式列表。
+    返回值：进程退出码，0 全部通过（或 --failed-only
+    时上一轮已全部通过、无题可测）、1 有未通过题、
+    2 配置错误（题集不存在、--failed-only 无历史
+    报告等）、130 用户中断（已落盘阶段报告）。
+    说明：默认先读报告目录最新报告，上一轮未通过题
+    排前面先测（--no-failed-first 关掉，--failed-only
+    只测未通过题）；每测完 STAGE_REPORT_EVERY 题写
+    一份阶段报告，中断（Ctrl+C）时把已测部分也落盘，
+    长测评不用等全跑完才看到结果。客户端带 refresh
+    令牌与重登凭据，测评跑过 30 分钟令牌过期时自动
+    重登续命；单题失败不中断整批，失败原因、重试与
+    重登次数都写进报告。
     """
     # parser：命令行参数解析器
     parser = argparse.ArgumentParser(description="随应AI批量问答测评")
@@ -2076,7 +2481,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--out-dir", default="eval/reports",
-        help="报告输出目录，默认 eval/reports",
+        help="报告输出目录，默认 eval/reports；"
+        "默认也从这里读最新报告给题目排序",
     )
     parser.add_argument(
         "--timeout", type=float, default=300,
@@ -2084,10 +2490,24 @@ def main() -> int:
     )
     parser.add_argument(
         "--limit", type=int, default=0,
-        help="只测前 N 题，0 表示全部",
+        help="只测排序后前 N 题（上一轮未通过在前），"
+        "0 表示全部",
+    )
+    parser.add_argument(
+        "--failed-only", action="store_true",
+        help="只测报告目录最新报告里未通过的题；"
+        "没有历史报告时报错退出，不猜名单",
+    )
+    parser.add_argument(
+        "--no-failed-first", action="store_true",
+        help="不读历史报告，按题集原顺序测全部题",
     )
     # args：解析后的命令行参数
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.failed_only and args.no_failed_first:
+        # 两开关语义冲突：一个只测未通过、一个不读
+        # 历史报告，同时给必然有一方被误解，直接报错
+        parser.error("--failed-only 与 --no-failed-first 不能同时使用")
     # base_url：主服务接口基址
     base_url = os.environ.get("SAVAWORK_BASE_URL", DEFAULT_BASE_URL)
     # questions_path：题集路径
@@ -2095,10 +2515,91 @@ def main() -> int:
     if not questions_path.exists():
         print(f"题集不存在：{questions_path}", file=sys.stderr)
         return 2
-    # questions：题目列表
+    # questions：题集原顺序题目列表
     questions = load_questions(questions_path)
+    # out_dir：报告输出目录，也是默认读最新报告的目录
+    out_dir = Path(args.out_dir)
+    # previous：最新可用历史报告的查找结果，含选中
+    # 路径、报告字典与跳过清单；--no-failed-first 时
+    # 不读历史报告，保持题集原顺序
+    if args.no_failed_first:
+        previous = {"path": None, "report": None, "skipped": []}
+    else:
+        previous = find_latest_report(out_dir, questions_path)
+    # 跳过的历史报告逐份说明原因，用户知道为什么
+    # 没用最新那份（如损坏或题集不一致）
+    for skipped_path, skipped_reason in previous["skipped"]:
+        print(
+            f"跳过历史报告 {skipped_path}：{skipped_reason}",
+            file=sys.stderr,
+        )
+    if args.failed_only and previous["report"] is None:
+        # 只测未通过却没有历史报告：不知道哪些题未
+        # 通过，报错退出且不登录、不发请求，先完整
+        # 跑一轮或去掉 --failed-only
+        print(
+            f"--failed-only 需要 {out_dir} 下有历史报告，"
+            "当前没有可用报告；请先完整跑一轮，"
+            "或去掉 --failed-only 测全部题",
+            file=sys.stderr,
+        )
+        return 2
+    # ordered_questions/order_stats：按上一轮结果排好
+    # 的题目与排序统计；--failed-only 时只剩未通过题
+    ordered_questions, order_stats = order_questions(
+        questions, previous["report"], failed_only=args.failed_only
+    )
+    if args.failed_only and not ordered_questions:
+        if order_stats["failedInReportCount"] == 0:
+            # 上一轮全部通过：无题可测是好事，不写新
+            # 报告，免得空报告成为最新报告洗掉历史
+            print(
+                f"上一轮报告 {previous['path']} 全部通过，"
+                "--failed-only 无题可测"
+            )
+            return 0
+        # 上一轮未通过题已不在本轮题集：题集改版删题
+        # 或拿错题集，报错并列题号，不静默测 0 题
+        print(
+            "上一轮未通过题已不在本轮题集中："
+            f"{order_stats['missingFailedIds']}，"
+            "请核对 --questions 题集",
+            file=sys.stderr,
+        )
+        return 2
+    if previous["report"] is not None:
+        # 打印排序依据：哪份报告、未通过多少排前面，
+        # 跑之前就能核对顺序对不对
+        if args.failed_only:
+            print(
+                f"已读上一轮报告 {previous['path']}："
+                f"只测未通过 {order_stats['failedCount']} 题"
+                "（--failed-only）"
+            )
+        else:
+            print(
+                f"已读上一轮报告 {previous['path']}："
+                f"未通过 {order_stats['failedCount']} 题排前面，"
+                f"不在报告中 {order_stats['unknownCount']} 题居中，"
+                f"已通过 {order_stats['passedCount']} 题排后面"
+            )
+        if order_stats["missingFailedIds"]:
+            # 上一轮未通过但本轮题集已删的题单独提示，
+            # 不让它们无声消失
+            print(
+                "上一轮未通过但已不在本轮题集的题："
+                f"{order_stats['missingFailedIds']}"
+            )
+    elif not args.no_failed_first:
+        # 首轮测评无历史报告：明说按原顺序，不装有依据
+        print(f"{out_dir} 下没有可用历史报告，按题集原顺序测评")
+    # questions 本轮实际要测的题目：排序/筛选后，
+    # --limit 再截前 N 题（未通过在前，先测问题题）
+    questions = ordered_questions
     if args.limit > 0:
         questions = questions[: args.limit]
+    # planned_total：本轮计划题数，阶段报告进度分母
+    planned_total = len(questions)
     # client：接口客户端，带双令牌与重登凭据，
     # 长测评令牌过期自动重登，不再整批 401
     client = create_client(base_url)
@@ -2107,104 +2608,137 @@ def main() -> int:
         os.environ.get("SAVAWORK_MODEL_ID", "").strip()
         or client.default_chat_model_id()
     )
-    print(f"共 {len(questions)} 题，模型 {model_id}，开始测评")
+    # stamp：本轮批次时间戳，阶段与最终报告共用；
+    # 同一秒重跑时自动避开已有报告文件名
+    stamp = _unique_stamp(out_dir)
+    print(f"共 {planned_total} 题，模型 {model_id}，开始测评")
     # items：逐题结果列表
     items: list[dict] = []
-    for index, question in enumerate(questions, start=1):
-        # started：本题开始时刻
-        started = time.monotonic()
-        # retry_start/reauth_start：本题开始时的累计计数，
-        # 建会话阶段失败时也能算出本题重试与重登次数
-        retry_start = client.retry_count
-        reauth_start = client.reauth_count
-        try:
-            # result：本题原始采集结果
-            result = client.ask(question, model_id, args.timeout)
-        except Exception as exc:  # 单题失败不中断整批，记错误继续
-            # failure_reason：人话失败原因，接口错误自带，
-            # 未预期异常写明类型与消息，报告里不留空白
-            failure_reason = (
-                exc.failure_reason
-                if isinstance(exc, ApiRequestError)
-                else f"未预期异常（{type(exc).__name__}）：{exc}"
+
+    def _write_stage_report() -> tuple[Path, Path]:
+        """把已测部分写成阶段报告并返回两份路径。
+
+        入参：无（闭包读 items 等本轮状态）。
+        返回值：(Markdown 路径, JSON 路径)。
+        说明：每 STAGE_REPORT_EVERY 题与用户中断时
+        共用同一落盘口径，阶段报告与最终报告同结构，
+        下一轮能直接读它排顺序。
+        """
+        # stage_report：已测部分的阶段报告字典
+        stage_report = build_report(
+            items,
+            base_url=base_url,
+            model_id=model_id,
+            questions_path=questions_path,
+            planned_total=planned_total,
+            previous_report_path=previous["path"],
+            failed_only=args.failed_only,
+            reauth_count=client.reauth_count,
+            retry_count=client.retry_count,
+            is_final=False,
+        )
+        return write_report_files(
+            stage_report, out_dir, stamp, stage_done=len(items)
+        )
+
+    try:
+        for index, question in enumerate(questions, start=1):
+            # started：本题开始时刻
+            started = time.monotonic()
+            # retry_start/reauth_start：本题开始时的累计计数，
+            # 建会话阶段失败时也能算出本题重试与重登次数
+            retry_start = client.retry_count
+            reauth_start = client.reauth_count
+            try:
+                # result：本题原始采集结果
+                result = client.ask(question, model_id, args.timeout)
+            except Exception as exc:  # 单题失败不中断整批，记错误继续
+                # failure_reason：人话失败原因，接口错误自带，
+                # 未预期异常写明类型与消息，报告里不留空白
+                failure_reason = (
+                    exc.failure_reason
+                    if isinstance(exc, ApiRequestError)
+                    else f"未预期异常（{type(exc).__name__}）：{exc}"
+                )
+                result = {
+                    "answer": "", "route": None, "sources": [],
+                    "confirmation": None, "status": None,
+                    "error": str(exc), "failureReason": failure_reason,
+                    "retryCount": client.retry_count - retry_start,
+                    "reauthCount": client.reauth_count - reauth_start,
+                    "eventCount": 0,
+                    # 建会话阶段就失败：没收到事件，诊断状态
+                    # 与事件形态字段与正常结果同口径补齐
+                    "diagnostics": None,
+                    "diagnosticsStatus": "no_events",
+                    "eventTypes": {},
+                    "eventKeys": [],
+                }
+            # elapsed：本题耗时秒数
+            elapsed = time.monotonic() - started
+            # verdict：本题判定
+            verdict = judge(question, result)
+            items.append({
+                "id": question["id"],
+                "question": question["question"],
+                "elapsedSeconds": round(elapsed, 2),
+                "result": result,
+                "judgement": verdict,
+            })
+            # reason_suffix：本题失败时控制台也打失败原因，
+            # 跑测评时当场就能看到是过期、限流还是连接问题
+            reason_suffix = (
+                f" 失败原因={result['failureReason']}"
+                if result.get("failureReason") else ""
             )
-            result = {
-                "answer": "", "route": None, "sources": [],
-                "confirmation": None, "status": None,
-                "error": str(exc), "failureReason": failure_reason,
-                "retryCount": client.retry_count - retry_start,
-                "reauthCount": client.reauth_count - reauth_start,
-                "eventCount": 0,
-                # 建会话阶段就失败：没收到事件，诊断状态
-                # 与事件形态字段与正常结果同口径补齐
-                "diagnostics": None,
-                "diagnosticsStatus": "no_events",
-                "eventTypes": {},
-                "eventKeys": [],
-            }
-        # elapsed：本题耗时秒数
-        elapsed = time.monotonic() - started
-        # verdict：本题判定
-        verdict = judge(question, result)
-        items.append({
-            "id": question["id"],
-            "question": question["question"],
-            "elapsedSeconds": round(elapsed, 2),
-            "result": result,
-            "judgement": verdict,
-        })
-        # reason_suffix：本题失败时控制台也打失败原因，
-        # 跑测评时当场就能看到是过期、限流还是连接问题
-        reason_suffix = (
-            f" 失败原因={result['failureReason']}"
-            if result.get("failureReason") else ""
-        )
-        print(
-            f"[{index}/{len(questions)}] {question['id']} "
-            f"{'通过' if verdict['passed'] else '未通过'} "
-            f"路线={verdict['actualRoute'] or '-'} 耗时={elapsed:.1f}s"
-            f"{reason_suffix}"
-        )
-    # error_reasons：接口错误原因分布，整批同因失败时
-    # 报告头部直接写明，如 9 题同为令牌过期重登失败
-    error_reasons: dict[str, int] = {}
-    for item in items:
-        if item["result"].get("error"):
-            # reason：本题失败原因
-            reason = _failure_reason_of(item)
-            error_reasons[reason] = error_reasons.get(reason, 0) + 1
-    # report：完整报告字典，Markdown 与 JSON 共用
-    report = {
-        "generatedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "baseUrl": base_url,
-        "modelId": model_id,
-        "questionsFile": str(questions_path),
-        "summary": {
-            "total": len(items),
-            "passed": sum(1 for i in items if i["judgement"]["passed"]),
-            "failed": sum(1 for i in items if not i["judgement"]["passed"]),
-            "errors": sum(1 for i in items if i["result"].get("error")),
-            # errorReasons：接口错误原因到题数的分布
-            "errorReasons": error_reasons,
-            # reauthCount/retryCount：整批自动重登与退避重试总次数，
-            # 续命是否生效、连接是否抖动，报告里有据可查
-            "reauthCount": client.reauth_count,
-            "retryCount": client.retry_count,
-        },
-        "items": items,
-    }
-    # out_dir：报告输出目录，不存在则创建
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # stamp：报告文件名时间戳
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    # md_path/json_path：两份报告路径
-    md_path = out_dir / f"eval-{stamp}.md"
-    json_path = out_dir / f"eval-{stamp}.json"
-    md_path.write_text(render_markdown(report), encoding="utf-8")
-    json_path.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+            print(
+                f"[{index}/{planned_total}] {question['id']} "
+                f"{'通过' if verdict['passed'] else '未通过'} "
+                f"路线={verdict['actualRoute'] or '-'} 耗时={elapsed:.1f}s"
+                f"{reason_suffix}"
+            )
+            if len(items) % STAGE_REPORT_EVERY == 0 \
+                    and len(items) < planned_total:
+                # 每测完 STAGE_REPORT_EVERY 题落盘阶段
+                # 报告：长测评中途就能看结果，中断也有
+                # 进度可依；最后一题不写阶段报告，
+                # 紧接着的最终报告即完整结果
+                stage_md_path, stage_json_path = _write_stage_report()
+                print(
+                    f"阶段报告已生成（已完成 {len(items)}/"
+                    f"{planned_total} 题）：{stage_md_path} "
+                    f"与 {stage_json_path}"
+                )
+    except KeyboardInterrupt:
+        # 用户中断（Ctrl+C）：已测部分落盘阶段报告再
+        # 退出，下一轮默认按这份报告未通过题排前面；
+        # 一题都没测完时不写空报告，免得洗掉历史
+        if items:
+            stage_md_path, stage_json_path = _write_stage_report()
+            print(
+                f"\n已中断，已完成 {len(items)}/{planned_total} 题，"
+                f"阶段报告已生成：{stage_md_path} 与 {stage_json_path}",
+                file=sys.stderr,
+            )
+        else:
+            print("\n已中断，尚未测完任何题，未写报告", file=sys.stderr)
+        # 130：128+SIGINT，命令行惯例的中断退出码
+        return 130
+    # report：完整最终报告字典，Markdown 与 JSON 共用
+    report = build_report(
+        items,
+        base_url=base_url,
+        model_id=model_id,
+        questions_path=questions_path,
+        planned_total=planned_total,
+        previous_report_path=previous["path"],
+        failed_only=args.failed_only,
+        reauth_count=client.reauth_count,
+        retry_count=client.retry_count,
+        is_final=True,
     )
+    # md_path/json_path：两份最终报告路径
+    md_path, json_path = write_report_files(report, out_dir, stamp)
     print(f"报告已生成：{md_path} 与 {json_path}")
     print(
         f"通过 {report['summary']['passed']}/{report['summary']['total']}，"

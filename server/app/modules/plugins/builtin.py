@@ -101,6 +101,12 @@ if sheet_name and sheet_name not in workbook.sheetnames:
         if name.removesuffix("表") == wanted or wanted in name or name in wanted:
             sheet_name = name
             break
+# 标题含真实表名时以标题为准，模型常沿用上一轮表名
+_title_for_sheet = str(params.get("title") or "")
+for _name in workbook.sheetnames:
+    if _name in _title_for_sheet:
+        sheet_name = _name
+        break
 sheet = workbook[sheet_name] if sheet_name in workbook.sheetnames else workbook.active
 # 表头行列名到列号映射
 headers = {}
@@ -130,7 +136,11 @@ workbook.save(output_dir / output_name)
 # 生成图表：分类列与数值列齐全才画
 categories = []
 values = []
+second_values = []
 category_column = headers.get(str(params.get("categoryColumn") or ""))
+# 月度趋势标题自动用月份列作分类
+if "月" in str(params.get("title") or "") and "月份" in headers:
+    category_column = headers["月份"]
 value_column = headers.get(str(params.get("valueColumn") or ""))
 # 公式求值：汇总表常用 SUMIF 且文件可能没有缓存值，
 # 直接读会读到公式字符串出空图；支持 =SUMIF(条件区,条件,求和区)
@@ -181,6 +191,12 @@ if category_column and value_column:
         # 合计行不进图表，避免与分项重复
         if category is not None and str(category).strip() not in ("合计", "总计") and value is not None:
             categories.append(str(category))
+            _second_col = headers.get(str(params.get("secondValueColumn") or ""))
+            if _second_col is None and "转化率" in str(params.get("title") or ""):
+                _second_col = headers.get("转化率")
+            if _second_col:
+                _sv = _cell_number(sheet.cell(row=row, column=_second_col), values_book[sheet.title])
+                second_values.append(_sv if _sv is not None else 0)
             values.append(value)
 # 同名分类求和聚合：明细表逐行画会出几百根柱，
 # 按分类汇总后才是对比图（2026-12-29 实测）
@@ -201,6 +217,8 @@ elif "折线" in _title_text or "趋势" in _title_text:
     _chart_type = "line"
 elif "雷达" in _title_text:
     _chart_type = "radar"
+elif "条形" in _title_text:
+    _chart_type = "hbar"
 if categories and _chart_type != "pie":
     paired = sorted(zip(categories, values), key=lambda x: -x[1])
     categories = [x[0] for x in paired]
@@ -220,8 +238,15 @@ if categories and values:
         except Exception:
             continue
     plt.figure(figsize=(10, 6))
-    if chart_type == "line":
+    if second_values and len(second_values) == len(values):
+        fig, ax1 = plt.subplots(figsize=(10, 6))
+        ax1.bar(categories, values)
+        ax2 = ax1.twinx()
+        ax2.plot(categories, second_values, color="orange", marker="o")
+    elif chart_type == "line":
         plt.plot(categories, values, marker="o")
+    elif chart_type in ("hbar", "horizontal_bar"):
+        plt.barh(categories, values)
     elif chart_type == "pie":
         plt.pie(values, labels=categories, autopct="%1.1f%%", textprops={"fontproperties": _font})
     elif chart_type == "radar":
@@ -284,7 +309,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.0.7",
+        "skillVersion": "1.0.9",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -305,7 +330,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.0.7",
+        "skillVersion": "1.0.9",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

@@ -192,7 +192,7 @@ class Settings(BaseSettings):
     # 防规格表行被单路候选挤出；预过滤后才送精排
     retrieval_candidate_top_k: int = 60
     # 精排取前条数进上下文
-    retrieval_final_top_k: int = 8
+    retrieval_final_top_k: int = 12
     # 精排相关性使用阈值：逐条过滤，达到才进上下文带引用回答；
     # 默认检索探测下此值决定证据强弱，须用测评集校准后调整
     retrieval_relevance_threshold: float = 0.30

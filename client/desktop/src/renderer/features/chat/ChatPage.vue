@@ -492,7 +492,13 @@ function routeLabel(msg: ChatMessage): string {
   if (!msg.route) return ''
   // 待确认消息正文已经说明状态，不再重复显示路线小字
   if (msg.confirmation) return ''
-  if (msg.route.statusLabel) {
+  // statusLabel 是发送时的进度快照（如正在执行任务），
+  // 只在生成中/待确认时展示；回答已完成仍显示会残留
+  // 正在执行等过期状态，完成态改展示下方路线名称
+  if (
+    msg.route.statusLabel &&
+    (msg.status === 'generating' || msg.status === 'waiting_confirmation')
+  ) {
     // 正文已包含同一状态文案时不重复展示
     return msg.content?.includes(msg.route.statusLabel)
       ? ''

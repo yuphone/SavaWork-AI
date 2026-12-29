@@ -5,7 +5,10 @@ import unittest
 
 # 被测纯逻辑，导入路径在服务器项目内
 from app.modules.knowledge.retrieval import (
+    STRONG_EVIDENCE_GENERATION_FAILED_ANSWER,
+    WEAK_EVIDENCE_ANSWER,
     cited_source_hits,
+    correct_knowledge_refusal,
     ensure_answer_citations,
     element_index_text,
     evidence_gate,
@@ -18,6 +21,7 @@ from app.modules.knowledge.retrieval import (
     rerank_document_text,
     salvage_grounded_answer,
     split_index_chunks,
+    top_hit_log_items,
     tokenize,
     validate_answer_claims,
     validate_citations,
@@ -130,6 +134,111 @@ class RetrievalPureTest(unittest.TestCase):
             [{"vectorScore": 0.5}], False, 0.30, 0.10, 0.60, 8
         )
         self.assertEqual((status, level, hits), ("no_evidence", "weak", []))
+
+    def test_strong_refusal_corrected_weak_keeps_not_found(self):
+        """strong 拒答纠正重答；weak 仍未找到且不调用模型。
+
+        真机样本：probe strong（topScore 0.635）回答却为
+        弱证据未找到文案。纠正后须采用带证据重答；weak
+        时拒答与证据一致，保留未找到明示不硬凑。
+        """
+        # asyncio：运行异步纠正函数
+        import asyncio
+
+        # 重生成调用计数，weak 分支应为零
+        calls = []
+
+        async def regenerate(refusal_text):
+            """模拟带证据重答：记录调用并返回引用作答。"""
+            # 记录首答拒答正文供断言
+            calls.append(refusal_text)
+            return "按资料流程逐项办理并交接清单[1]。"
+
+        # strong 加弱证据文案拒答：纠正成功采用重答
+        final, corrected, still = asyncio.run(
+            correct_knowledge_refusal(
+                WEAK_EVIDENCE_ANSWER, "strong", 3, regenerate,
+            )
+        )
+        self.assertTrue(corrected)
+        self.assertFalse(still)
+        self.assertIn("[1]", final)
+        self.assertEqual(len(calls), 1)
+        # weak 同一拒答：原样保留未找到，不再调用模型
+        final, corrected, still = asyncio.run(
+            correct_knowledge_refusal(
+                WEAK_EVIDENCE_ANSWER, "weak", 0, regenerate,
+            )
+        )
+        self.assertEqual(final, WEAK_EVIDENCE_ANSWER)
+        self.assertFalse(corrected)
+        self.assertFalse(still)
+        self.assertEqual(len(calls), 1)
+
+    def test_strong_refusal_still_refused_shows_generation_failed(self):
+        """strong 重答仍拒答：明示生成失败，不谎称未找到。"""
+        # asyncio：运行异步纠正函数
+        import asyncio
+
+        async def regenerate(refusal_text):
+            """模拟重答仍拒答。"""
+            return WEAK_EVIDENCE_ANSWER
+
+        # 纠正失败返回已检索到依据但生成失败文案
+        final, corrected, still = asyncio.run(
+            correct_knowledge_refusal(
+                WEAK_EVIDENCE_ANSWER, "strong", 2, regenerate,
+            )
+        )
+        self.assertFalse(corrected)
+        self.assertTrue(still)
+        self.assertEqual(
+            final, STRONG_EVIDENCE_GENERATION_FAILED_ANSWER
+        )
+        self.assertNotIn("未找到足够相关", final)
+
+    def test_partial_answer_with_citation_not_treated_as_refusal(self):
+        """带引用部分作答不误判拒答，不触发纠正重生成。"""
+        # asyncio：运行异步纠正函数
+        import asyncio
+
+        # 重生成调用计数，部分作答应为零
+        calls = []
+
+        async def regenerate(refusal_text):
+            """不应被调用的占位重答。"""
+            calls.append(refusal_text)
+            return "不应采用"
+
+        # 开头明示子项未提及其余按证据作答带引用：原样保留
+        partial = "资料未提及办理时限，其余流程如下[1]。"
+        final, corrected, still = asyncio.run(
+            correct_knowledge_refusal(
+                partial, "strong", 2, regenerate,
+            )
+        )
+        self.assertEqual(final, partial)
+        self.assertFalse(corrected)
+        self.assertFalse(still)
+        self.assertEqual(calls, [])
+
+    def test_top_hit_log_items_carry_title_and_element_id(self):
+        """probe 日志摘要带文档名、元素标识与分数。"""
+        # 命中列表：文档名、元素标识、相关性分
+        hits = [
+            {"title": "行政部_新员工工位开通与账号清单交接.md",
+             "elementId": "elm_1", "score": 0.6354},
+            {"title": "其他资料.md", "elementId": "elm_2",
+             "score": 0.585},
+        ]
+        # 摘要保留文档名与元素标识，分数三位小数
+        items = top_hit_log_items(hits)
+        self.assertEqual(
+            items[0]["title"],
+            "行政部_新员工工位开通与账号清单交接.md",
+        )
+        self.assertEqual(items[0]["elementId"], "elm_1")
+        self.assertEqual(items[0]["score"], 0.635)
 
     def test_validate_answer_claims_blocks_fabricated_numbers(self):
         """数字型号不在证据原文出现即判无依据，防硬凑。"""

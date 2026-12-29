@@ -23,6 +23,8 @@ import unicodedata
 import re
 # datetime/timezone：UTC 时间
 from datetime import datetime, timedelta, timezone
+# collections.abc：拒答纠正重生成回调的异步可调用类型
+from collections.abc import Awaitable, Callable
 
 # httpx：向量与重排序模型 HTTP 调用
 import httpx
@@ -1506,6 +1508,145 @@ def prefilter_candidates(
     ]
 
 
+# 弱证据确定性明示文案：只有证据等级 weak（沾边但不足以
+# 作答）才允许使用；strong 证据绝不走此文案，见下方
+# correct_knowledge_refusal 的矛盾纠正
+WEAK_EVIDENCE_ANSWER = (
+    "企业资料中未找到足够相关的依据，我不知道这个问题的"
+    "企业资料结论，本次没有按通用知识冒充回答。"
+    "你可以换个说法再问，或明确回复“按通用知识回答”。"
+)
+# 强证据但模型两次拒答后的明示文案：如实说已检索到依据
+# 但生成失败，不再谎称未找到依据误导用户以为资料不存在
+STRONG_EVIDENCE_GENERATION_FAILED_ANSWER = (
+    "企业资料中已检索到相关依据，但模型本次未能基于依据"
+    "生成可靠回答，本次不给出企业资料结论。"
+    "请重新提问或换个说法再试。"
+)
+# 模型显式拒答的确定性状态护栏正则：只识别模型自己在
+# 回答开头明确声称无依据/不知道的表述，与已由相关性
+# 分数裁决的证据等级做矛盾核对；它不判断问题主题、不
+# 决定资料是否相关（相关性只由检索分数裁决），因此不
+# 是用关键词冒充语义分类，换任何资料领域口径不变
+_KNOWLEDGE_REFUSAL_PATTERN = re.compile(
+    r"未找到|没有找到|未查到|查不到|无足够依据|没有足够依据"
+    r"|无法回答|不能回答|没有.{0,10}相关内容|与.{0,10}无关"
+    r"|没有详细说明|未提及|没有提及|未说明|没有说明"
+    r"|不知道这个问题的企业资料结论"
+)
+
+
+def is_knowledge_refusal(
+    # 模型回答正文
+    content: str,
+) -> bool:
+    """判定回答是否为显式无依据拒答（确定性状态护栏）。
+
+    入参：content 回答正文。返回值：True 表示回答开头明确
+    声称未找到依据/不知道且全文未引用任何证据编号。
+    口径说明：本判定只核对模型自身表述与证据状态是否矛
+    盾，不做主题语义分类、不决定相关性；带引用编号的部
+    分作答（如某子项未提及、其余已按证据回答）不算拒答，
+    不触发纠正重生成，防把合法的部分明示误判打回。
+    """
+    # 去空白后的正文，空正文不算拒答（由空响应分支处理）
+    text = (content or "").strip()
+    if not text:
+        return False
+    # 已引用证据编号说明模型实际使用了证据，属部分作答
+    if re.search(r"\[\d+\]", text):
+        return False
+    # 只看开头一段：结论先行拒答在开头，正文后段提及某
+    # 子项未说明不构成整答拒答
+    return bool(_KNOWLEDGE_REFUSAL_PATTERN.search(text[:240]))
+
+
+def knowledge_refusal_correction_needed(
+    # 证据等级 strong/weak/none，由检索分数裁决
+    evidence_level: str,
+    # 进上下文的命中条数
+    hit_count: int,
+    # 模型回答正文
+    content: str,
+) -> bool:
+    """判定强证据与模型拒答是否矛盾、需要纠正重生成。
+
+    入参：evidence_level 证据等级、hit_count 命中条数、
+    content 回答正文。返回值：仅 strong 且有命中且回答为
+    显式拒答时 True；weak/none 时拒答与证据状态一致，
+    返回 False 保留原明示分支，不调用模型硬凑答案。
+    """
+    # 三条件同时成立才矛盾：强证据、有命中、显式拒答
+    return (
+        evidence_level == "strong"
+        and hit_count > 0
+        and is_knowledge_refusal(content)
+    )
+
+
+async def correct_knowledge_refusal(
+    # 模型首答正文
+    content: str,
+    # 证据等级 strong/weak/none
+    evidence_level: str,
+    # 进上下文的命中条数
+    hit_count: int,
+    # 纠正重生成回调：入参首答拒答正文，返回重答正文；
+    # 由调用方带证据消息与纠正指令调用模型，本模块不直
+    # 接依赖模型调用层
+    regenerate: Callable[[str], Awaitable[str]],
+) -> tuple[str, bool, bool]:
+    """强证据下模型拒答时纠正重生成一次，仍拒答才明示。
+
+    入参：content 首答、evidence_level 证据等级、hit_count
+    命中条数、regenerate 重生成回调。返回值：(最终正文,
+    是否纠正成功, 是否仍拒答)。weak/none 不触发重生成，
+    原样返回保留未找到明示；strong 拒答重生成一次，重答
+    不再拒答才采用，仍拒答或重答为空则返回已检索到依据
+    但生成失败的明示，绝不回落未找到文案。回调抛异常由
+    调用方捕获并按仍拒答明示处理。
+    """
+    # 不矛盾直接原样返回，不产生额外模型调用
+    if not knowledge_refusal_correction_needed(
+        evidence_level, hit_count, content
+    ):
+        return content, False, False
+    # 带证据纠正重生成一次（回调内组装纠正指令）
+    retry_text = (await regenerate(content) or "").strip()
+    # 重答已基于证据作答才采用
+    if retry_text and not is_knowledge_refusal(retry_text):
+        return retry_text, True, False
+    # 仍拒答：明示已检索到依据但生成失败，不谎称未找到
+    return STRONG_EVIDENCE_GENERATION_FAILED_ANSWER, False, True
+
+
+def top_hit_log_items(
+    # 命中或候选字典列表，含 title/elementId/score
+    hits: list[dict],
+    # 日志保留条数上限
+    limit: int = 3,
+) -> list[dict]:
+    """组装 probe 日志的 top 命中摘要：文档名与元素标识。
+
+    入参：hits 命中列表、limit 条数上限。返回值：字典列表，
+    每项含 title 文档名、elementId 元素标识、score 相关性
+    分（保留三位小数）。只记文档名与标识供定位召回是否
+    命中目标资料，不记问题与资料正文。
+    """
+    # 逐条取前 limit 条组装日志摘要
+    return [
+        {
+            # 文档名：定位召回命中的是哪份资料
+            "title": hit.get("title") or "",
+            # 元素标识：定位具体片段，可回查元素表
+            "elementId": hit.get("elementId") or "",
+            # 相关性分：与 hitScores 同口径保留三位
+            "score": round(float(hit.get("score") or 0.0), 3),
+        }
+        for hit in hits[:max(0, limit)]
+    ]
+
+
 def evidence_gate(
     # 候选命中字典列表，精排后 score 为相关性分
     candidates: list[dict],
@@ -2584,15 +2725,24 @@ async def search_knowledge(
         candidates, settings.retrieval_vector_min_score
     )
     if not filtered:
-        # 分数日志供阈值校准：只记分数不记资料正文
+        # 分数日志供阈值校准：记分数与 top 候选文档名/
+        # 元素标识定位召回，不记问题与资料正文；候选按向
+        # 量分降序取前三，score 字段此处为融合分仅作参考
         logger.info(
             "knowledge probe prefiltered topVector=%.3f "
-            "topBm25Norm=%.3f candidates=%s",
+            "topBm25Norm=%.3f candidates=%s topHits=%s",
             max((item["vectorScore"] for item in candidates),
                 default=0.0),
             max((item["bm25Norm"] for item in candidates),
                 default=0.0),
             len(candidates),
+            top_hit_log_items(sorted(
+                candidates,
+                key=lambda item: float(
+                    item.get("vectorScore") or 0.0
+                ),
+                reverse=True,
+            )),
         )
         # 最高向量分接近下限判弱相关，其余判无相关
         top_vector = max(
@@ -2616,15 +2766,17 @@ async def search_knowledge(
         settings.retrieval_degraded_vector_min_score,
         settings.retrieval_final_top_k,
     )
-    # 分数日志供阈值校准：等级、最高分与命中分数，
-    # 只记分数不记问题与资料正文
+    # 分数日志供阈值校准：等级、最高分、命中分数与 top
+    # 命中文档名/元素标识，定位召回是否命中目标资料；
+    # 只记文档名与标识，不记问题与资料正文
     logger.info(
         "knowledge probe level=%s reranked=%s topScore=%.3f "
-        "hitScores=%s hitVectorScores=%s",
+        "hitScores=%s hitVectorScores=%s topHits=%s",
         level, reranked, top_score,
         [round(float(hit.get("score") or 0.0), 3) for hit in hits],
         [round(float(hit.get("vectorScore") or 0.0), 3)
          for hit in hits],
+        top_hit_log_items(hits),
     )
     if status != "ok":
         return {"status": "no_evidence", "hits": [], "reranked": reranked,

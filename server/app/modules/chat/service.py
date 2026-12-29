@@ -54,11 +54,15 @@ from app.modules.auth.models import AuditLog, FileRecord, User
 from app.modules.knowledge.service import is_executable_file
 # 知识库检索：双路召回精排、引用校验与数字型号防编造校验
 from app.modules.knowledge.retrieval import (
+    WEAK_EVIDENCE_ANSWER,
     cited_source_hits,
+    correct_knowledge_refusal,
     ensure_answer_citations,
+    knowledge_refusal_correction_needed,
     qualify_numeric_claims,
     salvage_grounded_answer,
     search_knowledge,
+    top_hit_log_items,
     validate_answer_claims,
     validate_citations,
 )
@@ -2983,6 +2987,123 @@ async def _finalize_generation(
     await clear_stop(assistant_id)
 
 
+async def _correct_strong_knowledge_refusal(
+    # 生成上下文，含知识库命中与问题
+    context: dict,
+    # 本次选用模型行，纠正重生成复用同一模型不静默换模型
+    model: object,
+    # 已复检的模型服务地址
+    validated_url: str,
+    # 解密后的模型 Key，只进请求头不落日志
+    api_key: str,
+    # 首答模型消息，含编号企业证据，纠正时原样带回
+    model_messages: list[dict],
+    # 模型首答正文
+    content: str,
+    # 证据等级 strong/weak/none，由检索分数裁决
+    evidence_level: str,
+) -> tuple[str, bool, bool, dict | None]:
+    """强证据与模型拒答矛盾时带证据纠正重生成一次。
+
+    入参：context 生成上下文、model 模型行、validated_url
+    地址、api_key 密钥、model_messages 含证据的首答消息、
+    content 首答正文、evidence_level 证据等级。返回值：
+    (最终正文, 是否纠正成功, 是否仍拒答, 纠正调用用量或
+    None)。仅 strong 且有命中且首答显式拒答才重生成；
+    weak/none 原样返回不调用模型。重生成失败按仍拒答明示
+    已检索到依据但生成失败，绝不回落未找到文案。拒答识
+    别只是确定性状态护栏（核对模型表述与证据状态矛盾），
+    相关性仍只由检索分数裁决，不含领域例句或主题关键词。
+    """
+    # 本次进上下文的命中列表，纠正判定与日志定位共用
+    hits = context.get("knowledgeHits") or []
+    # 不矛盾直接返回，不产生额外模型调用
+    if not knowledge_refusal_correction_needed(
+        evidence_level, len(hits), content
+    ):
+        return content, False, False, None
+    # 矛盾日志：记等级与 top 命中文档名/元素标识定位召回，
+    # 不记问题、证据正文与首答正文
+    logger.warning(
+        "knowledge strong evidence but model refused "
+        "level=%s topHits=%s",
+        evidence_level, top_hit_log_items(hits),
+    )
+    # 纠正调用用量，回调内回填供调用方并入本次用量
+    retry_usage: dict | None = None
+
+    async def _regenerate(
+        # 首答拒答正文，作为 assistant 轮次带回供模型对照
+        refusal_text: str,
+    ) -> str:
+        """带证据与纠正指令重生成，入参拒答正文，出参重答。"""
+        # 回填外层用量变量
+        nonlocal retry_usage
+        # 纠正指令：明示证据已强相关、拒答与证据矛盾，要
+        # 求只基于编号证据作答并逐句引用；证据只覆盖部
+        # 分时先答覆盖部分、再明示未覆盖子项，不得整答
+        # 声称未找到依据，也不得编造证据外内容
+        retry_text, usage = await collect_model_text(
+            model, validated_url, api_key,
+            model_messages + [
+                {"role": "assistant", "content": refusal_text},
+                {"role": "user", "content": (
+                    "上一回答声称企业资料中未找到足够相关的依据，"
+                    "但系统已检索到与问题强相关的企业资料证据，"
+                    "即上文带编号的证据条目，上一回答与证据矛盾。"
+                    "请重新回答：必须基于这些证据条目作答，"
+                    "逐句、逐行在结论末尾标注引用编号如[1]；"
+                    "证据覆盖到的流程、条目、数值逐项列全；"
+                    "证据只覆盖部分时，先回答覆盖到的部分，"
+                    "再明示哪个子项证据未覆盖；不得声称未找到"
+                    "足够相关依据或不知道整个问题的企业资料"
+                    "结论；不得编造证据中没有的数字、型号、"
+                    "时限、审批人或流程步骤。"
+                )},
+            ],
+        )
+        # 记录纠正调用用量
+        retry_usage = usage
+        # 返回重答正文供矛盾核对
+        return retry_text
+
+    try:
+        # 纠正重生成并核对重答是否仍拒答
+        final_text, corrected, still_refused = (
+            await correct_knowledge_refusal(
+                content, evidence_level, len(hits), _regenerate,
+            )
+        )
+    except Exception:
+        # 纠正调用失败按仍拒答明示，不放行原拒答文案
+        logger.warning("knowledge refusal correction failed")
+        final_text, corrected, still_refused = (
+            await correct_knowledge_refusal(
+                content, evidence_level, len(hits),
+                # 空重答回调：直接走仍拒答明示分支
+                lambda _refusal: _empty_retry_text(),
+            )
+        )
+    # 纠正结果日志：成功与否与 top 命中一并记便于复盘
+    logger.warning(
+        "knowledge refusal correction corrected=%s "
+        "stillRefused=%s topHits=%s",
+        corrected, still_refused, top_hit_log_items(hits),
+    )
+    # 返回最终正文、纠正标记与用量
+    return final_text, corrected, still_refused, retry_usage
+
+
+async def _empty_retry_text() -> str:
+    """空重答占位：纠正调用异常时供明示分支使用。
+
+    入参：无。返回值：空字符串，correct_knowledge_refusal
+    据此返回已检索到依据但生成失败的明示文案。
+    """
+    # 空正文触发仍拒答明示
+    return ""
+
+
 async def _run_generation(
     # 生成上下文，含标识、模型、路线、附件与问题
     context: dict,
@@ -3018,6 +3139,9 @@ async def _run_generation(
     web_notice = ""
     retrieval_notice = ""
     deterministic_content = ""
+    # 证据等级：检索探测后回填，强证据拒答纠正判定用；
+    # 未探测时为 none，不触发纠正
+    knowledge_evidence_level = "none"
     try:
         # 开始事件
         event_id += 1
@@ -3095,6 +3219,8 @@ async def _run_generation(
                     and bool(context["knowledgeHits"])
                 )
                 evidence_level = retrieval.get("evidenceLevel") or "none"
+                # 回填外层证据等级，生成后拒答纠正判定用
+                knowledge_evidence_level = evidence_level
                 if retrieval.get("status") == "ok":
                     # 证据强：内部资料进上下文前复核公司指定，
                     # 非指定模型不接收证据，引导切换后重试
@@ -3118,6 +3244,21 @@ async def _run_generation(
                             + (hit.get("content") or hit.get("summary") or "")[:4000]
                         )
                     knowledge_text = "\n\n".join(knowledge_parts)
+                elif evidence_level == "strong":
+                    # 强证据却非 ok 属检索契约不一致：绝不走
+                    # 未找到分支误导用户以为资料不存在，记
+                    # 日志并明示检索状态异常请重试
+                    logger.warning(
+                        "knowledge probe strong but status=%s "
+                        "topHits=%s",
+                        retrieval.get("status"),
+                        top_hit_log_items(context["knowledgeHits"]),
+                    )
+                    deterministic_content = (
+                        "企业资料中已检索到相关依据，但本次检索"
+                        "状态异常，未能生成可靠回答。"
+                        "请重新提问或换个说法再试。"
+                    )
                 elif decision.internal_reference and not context.get("attachmentIds"):
                     # 明确指向内部来源却无足够依据：确定性明示，
                     # 不调用大模型编造，也不拿通用答案冒充
@@ -3136,11 +3277,9 @@ async def _run_generation(
                     # 弱相关：沾边但不足以作答，确定性明示不知道，
                     # 不调用大模型拿沾边片段硬凑数字型号；用户可
                     # 换说法再问，或明确要求按通用知识回答
-                    deterministic_content = (
-                        "企业资料中未找到足够相关的依据，我不知道这个问题的"
-                        "企业资料结论，本次没有按通用知识冒充回答。"
-                        "你可以换个说法再问，或明确回复“按通用知识回答”。"
-                    )
+                    # 弱证据统一文案：与检索层常量同口径，
+                    # strong 证据不进本分支（上方已分流）
+                    deterministic_content = WEAK_EVIDENCE_ANSWER
                 elif evidence_level == "weak":
                     # 弱相关但带附件：以附件分析为主，知识库弱证据
                     # 不用并明示，不拿沾边片段补附件结论
@@ -3744,20 +3883,57 @@ async def _run_generation(
                 )
             # 事件序号同步
             event_id = progress_counter[0]
-            # 用量口径
+            # 工具路线同样过强证据拒答纠正：组合路线含
+            # tool 时编排先行，旧口径 outcome 正文直接落
+            # 库，绕过知识库后处理，probe strong 仍可能
+            # 输出未找到拒答（2026-12-29 真机）。待确认
+            # 不纠正，用户确认后执行结果另行收口
+            tool_text = outcome.text
+            # 纠正调用用量，无纠正为 None
+            correction_usage: dict | None = None
+            if outcome.confirmation is None and context.get(
+                "knowledgeHits"
+            ):
+                (
+                    tool_text, tool_corrected, tool_still_refused,
+                    correction_usage,
+                ) = await _correct_strong_knowledge_refusal(
+                    context, model, validated_url, api_key,
+                    model_messages, tool_text,
+                    knowledge_evidence_level,
+                )
+                if tool_still_refused:
+                    # 仍拒答明示已检索到依据，出处不落库
+                    # 冒充依据；路线与历史判权由
+                    # knowledgeUsed 标记保持不变
+                    context["knowledgeHits"] = []
+                elif tool_corrected:
+                    # 纠正后为知识库回答：补引用并只挂实际
+                    # 引用出处，与流式知识回答同口径
+                    tool_text = ensure_answer_citations(
+                        tool_text, context["knowledgeHits"]
+                    )
+                    context["knowledgeHits"] = cited_source_hits(
+                        tool_text, context["knowledgeHits"]
+                    )
+            # 用量口径：编排用量加纠正调用用量
             tool_usage = outcome.usage or {}
             input_tokens = int(
                 tool_usage.get("prompt_tokens") or estimated_input_tokens
+            ) + int(
+                (correction_usage or {}).get("prompt_tokens") or 0
             )
             output_tokens = int(
                 tool_usage.get("completion_tokens")
-                or estimate_tokens(outcome.text)
+                or estimate_tokens(tool_text)
+            ) + int(
+                (correction_usage or {}).get("completion_tokens") or 0
             )
             # 待确认落 waiting_confirmation，确认后执行
             event_id += 1
             if outcome.confirmation is not None:
                 await _finalize_generation(
-                    context, "waiting_confirmation", outcome.text,
+                    context, "waiting_confirmation", tool_text,
                     event_id, input_tokens, output_tokens,
                     token_estimated=outcome.usage is None,
                     model_called=True,
@@ -3767,10 +3943,13 @@ async def _run_generation(
                 # 完成终态，空正文明示
                 await _finalize_generation(
                     context, "completed",
-                    outcome.text.strip()
+                    tool_text.strip()
                     or "工具已处理，但没有生成说明文字。",
                     event_id, input_tokens, output_tokens,
-                    token_estimated=outcome.usage is None,
+                    token_estimated=(
+                        outcome.usage is None
+                        and correction_usage is None
+                    ),
                     model_called=True,
                 )
             return
@@ -3863,6 +4042,39 @@ async def _run_generation(
                         raise asyncio.CancelledError()
         # 最终正文，知识库回答先引用校验再数字型号校验
         final_content = "".join(content_parts)
+        # 强证据拒答纠正先行：probe strong 且模型显式拒答
+        # 与证据矛盾，带证据重生成一次；纠正成功后重答继续
+        # 过下方引用与数字型号校验，仍拒答则明示已检索到
+        # 依据但生成失败并清出处，不回落未找到文案。旧口径
+        # 只在下方剥引用编号，拒答正文原样放行即误拒根源
+        if context.get("knowledgeHits"):
+            (
+                final_content, _refusal_corrected,
+                _refusal_still, _correction_usage,
+            ) = await _correct_strong_knowledge_refusal(
+                context, model, validated_url, api_key,
+                model_messages, final_content,
+                knowledge_evidence_level,
+            )
+            # 纠正用量并入本次用量估算口径
+            if _correction_usage:
+                usage = {
+                    "prompt_tokens": int(
+                        (usage or {}).get("prompt_tokens") or 0
+                    ) + int(
+                        _correction_usage.get("prompt_tokens") or 0
+                    ),
+                    "completion_tokens": int(
+                        (usage or {}).get("completion_tokens") or 0
+                    ) + int(
+                        _correction_usage.get("completion_tokens")
+                        or 0
+                    ),
+                }
+            if _refusal_still:
+                # 仍拒答：出处不落库冒充依据，路线与历史
+                # 判权由 knowledgeUsed 标记保持不变
+                context["knowledgeHits"] = []
         if context.get("knowledgeHits"):
             final_content, _invalid = validate_citations(
                 final_content, len(context.get("knowledgeHits") or [])

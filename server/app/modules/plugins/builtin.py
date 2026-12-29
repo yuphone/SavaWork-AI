@@ -271,8 +271,7 @@ if categories and _chart_type not in ("pie", "line"):
         if _n is None:
             _n = int(_m.group(1))
         paired = paired[:_n]
-        if _chart_type == "bar":
-            _chart_type = "hbar"
+        _chart_type = "hbar"
     categories = [x[0] for x in paired]
     values = [x[1] for x in paired]
 chart_path = None
@@ -361,7 +360,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.1.6",
+        "skillVersion": "1.1.7",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -382,7 +381,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.1.6",
+        "skillVersion": "1.1.7",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

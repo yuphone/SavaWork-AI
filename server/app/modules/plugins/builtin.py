@@ -313,6 +313,7 @@ if categories and values:
     plt.title(str(params.get("title") or "数据图表"), fontproperties=_font)
     if chart_type != "pie":
         plt.xticks(rotation=30, ha="right", fontproperties=_font)
+    plt.yticks(fontproperties=_font)
     plt.tight_layout()
     chart_path = output_dir / "chart.png"
     plt.savefig(chart_path, dpi=150)
@@ -360,7 +361,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.1.7",
+        "skillVersion": "1.1.8",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -381,7 +382,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.1.7",
+        "skillVersion": "1.1.8",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

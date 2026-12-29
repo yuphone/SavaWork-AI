@@ -17,7 +17,7 @@ import { useDemoStore } from '@/lib/demo/store'
 import { desktop } from '@/lib/desktop'
 import { renderMarkdown } from '@/lib/markdown'
 import { apiErrorMessage } from '@/lib/api/permissions'
-import { ApiError } from '@/lib/api/client'
+import { ApiError, apiFetchBlob } from '@/lib/api/client'
 import { normalizeRiskLevel } from '@/lib/api/plugins'
 import {
   createShare,
@@ -126,6 +126,46 @@ async function initialize(): Promise<void> {
     demo.toast(t('chat.loadFailed', { message: apiErrorMessage(err, t) }))
   }
 }
+
+/**
+ * 产物图片内嵌与链接下载拦截：Markdown 里的产物路径是相对
+ * API 地址，直接点击会让 Electron 导航白屏；图片带鉴权取
+ * blob 换本地地址显示，链接点击带鉴权下载。
+ */
+async function hydrateArtifacts(): Promise<void> {
+  await nextTick()
+  const root = msgsEl.value
+  if (!root) return
+  root.querySelectorAll<HTMLImageElement>('img[src^="/api/v1/plugins/artifacts/"]').forEach((img) => {
+    const path = img.getAttribute('src') || ''
+    if (!path || img.dataset.hydrated) return
+    img.dataset.hydrated = '1'
+    void apiFetchBlob(path).then((blob) => { img.src = URL.createObjectURL(blob) }).catch(() => {})
+  })
+}
+watch(() => chat.messages, () => { void hydrateArtifacts() }, { deep: true })
+/** 消息区点击：产物链接拦截下载，其余链接阻止应用内导航。 */
+async function onMsgsClick(e: MouseEvent): Promise<void> {
+  const anchor = (e.target as HTMLElement).closest('a')
+  if (!anchor) return
+  const href = anchor.getAttribute('href') || ''
+  if (href.startsWith('/api/v1/plugins/artifacts/')) {
+    e.preventDefault()
+    try {
+      const blob = await apiFetchBlob(href)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = anchor.textContent?.trim() || 'artifact'
+      link.click()
+      URL.revokeObjectURL(url)
+    } catch { demo.toast(t('chat.attachmentUploadFailed', { message: '' })) }
+  } else if (href.startsWith('http')) {
+    e.preventDefault()
+    window.open(href, '_blank')
+  }
+}
+
 onMounted(() => void initialize())
 // 切语言只刷新会话列表与模型文案，store 保留当前会话和消息不丢
 watch(locale, () => void initialize())
@@ -639,7 +679,7 @@ async function onExportConversation(): Promise<void> {
   <section class="chatSec">
     <ConversationList />
     <div class="chatMain">
-      <div ref="msgsEl" class="msgs" @scroll="onMessagesScroll">
+      <div ref="msgsEl" class="msgs" @scroll="onMessagesScroll" @click="onMsgsClick">
         <div v-if="chat.messagesLoading" class="msgsState">{{ t('chat.messagesLoading') }}</div>
         <div v-else-if="chat.hasMore" class="msgsState">
           {{ chat.olderLoading ? t('chat.loadingOlder') : t('chat.loadOlder') }}

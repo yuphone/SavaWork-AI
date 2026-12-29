@@ -3368,6 +3368,12 @@ async def decide_pending_confirmation(
         if outcome.ok:
             lines.append("技能脚本已在沙箱执行完成。")
             for artifact in artifacts:
+                # 图片产物内嵌显示，桌面端带鉴权换 blob 地址
+                if artifact.name.lower().endswith((".png", ".jpg", ".jpeg")):
+                    lines.append(
+                        f"![{artifact.name}]"
+                        f"(/api/v1/plugins/artifacts/{artifact.id}/download)"
+                    )
                 lines.append(
                     f"- 产物 [{artifact.name}]"
                     f"(/api/v1/plugins/artifacts/{artifact.id}/download)"

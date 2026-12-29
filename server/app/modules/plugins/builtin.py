@@ -190,7 +190,21 @@ if categories and str(params.get("chartType") or "bar") != "pie":
 chart_path = None
 if categories and values:
     chart_type = str(params.get("chartType") or "bar")
-    plt.rcParams["font.family"] = ["Noto Sans CJK SC", "WenQuanYi Micro Hei", "DejaVu Sans"]
+    # 中文字体：主动注册系统字体文件，避免沙箱字体缓存
+    # 没有中文字体时标题与分类变方框（2026-12-29 实测）
+    import glob as _glob
+    from matplotlib import font_manager as _fm
+    for _pattern in ("/usr/share/fonts/**/NotoSansCJK*.ttc",
+                     "/usr/share/fonts/**/NotoSansSC*.otf",
+                     "/usr/share/fonts/**/wqy*.ttc",
+                     "/usr/share/fonts/**/WenQuanYi*.ttc"):
+        for _font_path in _glob.glob(_pattern, recursive=True):
+            try:
+                _fm.fontManager.addfont(_font_path)
+            except Exception:
+                pass
+    plt.rcParams["font.family"] = ["Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Micro Hei", "DejaVu Sans"]
+    plt.rcParams["font.sans-serif"] = ["Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Micro Hei", "DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
     plt.figure(figsize=(10, 6))
     if chart_type == "line":
@@ -248,7 +262,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.0.3",
+        "skillVersion": "1.0.4",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -269,7 +283,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.0.3",
+        "skillVersion": "1.0.4",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

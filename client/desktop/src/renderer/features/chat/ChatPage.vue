@@ -140,7 +140,7 @@ async function hydrateArtifacts(): Promise<void> {
     const path = img.getAttribute('src') || ''
     if (!path || img.dataset.hydrated) return
     img.dataset.hydrated = '1'
-    void apiFetchBlob(path).then((blob) => { img.src = URL.createObjectURL(blob) }).catch(() => {})
+    void apiFetchBlob(path.replace(/^\/api\/v1/, '')).then((blob) => { const reader = new FileReader(); reader.onload = () => { img.src = String(reader.result || ''); img.style.maxWidth = '100%' }; reader.readAsDataURL(blob) }).catch(() => {})
   })
 }
 watch(() => chat.messages, () => { void hydrateArtifacts() }, { deep: true })
@@ -152,7 +152,7 @@ async function onMsgsClick(e: MouseEvent): Promise<void> {
   if (href.startsWith('/api/v1/plugins/artifacts/')) {
     e.preventDefault()
     try {
-      const blob = await apiFetchBlob(href)
+      const blob = await apiFetchBlob(href.replace(/^\/api\/v1/, ''))
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url

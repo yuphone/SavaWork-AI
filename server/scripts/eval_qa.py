@@ -892,6 +892,117 @@ def refresh_session(
     )
 
 
+# 诊断字段名候选：服务端检索诊断在 SSE 事件或最终消息里
+# 可能用的键名。2026-12-30 排查确认：检索层
+# search_knowledge 返回 diagnostics，但聊天层从未把它
+# 放进事件或消息（_emit_event 无此参数、StreamEventOut
+# 与 MessageOut 无此字段），60 题报告 diagnostics 全
+# 为 null 不是脚本漏读，而是服务端根本没下发。脚本仍
+# 按全部候选名递归捕获，服务端补下发后无需再改脚本，
+# 且无论诊断嵌在事件顶层、message、route 还是
+# data/payload 里都能拿到
+DIAGNOSTICS_KEYS = (
+    "diagnostics",
+    "knowledgeDiagnostics",
+    "retrievalDiagnostics",
+)
+
+
+def _find_diagnostics(
+    # node：待搜索的事件或其子结构（字典/列表/标量）
+    node: object,
+    # depth：当前递归深度，防异常嵌套无限递归
+    depth: int = 0,
+) -> tuple[dict | None, bool]:
+    """递归查找事件里的检索诊断字典。
+
+    入参：node 事件或子结构、depth 递归深度。
+    返回值：(诊断字典或 None, 是否出现过诊断键名)。
+    说明：键出现但值为 null/空字典时返回 (None, True)，
+    与键根本没出现 (None, False) 区分，报告据此写明
+    是服务端下发为空还是压根没下发；深度上限 6 层，
+    覆盖事件/message/route/data 等合理嵌套即可。
+    """
+    # 超深或标量：无诊断可找
+    if depth > 6 or not isinstance(node, (dict, list)):
+        return None, False
+    # 列表：逐项找，任一命中即返回，键出现标记合并
+    if isinstance(node, list):
+        # key_seen：列表任一项出现过诊断键名
+        key_seen = False
+        for item in node:
+            # found/seen：单项查找结果
+            found, seen = _find_diagnostics(item, depth + 1)
+            key_seen = key_seen or seen
+            if found:
+                return found, True
+        return None, key_seen
+    # 字典：先看本层诊断键，非空字典直接命中
+    # key_seen：本层或子层出现过诊断键名
+    key_seen = any(key in node for key in DIAGNOSTICS_KEYS)
+    for key in DIAGNOSTICS_KEYS:
+        # value：本层该诊断键的值
+        value = node.get(key)
+        if isinstance(value, dict) and value:
+            return value, True
+    # 本层没有可用诊断：递归子结构（message/route 等）
+    for value in node.values():
+        # found/seen：子结构查找结果
+        found, seen = _find_diagnostics(value, depth + 1)
+        key_seen = key_seen or seen
+        if found:
+            return found, True
+    return None, key_seen
+
+
+def _record_event_diagnostics(
+    # result：本题原始采集结果，原地更新诊断相关字段
+    result: dict,
+    # event：解析后的单条 SSE 事件字典
+    event: dict,
+) -> None:
+    """记录单条 SSE 事件的诊断与事件形态证据。
+
+    入参：result 本题采集结果、event 单条事件。
+    返回值：无，结果写进 result。
+    说明：除捕获 diagnostics 本体外，还累计 eventTypes
+    （事件类型计数）与 eventKeys（事件顶层键名并集，
+    message 子键加 message. 前缀），并维护
+    diagnosticsStatus：captured 已捕获、sent_empty
+    服务端发了诊断键但为空、not_sent_by_server 已收到
+    事件但从未出现诊断键、no_events 还没收到事件。
+    2026-12-30 报告全 null 时无从区分脚本漏读与服务
+    端没发，今后凭这三项即可当场定性，不必再翻代码。
+    """
+    # event_types：事件类型计数，旧结果无此字段时新建
+    event_types = result.setdefault("eventTypes", {})
+    # event_type：本条事件类型，缺失记 unknown
+    event_type = str(event.get("type") or "unknown")
+    event_types[event_type] = event_types.get(event_type, 0) + 1
+    # event_keys：已见键名集合，报告里存排序后列表
+    event_keys = set(result.get("eventKeys") or [])
+    event_keys.update(str(key) for key in event)
+    # message：终态事件的最终消息，其子键一并记录，
+    # 诊断若只放在消息里也能从键名清单看出来
+    message = event.get("message")
+    if isinstance(message, dict):
+        event_keys.update(f"message.{key}" for key in message)
+    result["eventKeys"] = sorted(event_keys)
+    # found/key_seen：本条事件的诊断查找结果
+    found, key_seen = _find_diagnostics(event)
+    if found:
+        result["diagnostics"] = found
+        result["diagnosticsStatus"] = "captured"
+    elif result.get("diagnostics"):
+        # 已捕获过诊断，后续事件没带不回退状态
+        result["diagnosticsStatus"] = "captured"
+    elif key_seen or result.get("diagnosticsStatus") == "sent_empty":
+        result["diagnosticsStatus"] = "sent_empty"
+    else:
+        result["diagnosticsStatus"] = "not_sent_by_server"
+
+
+
 class ApiClient:
     """主服务接口客户端：登录、取默认模型、建会话、发消息、读 SSE。
 
@@ -1297,6 +1408,10 @@ class ApiClient:
                 self.base_url + path,
                 headers=self._headers(),
             )
+            # data_buffer：同一 SSE 帧的多行 data: 累积，
+            # 服务端若把 JSON 拆多行下发，拼齐再解析；
+            # 单行 JSON 解析即成功，行为与旧版一致
+            data_buffer: list[str] = []
             try:
                 with request.urlopen(req, timeout=timeout + 30) as resp:
                     for raw_line in resp:
@@ -1309,32 +1424,37 @@ class ApiClient:
                                 f"{timeout:.0f} 秒未完成"
                             )
                             return
-                        # line：SSE 单行文本，只处理 data: 行
+                        # line：SSE 单行文本，只处理 data: 行；
+                        # 空行是帧结束，丢弃拼不齐的残帧，
+                        # 注释心跳与 event:/id: 行直接忽略
                         line = raw_line.decode("utf-8", "replace").strip()
+                        if not line:
+                            data_buffer.clear()
+                            continue
                         if not line.startswith("data:"):
                             continue
+                        # 累积本帧 data 行，拼齐后解析 JSON；
+                        # 解析失败说明 JSON 还没收全，等下一行
+                        data_buffer.append(line[len("data:"):].strip())
                         # event：解析后的 SSE 事件字典
                         try:
-                            event = json.loads(line[len("data:"):].strip())
+                            event = json.loads("\n".join(data_buffer))
                         except json.JSONDecodeError:
                             continue
+                        data_buffer.clear()
+                        if not isinstance(event, dict):
+                            continue
                         result["eventCount"] += 1
+                        # 记录事件形态并递归捕获诊断，区分
+                        # 服务端没下发与脚本漏读（见
+                        # _record_event_diagnostics）
+                        _record_event_diagnostics(result, event)
                         if event.get("route"):
                             result["route"] = event["route"]
                         if event.get("sources"):
                             result["sources"] = event["sources"]
                         if event.get("confirmation"):
                             result["confirmation"] = event["confirmation"]
-                        # diagnostics：服务端检索诊断（阶段
-                        # 计数与候选分数），下发时原样保存
-                        # 进报告，整题拒答定位断点用；未下
-                        # 发时保持空，服务端日志同口径可查
-                        if event.get("diagnostics"):
-                            result["diagnostics"] = event["diagnostics"]
-                        if event.get("knowledgeDiagnostics"):
-                            result["diagnostics"] = (
-                                event["knowledgeDiagnostics"]
-                            )
                         if event.get("type") == "delta" and event.get("text"):
                             result["answer"] += event["text"]
                         if event.get("snapshotText"):
@@ -1352,15 +1472,6 @@ class ApiClient:
                                 result["sources"] = message["sources"]
                             if message.get("confirmation"):
                                 result["confirmation"] = message["confirmation"]
-                            # 最终消息诊断字段同事件口径保存
-                            if message.get("diagnostics"):
-                                result["diagnostics"] = (
-                                    message["diagnostics"]
-                                )
-                            if message.get("knowledgeDiagnostics"):
-                                result["diagnostics"] = (
-                                    message["knowledgeDiagnostics"]
-                                )
                         if event.get("type") in ("completed", "error"):
                             if event.get("type") == "error":
                                 result["error"] = (
@@ -1490,6 +1601,14 @@ class ApiClient:
             "eventCount": 0,
             # diagnostics：服务端检索诊断，未下发为空
             "diagnostics": None,
+            # diagnosticsStatus：诊断捕获状态，区分服务
+            # 端没下发（not_sent_by_server）与下发为空
+            # （sent_empty），初始还没收到事件
+            "diagnosticsStatus": "no_events",
+            # eventTypes/eventKeys：已收事件类型计数与
+            # 键名并集，diagnostics 为空时凭此定性
+            "eventTypes": {},
+            "eventKeys": [],
         }
         try:
             self._stream_answer(message_id, timeout, result)
@@ -1782,8 +1901,14 @@ def judge(question: dict, result: dict) -> dict:
     return {
         "passed": passed,
         "checks": checks,
-        # 检索诊断透传与出处分数摘要进 JSON 报告
+        # 检索诊断透传与出处分数摘要进 JSON 报告；
+        # diagnosticsStatus 同步透传，诊断为空时写明
+        # 是服务端没下发还是下发为空，旧结果无此字段
+        # 时按有无诊断本体兜底推导
         "diagnostics": result.get("diagnostics"),
+        "diagnosticsStatus": result.get("diagnosticsStatus") or (
+            "captured" if result.get("diagnostics") else "unknown"
+        ),
         "sourceDiagnostics": source_diagnostics,
         "sourceCount": len(result.get("sources", [])),
         "pointHitRate": (
@@ -2010,6 +2135,12 @@ def main() -> int:
                 "retryCount": client.retry_count - retry_start,
                 "reauthCount": client.reauth_count - reauth_start,
                 "eventCount": 0,
+                # 建会话阶段就失败：没收到事件，诊断状态
+                # 与事件形态字段与正常结果同口径补齐
+                "diagnostics": None,
+                "diagnosticsStatus": "no_events",
+                "eventTypes": {},
+                "eventKeys": [],
             }
         # elapsed：本题耗时秒数
         elapsed = time.monotonic() - started

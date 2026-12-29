@@ -852,8 +852,11 @@ class RetrievalPureTest(unittest.TestCase):
         self.assertEqual(scores["full"], 1.0)
         # 系列段标题命中按位置与稀有度折算（0.35 层级
         # 乘稀有度系数）加主题词宽度正文覆盖补分，合计
-        # 约 0.64，仍明显低于正文完整型号确证
-        self.assertAlmostEqual(scores["series"], 0.64, places=2)
+        # 约 0.60，仍明显低于正文完整型号确证。稀有度
+        # 按保留分隔边界的实体出现计数：完整型号资料
+        # 同样计入出现资料数，旧口径标题后缀与型号压
+        # 紧粘连漏计、稀有度被高估
+        self.assertAlmostEqual(scores["series"], 0.60, places=2)
         self.assertEqual(scores["none"], 0.0)
         # 纯虚词问题无字面信号全零，不冒充语义相关性；
         # 中文主题问题靠专名/主题词元命中（测评修复口
@@ -2079,3 +2082,207 @@ class SpecBearingRegressionTest(unittest.TestCase):
             title="AB1X编程手册.pdf",
         )
         self.assertIn("T0～T191", excerpt)
+
+    def test_bearing_colon_title_attribution_not_sibling(self):
+        """冒号并列系列标题归属确证，不误判兄弟冲突。
+
+        测评 tech-12/13 形态：编程手册标题冒号并列多
+        系列，旧口径压紧后相邻系列码粘连、本家码边界
+        全毁，承载归属与标题锚定失效且反被判兄弟冲突
+        关闭确证通道。修复后保留分隔边界判定，承载段
+        确证且弱精排分准入，锚定样板段不排除承载段。
+        系列码只出现在测试夹具，代码不硬编码型号。
+        """
+        from app.modules.knowledge.retrieval import (
+            _candidate_spec_confirmed,
+            _spec_bearing_details,
+        )
+
+        question = "AB3的100ms定时器和10ms定时器编号范围分别是什么？"
+        spec = {
+            "elementId": "spec", "documentId": "pg",
+            "title": "AB2:AB3:AB4系列编程手册.pdf",
+            "content": (
+                "| 定时器 | 编号范围 |\n"
+                "| 100ms定时器 | T0～T191 |\n"
+                "| 10ms定时器 | T200～T245 |"
+            ),
+            "score": 0.07, "vectorScore": 0.2,
+        }
+        self.assertTrue(
+            _spec_bearing_details(question, spec)["confirmed"]
+        )
+        self.assertTrue(_candidate_spec_confirmed(question, spec))
+        # 锚定资料样板强片段在场时承载段仍合并准入
+        candidates = [
+            dict(spec),
+            {"elementId": "sample", "documentId": "hw",
+             "title": "AB3系列硬件手册.pdf",
+             "content": "AB3 外形尺寸与安装说明",
+             "score": 0.60, "vectorScore": 0.7},
+        ] + [
+            {"elementId": f"n{i}", "documentId": f"dn{i}",
+             "title": f"资料{i}.pdf", "content": "无关说明",
+             "score": 0.05, "vectorScore": 0.1}
+            for i in range(8)
+        ]
+        ranked = sort_candidates_for_quota(candidates, question)
+        status, hits, level, _top = evidence_gate(
+            ranked, True, 0.30, 0.10, 0.60, 8, query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertIn(
+            "spec", [hit["elementId"] for hit in hits]
+        )
+
+    def test_bearing_table_header_deep_row_and_bare_decimal(self):
+        """表头上下文深行、单指标行与裸小数承载确证。
+
+        测评 tech-03/07 形态：型号表数据行深埋表头之
+        下、指标与单位只在表头，数据行只有型号与裸数
+        值；宽度/重量指标行逐行单指标、重量裸小数单
+        位在行标签。旧口径相邻三行窗口指标词与数值永
+        不共现、裸小数按序号丢弃，整表永不确证。修复
+        后表头加逐行核对、裸小数补计、单指标表格行确
+        证；HTML 表行与表头拆分的数据行同口径。
+        """
+        from app.modules.knowledge.retrieval import (
+            _spec_bearing_details,
+        )
+
+        # 型号表深行：表头指标词加深处数据行裸数值
+        rows = ["| 型号 | 输入点数 | 输出点数 | 输出形式 |"]
+        rows += [
+            f"| AB1X-{index}M | 8 | 8 | 继电器 |"
+            for index in range(10, 60, 10)
+        ]
+        rows += [
+            "| AB1X-128MR/ES | 64 | 64 | 继电器 |",
+            "| AB1X-128MT/ESS | 64 | 64 | 晶体管 |",
+        ]
+        deep = {
+            "elementId": "deep", "documentId": "dx",
+            "title": "AB1X系列硬件手册.pdf",
+            "content": "\n".join(rows),
+        }
+        self.assertTrue(_spec_bearing_details(
+            "AB1X-128MR/ES和AB1X-128MT/ESS的输入输出"
+            "点数和输出形式分别是什么？",
+            deep,
+        )["confirmed"])
+        # 表头拆分的数据行：完整型号加裸数值同行确证
+        headerless = {
+            "elementId": "row", "documentId": "dx",
+            "title": "AB1X系列硬件手册.pdf",
+            "content": (
+                "| AB1X-128MR/ES | 64 | 64 | 继电器 |\n"
+                "| AB1X-128MT/ESS | 64 | 64 | 晶体管 |"
+            ),
+        }
+        self.assertTrue(_spec_bearing_details(
+            "AB1X-128MR/ES和AB1X-128MT/ESS的输入输出"
+            "点数和输出形式分别是什么？",
+            headerless,
+        )["confirmed"])
+        # 指标行：单指标加裸整数/裸小数，单位在行标签
+        dims = {
+            "elementId": "dims", "documentId": "dy",
+            "title": "AB3系列硬件手册.pdf",
+            "content": (
+                "| 型号 | AB3-14M | AB3-40M | AB3-60M |\n"
+                "| 宽度mm | 90 | 130 | 175 |\n"
+                "| 高度mm | 90 | 90 | 90 |\n"
+                "| 深度mm | 86 | 86 | 86 |\n"
+                "| 重量kg | 0.50 | 0.65 | 0.85 |"
+            ),
+        }
+        self.assertTrue(_spec_bearing_details(
+            "AB3-14M、40M、60M的宽度和重量分别是多少？",
+            dims,
+        )["confirmed"])
+        # HTML 表格行：无竖线分隔同样按表格上下文确证
+        html_dims = dict(
+            dims,
+            elementId="html",
+            content=(
+                "<table><tr><td>型号</td><td>AB3-14M</td>"
+                "<td>AB3-60M</td></tr>"
+                "<tr><td>宽度mm</td><td>90</td><td>175</td></tr>"
+                "<tr><td>重量kg</td><td>0.50</td>"
+                "<td>0.85</td></tr></table>"
+            ),
+        )
+        self.assertTrue(_spec_bearing_details(
+            "AB3-14M、40M、60M的宽度和重量分别是多少？",
+            html_dims,
+        )["confirmed"])
+
+    def test_bearing_merged_into_strong_and_degraded_gate(self):
+        """强片段提前返回不排除承载段，降级口径同理。
+
+        测评剩余七题形态：别家片段精排强分或锚定样板
+        段在场时门槛旧口径提前返回，弱分承载段被整段
+        排除、模型看不到数值整题拒答。修复后各分支合
+        并承载准入表且承载段居首过配额；精排近零分承
+        载段仍不放行，不架空精排明显无关判定。
+        """
+        question = "AB1X继电器输出的最大负载和响应时间规格是什么？"
+        spec = {
+            "elementId": "spec", "documentId": "dx",
+            "title": "AB1X系列手册.pdf",
+            "content": (
+                "继电器输出 最大负载 每点2A "
+                "感应负载80VA 响应时间10ms"
+            ),
+            "score": 0.07, "vectorScore": 0.50,
+        }
+        strong_other = {
+            "elementId": "other", "documentId": "do",
+            "title": "其他手册.pdf",
+            "content": "继电器输出说明与接线注意事项",
+            "score": 0.60, "vectorScore": 0.70,
+        }
+        candidates = [dict(spec), dict(strong_other)] + [
+            {"elementId": f"n{i}", "documentId": f"dn{i}",
+             "title": f"资料{i}.pdf", "content": "无关说明",
+             "score": 0.05, "vectorScore": 0.10}
+            for i in range(8)
+        ]
+        ranked = sort_candidates_for_quota(candidates, question)
+        # 配额排序承载确证置顶，不被锚定样板段挤出
+        self.assertEqual(ranked[0]["elementId"], "spec")
+        kept = apply_document_quota(ranked, 4, 4, query=question)
+        self.assertIn(
+            "spec", [item["elementId"] for item in kept]
+        )
+        # 精排强片段分支合并承载段且居命中首位
+        status, hits, level, _top = evidence_gate(
+            ranked, True, 0.30, 0.10, 0.60, 8, query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(hits[0]["elementId"], "spec")
+        # 精排降级强片段分支同样合并承载段
+        status, hits, level, _top = evidence_gate(
+            ranked, False, 0.30, 0.10, 0.60, 8, query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertIn(
+            "spec", [hit["elementId"] for hit in hits]
+        )
+        # 非锚定承载段精排近零分仍不借合并放行：系列
+        # 名出现在多份标题中锚定失效时，下限口径不变
+        # （锚定资料内承载段近零准入是既有口径，见
+        # test_bearing_floor_prefilter_and_gate）
+        many = [dict(ranked[0], score=0.03)] + [
+            {"elementId": f"m{i}", "documentId": f"dm{i}",
+             "title": f"AB1X系列资料{i}.pdf",
+             "content": "无关说明", "score": 0.60,
+             "literalScore": 0.0, "vectorScore": 0.7}
+            for i in range(6)
+        ]
+        _status, hits, _level, _top = evidence_gate(
+            many, True, 0.30, 0.10, 0.60, 8, query=question,
+        )
+        self.assertNotIn(
+            "spec", [hit["elementId"] for hit in hits]
+        )

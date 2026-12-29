@@ -971,6 +971,8 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_missing_identifier_ranges",
             "_missing_salient_numeric_claims",
             "_deterministic_completion_suffix",
+            # 检索诊断下发清洗助手
+            "_public_retrieval_diagnostics",
             # 完整性/骨架判定依赖的实质行与模式常量
             "_substantive_lines", "_placeholder_count",
             "_PARTIAL_NOTE_PATTERN", "_PLACEHOLDER_PATTERN",
@@ -1685,6 +1687,276 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
             ),
             [],
         )
+
+    def test_multi_indicator_same_value_binding_gap(self) -> None:
+        """多指标同值串接线数值报缺口，真同值不误伤。
+
+        测评 tech02：输入/输出点数各答 8 点，数值串
+        自接线注意事项、规格另有 248/256。旧口径同
+        值判定只认多实体，同一实体多指标同值与并列
+        标签共用一值都漏判。型号为测试假数据。
+        """
+        # 问题与证据：规格表加接线注意事项
+        question = "AB12的输入点数和输出点数各是多少点？"
+        evidence = [
+            "手册\n第2页\n| 项目 | 点数 |\n"
+            "| 输入点数 | 248 |\n| 输出点数 | 256 |",
+            "手册\n第9页\n接线注意事项：输入输出接线时"
+            "每8点为一组公共端，公共端之间不要短接。",
+        ]
+        # 分指标同答一值：缺口点名候选值，错片段拦截
+        answer = "AB12输入点数8点，输出点数8点。"
+        gaps = self.ns["_same_value_binding_gaps"](
+            question, answer, evidence
+        )
+        self.assertTrue(gaps)
+        self.assertIn("248", gaps[0])
+        self.assertIn("256", gaps[0])
+        self.assertEqual(
+            self.ns["_wrong_fragment_claims"](
+                answer, evidence, question
+            ),
+            ["8点"],
+        )
+        # 并列标签共用一值同样报缺口
+        gaps = self.ns["_same_value_binding_gaps"](
+            question,
+            "AB12输入、输出各8点。",
+            ["输入继电器248点，输出继电器256点。",
+             "接线注意事项：每8点输入或输出共用公共端。"],
+        )
+        self.assertTrue(gaps)
+        self.assertIn("248", gaps[0])
+        # 真同值：证据确证两指标同为一值，不报缺口
+        self.assertEqual(
+            self.ns["_same_value_binding_gaps"](
+                question,
+                "AB12输入点数8点，输出点数8点。",
+                ["AB12规格：输入点数8点，输出点数8点。"],
+            ),
+            [],
+        )
+        # 答对分指标数值不报缺口、不误拦
+        self.assertEqual(
+            self.ns["_same_value_binding_gaps"](
+                question,
+                "AB12输入点数248点，输出点数256点。",
+                evidence,
+            ),
+            [],
+        )
+
+    def test_single_entity_binding_and_suffix_filter(self) -> None:
+        """单实体错绑定报缺口，补齐后缀不给别系列数值。
+
+        测评 tech11：所问系列程序容量答成别系列数值，
+        确定性补齐后缀又给出别系列整列数值与正确值
+        并列矛盾。补齐只给确证绑定问题实体的数值。
+        型号为测试假数据。
+        """
+        # 问题与表格证据：四系列同表不同列
+        question = "AB1G的程序容量是多少步？"
+        answer = "AB1G程序容量为16000步。"
+        table_evidence = [
+            "手册\n第1页\n"
+            "| 项目 | AB1S | AB1G | AB1GA | AB1U |\n"
+            "| 程序容量 | 4000步 | 8000步 | 12000步 | 16000步 |"
+        ]
+        # 单实体错绑定缺口只点名本实体候选值
+        gaps = self.ns["_same_value_binding_gaps"](
+            question, answer, table_evidence
+        )
+        self.assertTrue(gaps)
+        self.assertIn("8000", gaps[0])
+        self.assertNotIn("4000", gaps[0])
+        self.assertNotIn("12000", gaps[0])
+        # 补齐后缀只给本实体数值，不给别系列整列
+        suffix = self.ns["_deterministic_completion_suffix"](
+            question, answer, table_evidence
+        )
+        self.assertIn("8000步", suffix)
+        self.assertNotIn("4000", suffix)
+        self.assertNotIn("12000", suffix)
+        # 散文并列清单形态同样拦截与过滤
+        prose_evidence = [
+            "AB1G手册\n程序容量规格：AB1S程序容量4000步，"
+            "AB1G程序容量8000步，AB1GA程序容量12000步，"
+            "AB1U程序容量16000步。"
+        ]
+        self.assertEqual(
+            self.ns["_wrong_fragment_claims"](
+                answer, prose_evidence, question
+            ),
+            ["16000步"],
+        )
+        suffix = self.ns["_deterministic_completion_suffix"](
+            question, answer, prose_evidence
+        )
+        self.assertIn("8000步", suffix)
+        self.assertNotIn("4000", suffix)
+        self.assertNotIn("12000", suffix)
+        # 答对本实体数值无缺口、无补齐后缀
+        self.assertEqual(
+            self.ns["_same_value_binding_gaps"](
+                question,
+                "AB1G程序容量为8000步。",
+                table_evidence,
+            ),
+            [],
+        )
+        self.assertEqual(
+            self.ns["_deterministic_completion_suffix"](
+                question,
+                "AB1G程序容量为8000步。",
+                table_evidence,
+            ),
+            "",
+        )
+
+    def test_two_item_labelled_enumeration_denial(self) -> None:
+        """两项带标签清单漏答与称无该类目报缺口并补齐。
+
+        测评 hr09：证书清单只有两项，旧口径三项门槛
+        整组丢弃，回答漏两项且称无证书也无人报缺口、
+        补齐后缀不补。专名为测试假数据口径。
+        """
+        # 问题、证据与漏答否认回答
+        question = "某人有哪些容器与监控相关技能和证书？"
+        evidence = [
+            "技能：Docker、Kubernetes、Prometheus、Grafana",
+            "证书：RHCE、CKA",
+        ]
+        answer = (
+            "技能包括Docker、Kubernetes、Prometheus、"
+            "Grafana。没有证书。"
+        )
+        # 漏项逐项报缺口
+        missing = self.ns["_missing_enumeration_items"](
+            question, answer, evidence
+        )
+        self.assertIn("RHCE", missing)
+        self.assertIn("CKA", missing)
+        gaps = self.ns["_answer_completeness_gaps"](
+            question, answer, evidence
+        )
+        self.assertTrue(any("RHCE" in gap for gap in gaps))
+        self.assertTrue(any("CKA" in gap for gap in gaps))
+        # 确定性补齐照抄两项，不靠模型自觉
+        suffix = self.ns["_deterministic_completion_suffix"](
+            question, answer, evidence
+        )
+        self.assertIn("RHCE", suffix)
+        self.assertIn("CKA", suffix)
+        # 散文形态持有两项证书、回答否认同样补齐
+        suffix = self.ns["_deterministic_completion_suffix"](
+            question,
+            "技能包括Docker、Kubernetes。暂无证书。",
+            ["技能：Docker、Kubernetes、Prometheus",
+             "该候选人持有RHCE和CKA证书。"],
+        )
+        self.assertIn("RHCE", suffix)
+        self.assertIn("CKA", suffix)
+        # 答全两项不补齐，完整回答无后缀
+        self.assertEqual(
+            self.ns["_deterministic_completion_suffix"](
+                question,
+                "技能包括Docker、Kubernetes、Prometheus、"
+                "Grafana，证书RHCE、CKA。",
+                evidence,
+            ),
+            "",
+        )
+
+    def test_public_retrieval_diagnostics_whitelist(self) -> None:
+        """检索诊断只下发阶段与计数，不下发候选标题标识。
+
+        安全取舍：topItems 标题/元素标识会暴露未被引
+        用资料存在性，清洗口径只留 stage 与各阶段计
+        数；终态事件与 schemas 字段接线一并核对。
+        """
+        # 原始诊断含候选摘要与分数等不应下发字段
+        raw = {
+            "stage": "gate",
+            "recallCount": 40,
+            "lookupCount": 32,
+            "quotaCount": 24,
+            "prefilterCount": 9,
+            "rerankCount": 9,
+            "hitCount": 0,
+            "neighborCount": 0,
+            "evidenceLevel": "weak",
+            "reranked": True,
+            "topScore": 0.123,
+            "topItems": [
+                {"title": "未引用资料", "elementId": "el-1",
+                 "score": 0.5},
+            ],
+        }
+        public = self.ns["_public_retrieval_diagnostics"](raw)
+        self.assertEqual(public, {
+            "stage": "gate",
+            "recallCount": 40,
+            "lookupCount": 32,
+            "quotaCount": 24,
+            "prefilterCount": 9,
+            "rerankCount": 9,
+            "hitCount": 0,
+            "neighborCount": 0,
+        })
+        # 无诊断与异常输入不下发，布尔不算计数
+        self.assertIsNone(
+            self.ns["_public_retrieval_diagnostics"](None)
+        )
+        self.assertIsNone(
+            self.ns["_public_retrieval_diagnostics"](
+                {"topItems": [{"title": "x"}]}
+            )
+        )
+        self.assertEqual(
+            self.ns["_public_retrieval_diagnostics"](
+                {"stage": "ok", "hitCount": True,
+                 "recallCount": -1}
+            ),
+            {"stage": "ok"},
+        )
+        # 接线：检索结果存上下文、终态事件带诊断、
+        # 事件发布再清洗、schemas 定义诊断字段
+        service_text = (
+            Path(__file__).resolve().parents[1]
+            / "app/modules/chat/service.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            'context["retrievalDiagnostics"]', service_text
+        )
+        self.assertEqual(
+            service_text.count(
+                "diagnostics=context.get("
+                '"retrievalDiagnostics")'
+            ),
+            3,
+        )
+        self.assertIn(
+            'event["diagnostics"] = public_diagnostics',
+            service_text,
+        )
+        schemas_text = (
+            Path(__file__).resolve().parents[1]
+            / "app/modules/chat/schemas.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "class RetrievalDiagnosticsOut", schemas_text
+        )
+        self.assertIn(
+            "diagnostics: RetrievalDiagnosticsOut | None",
+            schemas_text,
+        )
+        # 诊断出参不含标题/元素标识字段
+        diagnostics_block = schemas_text.split(
+            "class RetrievalDiagnosticsOut", 1
+        )[1].split("class StreamEventOut", 1)[0]
+        self.assertNotIn("title", diagnostics_block)
+        self.assertNotIn("elementId", diagnostics_block)
+        self.assertNotIn("topItems", diagnostics_block)
 
     def test_english_paragraph_enumeration_gap(self) -> None:
         """散文段落英文专名清单漏项报缺口并补齐。

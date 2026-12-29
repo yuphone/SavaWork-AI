@@ -1317,6 +1317,82 @@ def _entity_in_text(
     return False
 
 
+def _compact_with_boundaries(
+    # 原始文本，标题/章节/正文均可
+    text: str,
+) -> str:
+    """压紧文本但保留分隔符边界，供标识符确证匹配。
+
+    入参：text 原始文本。返回值：小写压紧串，分隔符
+    （空格/连字符/斜杠/冒号/分号/逗号/括号等）统一
+    替换为边界占位符而非删除。旧口径 _compact_entity
+    把分隔符全删，标题中冒号并列的系列清单（如
+    「甲系列:乙系列:丙系列编程手册」压紧后相邻系列
+    码首尾相连）里每个系列码左右邻都变成字母数字，
+    _entity_in_text 边界判定全部失败：本家资料反被
+    判兄弟系列冲突、标题锚定与承载归属确证全失效，
+    数值规格行整题误拒（测评 tech-12/13）。保留边界
+    后并列标识符各自独立，边界口径与原文一致。只认
+    分隔符形态，不硬编码系列名，换领域同法适用。
+    """
+    # 全半角归一与范围分隔符统一，口径与 _compact_entity 一致
+    normalized = unicodedata.normalize("NFKC", text or "")
+    normalized = normalized.replace("～", "~").replace("〜", "~")
+    # 分隔符替换为边界占位符：非字母数字，边界判定放行；
+    # 连续分隔符合并为一个占位符，防占位符串干扰匹配
+    return re.sub(
+        r"[\s\-/_ ,，、:：;；()（）\[\]【】]+",
+        "\x00",
+        normalized.lower(),
+    )
+
+
+def _entity_in_raw_text(
+    # 实体压紧串，如 fx3g、fx3u128mres
+    compact: str,
+    # 系列段压紧串，可为空串
+    series: str,
+    # 实体原文，如 FX3U-128MR/ES，供分隔符形态匹配
+    raw: str,
+    # 候选原始文本，标题/章节/正文未压紧形态
+    text: str,
+) -> bool:
+    """判实体是否在候选原始文本中确证出现，保留分隔边界。
+
+    入参：compact 实体压紧串、series 系列段、raw 实体
+    原文、text 候选原始文本。返回值：任一形态确证出现
+    时 True。三路并查：压紧串对压紧文本（写法差异判
+    同、通配写法，旧口径）；压紧串与系列段对保留边界
+    的压紧文本（冒号/斜杠并列标识符清单中各自独立，
+    不被相邻标识符粘连毁边界）；实体原文的边界压紧
+    形态对保留边界文本（完整型号分隔段逐段对齐）。
+    边界判定仍走 _entity_in_text，别家系列名前缀子串
+    不误命中。只认标识符与分隔符形态，领域无关。
+    """
+    # 无实体或无文本直接未确证
+    if not compact or not text:
+        return False
+    # 保留边界的候选压紧文本：并列标识符各自独立
+    bounded = _compact_with_boundaries(text)
+    # 完整实体与系列段在边界文本中确证（清单形态）
+    if _entity_in_text(compact, bounded):
+        return True
+    if series and _entity_in_text(series, bounded):
+        return True
+    # 实体原文分隔形态在边界文本中确证（逐段对齐）
+    raw_bounded = _compact_with_boundaries(raw or "")
+    if raw_bounded and raw_bounded != compact:
+        if _entity_in_text(raw_bounded, bounded):
+            return True
+    # 旧口径兜底：压紧串对全压紧文本，通配写法在此命中
+    compact_text = _compact_entity(text)
+    if _entity_in_text(compact, compact_text):
+        return True
+    return bool(
+        series and _entity_in_text(series, compact_text)
+    )
+
+
 def _range_overlap_in_text(
     # 问题范围实体压紧串，如 x000~x005
     compact: str,
@@ -2892,12 +2968,14 @@ def _title_anchor_document_ids(
     何人名、型号或主题词。候选只有一份资料时无区分
     必要，返回空集不改变原口径。
     """
-    # 资料键到标题压紧串：同资料多片段标题相同只记一
+    # 资料键到标题原文：同资料多片段标题相同只记一；
+    # 保留原文供分隔符边界匹配，冒号并列系列清单标题
+    # 压紧后相邻系列码粘连、锚定判定会整组失效
     document_titles: dict[str, str] = {}
     for index, item in enumerate(candidates):
         key = _candidate_document_key(item, index)
         document_titles.setdefault(
-            key, _compact_entity(str(item.get("title") or ""))
+            key, str(item.get("title") or "")
         )
     document_count = len(document_titles)
     if document_count < 2 or not query:
@@ -2932,8 +3010,9 @@ def _title_anchor_document_ids(
             hit_documents = {
                 key for key, title in document_titles.items()
                 if term and (
-                    _entity_in_text(term, title)
-                    if term.isascii() else term in title
+                    _entity_in_raw_text(term, "", term, title)
+                    if term.isascii()
+                    else term in title.lower()
                 )
             }
             if 0 < len(hit_documents) <= max_anchor_docs:
@@ -3014,10 +3093,12 @@ def _sibling_series_conflict(
         str(candidate.get(field) or "")
         for field in ("title", "sectionPath")
     )
-    heading_compact = _compact_entity(heading_text)
-    # 标题/章节已含问题系列码：本家资料不冲突
+    # 标题/章节已含问题系列码：本家资料不冲突。判定
+    # 保留分隔边界：冒号并列系列清单标题压紧后相邻
+    # 系列码粘连，旧口径本家码边界全毁、反被判兄弟
+    # 冲突，承载确证通道被整段关闭（tech-12/13）
     if any(
-        _entity_in_text(code, heading_compact)
+        _entity_in_raw_text(code, "", code, heading_text)
         for code in query_codes
     ):
         return False
@@ -3049,9 +3130,9 @@ def _sibling_series_conflict(
         str(candidate.get(field) or "")
         for field in ("sectionPath", "content", "summary")
     ).strip() or str(candidate.get("text") or "")
-    body_compact = _compact_entity(body_text)
+    # 正文实体判定同保留分隔边界，口径与标题一致
     return not any(
-        _entity_in_text(code, body_compact)
+        _entity_in_raw_text(code, "", code, body_text)
         for code in query_codes
     )
 
@@ -3113,6 +3194,12 @@ def literal_match_scores(
     # 区分；无原文时退回索引文本（纯逻辑调用兼容）
     body_haystacks: list[str] = []
     title_haystacks: list[str] = []
+    # 原始文本表：实体确证判定保留分隔边界用（冒号并
+    # 列系列清单标题压紧后相邻系列码粘连毁边界，见
+    # _entity_in_raw_text），与压紧串表同序对齐
+    raw_texts: list[str] = []
+    body_texts: list[str] = []
+    title_texts: list[str] = []
     candidate_numerics: list[list[dict]] = []
     # 候选所属资料键：文档级 IDF 按资料计数，同一资料
     # 多个片段不把目标专名误判为高频套话；无资料标识
@@ -3127,6 +3214,7 @@ def literal_match_scores(
             )
         )
         haystacks.append(_compact_entity(raw_text))
+        raw_texts.append(raw_text)
         # 正文文本：原文优先，摘要与章节为辅；索引文本
         # 含标题前缀只在无原文时兜底，防标题命中冒充
         # 正文型号行确证
@@ -3135,9 +3223,10 @@ def literal_match_scores(
             for field in ("sectionPath", "content", "summary")
         ).strip() or str(item.get("text") or "")
         body_haystacks.append(_compact_entity(body_text))
-        title_haystacks.append(
-            _compact_entity(str(item.get("title") or ""))
-        )
+        body_texts.append(body_text)
+        title_text = str(item.get("title") or "")
+        title_haystacks.append(_compact_entity(title_text))
+        title_texts.append(title_text)
         # 数值 token 只抽正文：标题中的型号数字/页码
         # 不冒充正文数值命中，标题信号由标题分单独计
         candidate_numerics.append(_numeric_literal_tokens(
@@ -3237,15 +3326,18 @@ def literal_match_scores(
     # 体分打折后由规格主题词区分；完整型号只在一份
     # 资料中出现时稀有度接近 1、实体确证接近满分
     entity_rarities: list[float] = []
-    for compact, series, _raw in entities:
-        # 实体出现判定走边界/通配匹配：别家系列名前缀
-        # 子串不算出现（稀有度不被误命中稀释），表格
-        # 通配写法算出现（确切行稀有度不被低估）
+    for compact, series, raw in entities:
+        # 实体出现判定走边界/通配匹配并保留分隔边界：
+        # 别家系列名前缀子串不算出现（稀有度不被误命
+        # 中稀释），表格通配写法与冒号并列系列清单中
+        # 的本家系列码都算出现（确切行稀有度不低估、
+        # 本家资料不被误判未出现）
         hit_documents = {
             document_keys[index]
-            for index, haystack in enumerate(haystacks)
-            if _entity_in_text(compact, haystack)
-            or (series and _entity_in_text(series, haystack))
+            for index in range(len(candidates))
+            if _entity_in_raw_text(
+                compact, series, raw, raw_texts[index]
+            )
         }
         entity_rarities.append(
             1.0 - len(hit_documents) / document_count
@@ -3275,32 +3367,37 @@ def literal_match_scores(
         combined_factor = LITERAL_STRONG_EXTRA_WEIGHT
         if entities:
             strong_total = 0.0
-            for (compact, series, _raw), rarity in zip(
+            for (compact, series, raw), rarity in zip(
                 entities, entity_rarities
             ):
                 # 本实体命中层级与内容补分系数；出现判定
-                # 走边界/通配匹配（见 _entity_in_text），
-                # 系列名前缀子串不算确证、通配写法算确证
-                if _entity_in_text(
-                    compact, body_haystacks[index]
+                # 走边界/通配匹配并保留分隔边界（见
+                # _entity_in_raw_text），系列名前缀子串
+                # 不算确证、通配写法与并列清单算确证
+                if _entity_in_raw_text(
+                    compact, "", raw, body_texts[index]
                 ):
                     level, factor = 1.0, 1.0
-                elif _entity_in_text(
-                    compact, title_haystacks[index]
+                elif _entity_in_raw_text(
+                    compact, "", raw, title_texts[index]
                 ):
                     level, factor = 0.7, 0.8
-                elif series and _entity_in_text(
-                    series, body_haystacks[index]
+                elif series and _entity_in_raw_text(
+                    series, "", series, body_texts[index]
                 ):
                     level, factor = 0.5, 0.5
-                elif series and _entity_in_text(
-                    series, title_haystacks[index]
+                elif series and _entity_in_raw_text(
+                    series, "", series, title_texts[index]
                 ):
                     level, factor = 0.35, 0.5
-                elif _entity_in_text(compact, haystack):
+                elif _entity_in_raw_text(
+                    compact, "", raw, raw_texts[index]
+                ):
                     # 索引文本等其余字段完整命中，按标题层
                     level, factor = 0.7, 0.8
-                elif series and _entity_in_text(series, haystack):
+                elif series and _entity_in_raw_text(
+                    series, "", series, raw_texts[index]
+                ):
                     level, factor = 0.35, 0.5
                 elif "~" in compact and _range_overlap_in_text(
                     compact, haystack
@@ -3428,6 +3525,13 @@ def literal_match_scores(
             or document_keys[index] in anchor_boost_ids
             or body_entity_hit
             or combined_factor >= 0.8
+            # 承载归属已由实体/系列确证（entityHit）时
+            # 同样保底：实体只在标题并列清单或章节中确
+            # 证、正文规格行不重复系列名是常态，旧口径
+            # 非锚定且正文无实体即不保底，字面分被封顶
+            # 压低、精排加成不足整题误拒；兄弟系列冲突
+            # 仍在下方降权，别家同构表不借保底串答
+            or bearing.get("entityHit")
         ):
             score = max(
                 score,
@@ -3486,7 +3590,14 @@ def sort_candidates_for_quota(
         # 段；预过滤与证据门槛复用确证标记不重算
         bearing = _spec_bearing_details(query, item)
         copied["bearingScore"] = bearing["score"]
-        copied["specConfirmed"] = bool(bearing["confirmed"])
+        # 确证标记须过兄弟系列冲突判定：别家同构规格
+        # 行承载形态成立也不标确证，配额/预过滤/门槛
+        # 不借确证通道放行串答（见 _candidate_spec_confirmed）
+        copied["specConfirmed"] = bool(
+            bearing["confirmed"]
+        ) and _candidate_spec_confirmed(
+            query, dict(copied, specConfirmed=True)
+        )
         ranked.append(copied)
     # 锚定让位判定：锚定资料自身无承载段、别家有承
     # 载段时承载档排在锚定档之前，与证据门槛让位同
@@ -3511,6 +3622,13 @@ def sort_candidates_for_quota(
     # 其余资料仍有机会进精排
     ranked.sort(
         key=lambda item: (
+            # 承载确证档置顶：内容词与数值/端点共现且
+            # 归属确证的答案承载段先过配额，旧口径锚定
+            # 档恒在前，锚定资料样板段占满候选上限时非
+            # 锚定承载段（答案在别册）被配额挤出、根本
+            # 进不了预过滤与精排整题误拒；确证已过归属
+            # 与兄弟冲突判定，别家同构表不在此档
+            1 if item.get("specConfirmed") else 0,
             # 让位时承载档在前，否则锚定档在前：两档
             # 权重互换实现，档内口径不变
             (
@@ -3527,9 +3645,6 @@ def sort_candidates_for_quota(
                     item.get("bearingScore") or 0.0
                 ) >= 3 else 0
             ),
-            # 承载确证档：同锚定/承载大档内确证片段先
-            # 过配额，规格行不被同资料样板段挤出
-            1 if item.get("specConfirmed") else 0,
             int(float(item.get("literalScore") or 0.0) * 20),
             float(item.get("bearingScore") or 0.0),
             float(item.get("score") or 0.0),
@@ -3967,35 +4082,35 @@ def apply_document_quota(
         # 常只在标题、数值行本身不重复型号），都算覆
         # 盖；只靠标题沾边的样板段不算，防同资料全部
         # 片段冒充每个实体的规格表
-        body_compacts = [
-            _compact_entity(
-                " ".join(
-                    str(item.get(field) or "")
-                    for field in (
-                        "sectionPath", "content", "summary",
-                    )
-                ).strip() or str(item.get("text") or "")
-            )
-            for item in items
-        ]
-        heading_compacts = [
-            _compact_entity(
-                " ".join(
-                    str(item.get(field) or "")
-                    for field in ("title", "sectionPath")
+        # 正文与标题原文表：实体判定保留分隔边界，标
+        # 题并列系列清单中的本家系列码同样算覆盖确证
+        body_texts = [
+            " ".join(
+                str(item.get(field) or "")
+                for field in (
+                    "sectionPath", "content", "summary",
                 )
+            ).strip() or str(item.get("text") or "")
+            for item in items
+        ]
+        heading_texts = [
+            " ".join(
+                str(item.get(field) or "")
+                for field in ("title", "sectionPath")
             )
             for item in items
         ]
-        for compact, _series, _raw in entities:
+        for compact, _series, raw in entities:
             # 本实体确证候选下标，按承载确证、承载分、
             # 字面分优先、原序兜底排序后逐条保底入选
             matched = [
                 index for index in range(len(items))
-                if _entity_in_text(compact, body_compacts[index])
+                if _entity_in_raw_text(
+                    compact, "", raw, body_texts[index]
+                )
                 or (
-                    _entity_in_text(
-                        compact, heading_compacts[index]
+                    _entity_in_raw_text(
+                        compact, "", raw, heading_texts[index]
                     )
                     and _candidate_spec_confirmed(
                         query, items[index]
@@ -4275,11 +4390,14 @@ def _spec_bearing_details(
         str(item.get(field) or "")
         for field in ("title", "sectionPath")
     )
-    haystack_compact = _compact_entity(heading_text + " " + body)
+    # 实体判定保留分隔边界：标题冒号并列系列清单压
+    # 紧后相邻系列码粘连，旧口径本家系列码边界全毁、
+    # 归属永不确证，承载段整题误拒（tech-12/13）
     entity_hit = any(
-        _entity_in_text(compact, haystack_compact)
-        or (series and _entity_in_text(series, haystack_compact))
-        for compact, series, _raw in entities
+        _entity_in_raw_text(
+            compact, series, raw, heading_text + " " + body
+        )
+        for compact, series, raw in entities
     )
     title_text = str(item.get("title") or "")
     # 标题专名命中：二字人名/主题词在标题中同样确证
@@ -4294,27 +4412,86 @@ def _spec_bearing_details(
     attributed = entity_hit or title_term_hit or not entities
     # 正文窗口：逐句逐行加相邻两三行拼接。表头与数值
     # 行、标签与数值常被解析拆成相邻行，只看同句会漏
-    # 掉跨行共现；窗口至多三行防整表沾边冒充承载
+    # 掉跨行共现；窗口至多三行防整表沾边冒充承载。
+    # 窗口表元素为 (窗口文本, 是否表格上下文窗口)
     clauses = [
         clause.strip()
         for clause in re.split(r"[。；;\n]", body)
         if clause.strip()
     ]
-    windows: list[str] = []
+    windows: list[tuple[str, bool]] = []
     for index in range(len(clauses)):
         for size in (1, 2, 3):
             if index + size <= len(clauses):
-                windows.append(" ".join(clauses[index:index + size]))
+                windows.append((
+                    " ".join(clauses[index:index + size]), False,
+                ))
+    # 表格上下文窗口：表头行加逐数据行（及相邻行）。
+    # 型号/规格表数据行常深埋表头十几行之下，指标词
+    # 与单位只写在表头、数据行只有型号与裸数值，相邻
+    # 三行窗口内指标词与数值永不共现，承载永不确证
+    # （tech-03 型号表深行、tech-07 指标行）。表头是
+    # 整表列义，逐行拼表头核对共现是表格结构本身，
+    # 不是整表沾边；章节路径同作上下文拼入，指标词
+    # 只写在章节名时深行同样可确证。Markdown 行与
+    # HTML 行（解析产物两种表格形态）同口径，只认表
+    # 格结构，不硬编码指标/型号，换领域同法适用
+    table_rows: list[str] = []
+    for line in body.splitlines():
+        if "|" in line and not _is_table_separator_row(line):
+            table_rows.append(line.strip())
+    if len(table_rows) < 2:
+        # HTML 表格：按行标签切分，剥标签留单元格文本，
+        # 标签属性中的数字不冒充数值 token
+        html_rows = [
+            re.sub(r"<[^>]+>", " ", chunk).strip()
+            for chunk in re.split(r"</tr\s*>", body, flags=re.I)
+            if "<td" in chunk.lower() or "<th" in chunk.lower()
+        ]
+        table_rows = [row for row in html_rows if row]
+    if len(table_rows) >= 2:
+        # 表头上下文：首行加章节路径，逐数据行拼接核对
+        header_context = " ".join(
+            part for part in (
+                str(item.get("sectionPath") or ""),
+                table_rows[0],
+            ) if part.strip()
+        )
+        # 首行本身也作表格窗口：表头拆到别的元素时首
+        # 行就是数据行，只拼表头上下文会漏掉首行型号
+        windows.append((
+            " ".join(
+                part for part in (
+                    str(item.get("sectionPath") or ""),
+                    table_rows[0],
+                ) if part.strip()
+            ),
+            True,
+        ))
+        for index in range(1, len(table_rows)):
+            windows.append((
+                header_context + " " + table_rows[index], True,
+            ))
+            if index + 1 < len(table_rows):
+                windows.append((
+                    header_context + " " + table_rows[index]
+                    + " " + table_rows[index + 1],
+                    True,
+                ))
     # 最佳承载明细：逐窗口算分，确证窗口优先于未确证
     best = dict(empty)
     best["entityHit"] = bool(entity_hit or title_term_hit)
-    for window in windows:
+    for window, table_context in windows:
         # 窗口小写形态，英文内容词与中文词同口径子串
         lowered = window.lower()
         # 内容词命中：不同词元个数与长词命中标记
         hit_terms = [term for term in terms if term in lowered]
         term_hits = len(hit_terms)
-        if not term_hits:
+        # 内容词全缺的窗口先不丢弃：表头与数据行拆成
+        # 两个元素时数据行只有完整型号与裸数值、指标
+        # 词全在表头元素里，下方按完整实体行判定承载；
+        # 普通窗口无内容词仍在数值判定后丢弃
+        if not term_hits and not table_context:
             continue
         long_term_hit = any(len(term) >= 3 for term in hit_terms)
         # 数值 token：带单位数值与裸数值分开计。条款
@@ -4323,7 +4500,9 @@ def _spec_bearing_details(
         # 个/种/站等计数单位是合法规格数值保留
         unit_numeric = 0
         bare_numeric = 0
-        for token in _numeric_literal_tokens(window):
+        # 数值 token 表先取一次，裸小数补计要查 token 区间
+        window_tokens = _numeric_literal_tokens(window)
+        for token in window_tokens:
             unit_class = str(token.get("unit_class") or "")
             if unit_class in ("条", "章", "节", "款", "页"):
                 continue
@@ -4334,6 +4513,24 @@ def _spec_bearing_details(
                 unit_numeric += 1
             else:
                 bare_numeric += 1
+        # 裸小数补计：小于 10 的裸数值旧口径按序号页码
+        # 丢弃，但带小数点的裸数值（重量 0.50、速度
+        # 0.065 一类，单位在表头/行标签）不是序号，
+        # 是规格数值本身；不补计则整行无数值信号、承
+        # 载永不确证（tech-07 重量行）。只补未被带单
+        # 位 token 覆盖的小数，防同值重复计权
+        for match in re.finditer(
+            r"(?<![\d.])\d+\.\d+(?![\d])", window
+        ):
+            if float(match.group()) >= 10:
+                continue
+            if any(
+                int(token.get("start") or 0) <= match.start()
+                < int(token.get("end") or 0)
+                for token in window_tokens
+            ):
+                continue
+            bare_numeric += 1
         # 编号区间与端点组信号，问范围/编号时为答案形态
         range_count, endpoint_groups = _identifier_endpoint_signal(
             window
@@ -4344,31 +4541,65 @@ def _spec_bearing_details(
             len(_english_proper_names(window))
             if enumeration else 0
         )
-        # 数值承载：内容词与带单位数值/编号端点共现，
-        # 表格行裸数值（单位在表头）须内容词至少两词
+        # 数值承载：内容词与带单位数值/编号端点共现；
+        # 表格裸数值（单位在表头/行标签）普通窗口须内
+        # 容词至少两词，表格上下文窗口（表头加数据行）
+        # 单个指标词即成立：问宽度与重量两指标时每行
+        # 只写一个指标名，旧口径单行永不满两词、整表
+        # 永不确证（tech-07）；HTML 表行无竖线分隔，
+        # 表格上下文标记同认，不靠竖线判表格形态
         numeric_bearing = bool(
             unit_numeric or range_signal
-            or (bare_numeric and "|" in window and term_hits >= 2)
+            or (
+                bare_numeric
+                and (
+                    table_context
+                    or ("|" in window and term_hits >= 2)
+                )
+            )
         )
         # 枚举承载：内容词与至少三个英文专名同窗口，
         # 清单段与只沾字段词的样板段由此区分
         enum_bearing = bool(enumeration and english_names >= 3)
         if not numeric_bearing and not enum_bearing:
             continue
+        # 完整实体数据行承载：表格上下文窗口含问题完
+        # 整实体且同行带数值（或编号端点）时，
+        # 即使指标词全在拆分的表头元素里、本行零内容
+        # 词命中，该行也是所问型号的规格数据行。只认
+        # 完整实体不认系列段，防同系列别型号行借数值
+        # 密度冒充；归属确证仍在确证判定中把关
+        entity_row_bearing = bool(
+            table_context and not term_hits and entities
+            and (unit_numeric + bare_numeric >= 1 or range_signal)
+            and any(
+                _entity_in_raw_text(compact, "", raw, window)
+                for compact, _series, raw in entities
+            )
+        )
+        if not term_hits and not entity_row_bearing:
+            continue
         # 承载分：内容词覆盖为主（封顶防 n 元组刷分）、
         # 数值/端点/专名个数为辅、归属确证加一档
         score = min(4, term_hits) + min(
             4,
-            unit_numeric + 2 * range_signal
+            unit_numeric + bare_numeric + 2 * range_signal
             + (min(4, english_names) if enum_bearing else 0),
         ) + (1.0 if attributed and entities else 0.0)
         # 确证判定：内容词实质命中（至少两词或长词）、
         # 答案形态成立、归属确证三者同时满足。编号范
         # 围问法下端点与单个指标词共现即确证，端点本
-        # 身区分度高不要求多词覆盖
+        # 身区分度高不要求多词覆盖；表格上下文窗口单
+        # 个指标词与数值共现同样确证（指标行逐行只写
+        # 一个指标名，表头已给列义与单位，归属另行确
+        # 证防别家同构表借单指标词串答）
         confirmed = bool(
             attributed
-            and (term_hits >= 2 or long_term_hit)
+            and (
+                term_hits >= 2 or long_term_hit
+                or (table_context and term_hits >= 1)
+                or entity_row_bearing
+            )
             and (numeric_bearing or enum_bearing)
         ) or bool(
             attributed and range_signal and term_hits >= 1
@@ -4526,19 +4757,21 @@ def evidence_gate(
                 for field in ("sectionPath", "content", "summary")
             ).strip() or str(item.get("text") or "")
         )
-        # 全文压紧串：标题加正文，实体确证口径与字面分
-        # 一致（规格行实体常只在标题中出现）
-        haystack_compact = _compact_entity(
-            str(item.get("title") or "")
-        ) + body_compact
+        # 全文原文：标题加正文，实体确证保留分隔边界
+        # （规格行实体常只在标题并列清单中出现，压紧
+        # 粘连会毁边界，见 _entity_in_raw_text）
+        haystack_text = " ".join(
+            str(item.get(field) or "")
+            for field in (
+                "title", "sectionPath", "content", "summary",
+            )
+        ).strip() or str(item.get("text") or "")
         # 实体确证：完整串或系列段任一在标题/正文出现
         if entities and not any(
-            _entity_in_text(compact, haystack_compact)
-            or (
-                series
-                and _entity_in_text(series, haystack_compact)
+            _entity_in_raw_text(
+                compact, series, raw, haystack_text
             )
-            for compact, series, _raw in entities
+            for compact, series, raw in entities
         ):
             return False
         # 内容词正文确证：至少一个问题内容词在正文出现，
@@ -4555,7 +4788,107 @@ def evidence_gate(
     anchored_per_doc = min(
         final_top_k, max(per_document_limit, 6)
     ) if final_top_k > 0 else per_document_limit
+    # 承载确证准入共用口径：锚定资料存在时非锚定承
+    # 载段须完整实体在标题/正文确证才准入（保留分隔
+    # 边界，并列系列清单标题中的完整系列码同样确
+    # 证）；枚举清单类问题无强实体，别家同构清单不借
+    # 承载弱分串人，数值条款让位场景实体确证的别家
+    # 承载段仍可准入
+    gate_entities = _literal_query_parts(query)[0]
+
+    def _bearing_gate_allowed(
+        # 候选下标，锚定判定兜底键
+        index: int,
+        # 候选命中字典
+        item: dict,
+    ) -> bool:
+        """判承载确证候选是否过锚定限制。入参下标与候选，出参布尔。"""
+        if not anchor_ids or _anchored(item, index):
+            return True
+        haystack_text = " ".join(
+            str(item.get(field) or "")
+            for field in (
+                "title", "sectionPath", "content", "summary",
+            )
+        )
+        return any(
+            _entity_in_raw_text(compact, "", raw, haystack_text)
+            for compact, _series, raw in gate_entities
+        )
+
+    def _collect_bearing_admissible(
+        # True 按精排分下限、False 按向量分下限收集
+        use_rerank_score: bool,
+    ) -> list[dict]:
+        """收集可准入的规格承载确证候选，承载分降序。
+
+        入参：use_rerank_score 是否精排口径。返回值：
+        承载确证、过锚定限制、且分数达到下限的候选
+        列表。精排口径下限为弱阈值一半（近零分仍不
+        放行，不架空精排明显无关判定）；降级口径下
+        限为向量下限减 0.15 或图路强命中，与字面确
+        证准入同口径。旧口径承载准入只在无强片段、
+        无锚定、无字面确证的最后分支才启用：任一别
+        家片段精排强分或锚定资料有样板段时门槛提前
+        返回，真正写明数值的承载段被整段排除，模型
+        看不到答案只能整题拒答（测评剩余七题）。现
+        各分支统一合并本表，承载段与强证据同进上下
+        文，配额与数字校验继续兜底防串答编造。
+        """
+        # 分数下限：精排弱阈值一半 / 降级向量弱区间
+        bearing_floor = (
+            weak_threshold * SPEC_BEARING_GATE_MIN_RATIO
+        )
+        vector_floor = degraded_vector_min_score - 0.15
+        return sorted(
+            (
+                item for index, item in enumerate(candidates)
+                if _candidate_spec_confirmed(query, item)
+                and _bearing_gate_allowed(index, item)
+                and (
+                    float(item.get("score") or 0.0)
+                    >= bearing_floor
+                    if use_rerank_score else (
+                        float(item.get("vectorScore") or 0.0)
+                        >= vector_floor
+                        or float(item.get("graphScore") or 0.0)
+                        >= 0.5
+                    )
+                )
+            ),
+            key=lambda item: (
+                float(item.get("bearingScore") or 0.0),
+                float(item.get("literalScore") or 0.0),
+                float(item.get("score") or 0.0),
+            ),
+            reverse=True,
+        )
+
+    def _merge_bearing(
+        # 分支原强证据列表
+        strong_items: list[dict],
+        # 可准入承载确证候选列表
+        bearing_items: list[dict],
+    ) -> list[dict]:
+        """承载确证段置于强证据之前合并，去重保序。
+
+        入参：strong_items 分支强证据、bearing_items
+        承载准入表。返回值：合并列表，承载段在前先
+        过单文档与总配额，样板强片段不占满名额把数
+        值行挤出；无承载段时原样返回，旧口径不变。
+        """
+        if not bearing_items:
+            return strong_items
+        bearing_ids = {id(item) for item in bearing_items}
+        return list(bearing_items) + [
+            item for item in strong_items
+            if id(item) not in bearing_ids
+        ]
+
     if reranked:
+        # 承载确证准入表：各提前返回分支统一合并，承
+        # 载段不被强片段/锚定样板/字面确证分支排除
+        bearing_admissible = _collect_bearing_admissible(True)
         # 精排最高分与逐条过滤后的强证据
         top_score = max(float(item.get("score") or 0.0) for item in candidates)
         strong = [
@@ -4647,7 +4980,10 @@ def evidence_gate(
                     reverse=True,
                 )
                 hits = _select_hits_with_quota(
-                    anchored_strong, anchored_support,
+                    _merge_bearing(
+                        anchored_strong, bearing_admissible
+                    ),
+                    anchored_support,
                     final_top_k, anchored_per_doc, query=query,
                 )
                 return "ok", hits, "strong", top_score
@@ -4692,7 +5028,8 @@ def evidence_gate(
                 reverse=True,
             )
             hits = _select_hits_with_quota(
-                strong, support, final_top_k, per_document_limit,
+                _merge_bearing(strong, bearing_admissible),
+                support, final_top_k, per_document_limit,
                 query=query,
             )
             return "ok", hits, "strong", top_score
@@ -4707,7 +5044,8 @@ def evidence_gate(
         ]
         if titled:
             hits = _select_hits_with_quota(
-                titled, [], final_top_k, per_document_limit,
+                _merge_bearing(titled, bearing_admissible),
+                [], final_top_k, per_document_limit,
                 query=query,
             )
             return "ok", hits, "strong", top_score
@@ -4753,7 +5091,8 @@ def evidence_gate(
                 < relevance_threshold
             ]
             hits = _select_hits_with_quota(
-                confirmed, support, final_top_k,
+                _merge_bearing(confirmed, bearing_admissible),
+                support, final_top_k,
                 per_document_limit, query=query,
             )
             return "ok", hits, "strong", top_score
@@ -4766,51 +5105,7 @@ def evidence_gate(
         # 仍不用，明显无关判定不被承载确证架空。支持
         # 片段只取确证片段同资料弱片段补规格行，别家
         # 弱片段不进上下文，数字校验继续兜底防编造
-        bearing_floor = weak_threshold * SPEC_BEARING_GATE_MIN_RATIO
-        # 锚定资料存在时非锚定承载段须完整实体在标题
-        # /正文确证才准入：枚举清单类问题无强实体，别
-        # 家同构清单不借承载弱分串人；数值条款让位场景
-        # 实体确证的别家承载段仍可准入
-        gate_entities = _literal_query_parts(query)[0]
-
-        def _bearing_gate_allowed(
-            # 候选下标，锚定判定兜底键
-            index: int,
-            # 候选命中字典
-            item: dict,
-        ) -> bool:
-            """判承载确证候选是否过锚定限制。入参下标与候选，出参布尔。"""
-            if not anchor_ids or _anchored(item, index):
-                return True
-            haystack = _compact_entity(
-                " ".join(
-                    str(item.get(field) or "")
-                    for field in (
-                        "title", "sectionPath", "content",
-                        "summary",
-                    )
-                )
-            )
-            return any(
-                _entity_in_text(compact, haystack)
-                for compact, _series, _raw in gate_entities
-            )
-
-        bearing_confirmed = sorted(
-            (
-                item for index, item in enumerate(candidates)
-                if float(item.get("score") or 0.0)
-                >= bearing_floor
-                and _candidate_spec_confirmed(query, item)
-                and _bearing_gate_allowed(index, item)
-            ),
-            key=lambda item: (
-                float(item.get("bearingScore") or 0.0),
-                float(item.get("literalScore") or 0.0),
-                float(item.get("score") or 0.0),
-            ),
-            reverse=True,
-        )
+        bearing_confirmed = bearing_admissible
         if bearing_confirmed:
             # 支持下限与强证据分支同口径，只补同资料行
             support_floor = max(
@@ -4831,7 +5126,10 @@ def evidence_gate(
         if top_score >= weak_threshold:
             return "no_evidence", [], "weak", top_score
         return "no_evidence", [], "none", top_score
-    # 精排降级：向量余弦逐条过滤，门槛高于预过滤下限
+    # 精排降级：向量余弦逐条过滤，门槛高于预过滤下限；
+    # 承载确证准入表同精排口径合并各分支，强片段或
+    # 锚定样板段提前返回不排除数值承载段
+    bearing_admissible = _collect_bearing_admissible(False)
     top_score = max(
         float(item.get("vectorScore") or 0.0) for item in candidates
     )
@@ -4901,7 +5199,10 @@ def evidence_gate(
                 reverse=True,
             )
             hits = _select_hits_with_quota(
-                anchored_admissible, anchored_support,
+                _merge_bearing(
+                    anchored_admissible, bearing_admissible
+                ),
+                anchored_support,
                 final_top_k, anchored_per_doc, query=query,
             )
             return "ok", hits, "strong", top_score
@@ -4921,7 +5222,8 @@ def evidence_gate(
             )
         ]
         hits = _select_hits_with_quota(
-            strong, support, final_top_k, per_document_limit,
+            _merge_bearing(strong, bearing_admissible),
+            support, final_top_k, per_document_limit,
             query=query,
         )
         return "ok", hits, "strong", top_score
@@ -4935,7 +5237,8 @@ def evidence_gate(
     ]
     if titled:
         hits = _select_hits_with_quota(
-            titled, [], final_top_k, per_document_limit,
+            _merge_bearing(titled, bearing_admissible),
+            [], final_top_k, per_document_limit,
             query=query,
         )
         return "ok", hits, "strong", top_score
@@ -4963,8 +5266,17 @@ def evidence_gate(
     )
     if confirmed:
         hits = _select_hits_with_quota(
-            confirmed, [], final_top_k, per_document_limit,
+            _merge_bearing(confirmed, bearing_admissible),
+            [], final_top_k, per_document_limit,
             query=query,
+        )
+        return "ok", hits, "strong", top_score
+    # 无强/锚定/点名/字面分支时承载确证单独准入，
+    # 口径与精排最后分支一致，向量近零仍不放行
+    if bearing_admissible:
+        hits = _select_hits_with_quota(
+            bearing_admissible, [], final_top_k,
+            per_document_limit, query=query,
         )
         return "ok", hits, "strong", top_score
     if top_score >= degraded_vector_min_score - 0.15:

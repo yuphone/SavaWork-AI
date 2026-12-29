@@ -1064,6 +1064,157 @@ class EvalDiagnosticsTest(unittest.TestCase):
         )
         self.assertIsNone(verdict_old["diagnostics"])
         self.assertEqual(verdict_old["sourceDiagnostics"], [])
+        # 旧结果无 diagnosticsStatus 时兜底 unknown，
+        # 不把没记录误报成服务端没下发
+        self.assertEqual(verdict_old["diagnosticsStatus"], "unknown")
+
+    def _ask_with_stream_lines(self, lines: list) -> dict:
+        """用假 SSE 行跑一题 ask，返回采集结果。
+
+        入参：lines 订阅流返回的 SSE 行字节列表。
+        返回值：ask 的原始采集结果字典。
+        说明：建会话与发消息走假 JSON 响应，订阅返回
+        给定行；复刻 2026-12-30 报告 diagnostics 全
+        null 的排查，验证脚本捕获与状态定性。
+        """
+        # client：假基址客户端，不发真实请求
+        client = eval_qa.ApiClient(
+            "http://test.invalid/api/v1", "access-test",
+            sleep=lambda seconds: None,
+        )
+
+        def fake_urlopen(req, timeout=None):
+            """假 urlopen：按路径返回建会话/发消息/订阅。
+
+            入参：req 请求对象、timeout 超时。
+            返回值：假 JSON 响应或给定 SSE 行响应。
+            """
+            # path：请求路径尾段，区分接口用
+            path = req.full_url.replace(
+                "http://test.invalid/api/v1", ""
+            )
+            if path == "/conversations":
+                return _json_response({"id": "conv_diag"})
+            if path.endswith("/messages"):
+                return _json_response(
+                    {"assistantMessageId": "msg_diag"}
+                )
+            if path.endswith("/stream"):
+                return _FakeResponse(lines=lines)
+            raise AssertionError(f"未预期路径 {path}")
+
+        with mock.patch.object(
+            eval_qa.request, "urlopen", fake_urlopen
+        ):
+            return client.ask(
+                {"id": "tech-diag", "question": "规格是多少？"},
+                "mdl_test", 60,
+            )
+
+    def test_stream_captures_nested_diagnostics(self) -> None:
+        """诊断嵌在 message 里、多行 data 帧也要捕获。
+
+        服务端补下发后诊断可能放在终态 message 的
+        knowledgeDiagnostics 里，JSON 也可能拆多行
+        data: 下发；旧版只读单行顶层与 message 两个
+        键名，多行帧直接解析失败整条事件被跳过。
+        """
+        # event：终态事件，诊断嵌在 message 里
+        event = {
+            "type": "completed",
+            "route": {"primary": "knowledge"},
+            "message": {
+                "content": "最大负载2A。",
+                "status": "completed",
+                "knowledgeDiagnostics": {
+                    "stage": "ok", "recallCount": 40,
+                    "topItems": [{"title": "手册.pdf"}],
+                },
+            },
+        }
+        # payload_lines：事件 JSON 美化后逐行作 data
+        # 下发，单行都不是完整 JSON，拼齐才可解析，
+        # 与 SSE 多行 data 规范口径一致
+        payload_lines = json.dumps(
+            event, ensure_ascii=False, indent=2
+        ).splitlines()
+        lines = [
+            f"data: {part}\n".encode("utf-8")
+            for part in payload_lines
+        ] + [b"\n"]
+        # result：本题采集结果
+        result = self._ask_with_stream_lines(lines)
+        self.assertEqual(result["diagnostics"]["stage"], "ok")
+        self.assertEqual(
+            result["diagnosticsStatus"], "captured"
+        )
+        self.assertEqual(result["eventTypes"], {"completed": 1})
+        self.assertIn(
+            "message.knowledgeDiagnostics", result["eventKeys"]
+        )
+
+    def test_stream_without_diagnostics_marks_not_sent(self) -> None:
+        """事件里根本没有诊断键时标记服务端未下发。
+
+        复刻 2026-12-30 真实形态：服务端事件只有
+        route/message 等字段，diagnostics 键从未出现；
+        报告须写明 not_sent_by_server 并留下事件类型
+        与键名证据，而不是只留一个 null 无从定性。
+        """
+        # event：与真实服务端同形态的终态事件，无诊断键
+        event = {
+            "eventId": 3, "messageId": "msg_diag",
+            "type": "completed",
+            "route": {"primary": "knowledge"},
+            "message": {
+                "content": "不知道。", "status": "completed",
+                "route": {"primary": "knowledge"},
+                "sources": [],
+            },
+        }
+        lines = [
+            ("data: " + json.dumps(event, ensure_ascii=False)
+             + "\n").encode("utf-8"),
+            b"\n",
+        ]
+        # result：本题采集结果
+        result = self._ask_with_stream_lines(lines)
+        self.assertIsNone(result["diagnostics"])
+        self.assertEqual(
+            result["diagnosticsStatus"], "not_sent_by_server"
+        )
+        self.assertEqual(result["eventTypes"], {"completed": 1})
+        self.assertNotIn("diagnostics", result["eventKeys"])
+        self.assertIn("message.sources", result["eventKeys"])
+        # judge 透传状态，JSON 报告判定区也能看到定性
+        verdict = eval_qa.judge(
+            {"id": "tech-diag", "question": "规格是多少？"},
+            result,
+        )
+        self.assertEqual(
+            verdict["diagnosticsStatus"], "not_sent_by_server"
+        )
+
+    def test_stream_empty_diagnostics_marks_sent_empty(self) -> None:
+        """诊断键出现但为空时与没下发区分开。"""
+        # event：带 diagnostics 键但值为 null 的终态事件
+        event = {
+            "type": "completed", "diagnostics": None,
+            "message": {
+                "content": "不知道。", "status": "completed",
+            },
+        }
+        lines = [
+            ("data: " + json.dumps(event, ensure_ascii=False)
+             + "\n").encode("utf-8"),
+            b"\n",
+        ]
+        # result：本题采集结果
+        result = self._ask_with_stream_lines(lines)
+        self.assertIsNone(result["diagnostics"])
+        self.assertEqual(
+            result["diagnosticsStatus"], "sent_empty"
+        )
 
 
 if __name__ == "__main__":

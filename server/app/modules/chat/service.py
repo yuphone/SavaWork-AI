@@ -1501,7 +1501,11 @@ def _wrong_fragment_claims(
         context_text = " ".join(
             (text or "").splitlines()[:3]
         )
-        for part in re.split(r"[。；;\n]", text or ""):
+        # 证据按分句切分：逗号/顿号分句常是并列实体
+        # 各自的数值分句（甲容量8000、乙容量16000），
+        # 整句作出现句时别实体分句里的数值会被误认
+        # 本实体确证（测评 tech11 散文清单串值根源）
+        for part in re.split(r"[。；;，、\n]", text or ""):
             if len(part.strip()) >= 4:
                 evidence_sentences.append(part.strip())
                 evidence_contexts.append(context_text)
@@ -1529,7 +1533,8 @@ def _wrong_fragment_claims(
         # 裸数值无单位归属太弱不判，只判带单位数值
         claims: list[dict] = [
             {"kind": "number", "raw": claim["raw"],
-             "value": claim["value"], "unit": claim["unit"]}
+             "value": claim["value"], "unit": claim["unit"],
+             "start": claim["start"]}
             for claim in _claim_numbers(sentence)
             if claim["unit"]
         ]
@@ -1542,6 +1547,56 @@ def _wrong_fragment_claims(
                     "prefix": prefix_match.group().lower(),
                 })
         for claim in claims:
+            # 本声明所在分句关键词：多指标同句时整句
+            # 关键词被另一指标稀释，出现句与对照句重
+            # 叠都失真（输入点数8点，输出点数8点整句
+            # 与接线句重叠反高于规格行，tech02 根源）；
+            # 分句至少两个关键词时按分句判，编号声明
+            # 无位置信息仍按整句判
+            claim_keywords = answer_keywords
+            if claim.get("start") is not None:
+                # 分句边界：逗号/顿号/分号分隔的指标分句
+                seg_start = max(
+                    sentence.rfind(mark, 0, claim["start"])
+                    for mark in "，、；;"
+                ) + 1
+                seg_ends = [
+                    pos for pos in (
+                        sentence.find(mark, claim["start"])
+                        for mark in "，、；;"
+                    ) if pos >= 0
+                ]
+                # 分句文本与分句关键词
+                segment_text = sentence[
+                    seg_start:min(seg_ends) if seg_ends
+                    else len(sentence)
+                ]
+                segment_keywords = _sentence_keywords(
+                    segment_text
+                )
+                if len(segment_keywords) >= 2:
+                    claim_keywords = segment_keywords
+            # 本声明口径的证据句重叠表，分句口径优先；
+            # 表头行与数值行拆成相邻两句时（输入点数
+            # 表头行、248 数值行），只看数值行重叠为
+            # 零、对照判定失效，故同片段相邻上一句
+            # 关键词并入本句重叠，表头指标与数值同判
+            claim_overlaps = [
+                len(
+                    claim_keywords & (
+                        keywords | (
+                            evidence_keywords[index - 1]
+                            if index > 0
+                            and evidence_contexts[index - 1]
+                            == evidence_contexts[index]
+                            else set()
+                        )
+                    )
+                )
+                for index, keywords in enumerate(
+                    evidence_keywords
+                )
+            ]
             # 声明出现句下标：数值按等值、编号按压紧形态
             occurrence_indexes: list[int] = []
             for index, evidence_sentence in enumerate(
@@ -1569,10 +1624,11 @@ def _wrong_fragment_claims(
             # 片段；只看绝对数会被单位周边泛词二元组
             # （个工作日、设备容量）抬过门槛漏判错片段
             best_occurrence = max(
-                overlaps[index] for index in occurrence_indexes
+                claim_overlaps[index]
+                for index in occurrence_indexes
             )
             occurrence_ratio = best_occurrence / max(
-                1, len(answer_keywords)
+                1, len(claim_keywords)
             )
             # 回答句点名实体与问题唯一点名实体：出现句
             # 均不含该实体、对照句含实体且另有数值时，
@@ -1591,16 +1647,40 @@ def _wrong_fragment_claims(
             }
             if len(question_entities) == 1:
                 sentence_entities |= question_entities
-            occurrence_has_entity = not sentence_entities or any(
-                entity in _compact_claim_entity(
-                    evidence_sentences[index]
-                    + evidence_contexts[index]
-                )
+            # 出现分句型号集合表，逐分句判实体归属
+            occurrence_models = [
+                {
+                    _compact_claim_entity(token)
+                    for _s, _e, token in _claim_model_tokens(
+                        evidence_sentences[index]
+                    )
+                }
                 for index in occurrence_indexes
-                for entity in sentence_entities
+            ]
+            # 实体确证：出现分句本身含点名实体，或分句
+            # 无型号且片段标题上下文含实体（型号只写
+            # 标题、数值行不复述的表格形态）；分句明
+            # 写别型号时标题含本实体也不算确证，旧口
+            # 径整片段上下文一并判，别系列分句数值被
+            # 标题实体放行（tech11 散文清单串值根源）
+            occurrence_has_entity = (
+                not sentence_entities
+                or any(
+                    models & sentence_entities
+                    or (
+                        not models
+                        and any(
+                            entity in _compact_claim_entity(
+                                evidence_contexts[index]
+                            )
+                            for entity in sentence_entities
+                        )
+                    )
+                    for index, models in zip(
+                        occurrence_indexes, occurrence_models
+                    )
+                )
             )
-            if occurrence_ratio >= 0.5 and occurrence_has_entity:
-                continue
             # 对照句：重叠明显更高且含同类不同声明，
             # 证明对口片段另有数值、本声明取错片段
             borrowed = False
@@ -1609,11 +1689,16 @@ def _wrong_fragment_claims(
             ):
                 # 对照句须重叠比例明显更高，或含回答句
                 # 点名实体而出现句不含（错系列片段）
-                overlap_ratio = overlaps[index] / max(
-                    1, len(answer_keywords)
+                overlap_ratio = claim_overlaps[index] / max(
+                    1, len(claim_keywords)
                 )
+                # 实体对照：出现分句无实体确证、对照句
+                # 含点名实体且指标重叠至少两词；只认实
+                # 体不认指标时同实体别指标数值会误判借
+                # 用，故实体对照也须指标贴合
                 entity_contrast = (
                     not occurrence_has_entity
+                    and claim_overlaps[index] >= 2
                     and any(
                         entity in _compact_claim_entity(
                             evidence_sentence
@@ -1622,14 +1707,28 @@ def _wrong_fragment_claims(
                         for entity in sentence_entities
                     )
                 )
+                # 对照门槛：重叠比例明显更高且绝对重叠
+                # 至少高两词。分句口径下规格行与接线句
+                # 重叠差常只有两词（输入点数对接线注意
+                # 事项），旧门槛高三词漏判 tech02
                 if not entity_contrast and (
                     overlap_ratio < 0.6
-                    or overlaps[index] < best_occurrence + 3
+                    or claim_overlaps[index]
+                    < best_occurrence + 2
                 ):
                     continue
                 if claim["kind"] == "number":
+                    # 对照数值：同单位不同值，或表头标单
+                    # 位、单元格裸数值（单位已由表头承
+                    # 担，裸数值至少 20 防章节号噪声）
                     if any(
-                        other["unit"] == claim["unit"]
+                        (
+                            other["unit"] == claim["unit"]
+                            or (
+                                other["unit"] is None
+                                and other["value"] >= 20
+                            )
+                        )
                         and not _claim_value_equal(claim, other)
                         for other in _claim_numbers(
                             evidence_sentence
@@ -1650,6 +1749,13 @@ def _wrong_fragment_claims(
                 ):
                     borrowed = True
                     break
+            # 高重叠且实体确证才放行，且须先过对照判
+            # 定：出现句泛词重叠高（接线注意事项含输
+            # 入输出）而规格行重叠更高另有数值时，旧
+            # 口径提前放行漏判串片段（tech02 根源）
+            if not borrowed and occurrence_ratio >= 0.5 \
+                    and occurrence_has_entity:
+                continue
             if borrowed and claim["raw"] not in invalid:
                 invalid.append(claim["raw"])
     return invalid
@@ -1746,26 +1852,40 @@ def _split_subquestions(
 def _evidence_enumeration_groups(
     # 证据原文列表，未展开的原始出处文本
     evidence_texts: list[str],
-) -> list[tuple[list[str], int]]:
+) -> list[tuple[list[str], int, str]]:
     """抽证据中的枚举清单组，领域无关。
 
     入参：evidence_texts 证据。返回值：(条目列表,
-    最少已覆盖数) 列表。认两种清单形态：一行顿号/
-    逗号/斜杠分隔三项以上（技能：甲、乙、丙）；逐行
-    条目清单（每行以英文专名开头加中文说明，连续三
-    行以上，如简历技能逐行列 Docker/Kubernetes/
-    Prometheus）。旧口径只认一行清单，逐行清单漏项
-    无人报缺口（测评 hr09 漏 Prometheus）。逐行组
-    要求回答至少覆盖两项才判漏，防无关专名行误报；
-    一行清单覆盖一项即可判（同行条目确证同组）。
-    条目只认英文词组或短中文短语，长句不算条目。
+    最少已覆盖数, 清单标签) 列表，标签为冒号前类目
+    文本、无标签为空串。认两种清单形态：一行顿号/
+    逗号/斜杠分隔（技能：甲、乙、丙）；逐行条目清单
+    （每行以英文专名开头加中文说明，连续三行以上，
+    如简历技能逐行列 Docker/Kubernetes/Prometheus）。
+    旧口径只认一行清单，逐行清单漏项无人报缺口（测
+    评 hr09 漏 Prometheus）；带标签一行清单两项即成
+    组（证书：甲、乙），旧口径三项门槛把两项证书清
+    单整组丢弃、回答称无证书也无人报缺口（hr09 漏
+    两项证书根源），无标签两项仍不成组防散文误报。
+    逐行组要求回答至少覆盖两项才判漏，防无关专名
+    行误报；一行清单覆盖一项即可判（同行条目确证
+    同组），标签与问题锚定时的零覆盖判定见漏项函
+    数。条目只认英文词组或短中文短语，长句不算。
     """
-    # 清单组收集：(条目列表, 最少已覆盖数)
-    groups: list[tuple[list[str], int]] = []
+    # 清单组收集：(条目列表, 最少已覆盖数, 清单标签)
+    groups: list[tuple[list[str], int, str]] = []
     for text in evidence_texts or []:
         # 逐行条目候选：行首英文专名加中文说明
         bullet_items: list[str] = []
         for line in (text or "").splitlines():
+            # 清单标签：冒号前短类目文本，锚定判定用；
+            # 无冒号或标签过长按无标签清单处理
+            label_match = re.match(
+                r"\s*[-*•·]?\s*([^：:]{1,12})[：:]", line
+            )
+            line_label = (
+                label_match.group(1).strip()
+                if label_match else ""
+            )
             # 清单行条目：去冒号前标签后逐项清洗
             body = re.split(r"[：:]", line, maxsplit=1)[-1]
             items: list[str] = []
@@ -1791,8 +1911,13 @@ def _evidence_enumeration_groups(
                     )
                 ):
                     items.append(item)
-            if len(items) >= 3:
-                groups.append((items, 1))
+            # 成组门槛：三项以上直接成组；带标签两项
+            # 成组（标签确证同组类目），无标签两项不
+            # 成组防散文并列短语误报漏项
+            if len(items) >= 3 or (
+                len(items) == 2 and line_label
+            ):
+                groups.append((items, 1, line_label))
             # 逐行条目：行首专名后跟冒号或中文说明，
             # 专名至少三字母且首字母大写或全大写缩写，
             # 普通英文句首词不算清单条目
@@ -1804,9 +1929,10 @@ def _evidence_enumeration_groups(
             )
             if bullet and bullet.group(1) not in bullet_items:
                 bullet_items.append(bullet.group(1))
-        # 逐行组至少三项才成清单，覆盖门槛两项
+        # 逐行组至少三项才成清单，覆盖门槛两项，
+        # 无整组标签，锚定靠回答已覆盖条目
         if len(bullet_items) >= 3:
-            groups.append((bullet_items, 2))
+            groups.append((bullet_items, 2, ""))
     return groups
 
 
@@ -1907,9 +2033,30 @@ def _missing_english_enumeration_items(
                 for start in range(0, len(lines), 8):
                     blocks.append("\n".join(lines[start:start + 8]))
         for block in blocks:
-            # 段内英文专名，至少三个才成清单段
+            # 段内英文专名，至少三个才成清单段；两专
+            # 名段只在回答否认问题类目且段内含该类目
+            # 时判漏（持有甲、乙证书而回答称无证书，
+            # 两项清单旧口径整段丢弃，hr09 根源）
             names = _evidence_english_proper_names(block)
-            if len(names) < 3:
+            if len(names) < 2:
+                continue
+            # 否认锚定：问题中文类目词在段内出现且回
+            # 答对该类目作否定表述，零覆盖也确证漏项
+            # 类目词按问题中文二元组取：问题整句中文
+            # 串不会原样出现在证据段落中，二元组类目
+            # （证书/技能一类）才是可锚定的最小单位
+            denied_anchored = any(
+                word in block
+                and re.search(
+                    r"(?:无|没有|未持有|未取得|不具备|暂无|没)"
+                    r".{0,6}" + re.escape(word)
+                    + r"|" + re.escape(word)
+                    + r".{0,6}(?:无|没有|未)",
+                    content or "",
+                )
+                for word in question_keywords
+            )
+            if len(names) < 3 and not denied_anchored:
                 continue
             # 回答已覆盖同段专名数，锚定同组清单用
             covered = [
@@ -1921,14 +2068,18 @@ def _missing_english_enumeration_items(
                 question_keywords & _sentence_keywords(block)
             )
             # 覆盖门槛：确定性补齐至少两项；缺口判定下
-            # 重叠高时一项即可锚定，重叠低须两项防误报
+            # 重叠高时一项即可锚定，重叠低须两项防误
+            # 报；否认锚定时零覆盖即漏项，补齐同样
+            # 放行（标签类目确证同组，不算硬塞）
             required = (
-                max(2, min_covered) if min_covered
+                0 if denied_anchored
+                else max(2, min_covered) if min_covered
                 else (1 if overlap >= 3 else 2)
             )
             if len(covered) < required:
                 continue
-            if overlap < 2 and len(covered) < 2:
+            if not denied_anchored and overlap < 2 \
+                    and len(covered) < 2:
                 continue
             for name in names:
                 if _compact_claim_entity(name) not in answer_compact \
@@ -1967,17 +2118,54 @@ def _missing_enumeration_items(
     answer_compact = _compact_claim_entity(
         "\n".join(_substantive_lines(content))
     )
+    # 问题中文关键词，清单标签锚定判定用
+    question_keywords = {
+        word for word in _sentence_keywords(question_text)
+        if re.search(r"[\u4e00-\u9fff]", word)
+    }
     # 漏项收集，保序去重
     missing: list[str] = []
-    for items, group_min in _evidence_enumeration_groups(
-        evidence_texts
+    for items, group_min, group_label in (
+        _evidence_enumeration_groups(evidence_texts)
     ):
         # 已覆盖条目数，达到门槛才认同组漏项
         covered = [
             item for item in items
             if _compact_claim_entity(item) in answer_compact
         ]
-        if len(covered) < max(group_min, min_covered):
+        # 标签锚定：清单标签与问题关键词重叠，说明
+        # 本组正是问题所问类目；回答对该类目作否定
+        # 表述（称无证书）时零覆盖也确证漏项，旧口
+        # 径覆盖门槛把整组漏答放行（hr09 根源）
+        label_anchored = bool(
+            group_label
+            and question_keywords
+            & _sentence_keywords(group_label)
+        )
+        label_denied = label_anchored and any(
+            re.search(
+                r"(?:无|没有|未持有|未取得|不具备|暂无|没)"
+                r".{0,6}" + re.escape(run)
+                + r"|" + re.escape(run)
+                + r".{0,6}(?:无|没有|未)",
+                content or "",
+            )
+            for run in re.findall(
+                r"[\u4e00-\u9fff]{2,}", group_label
+            )
+        )
+        # 有效覆盖门槛：缺口判定下标签锚定零覆盖即
+        # 报漏项触发重答核对；确定性补齐（min_covered
+        # 为两项）只在已覆盖至少一项或明确否认时放
+        # 行，防无关同名标签清单被硬塞进回答
+        required = max(group_min, min_covered)
+        if label_denied:
+            required = 0
+        elif label_anchored and (
+            not min_covered or covered
+        ):
+            required = min(required, 1)
+        if len(covered) < required:
             continue
         for item in items:
             if _compact_claim_entity(item) not in answer_compact \
@@ -2101,8 +2289,12 @@ def _missing_salient_numeric_claims(
     且中文关键词重叠至少三个的句子，其带单位数值
     未进回答疑似子项漏答（测评 tech08 漏 2A/80VA、
     tech15 漏 24VDC/50mA）。问题已给数值不补，
-    裸数值与年份不补，防把规格表无关数值硬塞进
-    回答；确定性补齐只在已有完整性缺口时调用。
+    裸数值与年份不补；数值确证绑定别实体（别系列
+    行/分句数值）不补，同一分句多个同量纲不同值
+    （表格数值行整列）无法判归属不补，防确定性补
+    齐把无关数值硬塞进回答与正确值并列矛盾（测评
+    tech11 后缀给出别系列 4000/12000 步根源）。
+    确定性补齐只在已有完整性缺口时调用，宁缺勿错。
     """
     # 问题四字短语集合：中文连续串的四字子串
     question_phrases = {
@@ -2119,6 +2311,92 @@ def _missing_salient_numeric_claims(
     }
     if not question_phrases or not question_keywords:
         return []
+    # 问题点名实体集合，数值实体绑定过滤用
+    question_entities = {
+        _compact_claim_entity(token)
+        for _s, _e, token in _claim_model_tokens(question_text)
+    }
+    # 数值绑定实体表：(数值声明, 绑定实体集合)，来
+    # 自表格事实列/行归属与散文分句型号共现；候选
+    # 数值只绑定别实体时不补，绑定含问题实体或无
+    # 绑定信息时才进入同短语判定
+    bound_claims: list[tuple[dict, set[str]]] = []
+    # 表格事实绑定：同资料合并解析口径与错配判定一致
+    groups: dict[str, list[str]] = {}
+    for evidence in evidence_texts or []:
+        doc_key = re.split(
+            r"第[^页]{0,6}页", evidence, maxsplit=1
+        )[0]
+        groups.setdefault(doc_key, []).append(evidence)
+    parse_sources = list(evidence_texts or [])
+    for group in groups.values():
+        if len(group) > 1:
+            parse_sources.append("\n".join(group))
+            parse_sources.extend(_stitched_table_sources(group))
+    for source in parse_sources:
+        for table in _parse_evidence_tables(source):
+            for fact in _table_cell_facts(table):
+                if fact["models"]:
+                    bound_claims.append((
+                        {"value": fact["value"],
+                         "unit": fact["unit"]},
+                        set(fact["models"]),
+                    ))
+    # 散文分句绑定：分句型号与分句数值同分句绑定，
+    # 整句并列多实体时逐分句判，不整句混绑
+    for evidence in evidence_texts or []:
+        for segment in re.split(r"[。；;，、\n]", evidence):
+            segment_models = {
+                _compact_claim_entity(token)
+                for _s, _e, token in _claim_model_tokens(
+                    segment
+                )
+            }
+            if not segment_models:
+                continue
+            for claim in _claim_numbers(segment):
+                if claim.get("unit"):
+                    bound_claims.append(
+                        (claim, segment_models)
+                    )
+
+    def _bound_only_elsewhere(
+        # 候选数值声明
+        claim: dict,
+    ) -> bool:
+        """判候选数值是否只绑定问题外实体。
+
+        入参：claim 候选声明。返回值：只绑定别实体
+        为 True。问题未点名实体或数值无绑定信息时
+        为 False，交同短语与同分句歧义判定把关。
+        """
+        if not question_entities:
+            return False
+        # 与候选等值的全部绑定实体并集
+        bound_entities: set[str] = set()
+        for bound_claim, models in bound_claims:
+            if _claim_value_equal(claim, bound_claim):
+                bound_entities |= models
+        return bool(bound_entities) and not (
+            bound_entities & question_entities
+        )
+
+    def _bound_to_question(
+        # 候选数值声明
+        claim: dict,
+    ) -> bool:
+        """判候选数值是否确证绑定问题实体。
+
+        入参：claim 候选声明。返回值：绑定含问题实
+        体为 True。表格数值行整列同行时，只有列归
+        属确证属问题实体的数值可补，其余列数值不补。
+        """
+        return any(
+            models & question_entities
+            for bound_claim, models in bound_claims
+            if _claim_value_equal(claim, bound_claim)
+        )
+
     # 回答与问题数值声明，覆盖与已给判定用
     answer_claims = _claim_numbers(
         "\n".join(_substantive_lines(content))
@@ -2154,10 +2432,12 @@ def _missing_salient_numeric_claims(
                 sentence,
             ):
                 continue
-            for claim in _claim_numbers(sentence):
-                # 只补带单位数值，年份与裸数值不补
-                if not claim["unit"]:
-                    continue
+            # 本句全部带单位数值，同分句歧义判定用
+            sentence_claims = [
+                claim for claim in _claim_numbers(sentence)
+                if claim.get("unit")
+            ]
+            for claim in sentence_claims:
                 if any(
                     _claim_value_equal(claim, answered)
                     for answered in answer_claims
@@ -2167,6 +2447,56 @@ def _missing_salient_numeric_claims(
                     _claim_value_equal(claim, given)
                     for given in question_claims
                 ):
+                    continue
+                # 实体绑定过滤：数值所在分句明写别实
+                # 体，或数值在证据中只绑定别实体时不
+                # 补，别系列数值不是所问子项漏答
+                seg_start = max(
+                    sentence.rfind(mark, 0, claim["start"])
+                    for mark in "，、；;"
+                ) + 1
+                seg_ends = [
+                    pos for pos in (
+                        sentence.find(mark, claim["start"])
+                        for mark in "，、；;"
+                    ) if pos >= 0
+                ]
+                segment = sentence[
+                    seg_start:min(seg_ends) if seg_ends
+                    else len(sentence)
+                ]
+                segment_models = {
+                    _compact_claim_entity(token)
+                    for _s, _e, token in _claim_model_tokens(
+                        segment
+                    )
+                }
+                if question_entities and segment_models and (
+                    not segment_models & question_entities
+                ):
+                    continue
+                if _bound_only_elsewhere(claim):
+                    continue
+                # 同分句歧义过滤：同一分句含多个同量纲
+                # 不同值（表格数值行整列同行）且候选
+                # 未确证绑定问题实体时，归属无法判定
+                # 不补；逐分句分开的并列指标数值（输
+                # 入248点、输出256点）分句各一值不拦
+                segment_claims = [
+                    item for item in _claim_numbers(segment)
+                    if item.get("unit")
+                ]
+                same_dimension_values = {
+                    item["value"] for item in segment_claims
+                    if _CLAIM_UNIT_BASE.get(
+                        str(item["unit"]).lower(), ("", 0)
+                    )[0] == _CLAIM_UNIT_BASE.get(
+                        str(claim["unit"]).lower(), ("", 0)
+                    )[0]
+                }
+                if len(same_dimension_values) >= 2 and not (
+                    segment_models & question_entities
+                ) and not _bound_to_question(claim):
                     continue
                 if claim["raw"] not in {
                     raw for _overlap, raw in missing
@@ -2241,50 +2571,136 @@ def _same_value_binding_gaps(
     # 证据原文列表，未展开的原始出处文本
     evidence_texts: list[str],
 ) -> list[str]:
-    """找多实体同指标同值但证据绑定未确证的缺口。
+    """找同值复制与实体数值绑定未确证的缺口，领域无关。
 
     入参：question_text 问题、content 回答、
     evidence_texts 证据。返回值：缺口描述列表，空表示
-    未发现确证缺口。并列实体问同一指标时模型常把一
-    个实体的数值复制给另一个（测评 tech-11 两系列程
-    序容量同答一值、证据另一列另有候选值），数值本身
-    在证据池中出现、池校验放行，表格错配在归属不确
-    证时也不拦截。此处只在三条件同时成立时报缺口触
-    发重生成：回答至少两个实体同量纲同值；至少一个
-    实体该值在证据表格事实/同行共现中绑定未确证；
-    证据中另有同指标不同候选值。证据确证各实体同值
-    （真同值）时不报，防误伤合法同值回答。只认实体/
-    数值/指标共现形态，不硬编码型号/数值/主题，换领
-    域同法适用。缺口只触发重答核对，不直接改写回答。
+    未发现确证缺口。三种形态同口径核对绑定：一、多
+    实体同指标同答一值（两系列程序容量同答一值，证
+    据另一列另有候选值，测评 tech11）；二、同一实体
+    多指标同答一值（输入点数与输出点数各答 8 点，数
+    值串自接线注意事项、规格另有 248/256，测评
+    tech02），含「输入、输出各 8 点」并列标签共用一
+    个数值的写法；三、单实体单指标数值绑定别实体
+    （所问系列容量答成别系列数值，证据同指标另有本
+    实体候选值）。只在绑定未确证且证据另有同指标候
+    选值时报缺口触发重生成；证据确证各实体/各指标
+    同值（真同值）时不报，防误伤合法同值回答。只认
+    实体/标签/数值共现形态，不硬编码型号/数值/主
+    题，换领域同法适用。缺口只触发重答核对，不直接
+    改写回答。
     """
-    # 回答实体数值配对：逐句最近型号配对带单位数值
+    # 问题点名实体集合：恰好一个时作无型号分句的
+    # 隐含归属，多实体时分句无型号不猜归属
+    question_entities = {
+        _compact_claim_entity(token)
+        for _s, _e, token in _claim_model_tokens(question_text)
+    }
+    # 回答数值配对：逐句逐分句配实体、指标标签与数值
     pairs: list[dict] = []
     substantive = "\n".join(_substantive_lines(content))
     for sentence in re.split(r"[。；;\n]", substantive):
-        # 本句型号与数值声明，配对口径与错配判定一致
+        # 本句型号位置表，配对口径与错配判定一致
         model_spans = _claim_model_tokens(sentence)
-        if not model_spans:
-            continue
         for claim in _claim_numbers(sentence):
             # 只判带单位数值，裸数值同值区分度不足
             if not claim.get("unit"):
                 continue
-            # 配对型号：最近前置优先，无则最近后置
+            # 数值所在分句：逗号/顿号分句内的标签才
+            # 与本数值配对，多指标同句逐分句判绑定
+            seg_start = max(
+                sentence.rfind(mark, 0, claim["start"])
+                for mark in "，；;"
+            ) + 1
+            seg_ends = [
+                pos for pos in (
+                    sentence.find(mark, claim["start"])
+                    for mark in "，；;"
+                ) if pos >= 0
+            ]
+            # 分句文本与数值在分句内的相对位置
+            segment = sentence[
+                seg_start:min(seg_ends) if seg_ends
+                else len(sentence)
+            ]
+            claim_offset = claim["start"] - seg_start
+            # 配对实体：分句内最近前置型号优先，无则
+            # 本句最近前置/后置，再无则问题唯一实体
+            segment_models = _claim_model_tokens(segment)
             preceding = [
+                item for item in segment_models
+                if item[0] < claim_offset
+            ] or [
                 item for item in model_spans
                 if item[0] < claim["start"]
             ]
-            paired_text = (
-                preceding[-1][2] if preceding
-                else model_spans[0][2]
+            if preceding:
+                # 配对实体原文与压紧形态
+                entity_text = preceding[-1][2]
+                entity = _compact_claim_entity(entity_text)
+            elif model_spans:
+                entity_text = model_spans[0][2]
+                entity = _compact_claim_entity(entity_text)
+            elif len(question_entities) == 1:
+                entity = next(iter(question_entities))
+                entity_text = entity
+            else:
+                # 无实体归属：多指标同值仍可按标签判
+                entity = ""
+                entity_text = ""
+            # 指标标签：数值前中文串拼接，型号与数值
+            # 本身不入标签；标签关键词供绑定确证比对
+            label_text = "".join(
+                re.findall(
+                    r"[\u4e00-\u9fff]+",
+                    segment[:claim_offset],
+                )
             )
-            pairs.append({
-                "entity": _compact_claim_entity(paired_text),
-                "entity_text": paired_text,
-                "claim": claim,
-                "segment": sentence,
-            })
-    if len({pair["entity"] for pair in pairs}) < 2:
+            # 并列标签共用一值：输入、输出各8点一类
+            # 写法拆成逐标签配对，同一数值分别核对
+            # 每个标签的证据绑定，不因只写一个数值
+            # 就漏判多指标同值复制
+            labels = [label_text]
+            if "各" in segment[:claim_offset]:
+                # 并列标签候选：顿号/和/与分隔的中文短语
+                parallel = [
+                    part.strip()
+                    for part in re.split(
+                        r"[、和与及]",
+                        segment[:claim_offset].split("各")[0],
+                    )
+                    if len(re.findall(
+                        r"[\u4e00-\u9fff]", part
+                    )) >= 2
+                ]
+                # 并列标签取末段中文串，去实体等前缀噪声
+                parallel = [
+                    "".join(re.findall(
+                        r"[\u4e00-\u9fff]+", part
+                    ))[-4:]
+                    for part in parallel
+                ]
+                if len(set(parallel)) >= 2:
+                    labels = list(dict.fromkeys(parallel))
+            for label in labels:
+                # 配对去重键：实体、标签、数值、单位
+                pair_key = (
+                    entity, label, claim["value"],
+                    claim["unit"],
+                )
+                if any(
+                    item["key"] == pair_key for item in pairs
+                ):
+                    continue
+                pairs.append({
+                    "key": pair_key,
+                    "entity": entity,
+                    "entity_text": entity_text,
+                    "label": label,
+                    "claim": claim,
+                    "segment": segment,
+                })
+    if not pairs:
         return []
     # 证据表格事实：各片段加同资料合并文本解析，口径
     # 与错配判定一致，表头型号列与数值行拼回整表
@@ -2313,97 +2729,234 @@ def _same_value_binding_gaps(
                 if fact_key not in seen_fact_keys:
                     seen_fact_keys.add(fact_key)
                     facts.append(fact)
+    # 证据散文分句：逗号/顿号分句是并列实体与并列
+    # 指标各自的绑定单元，整句共现不算绑定确证
+    evidence_segments: list[str] = []
+    for evidence in evidence_texts or []:
+        for part in re.split(r"[。；;，、\n]", evidence):
+            if len(part.strip()) >= 4:
+                evidence_segments.append(part.strip())
     # 问题中文关键词，事实指标相关性判定用
     question_keywords = {
         word for word in _sentence_keywords(question_text)
         if re.search(r"[\u4e00-\u9fff]", word)
     }
 
-    def _indicator_overlap(fact: dict) -> int:
-        """算事实指标与问题关键词重叠数。入参事实，出参分。"""
-        return len(
-            question_keywords
-            & _sentence_keywords(fact.get("indicator") or "")
+    def _label_keywords(
+        # 指标标签文本
+        label: str,
+    ) -> set[str]:
+        """取标签中文二元组。入参标签，出参关键词集合。"""
+        return {
+            word for word in _sentence_keywords(label)
+            if re.search(r"[\u4e00-\u9fff]", word)
+        }
+
+    def _indicator_overlap(
+        # 表格事实字典
+        fact: dict,
+        # 配对指标标签，可为空
+        label: str = "",
+    ) -> int:
+        """算事实指标与标签/问题关键词重叠数。
+
+        入参：fact 事实、label 配对标签。返回值：重叠
+        词数，标签重叠优先计、问题重叠兜底，防泛词
+        把别指标事实算成同指标候选。
+        """
+        # 事实指标关键词集合
+        fact_keywords = _sentence_keywords(
+            fact.get("indicator") or ""
+        )
+        # 标签重叠与问题重叠取大者
+        return max(
+            len(_label_keywords(label) & fact_keywords),
+            len(question_keywords & fact_keywords),
         )
 
-    def _entity_confirmed(pair: dict) -> bool:
-        """判实体数值绑定是否证据确证。入参配对，出参布尔。
+    def _segment_models(
+        # 证据分句原文
+        segment: str,
+    ) -> set[str]:
+        """取分句型号压紧集合。入参分句，出参集合。"""
+        return {
+            _compact_claim_entity(token)
+            for _s, _e, token in _claim_model_tokens(segment)
+        }
 
-        表格事实归属含该实体、数值等值、指标与问题重
-        叠；或证据行内实体与等值数值同行共现且含问题
-        关键词。任一成立即确证，真同值由此放行。
+    def _pair_confirmed(
+        # 回答配对字典，含实体/标签/数值
+        pair: dict,
+        # 同组其他标签集合，共享分句歧义判定用
+        sibling_labels: set[str],
+    ) -> bool:
+        """判配对数值绑定是否证据确证。入参配对，出参布尔。
+
+        表格事实归属含该实体、数值等值、指标与标签
+        重叠；或证据分句内实体、标签与等值数值同分
+        句共现。分句同时含同组另一标签时是共享说明
+        句（如接线注意事项同时谈输入输出），不算任
+        一标签的绑定确证。任一确证成立即放行，真同
+        值由此不误伤。
         """
+        # 标签关键词与确证所需最少重叠：长标签至少
+        # 两词，短标签一词，防只沾一个泛词就确证
+        label_words = _label_keywords(pair["label"])
+        need_overlap = min(2, len(label_words)) if label_words else 1
         # 表格事实确证：同行/同列归属明确
         for fact in facts:
-            if (
-                pair["entity"] in fact["models"]
-                and _claim_value_equal(pair["claim"], fact)
-                and _indicator_overlap(fact) >= 1
+            if not _claim_value_equal(pair["claim"], fact):
+                continue
+            # 实体归属：配对实体在事实归属内，或配对
+            # 无实体且事实无归属（类别表形态）
+            if pair["entity"]:
+                if pair["entity"] not in fact["models"]:
+                    continue
+            elif fact["models"]:
+                continue
+            if _indicator_overlap(fact, pair["label"]) >= (
+                need_overlap
             ):
                 return True
-        # 散文同行确证：实体、等值数值、指标词同行
-        for evidence in evidence_texts or []:
-            for line in re.split(r"[。；;\n]", evidence):
-                if pair["entity"] not in _compact_claim_entity(line):
-                    continue
-                if not (
-                    question_keywords
-                    & _sentence_keywords(line)
-                ):
-                    continue
-                if any(
-                    _claim_value_equal(pair["claim"], claim)
-                    for claim in _claim_numbers(line)
-                ):
-                    return True
+        # 散文分句确证：实体、标签、等值数值同分句
+        for segment in evidence_segments:
+            # 分句型号集合：明写别实体不算本实体确证
+            models = _segment_models(segment)
+            if pair["entity"] and models and (
+                pair["entity"] not in models
+            ):
+                continue
+            # 共享说明句：同组另一标签也在分句中时，
+            # 数值归属歧义，不确证任一标签
+            if any(
+                other and other != pair["label"]
+                and other in segment
+                for other in sibling_labels
+            ):
+                continue
+            # 标签重叠：分句须谈本标签指标，不只沾泛词
+            if len(
+                label_words & _sentence_keywords(segment)
+            ) < need_overlap:
+                continue
+            # 分句数值集合：同一分句含多个同量纲不同
+            # 值时是表格数值行或并列清单，数值与实体
+            # /标签的对应靠列位置而非共现，散文共现
+            # 不确证（程序容量行四列数值同行，答错列
+            # 数值曾被整行共现放行，tech11 根源）
+            segment_claims = _claim_numbers(segment)
+            same_dimension_values = {
+                claim["value"] for claim in segment_claims
+                if claim.get("unit")
+                and _CLAIM_UNIT_BASE.get(
+                    str(claim["unit"]).lower(), ("", 0)
+                )[0] == _CLAIM_UNIT_BASE.get(
+                    str(pair["claim"]["unit"]).lower(),
+                    ("", 0),
+                )[0]
+            }
+            if len(same_dimension_values) >= 2:
+                continue
+            if any(
+                _claim_value_equal(pair["claim"], claim)
+                for claim in segment_claims
+            ):
+                return True
         return False
 
-    # 同值分组：同量纲等值数值归一组，逐组核对绑定
-    gaps: list[str] = []
-    grouped: list[list[dict]] = []
-    for pair in pairs:
-        # 找已有同值组：与组首数值同量纲等值
-        for group in grouped:
-            if _claim_value_equal(
-                pair["claim"], group[0]["claim"]
-            ):
-                group.append(pair)
-                break
-        else:
-            grouped.append([pair])
-    for group in grouped:
-        # 组内不同实体，至少两个才判同值复制嫌疑
-        entities = []
-        for pair in group:
-            if pair["entity"] not in {
-                item["entity"] for item in entities
-            }:
-                entities.append(pair)
-        if len(entities) < 2:
-            continue
-        # 未确证实体：该值绑定在证据中无确证位置
-        unconfirmed = [
-            pair for pair in entities
-            if not _entity_confirmed(pair)
-        ]
-        if not unconfirmed:
-            # 各实体同值均确证：真同值放行不误伤
-            continue
-        # 另有候选值：同指标事实中不同数值，指标与问
-        # 题重叠至少两词防无关行数值误报；候选值原文
-        # 点名供重答逐实体核对同行/同列绑定
-        alternatives = []
+    def _bound_elsewhere(
+        # 回答配对字典
+        pair: dict,
+    ) -> bool:
+        """判配对数值是否确证绑定别实体。入参配对，出参布尔。
+
+        表格事实归属为别实体且数值等值指标贴合，或
+        散文分句明写别实体且同标签同数值，说明数值
+        是从别实体行/分句串过来的。单实体错绑定只
+        在此成立时报缺口，防证据只是没写清时误报。
+        """
+        if not pair["entity"]:
+            return False
+        # 表格事实绑定别实体
         for fact in facts:
-            if _claim_value_equal(group[0]["claim"], fact):
+            if (
+                fact["models"]
+                and pair["entity"] not in fact["models"]
+                and _claim_value_equal(pair["claim"], fact)
+                and _indicator_overlap(fact, pair["label"]) >= 1
+            ):
+                return True
+        # 散文分句绑定别实体
+        label_words = _label_keywords(pair["label"])
+        for segment in evidence_segments:
+            models = _segment_models(segment)
+            if not models or pair["entity"] in models:
                 continue
-            if _indicator_overlap(fact) < 2:
+            if label_words and not (
+                label_words & _sentence_keywords(segment)
+            ):
                 continue
-            # 候选值量纲须与同值组一致，异量纲不相关；
-            # 事实无单位（表头单位未继承）时靠指标重叠
-            # 把关，量纲不另判
+            if any(
+                _claim_value_equal(pair["claim"], claim)
+                for claim in _claim_numbers(segment)
+            ):
+                return True
+        return False
+
+    def _alternatives(
+        # 同值组配对列表
+        group_pairs: list[dict],
+    ) -> list[str]:
+        """找同指标不同候选值原文。入参同值组，出参值列表。
+
+        候选只认与组内任一标签贴合的表格事实或散文
+        分句数值；分句/事实明写别实体且与组内实体
+        无关的数值不作候选，防把别系列整列数值列进
+        缺口指令误导重答（tech11 补齐串值同根源）。
+        """
+        # 组内实体集合与标签集合
+        group_entities = {
+            pair["entity"] for pair in group_pairs
+            if pair["entity"]
+        }
+        # 候选值原文收集，保序去重
+        found: list[str] = []
+
+        def _add_value(
+            # 候选数值原文
+            raw: str,
+            # 候选单位，可为空
+            unit: str | None,
+        ) -> None:
+            """追加候选值并补单位。入参原文/单位，出参无。"""
+            label = str(raw) + (
+                str(unit)
+                if unit and str(unit) not in str(raw)
+                else ""
+            )
+            if label not in found:
+                found.append(label)
+
+        # 表格事实候选：指标贴合、量纲一致、归属不
+        # 与组内实体冲突（无归属或含组内实体才算）
+        for fact in facts:
+            if _claim_value_equal(
+                group_pairs[0]["claim"], fact
+            ):
+                continue
+            if fact["models"] and group_entities and (
+                not fact["models"] & group_entities
+            ):
+                continue
+            if max(
+                _indicator_overlap(fact, pair["label"])
+                for pair in group_pairs
+            ) < 2:
+                continue
+            # 候选量纲须与同值组一致，异量纲不相关
             if fact.get("unit"):
                 claim_entry = _CLAIM_UNIT_BASE.get(
-                    str(group[0]["claim"]["unit"]).lower()
+                    str(group_pairs[0]["claim"]["unit"]).lower()
                 )
                 fact_entry = _CLAIM_UNIT_BASE.get(
                     str(fact["unit"]).lower()
@@ -2413,34 +2966,142 @@ def _same_value_binding_gaps(
                     and claim_entry[0] == fact_entry[0]
                 ):
                     continue
-            label = str(fact["raw"]) + (
-                str(fact["unit"])
-                if fact.get("unit")
-                and str(fact["unit"]) not in str(fact["raw"])
-                else ""
+            _add_value(fact["raw"], fact.get("unit"))
+        # 散文分句候选：标签贴合、同量纲不同值、且
+        # 分句实体不与组内实体冲突
+        for segment in evidence_segments:
+            models = _segment_models(segment)
+            if models and group_entities and (
+                not models & group_entities
+            ):
+                continue
+            # 分句与组内标签的最优重叠
+            best_label_overlap = max(
+                (
+                    len(
+                        _label_keywords(pair["label"])
+                        & _sentence_keywords(segment)
+                    )
+                    for pair in group_pairs
+                ),
+                default=0,
             )
-            if label not in alternatives:
-                alternatives.append(label)
+            if best_label_overlap < 1:
+                continue
+            # 整行多值分句不作候选来源：表格数值行四
+            # 列数值同行时散文口径分不清哪列属本实
+            # 体，候选只认表格事实的列归属，防缺口指
+            # 令列出别系列整列数值误导重答
+            segment_claims = _claim_numbers(segment)
+            if len({
+                claim["value"] for claim in segment_claims
+                if claim.get("unit")
+                and _CLAIM_UNIT_BASE.get(
+                    str(claim["unit"]).lower(), ("", 0)
+                )[0] == _CLAIM_UNIT_BASE.get(
+                    str(group_pairs[0]["claim"]["unit"]).lower(),
+                    ("", 0),
+                )[0]
+            }) >= 2:
+                continue
+            for claim in segment_claims:
+                if not claim.get("unit"):
+                    continue
+                if _claim_value_equal(
+                    group_pairs[0]["claim"], claim
+                ):
+                    continue
+                # 量纲一致才算同指标候选值
+                claim_entry = _CLAIM_UNIT_BASE.get(
+                    str(group_pairs[0]["claim"]["unit"]).lower()
+                )
+                other_entry = _CLAIM_UNIT_BASE.get(
+                    str(claim["unit"]).lower()
+                )
+                if not (
+                    claim_entry and other_entry
+                    and claim_entry[0] == other_entry[0]
+                ):
+                    continue
+                _add_value(claim["raw"], claim.get("unit"))
+        return found
+
+    # 同值分组：同量纲等值数值归一组，逐组核对绑定
+    gaps: list[str] = []
+    grouped: list[list[dict]] = []
+    for pair in pairs:
+        for group in grouped:
+            if _claim_value_equal(
+                pair["claim"], group[0]["claim"]
+            ):
+                group.append(pair)
+                break
+        else:
+            grouped.append([pair])
+    for group in grouped:
+        # 组内不同实体与不同标签，任一达到两个即同
+        # 值复制嫌疑；单配对走单实体错绑定判定
+        entities = {
+            pair["entity"] for pair in group if pair["entity"]
+        }
+        labels = {
+            pair["label"] for pair in group if pair["label"]
+        }
+        multi = len(entities) >= 2 or len(labels) >= 2
+        if not multi and len(group) != 1:
+            continue
+        # 未确证配对：该值绑定在证据中无确证位置
+        unconfirmed = [
+            pair for pair in group
+            if not _pair_confirmed(pair, labels)
+        ]
+        if not unconfirmed:
+            # 各实体/各指标同值均确证：真同值放行
+            continue
+        # 单配对错绑定须数值确证绑别实体才报，证据
+        # 只是未写清绑定时不误报拖进无谓重答
+        if not multi and not _bound_elsewhere(group[0]):
+            continue
+        # 另有候选值：同指标不同数值供重答逐项核对
+        alternatives = _alternatives(group)
         if not alternatives:
             continue
-        # 缺口描述：点名实体、同值、候选值与未确证实体
-        gaps.append(
-            "多实体同指标同值绑定未确证："
-            + "、".join(
-                pair["entity_text"] for pair in entities
+        # 缺口描述：点名实体/标签、同值、候选值与
+        # 未确证项，重答逐实体逐指标核对同行/同列
+        subjects = "、".join(dict.fromkeys(
+            (pair["entity_text"] + pair["label"]).strip()
+            or pair["label"]
+            for pair in group
+        ))
+        unconfirmed_text = "、".join(dict.fromkeys(
+            (pair["entity_text"] + pair["label"]).strip()
+            or pair["label"]
+            for pair in unconfirmed
+        ))
+        if multi:
+            gaps.append(
+                "多实体/多指标同值绑定未确证："
+                + subjects
+                + "同为" + group[0]["claim"]["raw"]
+                + "，证据中另有候选值"
+                + "、".join(alternatives[:3])
+                + "，且" + unconfirmed_text
+                + "的该数值绑定未在证据同行/同列确证，"
+                "须逐实体逐指标核对各自同行/同列数值，"
+                "不得把一个实体或指标的数值复制给另一"
+                "个；证据确证同值时分别写明各自数值行"
             )
-            + "同为" + group[0]["claim"]["raw"]
-            + "，证据中另有候选值"
-            + "、".join(alternatives[:3])
-            + "，且"
-            + "、".join(
-                pair["entity_text"] for pair in unconfirmed
+        else:
+            gaps.append(
+                "实体数值绑定未确证："
+                + subjects + "答为"
+                + group[0]["claim"]["raw"]
+                + "，该数值在证据中绑定其他实体，"
+                "证据中另有候选值"
+                + "、".join(alternatives[:3])
+                + "，须核对本实体同行/同列数值，"
+                "不得用其他实体的数值凑答"
             )
-            + "的该数值绑定未在证据同行/同列确证，"
-            "须逐实体核对各自同行/同列数值，"
-            "不得把一个实体的数值复制给另一个实体；"
-            "证据确证同值时分别写明各自数值行"
-        )
     return gaps
 
 
@@ -2740,6 +3401,11 @@ def _answer_completeness_gaps(
     # 或部分拒答/多子问题时报缺口，防规格表多余
     # 数值把完整回答拖进无谓重答
     question_keywords = _sentence_keywords(question_text)
+    # 问题点名实体集合，显著缺失数值实体过滤用
+    salient_question_entities = {
+        _compact_claim_entity(token)
+        for _s, _e, token in _claim_model_tokens(question_text)
+    }
     # 回答数值声明，只数实质行数值，标题复述行中的
     # 型号数字不算已覆盖子项数值
     answer_claims = _claim_numbers(substantive_text)
@@ -2781,6 +3447,35 @@ def _answer_completeness_gaps(
                 if re.fullmatch(r"\d{4}年", claim["raw"]) or (
                     claim["unit"] is None and claim["value"] < 20
                 ):
+                    continue
+                # 分句实体过滤：数值所在分句明写别实体
+                # 时不进缺口清单，别系列数值列进重答指
+                # 令会误导模型串值（tech11 同根源）；整
+                # 行表格数值无分句型号仍列出供核对列位
+                seg_start = max(
+                    sentence.rfind(mark, 0, claim["start"])
+                    for mark in "，、；;"
+                ) + 1
+                seg_ends = [
+                    pos for pos in (
+                        sentence.find(mark, claim["start"])
+                        for mark in "，、；;"
+                    ) if pos >= 0
+                ]
+                segment_models = {
+                    _compact_claim_entity(token)
+                    for _s, _e, token in _claim_model_tokens(
+                        sentence[
+                            seg_start:min(seg_ends)
+                            if seg_ends else len(sentence)
+                        ]
+                    )
+                }
+                if salient_question_entities \
+                        and segment_models and not (
+                            segment_models
+                            & salient_question_entities
+                        ):
                     continue
                 if any(
                     _claim_value_equal(claim, answered)
@@ -5453,6 +6148,45 @@ async def wait_message_terminal(
         await asyncio.sleep(2)
 
 
+def _public_retrieval_diagnostics(
+    # 检索层原始诊断字典，含 topItems 候选摘要
+    diagnostics: object,
+) -> dict | None:
+    """清洗检索诊断为可下发口径：只留阶段与计数。
+
+    入参：diagnostics 检索层诊断对象。返回值：清洗后
+    字典或 None（无诊断/无可下发字段）。安全取舍：
+    只下发 stage 与各阶段计数（召回/回查/配额/预过
+    滤/精排/命中/邻居条数），不下发 topItems 的标
+    题与元素标识，避免暴露未被引用资料的存在性与
+    归属；分数、等级等其余标量同样不下发，口径收
+    窄到阶段计数。未知字段一律丢弃，计数只认非负
+    整数（布尔不算计数），stage 只认短字符串。
+    """
+    if not isinstance(diagnostics, dict):
+        return None
+    # 可下发计数字段白名单，与检索层阶段计数同名
+    count_fields = (
+        "recallCount", "lookupCount", "quotaCount",
+        "prefilterCount", "rerankCount", "hitCount",
+        "neighborCount",
+    )
+    # 清洗结果收集，只含白名单字段
+    public: dict = {}
+    # 阶段代码：短字符串才下发，防异常长文本混入
+    stage = diagnostics.get("stage")
+    if isinstance(stage, str) and 0 < len(stage) <= 32:
+        public["stage"] = stage
+    for field in count_fields:
+        # 计数值：非负整数才下发，布尔是 int 子类须排除
+        value = diagnostics.get(field)
+        if isinstance(value, int) and not isinstance(
+            value, bool
+        ) and value >= 0:
+            public[field] = value
+    return public or None
+
+
 async def _emit_event(
     # 回答消息标识
     message_id: str,
@@ -5486,13 +6220,16 @@ async def _emit_event(
     tool_confirmation: dict | None = None,
     # 当前工具调用进度，tool_progress 事件带
     tool_call: dict | None = None,
+    # 检索诊断清洗口径，终态事件带，只含阶段与计数
+    diagnostics: dict | None = None,
 ) -> None:
     """发布一条 SSE 事件到短期保存。
 
     入参：message_id 回答标识、event_id 序号、event_type 类型、
     decision 路由决定、stage 阶段、progress_label 文案、
     text 增量、snapshot_text 快照、message_dict 完整消息、
-    code 错误码、error_message 错误人话、retryable 可重试。
+    code 错误码、error_message 错误人话、retryable 可重试、
+    diagnostics 检索诊断（已清洗，只含阶段与计数）。
     返回值：无。空字段省略，与契约 StreamEvent 一致。
     """
     # 基础事件字段
@@ -5527,6 +6264,13 @@ async def _emit_event(
         event["toolConfirmation"] = tool_confirmation
     if tool_call is not None:
         event["toolCall"] = tool_call
+    # 检索诊断只下发清洗口径，调用方传原始诊断也
+    # 在此处再清洗一遍，topItems 标题/标识永不下发
+    public_diagnostics = _public_retrieval_diagnostics(
+        diagnostics
+    )
+    if public_diagnostics is not None:
+        event["diagnostics"] = public_diagnostics
     # 短期保存供订阅与重连
     await publish_event(message_id, event)
 
@@ -5745,6 +6489,7 @@ async def _finalize_generation(
             tool_confirmation=(
                 (confirmation or {}).get("toolConfirmation")
             ),
+            diagnostics=context.get("retrievalDiagnostics"),
         )
     elif status == "failed":
         await _emit_event(
@@ -5754,6 +6499,7 @@ async def _finalize_generation(
             code=error_code or "GENERATION_FAILED",
             error_message=error_message or "生成失败，请重新生成。",
             retryable=retryable,
+            diagnostics=context.get("retrievalDiagnostics"),
         )
     else:
         await _emit_event(
@@ -5762,6 +6508,7 @@ async def _finalize_generation(
             progress_label="已停止" if status == "stopped" else "已完成",
             snapshot_text=content,
             message_dict=message_out.model_dump(exclude_none=True),
+            diagnostics=context.get("retrievalDiagnostics"),
         )
     # 清理停止信号
     await clear_stop(assistant_id)
@@ -5993,6 +6740,15 @@ async def _run_generation(
                     session, user, context["content"]
                 )
                 context["knowledgeHits"] = retrieval.get("hits") or []
+                # 检索诊断存上下文供终态事件下发：只存
+                # 清洗口径（阶段与各阶段计数），topItems
+                # 标题/元素标识不进上下文、不下发，避免
+                # 暴露未引用资料存在性；无诊断时为 None
+                context["retrievalDiagnostics"] = (
+                    _public_retrieval_diagnostics(
+                        retrieval.get("diagnostics")
+                    )
+                )
                 # 证据是否进上下文标记，终态路线与历史判权用
                 context["knowledgeUsed"] = (
                     retrieval.get("status") == "ok"

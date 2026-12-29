@@ -42,7 +42,7 @@ from app.modules.models.service import (
 logger = logging.getLogger(__name__)
 
 # 原型样本版本，样本或聚合口径变化时递增使进程缓存失效
-PROTOTYPE_VERSION = "semantic-route-v9"
+PROTOTYPE_VERSION = "semantic-route-v10"
 # 单批 embeddings 最大文本数，兼容常见供应商批量上限
 EMBEDDING_BATCH_SIZE = 10
 # 多语种原型样本：每类覆盖中英日韩西法德等表达与组合语义。
@@ -129,6 +129,9 @@ PROTOTYPES: dict[str, tuple[str, ...]] = {
         "调用报告生成技能帮我写一篇报告",
         "用我添加的技能完成这项工作并把结果给我",
         "调用技能处理这件事，生成结果给我看",
+        "把这个表格里的数据画成图看看",
+        "根据附件生成图表给我",
+        "把销售情况做成图",
         "Use the report skill to write a report for me",
         "Run the installed skill now and produce this report",
         "Use the plugin right away to process the current spreadsheet",

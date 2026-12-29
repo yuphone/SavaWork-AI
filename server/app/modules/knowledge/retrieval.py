@@ -4908,6 +4908,63 @@ def evidence_gate(
             reverse=True,
         )
 
+    def _collect_bearing_merge(
+        # True 按精排分下限、False 按向量分下限判非锚定段
+        use_rerank_score: bool,
+    ) -> list[dict]:
+        """收集已判 ok 分支合并用的承载确证候选，承载分降序。
+
+        入参：use_rerank_score 是否精排口径。返回值：承载
+        确证、过锚定限制、且达到分数下限或属于锚定资料的
+        候选列表。非锚定段口径与单独准入表一致（精排弱阈
+        值一半、降级向量弱区间，近零分仍不放行，不架空相
+        关性裁决）；锚定资料内承载段不设分数下限：标题锚
+        定已确证资料归属、承载确证已确证数值共现，锚定分
+        支本就准入此类片段（见 anchored_strong），旧口径
+        合并表却按分数下限把它排除、锚定强证据又按精排序
+        排列，长规格表摘录精排近零分的承载段排在锚定资料
+        单文档配额之外被整段丢弃，门槛凭样板段判 ok、命
+        中十余条，模型却看不到真正写明数值的片段只能整题
+        拒答（测评 tech-01/09/14 diagnostics stage=ok、
+        hitCount 18/14/18 却零引用拒答）。现锚定承载段
+        合并置于命中首位先过配额，数字型号校验继续兜底防
+        串答编造；兄弟系列冲突与非锚定别家段仍由确证判定
+        与锚定限制挡住。只认标题确证与共现形态，领域无关。
+        """
+        # 分数下限：与单独准入表同口径，非锚定段仍把关
+        bearing_floor = (
+            weak_threshold * SPEC_BEARING_GATE_MIN_RATIO
+        )
+        vector_floor = degraded_vector_min_score - 0.15
+        return sorted(
+            (
+                item for index, item in enumerate(candidates)
+                if _candidate_spec_confirmed(query, item)
+                and _bearing_gate_allowed(index, item)
+                and (
+                    _anchored(item, index)
+                    or (
+                        float(item.get("score") or 0.0)
+                        >= bearing_floor
+                        if use_rerank_score else (
+                            float(
+                                item.get("vectorScore") or 0.0
+                            ) >= vector_floor
+                            or float(
+                                item.get("graphScore") or 0.0
+                            ) >= 0.5
+                        )
+                    )
+                )
+            ),
+            key=lambda item: (
+                float(item.get("bearingScore") or 0.0),
+                float(item.get("literalScore") or 0.0),
+                float(item.get("score") or 0.0),
+            ),
+            reverse=True,
+        )
+
     def _merge_bearing(
         # 分支原强证据列表
         strong_items: list[dict],
@@ -4933,6 +4990,8 @@ def evidence_gate(
         # 承载确证准入表：各提前返回分支统一合并，承
         # 载段不被强片段/锚定样板/字面确证分支排除
         bearing_admissible = _collect_bearing_admissible(True)
+        # 已判 ok 分支合并表：锚定承载段不因精排近零被排除
+        bearing_merge = _collect_bearing_merge(True)
         # 精排最高分与逐条过滤后的强证据
         top_score = max(float(item.get("score") or 0.0) for item in candidates)
         strong = [
@@ -4989,15 +5048,28 @@ def evidence_gate(
             if anchored_admissible and not (
                 anchored_bearing < 3 <= outside_bearing
             ):
-                anchored_strong = [
-                    item for item in anchored_items
-                    if float(item.get("score") or 0.0)
-                    >= relevance_threshold
-                    or float(
-                        item.get("literalScore") or 0.0
-                    ) >= 0.5
-                    or _candidate_spec_confirmed(query, item)
-                ] or anchored_admissible
+                # 锚定强证据承载段优先排序：承载确证段排
+                # 在样板段之前先过单文档配额，旧口径按精
+                # 排序排列时长规格表承载段弱分排在配额之
+                # 外被丢弃（见 _collect_bearing_merge）
+                anchored_strong = sorted(
+                    (
+                        item for item in anchored_items
+                        if float(item.get("score") or 0.0)
+                        >= relevance_threshold
+                        or float(
+                            item.get("literalScore") or 0.0
+                        ) >= 0.5
+                        or _candidate_spec_confirmed(query, item)
+                    ),
+                    key=lambda item: (
+                        1 if item.get("specConfirmed") else 0,
+                        float(item.get("bearingScore") or 0.0),
+                        float(item.get("literalScore") or 0.0),
+                        float(item.get("score") or 0.0),
+                    ),
+                    reverse=True,
+                ) or anchored_admissible
                 # 支持下限：锚定资料内放宽，补齐字段行
                 anchored_floor = max(
                     weak_threshold - 0.05,
@@ -5025,7 +5097,7 @@ def evidence_gate(
                 )
                 hits = _select_hits_with_quota(
                     _merge_bearing(
-                        anchored_strong, bearing_admissible
+                        anchored_strong, bearing_merge
                     ),
                     anchored_support,
                     final_top_k, anchored_per_doc, query=query,
@@ -5072,7 +5144,7 @@ def evidence_gate(
                 reverse=True,
             )
             hits = _select_hits_with_quota(
-                _merge_bearing(strong, bearing_admissible),
+                _merge_bearing(strong, bearing_merge),
                 support, final_top_k, per_document_limit,
                 query=query,
             )
@@ -5088,7 +5160,7 @@ def evidence_gate(
         ]
         if titled:
             hits = _select_hits_with_quota(
-                _merge_bearing(titled, bearing_admissible),
+                _merge_bearing(titled, bearing_merge),
                 [], final_top_k, per_document_limit,
                 query=query,
             )
@@ -5135,7 +5207,7 @@ def evidence_gate(
                 < relevance_threshold
             ]
             hits = _select_hits_with_quota(
-                _merge_bearing(confirmed, bearing_admissible),
+                _merge_bearing(confirmed, bearing_merge),
                 support, final_top_k,
                 per_document_limit, query=query,
             )
@@ -5174,6 +5246,8 @@ def evidence_gate(
     # 承载确证准入表同精排口径合并各分支，强片段或
     # 锚定样板段提前返回不排除数值承载段
     bearing_admissible = _collect_bearing_admissible(False)
+    # 已判 ok 分支合并表：锚定承载段不因向量弱分被排除
+    bearing_merge = _collect_bearing_merge(False)
     top_score = max(
         float(item.get("vectorScore") or 0.0) for item in candidates
     )
@@ -5244,7 +5318,7 @@ def evidence_gate(
             )
             hits = _select_hits_with_quota(
                 _merge_bearing(
-                    anchored_admissible, bearing_admissible
+                    anchored_admissible, bearing_merge
                 ),
                 anchored_support,
                 final_top_k, anchored_per_doc, query=query,
@@ -5266,7 +5340,7 @@ def evidence_gate(
             )
         ]
         hits = _select_hits_with_quota(
-            _merge_bearing(strong, bearing_admissible),
+            _merge_bearing(strong, bearing_merge),
             support, final_top_k, per_document_limit,
             query=query,
         )
@@ -5281,7 +5355,7 @@ def evidence_gate(
     ]
     if titled:
         hits = _select_hits_with_quota(
-            _merge_bearing(titled, bearing_admissible),
+            _merge_bearing(titled, bearing_merge),
             [], final_top_k, per_document_limit,
             query=query,
         )
@@ -5310,7 +5384,7 @@ def evidence_gate(
     )
     if confirmed:
         hits = _select_hits_with_quota(
-            _merge_bearing(confirmed, bearing_admissible),
+            _merge_bearing(confirmed, bearing_merge),
             [], final_top_k, per_document_limit,
             query=query,
         )

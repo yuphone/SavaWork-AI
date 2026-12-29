@@ -949,6 +949,9 @@ class KnowledgeClaimTableTest(unittest.TestCase):
         wanted = {
             "_CLAIM_UNIT_PATTERN", "_CLAIM_MODEL_PATTERN",
             "_CLAIM_UNIT_BASE", "_compact_claim_entity",
+            "_entities_overlap", "_entity_conflicts",
+            "_html_table_grid_rows",
+            "_evidence_row_sentences",
             "_claim_model_tokens", "_claim_numbers",
             "_claim_value_equal", "_parse_evidence_tables",
             "_table_cell_facts", "_stitched_table_sources",
@@ -2169,6 +2172,172 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
             3,
         )
 
+
+
+    def test_rowspan_suffix_binding_completion(self) -> None:
+        """跨行标签行句补齐漏项且不错绑同构表数值。
+
+        测评 stage-0010 七题 sources 对但 points 未
+        过：跨行标签续行丢标签、缩写型号不认、标题
+        与区间分行、证书清单整组零覆盖、算例派生值
+        与错类别表数值挤占后缀。型号为测试假数据，
+        结构形态与真实证据一致，逻辑领域无关。
+        """
+        # 确定性补齐后缀函数
+        suffix = self.ns["_deterministic_completion_suffix"]
+        # 跨行最大负载续行补齐，错类别表数值不并列
+        load_suffix = suffix(
+            "AB1G继电器输出的最大负载和响应时间规格是什么？",
+            "响应时间约10ms。",
+            [
+                "<table><tr><td>项目</td><td>规格</td></tr>"
+                "<tr><td>输出形式</td><td>继电器</td></tr>"
+                "<tr><td rowspan=\"2\">最大负载</td>"
+                "<td>电阻负载2A/1点</td></tr>"
+                "<tr><td>感应性负载80VA</td></tr>"
+                "<tr><td>响应时间</td><td>约10ms</td></tr>"
+                "</table>",
+                "<table><tr><td>项目</td><td>规格</td></tr>"
+                "<tr><td>输出形式</td><td>晶闸管</td></tr>"
+                "<tr><td rowspan=\"2\">最大负载</td>"
+                "<td>电阻负载0.3A/1点</td></tr>"
+                "<tr><td>感应性负载15VA</td></tr>"
+                "<tr><td>响应时间</td><td>1ms以下</td></tr>"
+                "</table>",
+            ],
+        )
+        self.assertIn("2A", load_suffix)
+        self.assertIn("80VA", load_suffix)
+        self.assertNotIn("0.3A", load_suffix)
+        self.assertNotIn("1ms", load_suffix)
+        # 跨行电量消耗续行：缩写型号与占位符型号认同
+        power_suffix = suffix(
+            "AB1GA-24M-CM、40M-CM、60M-CM的电量消耗"
+            "分别是多少？",
+            "AB1GA-24M-CM电量消耗32W。",
+            [
+                "<table><tr><td>项目</td><td>规格</td></tr>"
+                "<tr><td rowspan=\"3\">电量消耗</td>"
+                "<td>AB1GA-24M-CM</td><td>32W</td></tr>"
+                "<tr><td>AB1GA-40M-CM</td><td>37W</td></tr>"
+                "<tr><td>AB1GA-60M□-CM</td><td>40W</td></tr>"
+                "</table>",
+            ],
+        )
+        self.assertIn("37W", power_suffix)
+        self.assertIn("40W", power_suffix)
+        # 双相规格行补齐，综合频率算例派生值不并列
+        freq_suffix = suffix(
+            "AB1S高速计数器单相和双相响应频率规格是什么？",
+            "单相单计数输入60kHz，单相双计数输入60kHz。",
+            [
+                "<table><tr><td>计数器的种类</td>"
+                "<td>响应频率</td></tr>"
+                "<tr><td rowspan=\"2\">单相单计数输入</td>"
+                "<td>60kHz</td></tr>"
+                "<tr><td>10kHz</td></tr>"
+                "<tr><td rowspan=\"2\">双相双计数输入</td>"
+                "<td>30kHz</td></tr>"
+                "<tr><td>5kHz</td></tr></table>",
+                "<table><tr><td>使用的高速计数器编号</td>"
+                "<td>最大响应频率的计算</td></tr>"
+                "<tr><td>C237软件计数器动作30kHz</td>"
+                "<td>40-6(次)=34kHz</td></tr></table>",
+            ],
+        )
+        self.assertIn("30kHz", freq_suffix)
+        self.assertNotIn("34kHz", freq_suffix)
+        # 占用点数行：表头实体锚定，斜杠断词仍补齐
+        occupied_suffix = suffix(
+            "AB12-32CCL的驱动电源和占用I/O点数是多少？",
+            "驱动电源24VDC，50mA。",
+            [
+                "<table><tr><td>项目</td>"
+                "<td>AB12-32CCL的规格</td></tr>"
+                "<tr><td>驱动电源</td>"
+                "<td>24VDC，50mA</td></tr>"
+                "<tr><td>占用I/O点数</td><td>8个</td></tr>"
+                "</table>",
+            ],
+        )
+        self.assertIn("8个", occupied_suffix)
+        # 输入输出继电器点数：排除子句与频率值不并列
+        relay_suffix = suffix(
+            "AB12系列输入、输出继电器各多少点？"
+            "系统最大输入输出合计多少点？",
+            "基本单元最大合计128点。",
+            [
+                "输入继电器248点，输出继电器256点，"
+                "系统最大输入输出合计256点。",
+                "<table><tr><td>输入点数</td>"
+                "<td>4点(不计算在输入输出合计点数内)</td>"
+                "</tr><tr><td>最大输入频率</td>"
+                "<td>200kHz</td></tr></table>",
+            ],
+        )
+        self.assertIn("248点", relay_suffix)
+        self.assertIn("256点", relay_suffix)
+        self.assertNotIn("4点", relay_suffix)
+        self.assertNotIn("200kHz", relay_suffix)
+        # 编号区间：标题分行与行标签只有数值时补齐，
+        # 操作数表宽区间不与规格确切区间并列
+        range_suffix = suffix(
+            "AB1G的100ms定时器和10ms定时器编号范围"
+            "分别是什么？",
+            "编号范围尚不完整。",
+            [
+                "使用的定时器编号[T0～T199(100ms定时器)]",
+                "| 定时器种类 | 编号范围 |\n"
+                "| 100ms定时器 | T0～T191 |\n"
+                "| 10ms定时器 | T200～T245 |",
+            ],
+        )
+        self.assertIn("T0～T191", range_suffix)
+        self.assertIn("T200～T245", range_suffix)
+        self.assertNotIn("T199", range_suffix)
+        heading_suffix = suffix(
+            "AB1G的100ms定时器和10ms定时器编号范围"
+            "分别是什么？",
+            "编号范围尚不完整。",
+            ["定时器编号\n100ms定时器\nT0～T191\n"
+             "10ms定时器\nT200～T245"],
+        )
+        self.assertIn("T0～T191", heading_suffix)
+        self.assertIn("T200～T245", heading_suffix)
+        # 证书清单与技能清单分段、整组零覆盖仍补齐
+        cert_suffix = suffix(
+            "某人有哪些容器与监控相关技能和证书？",
+            "技能包括Docker、Kubernetes、Prometheus、"
+            "Grafana。",
+            [
+                "技能：Docker、Kubernetes、Prometheus、"
+                "Grafana",
+                "证书：RHCE、CKA",
+            ],
+        )
+        self.assertIn("RHCE", cert_suffix)
+        self.assertIn("CKA", cert_suffix)
+        # 抽取兜底：目录点线行与算例行不挤占规格行
+        extract = self.ns["_extractive_evidence_answer"]
+        extracted = extract(
+            "AB1S高速计数器单相和双相响应频率规格是什么？",
+            [
+                "4.7.7 高速计数器的响应频率....114\n"
+                "4.8 高速计数器响应频率规格....118",
+                "<table><tr><td>计数器的种类</td>"
+                "<td>响应频率</td></tr>"
+                "<tr><td rowspan=\"2\">单相单计数输入</td>"
+                "<td>60kHz</td></tr>"
+                "<tr><td>10kHz</td></tr>"
+                "<tr><td rowspan=\"2\">双相双计数输入</td>"
+                "<td>30kHz</td></tr>"
+                "<tr><td>5kHz</td></tr></table>",
+            ],
+            exclude_text="单相单计数输入60kHz。",
+            max_lines=6,
+        )
+        self.assertIn("30kHz", extracted)
+        self.assertNotIn("....114", extracted)
 
 
 if __name__ == "__main__":

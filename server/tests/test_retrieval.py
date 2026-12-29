@@ -2287,6 +2287,65 @@ class SpecBearingRegressionTest(unittest.TestCase):
             "spec", [hit["elementId"] for hit in hits]
         )
 
+    def test_anchored_bearing_near_zero_not_buried_by_quota(self):
+        """锚定承载段精排近零不被单文档配额埋没。
+
+        测评 tech-01/09/14 形态：diagnostics stage=ok、
+        hitCount 18/14/18 却零引用整题拒答。锚定资料两
+        份各有八条样板段字面确证、精排弱分在前，真正写
+        明数值的承载段长表摘录精排近零分排在最后；旧口
+        径合并表按分数下限排除承载段、锚定强证据按精排
+        序排列，单文档配额六条被样板段占满，承载段整段
+        丢弃。修复后锚定承载段合并置于命中首位；非锚定
+        近零护栏不变（见上一用例）。夹具只用通用系列码
+        形态，逻辑不硬编码型号，领域无关。
+        """
+        question = "AB1X系列的运算处理速度是多少？应用指令有多少种？"
+
+        def cand(element_id, score, content, doc, title):
+            # 候选夹具：标识、精排分、正文、资料与标题
+            return {
+                "elementId": element_id, "documentId": doc,
+                "title": title, "content": content,
+                "text": title + "\n" + content,
+                "score": score, "vectorScore": 0.5,
+                "bm25Norm": 0.5,
+            }
+
+        candidates = [
+            cand(
+                f"noise{i}", 0.25 - i * 0.01,
+                "AB1X系列 运算处理 应用指令 说明",
+                "hw", "AB1X系列用户手册硬件篇.pdf",
+            ) for i in range(8)
+        ] + [cand(
+            "spec", 0.01, "运算处理速度 0.065μs 应用指令 219种",
+            "hw", "AB1X系列用户手册硬件篇.pdf",
+        )] + [
+            cand(
+                f"prog{i}", 0.24 - i * 0.01,
+                "AB1X系列 运算处理 应用指令 编程",
+                "prog", "AB1X系列编程手册.pdf",
+            ) for i in range(8)
+        ] + [
+            cand(
+                f"other{i}", 0.20, "无关说明",
+                f"d{i}", f"资料{i}.pdf",
+            ) for i in range(6)
+        ]
+        ranked = sort_candidates_for_quota(candidates, question)
+        # 精排后候选按精排分降序进门槛，承载段排在最后
+        ranked_by_score = sorted(
+            ranked, key=lambda item: -item["score"]
+        )
+        status, hits, level, _top = evidence_gate(
+            ranked_by_score, True, 0.30, 0.10, 0.60, 12,
+            query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        # 承载段居命中首位，不被锚定样板段配额挤出
+        self.assertEqual(hits[0]["elementId"], "spec")
+
     def test_candidate_quota_backfills_concentrated_documents(self):
         """候选集中在少数资料时回填补满总池，不砍到零头。
 

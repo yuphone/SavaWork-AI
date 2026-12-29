@@ -2271,6 +2271,33 @@ async def send_message(
                 )
             )
             reused_attachment_ids = list(reused_result.scalars().all())
+    # 会话附件复用：本条没带附件时，自动复用本会话最近
+    # 一条用户消息的附件，同一文件多轮分析不重复上传
+    # （2026-12-29 用户实测要求）
+    if not attachment_ids and not reused_attachment_ids and not body.confirmationOptionId:
+        latest_attachment_message = (
+            await session.execute(
+                select(ChatAttachment.message_id)
+                .join(Message, Message.id == ChatAttachment.message_id)
+                .where(
+                    Message.conversation_id == conversation_id,
+                    Message.role == "user",
+                    Message.deleted_at.is_(None),
+                    ChatAttachment.deleted_at.is_(None),
+                    ChatAttachment.user_id == user.id,
+                )
+                .order_by(ChatAttachment.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if latest_attachment_message:
+            reused_result = await session.execute(
+                select(ChatAttachment.id).where(
+                    ChatAttachment.message_id == latest_attachment_message,
+                    ChatAttachment.deleted_at.is_(None),
+                )
+            )
+            reused_attachment_ids = list(reused_result.scalars().all())
     # 上一轮路线供上下文延续
     previous = (
         await session.execute(

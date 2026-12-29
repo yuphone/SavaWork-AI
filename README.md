@@ -80,6 +80,8 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [数据清理与新企业重置执行说明](docs/serve/run-clean-data.md) | 清空业务数据保留插件/模型/企业设置与验证码邮箱，脚本删 Milvus 旧向量与 Neo4j 旧图谱，清完从注册管理员重新开始 |
 | [解析状态 500 修复执行说明](docs/serve/run-parse-status-fix.md) | parse-status Out of sort memory 修复：只查三列 LIMIT 1、同类查询延迟加载大字段、038 补版本复合索引，执行与验证步骤 |
 | [批量问答测评执行说明](docs/serve/run-eval-qa.md) | 脚本批量发题集测路由/回答/引用/拒答，生成 Markdown+JSON 报告发回定位问题，凭据走环境变量 |
+| [问答测评方法](docs/serve/eval-method.md) | 60 题来源分布、通过判定、问题分析与环节定位、各环节解决办法，对应代码文件方法名与行号 |
+| [问答测评指标](docs/serve/eval-metrics.md) | 指标脚本口径与基线实测：检索/生成/端到端/延迟可算指标、代理指标标注、不能计算的指标与所缺数据 |
 
 ## 目录结构
 

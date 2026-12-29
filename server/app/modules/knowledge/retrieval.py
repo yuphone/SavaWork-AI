@@ -1148,6 +1148,30 @@ def _is_numeric_unit_token(
     型号正则扩到数字开头后，数值加单位形似型号，须先
     排除，否则 50KB 被当型号遮蔽、数值校验无从下手。
     """
+    # 斜杠数值枚举链：规格表同一格以斜杠并列多个
+    # 带单位数值（速率档位逐档连写一类）时整串形
+    # 似斜杠型号，旧口径当型号遮蔽、格内数值在允
+    # 许声明池中全部消失，回答照抄该清单反被判无
+    # 依据（测评 tech14）。各斜杠段都是数值加单位
+    # 时整串是数值清单不是型号；含字母段的真斜杠
+    # 型号不误伤。末段可能被小数点截断只剩纯数值
+    # （档位链在小数档位处断开），纯数值段同样不
+    # 算型号段
+    slash_parts = token.split("/")
+    if len(slash_parts) >= 2 and all(
+        re.fullmatch(r"\d+(?:\.\d+)?", part)
+        or (
+            (
+                part_match := re.fullmatch(
+                    r"\d+(?:\.\d+)?(.+)", part
+                )
+            ) and _unit_entry(
+                part_match.group(1)
+            ) is not None
+        )
+        for part in slash_parts
+    ):
+        return True
     match = re.fullmatch(r"\d+(?:\.\d+)?(.+)", token)
     return bool(match and _unit_entry(match.group(1)) is not None)
 
@@ -4158,8 +4182,17 @@ def apply_document_quota(
     中在少数资料的候选池砍到总上限的零头（手册类问
     题答案片段常排同资料第 9 条之后）；回填不突破总
     上限，多样性保底顺序不变。最终命中调用不开启，
-    上下文单文档硬上限口径不变。只认实体形态与资料
-    标识，不看主题，领域无关。
+    上下文单文档硬上限口径不变。枚举类问题再做类目
+    覆盖换入：问题并列问多个类目（如技能和证书）时，
+    某一类目词在已选片段正文中整段缺失、而同资料未
+    选候选正文含该类目词，说明该类目片段被同资料其
+    他类目片段挤出配额（测评 hr-09 证书段被技能段挤
+    出、模型称文档未提证书），此时换入同资料含该类
+    目的最佳候选、换出同资料最低优先且非其他类目唯
+    一覆盖者的已选片段，总上限与单文档上限都不突破；
+    类目已覆盖、或含类目词的候选只在别家资料时不换，
+    防别家片段串入。只认问法形态、问题内容片段与资
+    料标识，不硬编码类目词，换领域同法适用。
     """
     # 总上限非正直接返回空，调用方配置错误时不猜
     if total_limit <= 0:
@@ -4299,6 +4332,202 @@ def apply_document_quota(
             if len(kept_indexes) >= total_limit:
                 break
             _try_keep(index, relax_per_document=True)
+    # 枚举类目覆盖换入：问题并列问多个类目时逐类目
+    # 核对已选正文覆盖，整段缺失的类目从同资料未选
+    # 候选中换入最佳片段。旧口径只按排序与单文档配
+    # 额截取，同一资料技能类片段承载分与精排分普遍
+    # 高于证书类片段，证书段排在同资料配额之外被丢
+    # 弃，证据池里根本没有证书条目，后续缺口判定与
+    # 确定性补齐都无从补回（测评 hr-09 漏 RHCE/CKA，
+    # 模型甚至称文档未提证书）。只在类目整段缺失时
+    # 换入，已覆盖时原选择一字不动，防无关片段借类
+    # 目词挤掉强证据；只换同资料（或同标题）候选，
+    # 别家资料含同类目词不串入。类目词从问题按通用
+    # 虚词切分自动抽取，不硬编码任何类目，领域无关
+    if query and kept_indexes and re.search(
+        r"有哪些|哪些|列出|列举|包括什么|有什么", query
+    ):
+        # 类目切分词：通用虚词加枚举问法词，防把疑问
+        # 尾巴拼进类目片段稀释确切匹配
+        category_splitter = re.compile(
+            "|".join(
+                re.escape(word)
+                for word in sorted(
+                    set(_LITERAL_FUNCTION_WORDS)
+                    | {"分别", "多少", "什么", "怎么", "如何",
+                       "哪些", "哪个", "是否", "多久"},
+                    key=len, reverse=True,
+                )
+            )
+            + "|[" + "".join(
+                re.escape(char)
+                for char in _LITERAL_FUNCTION_CHARS
+            ) + "]"
+        )
+        # 类目片段表：中文连续串切分后至少两字、非泛
+        # 词、保序去重，至多六段防长问题换入失控
+        category_segments: list[str] = []
+        for run in re.findall(r"[\u4e00-\u9fff]+", query):
+            for segment in category_splitter.split(run):
+                if (
+                    len(segment) >= 2
+                    and segment not in _LITERAL_GENERIC_TERMS
+                    and segment not in category_segments
+                ):
+                    category_segments.append(segment)
+        category_segments = category_segments[:6]
+        # 候选正文表：章节、原文与摘要，不含标题。类
+        # 目覆盖只认正文，标题含类目词不算该类目已有
+        # 片段进证据（标题锚定资料全部片段标题相同）
+        body_texts = [
+            " ".join(
+                str(item.get(field) or "")
+                for field in (
+                    "sectionPath", "content", "summary",
+                )
+            ).strip() or str(item.get("text") or "")
+            for item in items
+        ]
+        # 候选标题表：主体片段判定与同标题换入判定用
+        title_texts = [
+            str(item.get("title") or "") for item in items
+        ]
+
+        def _document_key(
+            # 候选下标，无资料标识时兜底键
+            index: int,
+        ) -> str:
+            """取候选资料键，与配额计数同一口径。
+
+            入参：index 候选下标。返回值：资料标识字
+            符串，缺失时用元素标识兜底各自独立计数。
+            """
+            return str(
+                items[index].get("documentId")
+                or items[index].get("elementId") or ""
+            )
+
+        for segment in category_segments:
+            # 主体片段跳过：片段出现在已选标题中说明
+            # 它是点名主体（人名/资料名），不是待覆盖
+            # 类目，不为它换入只含主体名的介绍段
+            if any(
+                segment in title_texts[index]
+                for index in kept_indexes
+            ):
+                continue
+            # 类目已覆盖：已选正文任一含该类目词即不
+            # 动原选择，强证据排序口径不变
+            if any(
+                segment in body_texts[index]
+                for index in kept_indexes
+            ):
+                continue
+            # 已选资料与标题集合：换入只认同资料或同
+            # 标题候选，别家同类目片段不串入冒充本资
+            # 料类目条目
+            kept_documents = {
+                _document_key(index)
+                for index in kept_indexes
+                if _document_key(index)
+            }
+            kept_titles = {
+                title_texts[index]
+                for index in kept_indexes
+                if title_texts[index]
+            }
+            # 换入候选：未选、正文含类目词、且同资料
+            # 或同标题者，按承载确证、承载分、字面
+            # 分、精排分优先、原序兜底取最佳一条
+            incoming = [
+                index for index in range(len(items))
+                if index not in kept_indexes
+                and segment in body_texts[index]
+                and (
+                    _document_key(index) in kept_documents
+                    or title_texts[index] in kept_titles
+                )
+            ]
+            if not incoming:
+                continue
+            incoming.sort(
+                key=lambda index: (
+                    1 if items[index].get("specConfirmed")
+                    else 0,
+                    float(
+                        items[index].get("bearingScore")
+                        or 0.0
+                    ),
+                    float(
+                        items[index].get("literalScore")
+                        or 0.0
+                    ),
+                    float(items[index].get("score") or 0.0),
+                    -index,
+                ),
+                reverse=True,
+            )
+            # 换入下标：最佳同资料类目候选
+            incoming_index = incoming[0]
+            # 换入资料键：单文档上限核对用
+            incoming_document = _document_key(incoming_index)
+            # 换出候选：已选片段按原序倒序（最低优先
+            # 在前），同资料者优先换出保单文档计数不
+            # 变；其他类目唯一覆盖者不换出，防补一个
+            # 类目又丢另一个类目
+            victims = sorted(kept_indexes, reverse=True)
+            victims.sort(
+                key=lambda index: (
+                    0 if _document_key(index)
+                    == incoming_document else 1
+                )
+            )
+            # 换出下标：首个合格换出者，无则本类目不换
+            victim_index = -1
+            for index in victims:
+                # 唯一覆盖核对：本片段是其他类目片段
+                # 在已选正文中的唯一覆盖时保留
+                sole_cover = any(
+                    other != segment
+                    and other in body_texts[index]
+                    and not any(
+                        other in body_texts[kept]
+                        for kept in kept_indexes
+                        if kept != index
+                    )
+                    for other in category_segments
+                )
+                if sole_cover:
+                    continue
+                # 单文档上限核对：换入资料已达上限且换
+                # 出者不在同一资料时换入会破上限，跳过
+                if (
+                    incoming_document
+                    and _document_key(index)
+                    != incoming_document
+                    and counts.get(incoming_document, 0)
+                    >= per_doc
+                    and not backfill
+                ):
+                    continue
+                victim_index = index
+                break
+            if victim_index < 0:
+                continue
+            # 执行换入换出并同步单文档计数：总数不变，
+            # 同资料换入换出计数不变，异资料同标题换
+            # 入时两边计数各增减一
+            kept_indexes.discard(victim_index)
+            kept_indexes.add(incoming_index)
+            victim_document = _document_key(victim_index)
+            if victim_document:
+                counts[victim_document] = max(
+                    0, counts.get(victim_document, 0) - 1
+                )
+            if incoming_document:
+                counts[incoming_document] = (
+                    counts.get(incoming_document, 0) + 1
+                )
     # 按原相对顺序返回，排序口径不被覆盖优先打乱
     return [
         item for index, item in enumerate(items)
@@ -5017,54 +5246,34 @@ def evidence_gate(
             reverse=True,
         )
 
-    def _collect_bearing_merge(
-        # True 按精排分下限、False 按向量分下限判非锚定段
-        use_rerank_score: bool,
-    ) -> list[dict]:
+    def _collect_bearing_merge() -> list[dict]:
         """收集已判 ok 分支合并用的承载确证候选，承载分降序。
 
-        入参：use_rerank_score 是否精排口径。返回值：承载
-        确证、过锚定限制、且达到分数下限或属于锚定资料的
-        候选列表。非锚定段口径与单独准入表一致（精排弱阈
-        值一半、降级向量弱区间，近零分仍不放行，不架空相
-        关性裁决）；锚定资料内承载段不设分数下限：标题锚
-        定已确证资料归属、承载确证已确证数值共现，锚定分
-        支本就准入此类片段（见 anchored_strong），旧口径
-        合并表却按分数下限把它排除、锚定强证据又按精排序
-        排列，长规格表摘录精排近零分的承载段排在锚定资料
-        单文档配额之外被整段丢弃，门槛凭样板段判 ok、命
-        中十余条，模型却看不到真正写明数值的片段只能整题
-        拒答（测评 tech-01/09/14 diagnostics stage=ok、
-        hitCount 18/14/18 却零引用拒答）。现锚定承载段
-        合并置于命中首位先过配额，数字型号校验继续兜底防
-        串答编造；兄弟系列冲突与非锚定别家段仍由确证判定
-        与锚定限制挡住。只认标题确证与共现形态，领域无关。
+        入参：无（闭包读 query/candidates）。返回值：承载
+        确证且过锚定限制的候选列表，不再设精排/向量分数
+        下限。本表只在证据门槛已凭强片段、锚定、点名或
+        字面确证判 ok 的分支合并进上下文，不单独决定用不
+        用资料：单独准入仍走 _collect_bearing_admissible
+        的近零分下限，无强证据时承载段不架空精排明显无
+        关判定、拒答口径不变。已判 ok 时再按分数下限排除
+        承载段只会丢答案：长规格表摘录精排近零分是常态，
+        且系列名出现在多份资料标题中时标题锚定整组失效
+        （锚定上限两份），真正写明数值的承载段既非锚定又
+        近零分，旧口径合并表把它排除、门槛凭样板段判 ok
+        命中十余条，模型却看不到数值只能整题拒答零引用
+        （测评 tech-01/09/12/13 diagnostics stage=ok、
+        hitCount 18/14/18/18 却整题拒答）。承载确证本身
+        已要求问题内容词与带单位数值/编号端点共现且实体
+        归属确证，兄弟系列冲突与非锚定别家段仍由确证判
+        定与锚定限制（完整实体须在标题/正文确证）挡住，
+        合并后仍过单文档与总配额、数字型号校验继续兜底
+        防串答编造。只认共现与实体形态，领域无关。
         """
-        # 分数下限：与单独准入表同口径，非锚定段仍把关
-        bearing_floor = (
-            weak_threshold * SPEC_BEARING_GATE_MIN_RATIO
-        )
-        vector_floor = degraded_vector_min_score - 0.15
         return sorted(
             (
                 item for index, item in enumerate(candidates)
                 if _candidate_spec_confirmed(query, item)
                 and _bearing_gate_allowed(index, item)
-                and (
-                    _anchored(item, index)
-                    or (
-                        float(item.get("score") or 0.0)
-                        >= bearing_floor
-                        if use_rerank_score else (
-                            float(
-                                item.get("vectorScore") or 0.0
-                            ) >= vector_floor
-                            or float(
-                                item.get("graphScore") or 0.0
-                            ) >= 0.5
-                        )
-                    )
-                )
             ),
             key=lambda item: (
                 float(item.get("bearingScore") or 0.0),
@@ -5099,8 +5308,8 @@ def evidence_gate(
         # 承载确证准入表：各提前返回分支统一合并，承
         # 载段不被强片段/锚定样板/字面确证分支排除
         bearing_admissible = _collect_bearing_admissible(True)
-        # 已判 ok 分支合并表：锚定承载段不因精排近零被排除
-        bearing_merge = _collect_bearing_merge(True)
+        # 已判 ok 分支合并表：承载段不因精排近零被排除
+        bearing_merge = _collect_bearing_merge()
         # 精排最高分与逐条过滤后的强证据
         top_score = max(float(item.get("score") or 0.0) for item in candidates)
         strong = [
@@ -5355,8 +5564,8 @@ def evidence_gate(
     # 承载确证准入表同精排口径合并各分支，强片段或
     # 锚定样板段提前返回不排除数值承载段
     bearing_admissible = _collect_bearing_admissible(False)
-    # 已判 ok 分支合并表：锚定承载段不因向量弱分被排除
-    bearing_merge = _collect_bearing_merge(False)
+    # 已判 ok 分支合并表：承载段不因向量弱分被排除
+    bearing_merge = _collect_bearing_merge()
     top_score = max(
         float(item.get("vectorScore") or 0.0) for item in candidates
     )

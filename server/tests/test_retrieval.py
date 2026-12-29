@@ -366,6 +366,35 @@ class RetrievalPureTest(unittest.TestCase):
         self.assertEqual(invalid, [])
 
 
+    def test_validate_claims_slash_speed_enumeration(self):
+        """斜杠并列速率清单照抄放行，不当型号遮蔽。
+
+        测评 tech14：规格表同一格斜杠连写五档速率，
+        整串形似斜杠型号被遮蔽，格内数值在允许声明
+        池中消失、回答照抄清单反被判无依据。只认数
+        值加单位形态，领域无关。
+        """
+        # 证据规格行斜杠并列五档速率
+        evidence = [
+            "AB12-16CCL-M传输速度"
+            "156kbps/625kbps/2.5Mbps/5Mbps/10Mbps，"
+            "最大连接64站"
+        ]
+        invalid = validate_answer_claims(
+            "传输速度为156kbps、625kbps、2.5Mbps、"
+            "5Mbps、10Mbps，最大连接64站。",
+            evidence,
+            "AB12-16CCL-M支持哪些传输速度？最多连接多少站？",
+        )
+        self.assertEqual(invalid, [])
+        # 清单外档位仍判无依据，防斜杠形态放行编造
+        invalid = validate_answer_claims(
+            "支持20Mbps。",
+            evidence,
+            "AB12-16CCL-M支持哪些传输速度？",
+        )
+        self.assertIn("20Mbps", invalid)
+
     def test_validate_claims_spec_table_list_not_cross_paired(self):
         """规格表式多型号多数字按最近型号配对，不交叉误拦。"""
         # 证据按 CPU 型号拆成两个片段，回答一句列两型号
@@ -2223,8 +2252,8 @@ class SpecBearingRegressionTest(unittest.TestCase):
         测评剩余七题形态：别家片段精排强分或锚定样板
         段在场时门槛旧口径提前返回，弱分承载段被整段
         排除、模型看不到数值整题拒答。修复后各分支合
-        并承载准入表且承载段居首过配额；精排近零分承
-        载段仍不放行，不架空精排明显无关判定。
+        并承载准入表且承载段居首过配额；已判 ok 时精
+        排近零分承载段同样合并，单独准入近零护栏不变。
         """
         question = "AB1X继电器输出的最大负载和响应时间规格是什么？"
         spec = {
@@ -2269,10 +2298,13 @@ class SpecBearingRegressionTest(unittest.TestCase):
         self.assertIn(
             "spec", [hit["elementId"] for hit in hits]
         )
-        # 非锚定承载段精排近零分仍不借合并放行：系列
-        # 名出现在多份标题中锚定失效时，下限口径不变
-        # （锚定资料内承载段近零准入是既有口径，见
-        # test_bearing_floor_prefilter_and_gate）
+        # 非锚定承载段精排近零分在已判 ok 分支仍合并：
+        # 系列名出现在多份标题中锚定失效、别家强片段已
+        # 把门槛判 ok 时，再按近零下限排除承载段只会丢
+        # 答案（tech-01/09/12/13 stage=ok 零引用拒答）；
+        # 单独准入的近零护栏不变，见
+        # test_bearing_floor_prefilter_and_gate 无强片段
+        # 时仍判 no_evidence
         many = [dict(ranked[0], score=0.03)] + [
             {"elementId": f"m{i}", "documentId": f"dm{i}",
              "title": f"AB1X系列资料{i}.pdf",
@@ -2283,9 +2315,7 @@ class SpecBearingRegressionTest(unittest.TestCase):
         _status, hits, _level, _top = evidence_gate(
             many, True, 0.30, 0.10, 0.60, 8, query=question,
         )
-        self.assertNotIn(
-            "spec", [hit["elementId"] for hit in hits]
-        )
+        self.assertEqual(hits[0]["elementId"], "spec")
 
     def test_anchored_bearing_near_zero_not_buried_by_quota(self):
         """锚定承载段精排近零不被单文档配额埋没。
@@ -2345,6 +2375,114 @@ class SpecBearingRegressionTest(unittest.TestCase):
         self.assertEqual((status, level), ("ok", "strong"))
         # 承载段居命中首位，不被锚定样板段配额挤出
         self.assertEqual(hits[0]["elementId"], "spec")
+
+    def test_bearing_merge_near_zero_when_gate_already_ok(self):
+        """已判 ok 时近零分承载段合并，单独准入仍拒。
+
+        测评 tech-01/09/12/13 形态：diagnostics
+        stage=ok、hitCount 十余条却零引用整题拒答。四题
+        答案段分别为 HTML 整表、Markdown 对比表、编号
+        区间表与响应频率表，承载确证成立，但长表摘录
+        精排近零分，且系列名出现在多份资料标题中时标
+        题锚定整组失效，旧口径合并表按近零下限（锚定
+        外）把承载段排除，门槛凭样板强片段判 ok、模型
+        看不到数值只能拒答。修复后已判 ok 分支合并承
+        载段不设分数下限（精排与降级口径同理）；无强
+        片段单独准入仍走近零下限判无证据，拒答口径不
+        变。夹具只用通用系列码与表格形态，领域无关。
+        """
+        # 四种承载形态：(问题, 答案段正文)，数值均为夹具
+        forms = [
+            (
+                "AB1X系列的运算处理速度是多少？"
+                "应用指令有多少种、多少个？",
+                "<table><tr><td>运算处理速度</td>"
+                "<td>基本指令 0.065μs/指令</td></tr>"
+                "<tr><td>应用指令</td>"
+                "<td>219种 498个</td></tr></table>",
+            ),
+            (
+                "AB1X系列高速计数器单相规格是什么？",
+                "| 项目 | AB1X系列 | AB1Y系列 |\n"
+                "| --- | --- | --- |\n"
+                "| 高速计数器 | 单相60kHz×2点 "
+                "单相10kHz×4点 | 单相60kHz×4点 |",
+            ),
+            (
+                "AB1X的100ms定时器和10ms定时器"
+                "编号范围分别是什么？",
+                "| 100ms定时器 | T0～T191 192点 |\n"
+                "| --- | --- |\n"
+                "| 10ms定时器 | T200～T245 46点 |",
+            ),
+            (
+                "AB1X高速计数器单相和双相"
+                "响应频率规格是什么？",
+                "<table><tr><td>单相单计数输入</td>"
+                "<td>C235, C236</td><td>60kHz</td></tr>"
+                "<tr><td>双相双计数输入</td>"
+                "<td>C251</td><td>30kHz</td></tr></table>",
+            ),
+        ]
+        for question, spec_content in forms:
+            # 答案段：精排与向量双近零，标题含系列名
+            spec = {
+                "elementId": "spec", "documentId": "d-spec",
+                "title": "AB1X系列用户手册.pdf",
+                "content": spec_content,
+                "text": "AB1X系列用户手册.pdf\n" + spec_content,
+                "score": 0.01, "vectorScore": 0.05,
+                "bm25Norm": 0.1,
+            }
+            # 样板强片段：同系列多份资料标题使锚定失效，
+            # 精排强分把门槛判 ok 但正文无数值结论
+            noise = [
+                {
+                    "elementId": f"noise{i}",
+                    "documentId": f"d-noise{i}",
+                    "title": f"AB1X系列资料{i}.pdf",
+                    "content": "AB1X系列 说明 注意事项",
+                    "text": f"AB1X系列资料{i}.pdf 说明",
+                    "score": 0.60, "vectorScore": 0.70,
+                    "literalScore": 0.0,
+                }
+                for i in range(6)
+            ]
+            ranked = sort_candidates_for_quota(
+                [dict(spec)] + noise, question
+            )
+            # 前置条件：答案段承载确证成立
+            spec_ranked = next(
+                item for item in ranked
+                if item["elementId"] == "spec"
+            )
+            self.assertTrue(spec_ranked["specConfirmed"])
+            # 精排口径：已判 ok 时近零承载段居命中首位
+            status, hits, level, _top = evidence_gate(
+                ranked, True, 0.30, 0.10, 0.60, 12,
+                query=question,
+            )
+            self.assertEqual((status, level), ("ok", "strong"))
+            self.assertEqual(hits[0]["elementId"], "spec")
+            # 降级口径：向量近零承载段同样合并进已判 ok
+            status, hits, level, _top = evidence_gate(
+                ranked, False, 0.30, 0.10, 0.60, 12,
+                query=question,
+            )
+            self.assertEqual((status, level), ("ok", "strong"))
+            self.assertEqual(hits[0]["elementId"], "spec")
+            # 单独准入护栏：无强片段时近零承载段仍拒，
+            # 不凭承载确证架空精排明显无关判定
+            weak_only = [
+                dict(item, score=0.01, vectorScore=0.05)
+                for item in ranked
+            ]
+            status, hits, _level, _top = evidence_gate(
+                weak_only, True, 0.30, 0.10, 0.60, 12,
+                query=question,
+            )
+            self.assertEqual(status, "no_evidence")
+            self.assertEqual(hits, [])
 
     def test_candidate_quota_backfills_concentrated_documents(self):
         """候选集中在少数资料时回填补满总池，不砍到零头。
@@ -2416,6 +2554,125 @@ class SpecBearingRegressionTest(unittest.TestCase):
             concentrated[:5], 20, 8, backfill=True
         )
         self.assertEqual(len(kept), 5)
+
+    def test_enumeration_category_coverage_quota_swap(self):
+        """枚举并列类目整段缺失时同资料类目段换入配额。
+
+        测评 hr-09：问题并列问技能和证书，同一简历
+        技能类片段承载分与精排分普遍高于证书类片段，
+        证书段排在同资料配额之外被丢弃，证据池根本没
+        有证书条目，模型漏答两项证书甚至称文档未提证
+        书，后续缺口判定与确定性补齐都无从补回。修复
+        后配额选择逐类目核对已选正文覆盖：类目词整段
+        缺失时从同资料未选候选换入含该类目的最佳片
+        段、换出同资料最低优先片段，总上限与单文档上
+        限都不突破；类目已覆盖、含类目候选只在别家资
+        料、或非枚举问法时不换，原选择不变。夹具只用
+        通用类目形态与占位条目，不硬编码证书条目本身，
+        换医学/法律等并列类目枚举问题同法适用。
+        """
+        # 并列类目枚举问题：技能与证书两类目并列问
+        question = "某人有哪些容器与监控相关技能和证书？"
+
+        def build_items(
+            # 证书段所属资料标识，别家形态传别家标识
+            cert_document="doc-a",
+            # 证书段标题，别家形态传别家标题
+            cert_title="某人简历.docx",
+            # 已选技能段是否已含证书类目词
+            covered=False,
+        ):
+            """组装配额夹具：技能段占满同资料配额。
+
+            入参：cert_document 证书段资料标识、
+            cert_title 证书段标题、covered 已选是否已
+            覆盖证书类目。返回值：候选列表，技能段六
+            条在前、别家两条随后、证书段排最后。
+            """
+            # 候选收集：同资料技能段先占满单文档配额
+            items = []
+            for index in range(6):
+                items.append({
+                    "elementId": f"skill{index}",
+                    "documentId": "doc-a",
+                    "title": "某人简历.docx",
+                    "content": (
+                        "专业技能 容器 监控 Docker "
+                        "Kubernetes Prometheus"
+                        + (" 证书" if covered
+                           and index == 0 else "")
+                    ),
+                    "bearingScore": 5,
+                    "specConfirmed": True,
+                    "literalScore": 0.9,
+                })
+            # 别家资料片段：填满总配额剩余名额
+            for index in range(2):
+                items.append({
+                    "elementId": f"other{index}",
+                    "documentId": f"doc-{index}",
+                    "title": "其他资料.md",
+                    "content": "容器 监控 说明",
+                })
+            # 证书类目段：同资料但排在配额之外，旧口
+            # 径被同资料技能段挤出、证据池无此条目
+            items.append({
+                "elementId": "cert",
+                "documentId": cert_document,
+                "title": cert_title,
+                "sectionPath": "证书与荣誉",
+                "content": (
+                    "- 甲级认证工程师\n"
+                    "- 乙级管理员认证"
+                ),
+                "bearingScore": 3,
+                "specConfirmed": True,
+            })
+            return items
+
+        # 类目整段缺失：证书段换入、同资料最低优先
+        # 技能段换出，总数与单文档计数都不突破上限
+        kept = apply_document_quota(
+            build_items(), 8, 6, query=question
+        )
+        kept_ids = [item["elementId"] for item in kept]
+        self.assertIn("cert", kept_ids)
+        self.assertNotIn("skill5", kept_ids)
+        self.assertEqual(len(kept), 8)
+        self.assertEqual(
+            sum(1 for item in kept
+                if item["documentId"] == "doc-a"),
+            6,
+        )
+        # 类目已覆盖：已选正文含证书类目词时不换，
+        # 原排序选择一字不动、证书段不硬塞
+        kept = apply_document_quota(
+            build_items(covered=True), 8, 6, query=question
+        )
+        self.assertNotIn(
+            "cert", [item["elementId"] for item in kept]
+        )
+        # 别家类目段不串入：含证书类目的候选只在别
+        # 家资料时不换，防别家条目冒充本资料类目
+        kept = apply_document_quota(
+            build_items(
+                cert_document="doc-z",
+                cert_title="别家简历.docx",
+            ),
+            8, 6, query=question,
+        )
+        self.assertNotIn(
+            "cert", [item["elementId"] for item in kept]
+        )
+        # 非枚举问法不换：只问单类目时配额口径不变，
+        # 不借类目覆盖把无关类目段换进证据
+        kept = apply_document_quota(
+            build_items(), 8, 6,
+            query="某人的容器技能是什么？",
+        )
+        self.assertNotIn(
+            "cert", [item["elementId"] for item in kept]
+        )
 
     def test_threshold_row_and_half_duration_bearing(self):
         """阈值确切行字面分拉开区间行，半数词承载确证。

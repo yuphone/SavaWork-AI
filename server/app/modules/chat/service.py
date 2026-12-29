@@ -371,6 +371,27 @@ def _claim_model_tokens(
             r"(?:\d+(?:\.\d+)?)?[A-Za-z]{1,3}/\d+", token
         ):
             continue
+        # 斜杠数值枚举链排除：规格表同一格以斜杠并列
+        # 多个带单位数值（如速率档位逐档斜杠连写）时，
+        # 整串形似斜杠型号被遮蔽，格内全部数值抽不出、
+        # 漏项补齐只能靠别表同值行凑数且尾档被截断
+        # （测评 tech14 漏最高档速率）。各斜杠段都是
+        # 数值加单位或纯数值时整串是数值清单不是型号；
+        # 含字母段的真斜杠型号（如系列/后缀连写）不误伤
+        slash_parts = token.split("/")
+        if len(slash_parts) >= 2 and all(
+            re.fullmatch(
+                r"\d+(?:\.\d+)?[A-Za-z%Ω\u4e00-\u9fff]*",
+                part,
+            ) and (
+                not re.search(r"[A-Za-z%Ω\u4e00-\u9fff]", part)
+                or re.sub(
+                    r"^\d+(?:\.\d+)?", "", part
+                ).lower() in _CLAIM_UNIT_BASE
+            )
+            for part in slash_parts
+        ):
+            continue
         # 数值加单位词形排除：数字开头且尾部是单位别名
         numeric_unit = re.fullmatch(r"\d+(?:\.\d+)?(.+)", token)
         # 单字母容量缩写（16k步的 k）同样是数值不是型号
@@ -2297,6 +2318,15 @@ def _evidence_english_proper_names(
     for match in re.finditer(
         r"[A-Z][A-Za-z+#.-]{2,}|[A-Z]{3,}", text or ""
     ):
+        # 型号碎片排除：紧贴数字的英文串是型号后段
+        # （如完整型号数字后紧跟的字母段），不是清单
+        # 专名；旧口径把它当枚举条目补进回答（测评
+        # tech14 证据清单混入型号碎片），且挤占漏项
+        # 名额。专名与数字之间有分隔符时不受影响
+        if match.start() > 0 and (
+            text or ""
+        )[match.start() - 1].isdigit():
+            continue
         # 条目原文去尾部标点，至少三字母
         name = match.group().strip(".-")
         if len(name) < 3:
@@ -2751,9 +2781,22 @@ def _missing_salient_numeric_claims(
         if len(group) > 1:
             parse_sources.append("\n".join(group))
             parse_sources.extend(_stitched_table_sources(group))
+    # 表格事实指标表：(数值声明, 指标文本)，逐格指标
+    # 由行标签加表头同列格组成，供候选排名判本格指标
+    # 与问题的贴合度。行句相关性把整行表头上下文算给
+    # 行内每个数值，同表兄弟列数值（电缆长度列）与所
+    # 问列数值（传输速度列）同分竞争、限量截断尾行
+    # （测评 tech14 串表漏值）；逐格指标只认本列
+    fact_indicators: list[tuple[dict, str]] = []
     for source in parse_sources:
         for table in _parse_evidence_tables(source):
             for fact in _table_cell_facts(table):
+                # 本格事实指标登记，归属与否都供排名用
+                fact_indicators.append((
+                    {"value": fact["value"],
+                     "unit": fact["unit"]},
+                    fact["indicator"],
+                ))
                 if fact["models"]:
                     bound_claims.append((
                         {"value": fact["value"],
@@ -2967,11 +3010,33 @@ def _missing_salient_numeric_claims(
             ):
                 continue
             # 每单位分母数值不单独补：2A/1点中的1点
-            # 是每点口径不是所问子项，补入只添噪声
+            # 是每点口径不是所问子项，补入只添噪声。
+            # 但斜杠枚举的后续档位同样紧跟斜杠（如速
+            # 率档位逐档斜杠连写），与前一数值同量纲
+            # 时是枚举兄弟值不是分母，旧口径整串只剩
+            # 首档、其余档位全被当分母丢弃（测评
+            # tech14 漏高档速率根源之一）；分母与分子
+            # 量纲不同才跳过，同量纲照常补齐
             if claim["start"] > 0 and sentence[
                 claim["start"] - 1
             ] == "/":
-                continue
+                # 紧贴斜杠的前一数值声明，量纲比对用
+                previous_claims = [
+                    item for item in _claim_numbers(sentence)
+                    if item["start"] + len(item["raw"])
+                    == claim["start"] - 1
+                ]
+                # 前后同量纲判定：枚举兄弟值同量纲
+                same_dimension = bool(previous_claims) and (
+                    _CLAIM_UNIT_BASE.get(
+                        str(previous_claims[-1]["unit"]).lower(),
+                        ("", 0),
+                    )[0] == _CLAIM_UNIT_BASE.get(
+                        str(claim["unit"]).lower(), ("", 0)
+                    )[0]
+                )
+                if not same_dimension:
+                    continue
             # 数值所在分句：逗号/顿号/句号分句内的标
             # 签才与本数值配对，长单元格多句时逐句判
             # 绑定，防整格标签把无关数值抬进候选
@@ -3013,6 +3078,19 @@ def _missing_salient_numeric_claims(
                 (phrase_hit and overlap >= 3)
                 or segment_overlap >= 3
                 or (entity_hit and segment_overlap >= 2)
+                # 所问单位路线：点名实体同表且数值单位
+                # 正是问题明问的单位、分句至少一词重叠
+                # 时放行。指标标签与问法同义不同形（最
+                # 大连接站数对最多连接多少站）时分句重
+                # 叠天然只有一词，旧三路全不中、所问子
+                # 项数值整行漏补（测评 tech14 站数）；
+                # 单位与实体双确证防沾边数值借此入选
+                or (
+                    entity_hit
+                    and segment_overlap >= 1
+                    and str(claim["unit"]).lower()
+                    in asked_units
+                )
             ):
                 continue
             # 实体绑定过滤：数值所在分句明写别实
@@ -3085,14 +3163,35 @@ def _missing_salient_numeric_claims(
             ) and not _bound_to_question(claim) \
                     and not enumeration_question:
                 continue
+            # 逐格指标重叠：候选在表格事实中的本格指
+            # 标（行标签加表头同列）与问题关键词重叠
+            # 的最大值；散文候选无表格事实时取分句重
+            # 叠作中性值不惩罚。兄弟列数值指标与问题
+            # 无关时重叠为零，排在所问列数值之后，限
+            # 量截断先截兄弟列噪声而非枚举尾档
+            indicator_overlaps = [
+                len(
+                    question_keywords
+                    & _sentence_keywords(indicator)
+                )
+                for fact_claim, indicator in fact_indicators
+                if _claim_value_equal(claim, fact_claim)
+            ]
+            # 指标重叠取值：有事实取最大，无事实取分句
+            indicator_overlap = (
+                max(indicator_overlaps)
+                if indicator_overlaps else segment_overlap
+            )
             # 排名键：确证绑定问题实体最先，其次所问
-            # 单位、分句重叠、同短语、全文重叠；同构
-            # 错表行分句重叠低于所问类别表行，被限量
-            # 截断在后（tech08 晶闸管表数值）
+            # 单位、逐格指标重叠、分句重叠、同短语、
+            # 全文重叠；同构错表行分句重叠低于所问类
+            # 别表行，被限量截断在后（tech08 晶闸管
+            # 表数值），兄弟列数值被指标重叠压后
             rank = (
                 1 if _bound_to_question(claim) else 0,
                 1 if str(claim["unit"]).lower()
                 in asked_units else 0,
+                indicator_overlap,
                 segment_overlap,
                 1 if any(
                     phrase in segment
@@ -3160,7 +3259,7 @@ def _missing_salient_numeric_claims(
                 item for _rank, _order, item in missing
             }:
                 missing.append((
-                    (0, 0, overlap, 1, overlap),
+                    (0, 0, overlap, overlap, 1, overlap),
                     len(missing), raw,
                 ))
     # 按排名降序、证据顺序升序取前六项：子问题多
@@ -3351,6 +3450,15 @@ def _extractive_evidence_answer(
     ):
         # 证据行句：跨行标签继承、表头类别作上下文
         row_sentences = _evidence_row_sentences(text)
+        # 上下文压紧集合：表头行与类别行原文出现在
+        # 数据行上下文中，是列名/类别说明不是结论；
+        # 旧口径表头行靠类目词高重叠被当结论抽取交
+        # 付（测评 tech14 只答电缆表表头行），无数值
+        # 的上下文行不作候选，数据行照常抽取
+        context_compacts = [
+            _compact_claim_entity(context)
+            for context, _unit in row_sentences if context
+        ]
         for sentence_index, (context, unit) in enumerate(
             row_sentences
         ):
@@ -3442,10 +3550,25 @@ def _extractive_evidence_answer(
                 for claim in claims
             ):
                 continue
-            # 所问单位过滤：问题明问多少某单位时，数
-            # 值行须含该单位数值、或标签含该单位字
-            # （表头标单位裸数值行），沾边量纲行不抽
+            # 所问单位过滤：全部子问题都明问多少某单
+            # 位时，数值行须含该单位数值、或标签含该
+            # 单位字（表头标单位裸数值行），沾边量纲
+            # 行不抽；复合问题只有一子项问单位、另一
+            # 子项问枚举清单时整行过滤会把枚举数值行
+            # 误杀（测评 tech14 传输速度行被站数单位
+            # 过滤），与补齐后缀同口径只认全子问题
             if asked_units and claims and not has_range \
+                    and all(
+                        re.search(
+                            r"(?:多少|几)\s*("
+                            + _CLAIM_UNIT_PATTERN + r")",
+                            subquestion,
+                        )
+                        for subquestion in re.split(
+                            r"[？?；;]", question_text or ""
+                        )
+                        if subquestion.strip()
+                    ) \
                     and not any(
                         str(claim.get("unit") or "").lower()
                         in asked_units
@@ -3458,6 +3581,17 @@ def _extractive_evidence_answer(
             # 中文数词数量密度：散文时限句无阿拉伯数值
             # 也是结论行，与带单位数值同作承载信号
             has_chinese_quantity = _has_chinese_quantity(unit)
+            # 表头/类别上下文行不作结论候选：本行原文
+            # 是其他行上下文的一部分且自身无数值结论
+            # 时跳过，防表头行占抽取名额挤掉数值行
+            unit_compact = _compact_claim_entity(unit)
+            if not claims and not has_range \
+                    and not has_chinese_quantity \
+                    and unit_compact and any(
+                        unit_compact in context_compact
+                        for context_compact in context_compacts
+                    ):
+                continue
             # 无数值无编号无中文数量的片段只在高重叠时
             # 作候选，防把流程套话行当结论硬塞
             if not claims and not has_range \
@@ -9434,12 +9568,26 @@ async def _run_generation(
                 context["content"], final_content,
                 evidence_texts,
             )
+            # 后缀放行口径：只要求后缀不引入新的无依
+            # 据/错配声明，不要求原回答整答无瑕疵。旧
+            # 口径整答校验，原回答已有一处错值（如把
+            # 基本单元合计当系统合计）时，照抄证据的
+            # 确证漏项后缀也被整段拦下、漏值无人补齐
+            # （测评 tech02）；后缀数值本身逐项有据时
+            # 照常补齐，原回答瑕疵不因补齐被放大
+            baseline_invalids = set(
+                _knowledge_claim_invalids(
+                    final_content, expanded_evidence,
+                    evidence_texts, context["content"],
+                )
+            ) if always_suffix else set()
             if always_suffix and always_suffix not in \
-                    final_content and not \
-                    _knowledge_claim_invalids(
-                        final_content + always_suffix,
-                        expanded_evidence, evidence_texts,
-                        context["content"],
+                    final_content and not (
+                        set(_knowledge_claim_invalids(
+                            final_content + always_suffix,
+                            expanded_evidence, evidence_texts,
+                            context["content"],
+                        )) - baseline_invalids
                     ):
                 final_content = final_content + always_suffix
             elif completeness_gaps:

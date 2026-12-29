@@ -1301,13 +1301,13 @@ class KnowledgeClaimTableTest(unittest.TestCase):
 
     def test_generation_wiring_uses_expanded_and_regen(self) -> None:
         """生成流程接线：展开校验、错配合并、骨架重生成。"""
-        # 合并校验十处调用加定义共十一次出现：首答、
+        # 合并校验十一处调用加定义共十二次出现：首答、
         # 重答、挽救复核、强证据抽取兜底、挽救后抽取
         # 兜底、重生成、重生成挽救复核、完整性重答、
-        # 常开补齐复核、抽取补齐复核
+        # 常开补齐基线复核、常开补齐复核、抽取补齐复核
         self.assertEqual(
             self.service_text.count("_knowledge_claim_invalids("),
-            11,
+            12,
         )
         # 挽救走展开证据且骨架挽救不直接交付
         self.assertIn(
@@ -2467,6 +2467,121 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
             ],
         )
         self.assertIn("半个工作日", duration_suffix)
+
+    def test_slash_enumeration_and_sibling_column_completion(
+        self,
+    ) -> None:
+        """斜杠枚举全档补齐，兄弟列与表头行不串表漏值。
+
+        测评 tech14：规格表同一格斜杠并列五档速率，
+        整串被当斜杠型号遮蔽、后续档位又被当每单位
+        分母丢弃，只剩别表电缆行前三档凑数；电缆长
+        度兄弟列数值与速率同分竞争占满补齐名额，表
+        头行被当结论抽取。tech02：型号表逐型号点数
+        串成系统合计，软元件表与通用规格表的确证值
+        须补齐。型号为测试假数据，结构形态与真实证
+        据一致，逻辑只认数值/单位/表格结构，领域无关。
+        """
+        # 确定性补齐后缀与抽取兜底函数
+        suffix = self.ns["_deterministic_completion_suffix"]
+        extract = self.ns["_extractive_evidence_answer"]
+        # 斜杠数值链逐档抽取，真斜杠型号仍认型号
+        claims = self.ns["_claim_numbers"](
+            "传输速度156kbps/625kbps/2.5Mbps/5Mbps/10Mbps"
+        )
+        self.assertEqual(
+            [claim["raw"] for claim in claims],
+            ["156kbps", "625kbps", "2.5Mbps",
+             "5Mbps", "10Mbps"],
+        )
+        model_tokens = [
+            token for _s, _e, token
+            in self.ns["_claim_model_tokens"](
+                "AB12-16CCL-M与AB12-128MR/ES"
+            )
+        ]
+        self.assertIn("AB12-128MR/ES", model_tokens)
+        # 规格表加电缆兄弟列表：五档速率与站数全补，
+        # 型号碎片不进证据清单
+        question = (
+            "AB12-16CCL-M作为主站支持哪些传输速度？"
+            "最多连接多少站？"
+        )
+        evidence = [
+            "手册\n第3页\n"
+            "<table><tr><td>项目</td>"
+            "<td>AB12-16CCL-M</td><td>AB12-32CCL</td></tr>"
+            "<tr><td>传输速度</td>"
+            "<td>156kbps/625kbps/2.5Mbps/5Mbps/10Mbps</td>"
+            "<td>156kbps/625kbps/2.5Mbps/5Mbps/10Mbps</td>"
+            "</tr>"
+            "<tr><td>最大连接站数</td><td>64站</td>"
+            "<td>-</td></tr></table>",
+            "手册\n第5页\n电缆长度的最大值\n"
+            "<table><tr><td>传输速度</td>"
+            "<td>主干线最大长度</td><td>分支间隔</td></tr>"
+            "<tr><td>156kbps</td><td>1200m</td>"
+            "<td>200m以上</td></tr>"
+            "<tr><td>625kbps</td><td>900m</td>"
+            "<td>100m以上</td></tr>"
+            "<tr><td>2.5Mbps</td><td>400m</td>"
+            "<td>20m以上</td></tr>"
+            "<tr><td>5Mbps</td><td>160m</td>"
+            "<td>10m以上</td></tr>"
+            "<tr><td>10Mbps</td><td>100m</td>"
+            "<td>10m以上</td></tr></table>",
+        ]
+        speed_suffix = suffix(
+            question, "支持156kbps。", evidence,
+        )
+        for expected in (
+            "625kbps", "2.5Mbps", "5Mbps", "10Mbps", "64站",
+        ):
+            self.assertIn(expected, speed_suffix)
+        self.assertNotIn("CCL-M", speed_suffix)
+        # 抽取兜底取规格数值行，电缆表表头行不作结论
+        extracted = extract(question, evidence)
+        self.assertIn("10Mbps", extracted)
+        self.assertNotIn(
+            "主干线最大长度 分支间隔[2]", extracted
+        )
+        # 型号表串表形态：逐型号点数回答漏系统确证值，
+        # 软元件表与通用规格表数值确定性补齐
+        relay_suffix = suffix(
+            "AB12系列输入、输出继电器各多少点？"
+            "系统最大输入输出合计多少点？",
+            "AB12-128MR/ES输入64点，输出64点，"
+            "系统最大输入输出合计128点。",
+            [
+                "手册\n第1页\n"
+                "<table><tr><td>型号</td><td>输入点数</td>"
+                "<td>输出点数</td></tr>"
+                "<tr><td>AB12-16MR/ES</td><td>8点</td>"
+                "<td>8点</td></tr>"
+                "<tr><td>AB12-128MR/ES</td><td>64点</td>"
+                "<td>64点</td></tr></table>",
+                "手册\n第2页\n"
+                "<table><tr><td>项目</td><td>规格</td></tr>"
+                "<tr><td>输入输出点数</td>"
+                "<td>最大256点（输入输出合计）</td></tr>"
+                "</table>",
+                "手册\n第10页\n"
+                "<table><tr><td>软元件</td><td>点数</td></tr>"
+                "<tr><td>输入继电器</td><td>248点</td></tr>"
+                "<tr><td>输出继电器</td><td>248点</td></tr>"
+                "</table>",
+            ],
+        )
+        self.assertIn("248点", relay_suffix)
+        self.assertIn("256点", relay_suffix)
+        # 接线：后缀放行只判新增无依据声明，原回答
+        # 已有瑕疵不整段拦下确证漏项补齐
+        service_text = (
+            Path(__file__).resolve().parents[1]
+            / "app/modules/chat/service.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("baseline_invalids", service_text)
+        self.assertIn("不引入新的无依", service_text)
 
 
 if __name__ == "__main__":

@@ -327,7 +327,7 @@ EXCEL_CHART_CONTENT = """# Excel 批量处理与图表
 ## 执行步骤
 1. 确认用户已上传 xlsx 附件；没有附件时请用户先上传，不假装已看到表格。
 2. 从用户说明中确定工作表、分类列、数值列、批量变换（乘/加）与图表类型；不明确时先追问列名，不猜列。
-3. 调用本技能脚本在沙箱执行：入参 fileName、sheet、transforms、categoryColumn、valueColumn、chartType、title、outputName。
+3. 调用本技能脚本在沙箱执行：入参 fileName、sheet、transforms、categoryColumn、valueColumn、secondValueColumn、chartType、title、outputName。双轴组合图必须传 secondValueColumn（如转化率），title 必须含两个指标名。
 4. 把脚本汇总与产物下载信息告诉用户：修改后工作簿、图表图片与 summary.json；数字只引用脚本实际输出，不自行估算。
 5. 脚本失败时如实说明原因与需要补充的信息，不编造处理结果。
 """
@@ -343,7 +343,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.1.2",
+        "skillVersion": "1.1.3",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -364,7 +364,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.1.2",
+        "skillVersion": "1.1.3",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

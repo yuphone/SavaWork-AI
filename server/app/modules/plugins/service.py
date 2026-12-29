@@ -3367,9 +3367,11 @@ async def decide_pending_confirmation(
             lines.append(stdout_text[:2000])
         if outcome.ok:
             lines.append("技能脚本已在沙箱执行完成。")
+            embedded_image = False
             for artifact in artifacts:
-                # 图片产物内嵌显示，桌面端带鉴权换 blob 地址
-                if artifact.name.lower().endswith((".png", ".jpg", ".jpeg")):
+                # 图片产物只内嵌第一张，避免同图多产物重复显示
+                if not embedded_image and artifact.name.lower().endswith((".png", ".jpg", ".jpeg")):
+                    embedded_image = True
                     lines.append(
                         f"![{artifact.name}]"
                         f"(/api/v1/plugins/artifacts/{artifact.id}/download)"

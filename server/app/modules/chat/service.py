@@ -1247,19 +1247,66 @@ def _table_cell_facts(
                 else None
             )
             # 本格数值声明：逐个成事实，型号格本身跳过
+            # 格内子标签游标：上一数值结束位置，子标签
+            # 只看两数值之间的文本，防跨数值串标签
+            previous_claim_end = 0
+            # 上一数值子标签：区间端点与第二计数紧跟
+            # 前一数值无自有标签时继承，如速度区间上
+            # 端、种数后的个数都属同一子标签维度
+            last_sublabel = ""
             for claim in _claim_numbers(cell):
+                # 格内子标签：同一格并列多个带标签数值
+                # 时（基本指令数值、应用指令数值同格），
+                # 数值紧邻前置的短标签是该数值自己的维
+                # 度，旧口径事实指标只有行标签加表头，
+                # 回答只写子标签加数值时分句命中落到别
+                # 行同名字段上，确切数值被误判借用别行
+                # 整行剥离（测评 tech-01 速度行形态）。
+                # 只认数值前紧邻的中文短语尾段，单字与
+                # 纯英文单位尾段不算子标签，领域无关
+                preceding_text = cell[
+                    previous_claim_end:claim["start"]
+                ]
+                previous_claim_end = (
+                    claim["start"] + len(claim["raw"])
+                )
+                # 子标签候选：前置文本末尾中文短语，
+                # 冒号与分隔符不计入标签本身
+                sublabel_match = re.search(
+                    r"([\u4e00-\u9fff]{2,12})"
+                    r"[\s:：、，,；;]*$",
+                    preceding_text,
+                )
+                # 子标签原文：自有短标签优先，无时继承
+                # 同格上一数值子标签（区间端点、第二
+                # 计数形态），首个数值无标签时为空串
+                sublabel = (
+                    sublabel_match.group(1)
+                    if sublabel_match else last_sublabel
+                )
+                if sublabel_match:
+                    last_sublabel = sublabel
+                # 本事实指标片段：行指标加格内子标签，
+                # 子标签已在行标签中时不重复拼接
+                fact_indicator_parts = list(indicator_parts)
+                if sublabel and sublabel not in " ".join(
+                    fact_indicator_parts
+                ):
+                    fact_indicator_parts.append(sublabel)
                 facts.append({
                     "models": models,
                     "model_text": " ".join(
                         dict.fromkeys(model_texts)
                     ),
-                    "indicator": " ".join(indicator_parts),
+                    "indicator": " ".join(
+                        fact_indicator_parts
+                    ),
                     # 行指标：不含表格类别标签，供错配判
                     # 定分句评分。标签同表各事实相同，计
                     # 入分句分会让无关行靠标签词与所问行
                     # 同分、再被问题分选错层
                     "row_indicator": " ".join(
-                        part for part in indicator_parts
+                        part for part in fact_indicator_parts
                         if part not in table_tags
                     ),
                     # 行标签原文：首格文本，裸数值补齐判
@@ -1596,6 +1643,79 @@ def _misattributed_numeric_claims(
                 ]
                 # 回落整句后借用判定同口径：分句改为整句
                 segment = sentence
+            # 紧邻标签选层：整行照抄或一句话并列多个
+            # 子标签数值时，分句整体命中分对各数值相
+            # 同、靠问题分选层会把行内前段数值误判借
+            # 用后段子标签行（测评 tech-01 种类行整行
+            # 抽取被过滤形态）。数值紧邻前置的中文短
+            # 标签是该数值自己的维度，事实指标含该标
+            # 签时只在含标签事实中选层；标签不在任何
+            # 事实指标中时不收窄，口径不变。只认紧邻
+            # 标签形态，不看标签含义，领域无关
+            # 数值在分句中的位置，分句回落整句时校正
+            segment_claim_offset = (
+                claim["start"] if segment == sentence
+                else claim["start"] - seg_start
+            )
+            # 数值前置文本中的中文短语序列，取最后
+            # 一个至少两字的短语作紧邻标签候选
+            preceding_labels = [
+                run for run in re.findall(
+                    r"[\u4e00-\u9fff]+",
+                    segment[:segment_claim_offset],
+                ) if len(run) >= 2
+            ]
+            # 紧邻标签原文，无候选时为空串不收窄
+            preceding_label = (
+                preceding_labels[-1][-12:]
+                if preceding_labels else ""
+            )
+            if preceding_label and own_scored:
+                # 指标含紧邻标签的事实子集，非空才收窄
+                labelled_scored = [
+                    (fact, score)
+                    for fact, score in own_scored
+                    if preceding_label in fact["indicator"]
+                ]
+                if labelled_scored:
+                    own_scored = labelled_scored
+            # 单位量纲选层：多子问题共用同一子标签时
+            # （应用指令既问速度又问种数），分句命中
+            # 同分的两行事实靠问题分选层会选错行，确
+            # 切数值被误判借用另一子问题行（测评
+            # tech-01 种数被速度行拦截形态）。声明带
+            # 单位且最高分句命中层内有同量纲事实时，
+            # 只在同量纲事实中选层；同量纲事实分句命
+            # 中严格低于最高层时不收窄，错行数值仍
+            # 按原口径拦截。只认量纲形态，领域无关
+            # 声明单位量纲，无单位或未知单位时为 None
+            claim_dimension = (
+                _CLAIM_UNIT_BASE.get(
+                    str(claim.get("unit") or "").lower(),
+                    (None,),
+                )[0]
+            )
+            if claim_dimension and own_scored:
+                # 最高分句命中分，量纲收窄只认同层
+                best_segment_score = max(
+                    score[0] for _fact, score in own_scored
+                )
+                # 同层同量纲事实：事实无单位时量纲未
+                # 确证不排除，带异量纲单位才排除
+                same_dimension_scored = [
+                    (fact, score)
+                    for fact, score in own_scored
+                    if score[0] == best_segment_score
+                    and (
+                        not fact.get("unit")
+                        or _CLAIM_UNIT_BASE.get(
+                            str(fact["unit"]).lower(),
+                            (None,),
+                        )[0] in (None, claim_dimension)
+                    )
+                ]
+                if same_dimension_scored:
+                    own_scored = same_dimension_scored
             # 最高命中分，零分表示句中未谈表格指标
             best_score = max(
                 (score for _fact, score in own_scored),
@@ -5728,6 +5848,99 @@ def _regeneration_call_budget(
     return budget_seconds
 
 
+def _extractive_line_is_verbatim(
+    # 抽取行原文，带列表符号与引用编号
+    line: str,
+    # 证据原文列表，逐条与抽取行比对
+    evidence_texts: list[str],
+    # 用户问题原文，判行内实体是否与所问冲突
+    question_text: str = "",
+) -> bool:
+    """判抽取行是否照抄证据原文且无冲突实体。
+
+    入参：line 抽取行、evidence_texts 证据、
+    question_text 问题。返回值：原文确证为 True。
+    抽取兜底照抄证据原行，归属校验是为模型改写句
+    设计的：改写句只写子标签、省行标签时数值会被
+    误判借用别行；原文行本身连同行标签一起出现
+    在证据中，归属由原文结构确证，再被校验剥离
+    只会把有依据问题答成整题拒答（测评 tech-01
+    八条命中零引用形态）。此处只认压紧形态下抽取
+    行是某条证据的连续子串（表格竖线、HTML 标签、
+    标点与空白差异不计），且行内无与问题点名实
+    体冲突的别实体；别实体原文行仍走校验过滤，
+    防把别型号规格当所问型号交付。只认原文子串
+    与实体形态，不看标签含义，领域无关。
+    """
+    # 行正文：去列表符号与末尾引用编号
+    line_body = re.sub(
+        r"\[\d+\]\s*$", "",
+        re.sub(r"^\s*[-*•·]\s*", "", line or ""),
+    ).strip()
+    if not line_body:
+        return False
+    # 问题点名实体集合，冲突实体判定用
+    question_entities = {
+        _compact_claim_entity(token)
+        for _s, _e, token in _claim_model_tokens(
+            question_text or ""
+        )
+    }
+    # 行内实体集合：压紧形态，判与所问实体关系用
+    line_entities = {
+        _compact_claim_entity(token)
+        for _s, _e, token in _claim_model_tokens(line_body)
+    }
+    # 行内冲突实体：与所问同族别实体出现、或行内
+    # 实体与所问实体毫无重叠时不确证，原文行可能
+    # 是别型号规格，交校验过滤把关不作兜底交付
+    if question_entities and line_entities and (
+        any(
+            _entity_conflicts(entity, question_entities)
+            for entity in line_entities
+        )
+        or not _entities_overlap(
+            line_entities, question_entities
+        )
+    ):
+        return False
+
+    def _verbatim_compact(
+        # 待压紧文本，抽取行或证据原文
+        text: str,
+    ) -> str:
+        """压紧原文比对形态。入参文本，出参压紧串。"""
+        # 去 HTML 标签后只留字母数字中文与数值符号，
+        # 竖线表与空格拼接的同一行压紧后可直接比对
+        without_tags = re.sub(r"<[^>]+>", " ", text or "")
+        return re.sub(
+            r"[^0-9a-z\u4e00-\u9fffμ%\.]+",
+            "", without_tags.lower(),
+        )
+
+    # 候选压紧形态：整行，以及剥掉抽取时拼入的
+    # 标签链/上下文前缀后的尾段（前缀以冒号分隔，
+    # 尾段才是证据原文行句）
+    candidates = [_verbatim_compact(line_body)]
+    if "：" in line_body:
+        candidates.append(_verbatim_compact(
+            line_body.rsplit("：", 1)[-1]
+        ))
+    # 过短候选不确证：短串在证据中偶然出现不算
+    # 原文行确证，防裸数值行借子串混过校验
+    candidates = [
+        item for item in candidates if len(item) >= 8
+    ]
+    if not candidates:
+        return False
+    # 逐条证据压紧后查连续子串，任一命中即确证
+    return any(
+        candidate in _verbatim_compact(evidence)
+        for evidence in evidence_texts or []
+        for candidate in candidates
+    )
+
+
 def _filter_extractive_lines(
     # 抽取兜底回答正文，逐行带引用编号
     content: str,
@@ -5827,8 +6040,12 @@ def _validated_extractive_answer(
     验不过逐行过滤并复核至合规或无进展；仍失败
     时扩容候选池至三倍再过滤，交付仍截回上限。
     前置回答场景只拦补齐新引入的拦截声明，原回
-    答已有瑕疵不阻断确证补齐。只照抄证据原文并
-    过归属校验，不生成新结论，领域无关。
+    答已有瑕疵不阻断确证补齐。过滤扩池后仍无可
+    交付行、整题将回到拒答时，照抄证据原文且无
+    冲突实体的行作最后兜底交付：原文行归属由原
+    文结构确证，为模型改写句设计的归属校验误判
+    不该把有依据问题答成不知道。只照抄证据原
+    文，不生成新结论，领域无关。
     """
     # 校验回调：缺省走本层合并数值校验，展开证
     # 据与原始证据口径与模型回答校验完全一致
@@ -5857,6 +6074,11 @@ def _validated_extractive_answer(
             if label not in baseline_invalids
         ]
 
+    # 原文兜底行：最大候选池中照抄证据原文且无冲
+    # 突实体的行，过滤扩池全失败时最后交付，防归
+    # 属校验误判把抽取救援与模型回答双双拦下整题
+    # 拒答（测评 tech-01 形态）；过滤能救回时不用
+    verbatim_fallback_lines: list[str] = []
     # 候选池规模：先交付行数，失败再扩至三倍，
     # 上限十八行防校验耗时随命中数膨胀
     pool_sizes = list(dict.fromkeys((
@@ -5870,6 +6092,16 @@ def _validated_extractive_answer(
             exclude_text=exclude_text,
             max_lines=pool_size,
         )
+        # 原文兜底候选：本池抽取行中原文确证行按
+        # 相关性顺序留存，池越大候选越全，后池覆盖
+        # 前池；只在两池过滤全失败时才真正交付
+        verbatim_fallback_lines = [
+            line for line in extractive_text.splitlines()
+            if line.strip()
+            and _extractive_line_is_verbatim(
+                line, evidence_texts, question_text
+            )
+        ] or verbatim_fallback_lines
         # 逐轮过滤并复核：每轮过滤后重新校验，
         # 合规即交付，不拿上一轮旧标签判死刑；
         # 过滤无进展（标签匹配不到行）即停本池
@@ -5898,6 +6130,47 @@ def _validated_extractive_answer(
                     :max(1, max_lines)
                 ]
             )
+    # 最后兜底：过滤扩池全失败时交付原文确证行，
+    # 不把证据确有高相关原文行的问题答成整题拒
+    # 答；只认与问题关键词高重叠的原文行，别类别
+    # 同指标沾边行重叠不足不兜底，防把别表数值
+    # 当所问类别交付。无高重叠原文行或只剩骨架
+    # 时保持空串拒答口径，无依据问题不硬凑
+    # 问题中文关键词集合，兜底行相关性复核用
+    question_keywords = {
+        word for word in _sentence_keywords(question_text)
+        if re.search(r"[\u4e00-\u9fff]", word)
+    }
+    # 问题所问单位集合：多少种/多少个一类问法中
+    # 的单位，兜底行带所问单位数值时重叠门槛放宽
+    asked_units = {
+        unit.lower()
+        for unit in re.findall(
+            r"(?:多少|几)\s*(" + _CLAIM_UNIT_PATTERN + r")",
+            question_text or "",
+        )
+    }
+    fallback_text = "\n".join([
+        line for line in verbatim_fallback_lines
+        if len(
+            question_keywords
+            & _sentence_keywords(line)
+        ) >= 4 or (
+            len(
+                question_keywords
+                & _sentence_keywords(line)
+            ) >= 3
+            and any(
+                str(claim.get("unit") or "").lower()
+                in asked_units
+                for claim in _claim_numbers(line)
+            )
+        )
+    ][:max(1, max_lines)])
+    if fallback_text and not _is_skeleton_answer(
+        fallback_text
+    ):
+        return fallback_text
     return ""
 
 

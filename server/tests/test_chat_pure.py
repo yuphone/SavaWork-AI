@@ -979,6 +979,7 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_has_chinese_quantity",
             "_longest_common_substring_len",
             "_extractive_evidence_answer",
+            "_extractive_line_is_verbatim",
             "_filter_extractive_lines",
             "_validated_extractive_answer",
             "_normalize_refusal_wording",
@@ -2266,6 +2267,92 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
             validated(
                 "我们公司产品售价是多少？",
                 evidence, evidence,
+            ),
+            "",
+        )
+
+    def test_sublabel_unit_and_verbatim_fallback(
+        self,
+    ) -> None:
+        """子标签同格多值与原文兜底：tech-01 再回归。
+
+        报告形态：命中八条仍整题拒答零引用。根因
+        链：同格并列基本/应用两类数值时事实指标无
+        格内子标签，回答只写子标签加数值被误判借
+        用别行；多子问题共用子标签时问题分选层选
+        错行，种数被速度行拦截；抽取原文行又被同
+        一归属校验剥离，救援与首答双双失败。修复
+        后正确回答过校验、错行仍拦截，过滤全失败
+        时原文确证行兜底交付，别实体原文行不兜底。
+        型号指标为测试假数据，领域无关。
+        """
+        # 统一校验助手与错配判定函数
+        validated = self.ns["_validated_extractive_answer"]
+        misattributed = self.ns[
+            "_misattributed_numeric_claims"
+        ]
+        question = (
+            "AB12的运算处理速度是多少？"
+            "应用指令有多少种、多少个？"
+        )
+        # 两行同格多值表：速度行与种类行共用子标签
+        evidence = [
+            "AB12手册\n第2页\n"
+            "| 项目 | 规格 |\n"
+            "| 运算处理速度 | 基本指令 0.065μs/指令 "
+            "应用指令 0.642μs～数100μs/指令 |\n"
+            "| 指令种类 | 基本指令 27种 步进指令 2种 "
+            "应用指令 219种498个 |",
+        ]
+        # 正确回答只写子标签加数值：不误判借用别行，
+        # 区间端点与第二计数继承子标签同样放行
+        self.assertEqual(
+            misattributed(
+                "基本指令：0.065μs/指令。"
+                "应用指令：0.642μs～数100μs/指令。"
+                "应用指令的数量为219种，总共有498个。",
+                evidence, question,
+            ),
+            [],
+        )
+        # 错行数值仍拦截：速度答成种数、种类答错种数
+        self.assertTrue(misattributed(
+            "应用指令的运算处理速度为219种。",
+            evidence, question,
+        ))
+        self.assertTrue(misattributed(
+            "应用指令有27种498个。",
+            evidence, question,
+        ))
+        # 原文兜底：校验把确切数值全拦时，过滤扩池
+        # 全失败后照抄原文行交付，不整题拒答
+        rescued = validated(
+            question, evidence, evidence,
+            invalid_checker=lambda text: [
+                label for label in (
+                    "0.065μs", "219种", "498个",
+                ) if label in text
+            ],
+        )
+        self.assertIn("0.065", rescued)
+        self.assertIn("219种498个", rescued)
+        self.assertIn("[1]", rescued)
+        # 别实体原文行不兜底：所问型号无依据时不把
+        # 别型号规格行当答案交付，保持整答拒答
+        other_evidence = [
+            "CD34手册\n第2页\n"
+            "| 项目 | 规格 |\n"
+            "| 运算处理速度 | CD34基本指令 "
+            "0.065μs/指令 应用指令 0.642μs/指令 |\n"
+            "| 指令种类 | CD34应用指令 219种498个 |",
+        ]
+        self.assertEqual(
+            validated(
+                question, other_evidence, other_evidence,
+                invalid_checker=lambda text: [
+                    label for label in ("0.065μs", "219种")
+                    if label in text
+                ],
             ),
             "",
         )

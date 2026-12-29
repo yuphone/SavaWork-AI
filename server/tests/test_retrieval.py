@@ -522,6 +522,111 @@ class RetrievalPureTest(unittest.TestCase):
         self.assertIn("10kΩ", salvaged)
         self.assertNotIn("999", salvaged)
 
+    def test_bearing_clause_head_and_multi_subitem_salvage(self):
+        """承载行置顶、多子项证据行挽救与单位变体补齐。
+
+        测评 tech-01 形态：stage=ok、hitCount 8、
+        neighborCount 2 多轮仍整题拒答零引用。断点不在
+        召回与门槛：摘录按原行序呈现时泛称行在前、承
+        载行埋尾部，模型拒答或回答校验未通过后逐句挽
+        救为空即整答归零，证据池中各子项承载行齐全也
+        无从补回；纳秒/μsec/μS/上标标签隔断的单位写
+        法旧表不认，数值丢量纲整句被剥。修复后摘录逐
+        子问承载行置顶（总长不超基础摘录）、多子项挽
+        救为空时逐字抽取证据承载行逐行校验挂引用、单
+        子项无依据仍返回空。夹具只用通用系列码与单位
+        形态，领域无关。
+        """
+        question = (
+            "AB1X系列的运算处理速度是多少？"
+            "应用指令有多少种、多少个？"
+        )
+        # 摘录置顶：三十行泛称行在前、承载行在表尾，
+        # 摘录开头即速度行与计数行，总长不膨胀
+        rows = ["<table><tr><td>项目</td><td>规格</td></tr>"]
+        for index in range(30):
+            rows.append(
+                f"<tr><td>应用指令说明{index} "
+                "运算处理速度注意事项</td>"
+                f"<td>{index}ms 通用说明填充文字</td></tr>"
+            )
+        rows.append(
+            "<tr><td>运算处理速度</td>"
+            "<td>基本指令 0.065μs/指令</td></tr>"
+        )
+        rows.append(
+            "<tr><td>指令数</td>"
+            "<td>应用指令 219种 498个</td></tr></table>"
+        )
+        excerpt = evidence_excerpt_text(
+            "".join(rows), question, 4000
+        )
+        self.assertTrue(excerpt.startswith("运算处理速度"))
+        self.assertIn("219种 498个", excerpt[:120])
+        self.assertLessEqual(len(excerpt), 2000)
+        # 单位变体同量纲：纳秒换算、μsec/μS 写法与上
+        # 标标签隔断的证据单位都不误剥带单位声明
+        for answer, evidence in (
+            (
+                "运算处理速度65纳秒，应用指令219种498个[1]。",
+                ["AB1X 运算处理速度0.065μs 应用指令219种498个"],
+            ),
+            (
+                "运算处理速度0.065μs，应用指令219种498个[1]。",
+                ["AB1X 运算处理速度0.065μsec/指令 "
+                 "应用指令219种498个"],
+            ),
+            (
+                "运算处理速度0.065μs，应用指令219种498个[1]。",
+                ["AB1X 运算处理速度0.065μS/指令 "
+                 "应用指令219种498个"],
+            ),
+            (
+                "运算处理速度0.065μs，应用指令219种498个[1]。",
+                ["AB1X 运算处理速度0.065μ<sup>s</sup>/指令 "
+                 "应用指令219种498个"],
+            ),
+        ):
+            self.assertEqual(
+                validate_answer_claims(
+                    answer, evidence, question
+                ),
+                [],
+            )
+        # 多子项挽救：模型整答编造或显式拒答、逐句挽
+        # 救为空时，逐字抽取证据承载行并挂引用，不整
+        # 答归零走明示不知道
+        evidence = [
+            "AB1X系列硬件篇 第3页 运算处理速度 "
+            "基本指令 0.065μs/指令 应用指令 219种 498个",
+        ]
+        for answer in (
+            "运算处理速度999μs，应用指令888种777个[1]。",
+            "企业资料中未找到足够依据，"
+            "我不知道这个问题的企业资料结论。",
+        ):
+            salvaged = salvage_grounded_answer(
+                answer, evidence, question
+            )
+            self.assertIn("0.065μs", salvaged)
+            self.assertIn("219种", salvaged)
+            self.assertIn("498个", salvaged)
+            self.assertIn("[1]", salvaged)
+            self.assertNotIn("999", salvaged)
+        # 单子项无依据仍返回空：证据行挽救只认多子项
+        # 形态，串答与骨架口径不变
+        self.assertEqual(
+            salvage_grounded_answer(
+                "工作 RAM 的大小是 128M 字节。",
+                [
+                    "S7-1200入门手册 工作存储器 50KB",
+                    "三菱C语言控制器 工作RAM 128M字节",
+                ],
+                "S7-1200 CPU 的工作存储器有多大？",
+            ),
+            "",
+        )
+
     def test_validate_claims_scoped_to_question_entity(self):
         """问题点名型号时依据只认含该型号片段，防跨文档串答。"""
         # 实测教训（2026-12-28）：问 S7-1200 工作存储器，

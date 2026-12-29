@@ -1131,8 +1131,19 @@ _UNIT_EQUIVALENTS: dict[str, tuple[str, float, float | None]] = {
     "mΩ": ("resistance", 1000000, None),
     # 微秒/纳秒并入时间量纲，运算速度类规格表常用
     "μs": ("time", 0.000001, None), "us": ("time", 0.000001, None),
+    # 微秒英文全写与大写 S 写法：解析产物与模型写法
+    # 常混用 μsec/usec/μS，旧表只认 μs 时证据侧数值
+    # 只剩裸数、回答带单位声明量纲对不上整句被剥
+    "μsec": ("time", 0.000001, None),
+    "usec": ("time", 0.000001, None),
+    "μS": ("time", 0.000001, None),
     "ns": ("time", 0.000000001, None),
     "微秒": ("time", 0.000001, None),
+    # 纳秒/皮秒中文写法：回答把微秒级数值换算成纳秒
+    # 写法时旧表无此单位、数值只剩裸数与证据带单位
+    # 声明对不上，多声明同句时整句挽救为空走拒答
+    "纳秒": ("time", 0.000000001, None),
+    "皮秒": ("time", 0.000000000001, None),
     # 传输速率，基准 bit/s：通信规格表常用 kbps/Mbps
     # 写法，旧表缺此量纲时速率数值只剩裸数字、字面
     # 匹配与声明校验都分不清速率与其它同值数字
@@ -1146,9 +1157,13 @@ _UNIT_EQUIVALENTS: dict[str, tuple[str, float, float | None]] = {
 _UNIT_PATTERN = (
     r"(?:千字节|兆字节|吉字节|太字节|K\s*字节|M\s*字节|G\s*字节|字节"
     r"|毫米|厘米|千米|公里|毫克|千克|公斤|毫秒|分钟|小时"
-    r"|千瓦|千欧|欧姆|赫兹|微秒|毫安|瓦|伏|安|米|克|吨|秒|%"
+    r"|千瓦|千欧|欧姆|赫兹|微秒|纳秒|皮秒|毫安|瓦|伏|安|米|克|吨|秒|%"
     r"|KiB|MiB|GiB|TiB|Kbytes|Kbyte|Mbytes|Mbyte|Gbytes|Gbyte|KB|MB|GB|TB|bytes|byte|mm|cm|km"
-    r"|kHz|MHz|Hz|kVA|VA|kW|mV|kV|mA|kΩ|MΩ|Ω|kΩ|MΩ|Ω|μs|µs|us|ns"
+    r"|kHz|MHz|Hz|kVA|VA|kW|mV|kV|mA|kΩ|MΩ|Ω|kΩ|MΩ|Ω"
+    # 微秒变体长者优先：μsec/usec/μS 与上标标签隔断
+    # 的 μ<sup>s</sup> 形态都认同一单位，防证据侧数值
+    # 丢量纲后回答带单位声明被判无依据
+    r"|μsec|µsec|usec|μ(?:<[^>]+>)+s|μs|µs|μS|µS|us|ns"
     r"|Gbps|Mbps|kbps|bps"
     r"|mg|kg|ms|min|sec|hr|[KMG]|[BbtshgmWVA])(?![A-Za-z])"
 )
@@ -1179,7 +1194,11 @@ def _extract_numeric_claims(
     # 阿拉伯数字加可选单位：千分位写法优先整体匹配
     for match in re.finditer(
         r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-        r"\s*(" + _UNIT_PATTERN + r")?",
+        # 数值与单位间允许空白或 HTML 标签隔断：解析
+        # 产物常把单位拆到相邻单元格或上标标签里，旧
+        # 口径只认空白相邻时证据数值丢量纲、回答带单
+        # 位声明整句被判无依据剥离
+        r"(?:\s|<[^>]+>)*(" + _UNIT_PATTERN + r")?",
         normalized,
     ):
         claims.append(_make_numeric_claim(
@@ -1222,7 +1241,11 @@ def _unit_entry(
     # 单位原文先归一 Unicode 变体（µs 与 μs、Ω 与
     # Ω、全角字母与半角），再查等价表，写法差异不
     # 把同一单位判成未知单位丢量纲
-    compact = unit.replace(" ", "").translate(
+    # 去空白与 HTML 标签：μ<sup>s</sup> 一类标签隔断
+    # 写法归一为 μs 再查表，量纲不因标签丢失
+    compact = re.sub(r"<[^>]+>", "", unit).replace(
+        " ", ""
+    ).translate(
         _UNIT_VARIANT_TRANSLATION
     )
     if compact in _UNIT_EQUIVALENTS:
@@ -2163,8 +2186,14 @@ def salvage_grounded_answer(
     # 过时逐子句挽救有依据子项，不整句全弃
     kept: list[str] = []
     for part in parts:
-        # 空片段与骨架行不保留，口径同上
-        if not part.strip() or _is_skeleton(part):
+        # 空片段与骨架行不保留，口径同上；显式拒答句
+        # 无数值声明、校验恒通过，旧口径被当作有依据
+        # 句子原样保留，挽救永不触发下方证据行抽取，
+        # 强证据下模型拒答整题零引用。拒答句不保留，
+        # 带引用部分作答不算拒答（见 is_knowledge_
+        # refusal）仍逐句挽救，口径不变
+        if not part.strip() or _is_skeleton(part) \
+                or is_knowledge_refusal(part):
             continue
         # 整句校验通过：原样保留，标点与引用不动
         if not validate_answer_claims(
@@ -2205,7 +2234,66 @@ def salvage_grounded_answer(
         # 子句重组为一句：分号连接、句号收尾，调用
         # 方明示部分省略后可读性与出处口径不变
         kept.append("；".join(kept_clauses) + "。")
-    return "".join(kept)
+    if kept:
+        return "".join(kept)
+    # 多子项确定性证据行挽救：模型回答整答未通过校验
+    # 且逐句逐子句挽救为空时，旧口径直接走明示不知道
+    # 零引用，即使证据池中各子项承载行齐全（测评
+    # tech-01 stage=ok、hitCount 8、neighborCount 2
+    # 多轮仍整题拒答：摘录稀释、单位写法、额外声明任
+    # 一处断裂都整答归零）。此时按子问从证据原文逐字
+    # 抽取承载行（内容词与数值同行、所问单位优先，见
+    # _bearing_evidence_clauses），逐行再过同一数字型
+    # 号校验并挂原片段引用编号，只陈述证据原文不生成
+    # 新结论。只认多子项形态（至少两个子问各有承载
+    # 行）：单子项回答无依据仍返回空走明示，防串答与
+    # 骨架挽救的既有口径不变；作用域只认含问题实体
+    # 的片段（无此片段时回落全池，与校验同一口径），
+    # 别家资料承载行不借挽救串入。只认问法与共现形
+    # 态，不硬编码型号/数值/主题，换领域同法适用
+    if not question_text or not evidence_texts:
+        return ""
+    # 问题实体作用域：与 validate_answer_claims 同口径
+    question_entities = {
+        _compact_entity(token)
+        for _s, _e, token in _specific_model_tokens(
+            question_text
+        )
+    }
+    scoped_indexes = [
+        index for index, text in enumerate(evidence_texts)
+        if not question_entities or any(
+            entity in _compact_entity(text)
+            for entity in question_entities
+        )
+    ] or list(range(len(evidence_texts)))
+    # 逐子问承载行：(片段下标, 行文, 子问下标)
+    bearing_clauses = _bearing_evidence_clauses(
+        [evidence_texts[index] for index in scoped_indexes],
+        question_text,
+    )
+    # 至少两个子问各有承载行才挽救，单子项口径不变
+    if len({item[2] for item in bearing_clauses}) < 2:
+        return ""
+    # 逐行校验通过才保留并挂原片段引用编号，出处与
+    # 进上下文命中顺序一致；校验不过的行不借挽救放行
+    extracted: list[str] = []
+    for scoped_index, clause, _sub_index in bearing_clauses:
+        if validate_answer_claims(
+            clause, evidence_texts, question_text
+        ):
+            continue
+        # 同一行承载多子问只呈现一次，引用编号相同
+        rendered = (
+            f"{clause}[{scoped_indexes[scoped_index] + 1}]"
+        )
+        if rendered not in extracted:
+            extracted.append(rendered)
+    # 子问覆盖已在上方把关至少两个子问有承载行，逐
+    # 行校验后至少一行通过即部分挽救，不整答归零
+    if not extracted:
+        return ""
+    return "；".join(extracted) + "。"
 
 
 def validate_answer_claims(
@@ -7327,6 +7415,193 @@ def rerank_document_text(
     return (prefix + excerpt[:body_budget])[:max_chars]
 
 
+
+def _bearing_evidence_clauses(
+    # 证据原文列表，单条摘录场景传单元素列表
+    texts: list[str],
+    # 用户问题原文，子问与内容词自动抽取
+    query: str,
+) -> list[tuple[int, str, int]]:
+    """按子问抽取证据中逐字承载行，领域无关。
+
+    入参：texts 证据原文列表、query 问题。返回值：
+    (片段下标, 承载行文, 子问下标) 列表，每子问至多
+    一行、按子问顺序。机制：问题按问号/分号拆子问
+    （无内容词的尾随子问并入前一子问，如「多少种、
+    多少个」的个数子问），逐子问在证据行/句/相邻行
+    对中找内容词与数值同行共现的承载行，所问单位
+    （多少种/多少个一类）命中加权、短行密度优先，
+    只复述指标词的泛称行与只带无关数值的样板行不
+    入选。旧口径摘录按关键词个数选行再按原行序呈现，
+    泛称行填满摘录、承载行埋在尾部，八条证据叠加
+    后模型看不到或不敢引用整题拒答（测评 tech-01
+    hitCount 已收敛八条仍拒答）；承载行抽取供摘录置
+    顶与多子项挽救共用，行文逐字来自证据（只剥
+    HTML 标签与表格竖线），不生成新数值与结论。只
+    认问法、共现与量纲形态，不硬编码型号/数值/主
+    题，换工业/医学/法律资料同法适用。
+    """
+    # 子问切分：问号/分号/换行分段，无内容词段并入
+    # 前段（尾随的多少个一类只带所问单位不带指标词）
+    segments = [
+        segment.strip()
+        for segment in re.split(r"[？?；;\n]", query or "")
+        if segment.strip()
+    ]
+    if not segments:
+        return []
+    # 子问表：(内容词集, 所问单位类集)，内容词剔问法
+    # 泛词与系列一类不区分行归属的词
+    sub_questions: list[tuple[set[str], frozenset]] = []
+    for segment in segments:
+        _entities, content_terms, _numeric = (
+            _literal_query_parts(segment)
+        )
+        terms = {
+            term for term in content_terms
+            if len(term) >= 2 and term not in _SPEC_ASK_TERMS
+        }
+        asked_units = _asked_unit_classes(segment)
+        if not terms and sub_questions:
+            # 无内容词尾随子问：所问单位并入前一子问，
+            # 计数行靠单位命中区分、不单独成子问
+            prev_terms, prev_units = sub_questions[-1]
+            sub_questions[-1] = (
+                prev_terms, prev_units | asked_units,
+            )
+            continue
+        if terms:
+            sub_questions.append((terms, asked_units))
+    if not sub_questions:
+        return []
+
+    def _clean_clause(
+        # 原始行文，可能含 HTML 标签或表格竖线
+        raw: str,
+    ) -> str:
+        """剥标签竖线得可读行文。入参行文，出参净行文。"""
+        # 单元格界转空格保列义分隔，其余标签直接剥除
+        # 使上标单位与数值重新相邻（μ<sup>s</sup>）
+        text = re.sub(r"</t[dh]\s*>", " ", raw, flags=re.I)
+        text = re.sub(r"<[^>]+>", "", text)
+        text = text.replace("|", " ")
+        return re.sub(r"\s+", " ", text).strip(" -—")
+
+    # 候选行表：(片段下标, 行文)，HTML 行、文本行、
+    # 句与相邻短行对都作候选，标签与数值拆行时靠
+    # 相邻行对共现；同片段内行文去重防重复计分
+    candidates: list[tuple[int, str]] = []
+    for text_index, text in enumerate(texts):
+        # 本片段原始行：HTML 表行优先，其余按换行切分
+        html_rows = re.findall(
+            r"<tr\b.*?</tr>", text or "",
+            flags=re.I | re.S,
+        )
+        raw_lines = html_rows if len(html_rows) >= 2 else (
+            (text or "").splitlines()
+        )
+        # 净行表：剥标签后非空行，超长行再按句切分，
+        # 整段散文不整段作候选稀释承载行密度
+        clean_lines: list[str] = []
+        for raw_line in raw_lines:
+            cleaned = _clean_clause(raw_line)
+            if not cleaned:
+                continue
+            if len(cleaned) > 260:
+                clean_lines.extend(
+                    part.strip()
+                    for part in re.split(r"[。；;]", cleaned)
+                    if part.strip()
+                )
+            else:
+                clean_lines.append(cleaned)
+        # 候选收集：单行加相邻短行对，去重保序
+        seen_clauses: set[str] = set()
+        clause_texts = list(clean_lines) + [
+            clean_lines[index] + " " + clean_lines[index + 1]
+            for index in range(len(clean_lines) - 1)
+            if len(clean_lines[index]) <= 80
+            and len(clean_lines[index + 1]) <= 80
+        ]
+        for clause in clause_texts:
+            if clause and clause not in seen_clauses:
+                seen_clauses.add(clause)
+                candidates.append((text_index, clause))
+    # 逐子问选最佳承载行：内容词加权覆盖、所问单位
+    # 命中、数值形态共同计分，短行密度作 tie-break
+    selected: list[tuple[int, str, int]] = []
+    selected_clauses: set[str] = set()
+    for sub_index, (terms, asked_units) in enumerate(
+        sub_questions
+    ):
+        # 本子问最佳候选：(分数, 片段下标, 行文)
+        best: tuple[float, int, str] | None = None
+        for text_index, clause in candidates:
+            lowered = clause.lower()
+            # 内容词覆盖权重：长词更专、权重更高，至少
+            # 一个长词或两个短词才算实质命中指标
+            matched = [
+                term for term in terms if term in lowered
+            ]
+            term_weight = sum(
+                2.0 if len(term) >= 3 else 1.0
+                for term in matched
+            )
+            if term_weight < 2.0:
+                continue
+            # 数值形态：带单位/计数数值 token 或裸小数，
+            # 无数值行只是复述指标词的泛称行不入选
+            tokens = _numeric_literal_tokens(clause)
+            if not tokens and not re.search(
+                r"(?<![\d.])\d+\.\d+(?![\d])", clause
+            ):
+                continue
+            # 所问单位命中类数：写明种数个数一类计数行
+            # 优先于只带其它单位数值的泛称行
+            asked_hits = len({
+                str(token.get("unit_class") or "")
+                for token in tokens
+            } & set(asked_units))
+            # 行分：覆盖权重封顶防 n 元组刷分，所问单
+            # 位每类加三分，长度惩罚认短行密度（规格行
+            # 短而密、样板行长而泛）
+            score = (
+                min(6.0, term_weight)
+                + 3.0 * asked_hits
+                - min(2.0, len(clause) / 160.0)
+            )
+            if best is None or score > best[0]:
+                best = (score, text_index, clause)
+        if best is None:
+            continue
+        _score, text_index, clause = best
+        # 超长行截取数值附近窗口保承载核心，指标词不
+        # 在窗口内时以最长命中词作行首标签保归属可读
+        if len(clause) > 260:
+            numeric_at = re.search(r"\d", clause)
+            start = max(
+                0,
+                (numeric_at.start() if numeric_at else 0)
+                - 80,
+            )
+            window = clause[start:start + 260]
+            longest_term = max(
+                (term for term in terms if term in clause),
+                key=len, default="",
+            )
+            clause = (
+                window if longest_term in window
+                else f"{longest_term} {window}"
+            )
+        # 同一行同时承载多个子问时逐子问登记：摘要句
+        # 一行写全速度与种数个数是常态，只登记一次会
+        # 让多子问覆盖计数不足、挽救误判单子项返回空；
+        # 呈现层（摘录置顶/挽救组装）按行文去重不重复
+        selected_clauses.add(clause)
+        selected.append((text_index, clause, sub_index))
+    return selected
+
+
 def evidence_excerpt_text(
     # 证据原文，可能为超长整表
     text: str,
@@ -7380,7 +7655,8 @@ def evidence_excerpt_text(
         and len(_table_rows(text))
         >= EVIDENCE_TABLE_FOCUS_MIN_ROWS
     )
-    # 短证据且不聚焦原样进上下文，不摘录不丢行
+    # 基础摘录：短证据原样、长纯文本窗口摘录、超长
+    # 或聚焦整表按行摘录，口径与旧版一致先算出再置顶
     if len(text) <= max_chars and not focus_table:
         # 纯文本长证据同样聚焦：非表格形态（解析产物
         # 逐行文本）超过聚焦预算时按关键词窗口摘录，
@@ -7390,26 +7666,70 @@ def evidence_excerpt_text(
             bearing_ask
             and len(text) > EVIDENCE_FOCUS_EXCERPT_MAX_CHARS
         ):
-            return rerank_document_text(
+            excerpt = rerank_document_text(
                 text,
                 max_chars=min(
                     max_chars, EVIDENCE_FOCUS_EXCERPT_MAX_CHARS
                 ),
                 query=query,
             )
-        return text
-    # 超长或聚焦证据按问题摘录，标题章节由调用方拼
-    # 接；聚焦摘录预算收至上限，超长非聚焦证据仍用
-    # 调用方上限不改变原口径
-    return rerank_document_text(
-        text,
-        max_chars=(
-            min(max_chars, EVIDENCE_FOCUS_EXCERPT_MAX_CHARS)
-            if focus_table else max_chars
-        ),
-        query=query,
-        focus_table=focus_table,
-    )
+        else:
+            excerpt = text
+    else:
+        # 超长或聚焦证据按问题摘录，标题章节由调用方
+        # 拼接；聚焦摘录预算收至上限，超长非聚焦证据
+        # 仍用调用方上限不改变原口径
+        excerpt = rerank_document_text(
+            text,
+            max_chars=(
+                min(max_chars, EVIDENCE_FOCUS_EXCERPT_MAX_CHARS)
+                if focus_table else max_chars
+            ),
+            query=query,
+            focus_table=focus_table,
+        )
+    # 承载行置顶：数值型问题且证据够长时，逐子问承载
+    # 行逐字抽取后置于摘录开头。旧口径摘录按原行序呈
+    # 现，泛称行在前、承载行埋在摘录尾部，再叠加八条
+    # 证据小模型看不到或不敢引用整题拒答（测评
+    # tech-01 hitCount 8、neighborCount 2 多轮仍零引
+    # 用）；置顶只换呈现顺序与显著性，总长度不超基础
+    # 摘录与上限的较小者（正文尾部让位），不新增数值
+    # 与结论，引用仍按元素挂出处。短证据整段可见不置
+    # 顶，纯枚举不聚焦口径不变。只认共现形态，领域无关
+    if bearing_ask and len(text) > 800:
+        bearing_clauses = _bearing_evidence_clauses(
+            [text], query
+        )
+        # 置顶行文去重保序：同一行承载多子问只置顶一次
+        head = "；".join(dict.fromkeys(
+            clause for _index, clause, _sub in bearing_clauses
+        ))
+        if head and head not in excerpt[:len(head) + 50]:
+            # 总长封顶：不超上限、不超基础摘录长度，置
+            # 顶行完整保留、正文尾部截断让位
+            total_cap = min(max_chars, len(excerpt))
+            if len(head) + 1 < total_cap:
+                # 正文预算保留首尾两段：表头列名在摘录
+                # 开头、深处承载行常在摘录尾部，只截尾
+                # 会把尾部数值行整段丢掉（纯文本双数值
+                # 行在摘录末尾时次行被置顶挤出）；首段
+                # 保表头、尾段保深行，中间样板行让位
+                body_budget = total_cap - len(head) - 1
+                if len(excerpt) <= body_budget:
+                    excerpt = head + "\n" + excerpt
+                else:
+                    tail_budget = body_budget // 3
+                    head_budget = body_budget - tail_budget - 3
+                    excerpt = (
+                        head + "\n"
+                        + excerpt[:head_budget]
+                        + " … "
+                        + excerpt[len(excerpt) - tail_budget:]
+                    )
+            elif len(head) <= max_chars:
+                excerpt = head
+    return excerpt
 
 def rerank_batches(
     # 候选命中字典列表

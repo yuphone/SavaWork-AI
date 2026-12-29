@@ -89,6 +89,8 @@ const createdShare = ref<Share | null>(null)
 const shares = ref<Share[]>([])
 /** 正在撤销的分享标识：期间只禁用该条撤销按钮；无撤销进行中时为 null。 */
 const revokingShareId = ref<string | null>(null)
+/** 产物图片全屏预览状态：src 为已鉴权换取的本地图片地址，alt 为产物文件名；为 null 时不显示预览层。 */
+const previewImage = ref<{ src: string; alt: string } | null>(null)
 /** 导出弹窗是否打开。 */
 const exportOpen = ref(false)
 /** 导出格式选择：markdown/pdf/docx，默认 Markdown。 */
@@ -147,9 +149,15 @@ async function hydrateArtifacts(): Promise<void> {
       path = link?.getAttribute('href') || ''
     }
     if (!path.includes('/plugins/artifacts/')) return
+    // 产物图标记类名：样式占满消息正文宽度并可点击放大，见 .artifactImage；
+    // 只设 max-width 时小图不会被放大，图表在聊天区看不清，故必须由类名设 width:100%
+    img.classList.add('artifactImage')
+    // 所属消息同步标记：v-html 内的图片没有 scoped 属性，:has 选不中，
+    // 故给消息容器加类名，由 .hasArtifactImage 让消息列占满宽度
+    img.closest('.msg')?.classList.add('hasArtifactImage')
     if (!path || img.dataset.hydrated) return
     img.dataset.hydrated = '1'
-    void apiFetchBlob(path.replace(/^\/api\/v1/, '')).then((blob) => { const reader = new FileReader(); reader.onload = () => { img.src = String(reader.result || ''); img.style.maxWidth = '100%' }; reader.readAsDataURL(blob) }).catch(() => { delete img.dataset.hydrated })
+    void apiFetchBlob(path.replace(/^\/api\/v1/, '')).then((blob) => { const reader = new FileReader(); reader.onload = () => { img.src = String(reader.result || '') }; reader.readAsDataURL(blob) }).catch(() => { delete img.dataset.hydrated })
   })
 }
 watch(() => chat.messages, () => { void hydrateArtifacts() }, { deep: true })
@@ -157,6 +165,13 @@ watch(() => chat.messages, () => { void hydrateArtifacts() }, { deep: true })
 setInterval(() => { void hydrateArtifacts() }, 2000)
 /** 消息区点击：产物链接拦截下载，其余链接阻止应用内导航。 */
 async function onMsgsClick(e: MouseEvent): Promise<void> {
+  // 产物图片点击放大：取当前已显示的本地地址进全屏预览层，不重新请求、不触发链接下载
+  const img = (e.target as HTMLElement).closest<HTMLImageElement>('img.artifactImage')
+  if (img?.src) {
+    e.preventDefault()
+    previewImage.value = { src: img.src, alt: img.alt || 'chart.png' }
+    return
+  }
   const anchor = (e.target as HTMLElement).closest('a')
   if (!anchor) return
   const href = anchor.getAttribute('href') || ''
@@ -1108,6 +1123,13 @@ async function onExportConversation(): Promise<void> {
       </button>
     </div>
   </Modal>
+  <!-- 产物图片全屏预览：点击消息内产物图打开，点遮罩或关闭按钮关闭；图片按窗口等比放大看清数值 -->
+  <div v-if="previewImage" class="imagePreview" @click="previewImage = null">
+    <img class="imagePreviewImg" :src="previewImage.src" :alt="previewImage.alt" />
+    <button class="ghostBtn imagePreviewClose" @click.stop="previewImage = null">
+      {{ t('common.close') }}
+    </button>
+  </div>
   <!-- 导出弹窗：选 Markdown/PDF/DOCX 后带鉴权下载保存，选项样式同分享弹窗 -->
   <Modal v-if="exportOpen" :title="t('chat.exportTitle')" @close="exportOpen = false">
     <p class="modalDesc">{{ t('chat.exportDesc') }}</p>
@@ -1311,6 +1333,12 @@ async function onExportConversation(): Promise<void> {
     max-width: 78%;
     min-width: 0;
   }
+  // 含产物图的消息（如 Excel 图表）：消息列占满除头像外的全部宽度，
+  // 图表才有足够横向空间看清坐标与数值；普通文字消息仍保持 78% 不变
+  &.hasArtifactImage .msgCol {
+    flex: 1;
+    max-width: calc(100% - 46px);
+  }
   .who {
     font-size: 12px;
     color: var(--sw-faint);
@@ -1433,6 +1461,23 @@ async function onExportConversation(): Promise<void> {
 }
 .mdBody {
   white-space: normal;
+  // 正文内普通图片：不超出消息宽度，高度等比
+  :deep(img) {
+    max-width: 100%;
+    height: auto;
+  }
+  // 产物图片（技能生成的图表等）：占满消息正文宽度放大显示，
+  // 白底加边框与圆角同消息附件标签，点击进全屏预览（zoom-in 光标提示可点）
+  :deep(img.artifactImage) {
+    display: block;
+    width: 100%;
+    height: auto;
+    margin: 10px 0;
+    background: #fff;
+    border: 1px solid #e5e0d8;
+    border-radius: 10px;
+    cursor: zoom-in;
+  }
   :deep(p) {
     margin: 0 0 8px;
     &:last-child {
@@ -1608,6 +1653,35 @@ async function onExportConversation(): Promise<void> {
     display: flex;
     gap: 8px;
     flex: none;
+  }
+}
+// 产物图片全屏预览层：固定铺满窗口，深色遮罩衬托白底图表，点击任意处关闭
+.imagePreview {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(17, 24, 39, 0.82);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+  cursor: zoom-out;
+  // 预览图片：按窗口等比放大到最大可视尺寸，不裁剪、不变形
+  .imagePreviewImg {
+    max-width: 96vw;
+    max-height: 92vh;
+    width: auto;
+    height: auto;
+    background: #fff;
+    border-radius: 10px;
+  }
+  // 关闭按钮：右上角悬浮，复用 ghostBtn 样式，只补定位与白底保证深色遮罩上可见
+  .imagePreviewClose {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    background: #fff;
   }
 }
 </style>

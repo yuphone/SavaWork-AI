@@ -103,6 +103,7 @@ from app.modules.chat.context import (
     build_model_messages,
     build_summary_messages,
     estimate_tokens,
+    fit_prompt_sections,
     group_rounds,
     parse_structured_summary,
     plan_compaction,
@@ -11406,15 +11407,37 @@ async def _run_generation(
                         except Exception:
                             # 标记失败静默，不影响回答
                             pass
-            # 附件文本超预算时截断并披露，只分析前一部分
-            attachment_budget_tokens = max(
-                1000, plan.budget_tokens - estimate_tokens(context["content"]) - 4000
+            # 生成前硬预算：附件加证据加历史不得超模型窗口。
+            # 此前附件公式只扣问题不扣证据，证据无总量上限，
+            # 两者同场 prompt 超 32768 被模型服务端整题拒绝。
+            # 预留输出取证据回答上限与 1536 较大值，保证
+            # prompt 加 max_tokens 不超窗口；窗口未登记时
+            # fit_prompt_sections 内用保守默认 32768。
+            reserved_output_tokens = max(
+                1536,
+                int(getattr(settings, "chat_knowledge_max_output_tokens", 0) or 0),
             )
-            if estimate_tokens(attachment_text) > attachment_budget_tokens:
-                # 按字符保守截断
-                attachment_text = attachment_text[:attachment_budget_tokens] + (
-                    "\n[附件文本过长，本次只分析前一部分]"
-                )
+            # 不可截断固定部分：系统指令平摊、记忆、摘要、
+            # 最近轮次、当前问题、路由说明、图片视觉 token
+            prompt_fixed_tokens = (
+                500
+                + estimate_tokens(personal_memory)
+                + estimate_tokens(summary_text)
+                + sum(item.token_estimate for item in recent_rounds)
+                + estimate_tokens(context["content"])
+                + estimate_tokens(route_notice)
+                + estimate_tokens(decision.general_disclaimer)
+                + len(attachment_images) * 1000
+            )
+            # 附件、证据、联网三段按剩余窗口截断并披露
+            attachment_text, knowledge_text, web_text = fit_prompt_sections(
+                model_context_window=model_context_window_tokens(model),
+                reserved_output_tokens=reserved_output_tokens,
+                fixed_tokens=prompt_fixed_tokens,
+                attachment_text=attachment_text,
+                knowledge_text=knowledge_text,
+                web_text=web_text,
+            )
             # 检索探测已在压缩前完成，证据文本与披露文案
             # 已备好，此处只组装模型消息
             # 组装模型消息

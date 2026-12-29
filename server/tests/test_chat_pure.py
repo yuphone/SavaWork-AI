@@ -20,6 +20,7 @@ from app.modules.chat.attachments import analyze_attachment
 from app.modules.chat.context import (
     build_model_messages,
     estimate_tokens,
+    fit_prompt_sections,
     group_rounds,
     parse_structured_summary,
     plan_compaction,
@@ -849,6 +850,48 @@ class ContextTest(unittest.TestCase):
         self.assertTrue(plan.should_compact)
         self.assertLessEqual(len(plan.recent_rounds), 6)
         self.assertTrue(plan.older_rounds)
+
+    def test_fit_prompt_sections_never_exceeds_window(self) -> None:
+        """附件加证据同场超 32768 时硬截断并预留输出。"""
+        # 附件与证据各 30000 字，固定部分 2000
+        attachment, knowledge, web = fit_prompt_sections(
+            model_context_window=32768,
+            reserved_output_tokens=1536,
+            fixed_tokens=2000,
+            attachment_text="附" * 30000,
+            knowledge_text="证" * 30000,
+            web_text="网" * 10000,
+        )
+        # 总量加预留输出加边际不超窗口
+        total = (
+            2000 + estimate_tokens(attachment)
+            + estimate_tokens(knowledge) + estimate_tokens(web)
+        )
+        self.assertLessEqual(total + 1536 + 1024, 32768)
+        # 两段都保留一部分且带截断披露
+        self.assertIn("只分析前一部分", attachment)
+        self.assertIn("只带入前一部分", knowledge)
+
+    def test_fit_prompt_sections_default_window_and_small(self) -> None:
+        """窗口未登记走保守默认；小文本原样保留。"""
+        attachment, knowledge, web = fit_prompt_sections(
+            model_context_window=None,
+            reserved_output_tokens=1536,
+            fixed_tokens=1000,
+            attachment_text="附" * 40000,
+            knowledge_text="",
+        )
+        self.assertLessEqual(
+            1000 + estimate_tokens(attachment) + 1536 + 1024, 32768
+        )
+        small = fit_prompt_sections(
+            model_context_window=32768,
+            reserved_output_tokens=1536,
+            fixed_tokens=1000,
+            attachment_text="短附件",
+            knowledge_text="短证据",
+        )
+        self.assertEqual(small, ("短附件", "短证据", ""))
 
     def test_failed_and_empty_stopped_excluded(self) -> None:
         """失败与无正文停止回答不进入上下文。"""

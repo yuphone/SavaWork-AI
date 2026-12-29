@@ -5131,10 +5131,29 @@ async def decide_tool_confirmation(
         raise ApiError(
             409, "confirmation_not_pending", "该工具调用已处理或不存在。"
         )
-    # 技能脚本附件按原问题读取
+    # 技能脚本附件按原问题读取；本条复用会话附件时原问题
+    # 无绑定，回落本会话最近附件（2026-12-29 实测）
     skill_files = await _attachment_files_for_message(
         session, message.parent_message_id
     )
+    if not skill_files:
+        latest_message_id = (
+            await session.execute(
+                select(ChatAttachment.message_id)
+                .join(Message, Message.id == ChatAttachment.message_id)
+                .where(
+                    Message.conversation_id == message.conversation_id,
+                    Message.role == "user",
+                    Message.deleted_at.is_(None),
+                    ChatAttachment.deleted_at.is_(None),
+                )
+                .order_by(ChatAttachment.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        skill_files = await _attachment_files_for_message(
+            session, latest_message_id
+        )
     # 延迟导入插件业务层防循环引用
     from app.modules.plugins import service as plugin_service
 

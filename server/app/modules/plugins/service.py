@@ -3601,7 +3601,7 @@ async def run_skill(
     run.status = "succeeded" if outcome.ok else "failed"
     run.output_summary = truncate_text(outcome.stdout, 4000) or None
     run.error_message = (
-        None if outcome.ok else truncate_text(outcome.stderr, 2000)
+        None if outcome.ok else truncate_text(outcome.stderr, 900)
     )
     run.network_isolated = 1 if outcome.network_isolated else 0
     run.duration_ms = outcome.duration_ms

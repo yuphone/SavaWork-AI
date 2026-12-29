@@ -953,7 +953,8 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_html_table_grid_rows",
             "_identifier_ranges_in_text",
             "_evidence_row_sentences",
-            "_claim_model_tokens", "_claim_numbers",
+            "_claim_model_tokens", "_question_entities",
+            "_claim_numbers",
             "_claim_value_equal", "_parse_evidence_tables",
             "_table_cell_facts", "_stitched_table_sources",
             "_expand_table_evidence_texts",
@@ -2353,6 +2354,130 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
                     label for label in ("0.065μs", "219种")
                     if label in text
                 ],
+            ),
+            "",
+        )
+
+    def test_multi_entity_shorthand_refusal_rescue(
+        self,
+    ) -> None:
+        """多型号缩写枚举拒答救援：tech-07 波动回归。
+
+        报告形态：问题点名三个同族型号（首个写全、
+        其余缩写枚举）问宽度与重量，检索 stage=ok
+        命中八条，模型波动拒答后零引用整题拒答。
+        根因链：缩写串形似数值加单位，问题实体只剩
+        首个型号，其余型号行实体不命中、原文行被当
+        同族冲突挡下；指标行指标词只有一个二元组，
+        抽取与原文兜底相关性门槛双双达不到；校验过
+        滤后只剩首个型号合规行也不再比覆盖。修复后
+        三种表格形态都救回三型号数值带引用，别型号
+        证据与无依据问题仍不硬凑。型号指标为测试假
+        数据，逻辑只认标识符枚举与行列结构，领域
+        无关。
+        """
+        # 实体展开与统一校验抽取助手
+        entities = self.ns["_question_entities"]
+        validated = self.ns["_validated_extractive_answer"]
+        expand = self.ns["_expand_table_evidence_texts"]
+        # 多型号问题：首个写全、其余缩写枚举
+        question = (
+            "AB12-14X、40X、60X的宽度和重量"
+            "分别是多少？"
+        )
+        # 缩写借系列前缀重构，三实体齐全
+        self.assertEqual(
+            entities(question),
+            {"ab1214x", "ab1240x", "ab1260x"},
+        )
+        # 无分隔符枚举不展开：数值加单位不误认型号
+        self.assertEqual(
+            entities("AB12-14X宽度40mm重量2kg"),
+            {"ab1214x"},
+        )
+        # 尾字母不同不展开：单位写法不是同族缩写
+        self.assertEqual(
+            entities("AB12-14X、40mm的宽度是多少？"),
+            {"ab1214x"},
+        )
+        # 拒答形态确为整答拒答，交付前救援据此触发
+        self.assertEqual(
+            self.ns["_normalize_refusal_wording"](
+                "企业资料中未找到足够相关的依据，"
+                "不知道。"
+            ),
+            self.ns["_CANONICAL_REFUSAL"],
+        )
+        # 三种证据形态：型号作行、型号作列（含未
+        # 问型号列）、散文逐行；数值均为假数据
+        shapes = [
+            (
+                "型号作行",
+                ["手册\n第10页\n外形尺寸\n"
+                 "| 型号 | 宽度(mm) | 重量(kg) |\n"
+                 "| AB12-14X | 90 | 0.45 |\n"
+                 "| AB12-24X | 90 | 0.55 |\n"
+                 "| AB12-40X | 130 | 0.85 |\n"
+                 "| AB12-60X | 175 | 1.1 |"],
+            ),
+            (
+                "型号作列",
+                ["手册\n第10页\n外形尺寸\n"
+                 "| 项目 | AB12-14X | AB12-24X | "
+                 "AB12-40X | AB12-60X |\n"
+                 "| 宽度(mm) | 90 | 90 | 130 | 175 |\n"
+                 "| 重量(kg) | 0.45 | 0.55 | 0.85 "
+                 "| 1.1 |"],
+            ),
+            (
+                "散文逐行",
+                ["手册\n第10页\n"
+                 "AB12-14X 宽度90mm 重量0.45kg\n"
+                 "AB12-40X 宽度130mm 重量0.85kg\n"
+                 "AB12-60X 宽度175mm 重量1.1kg"],
+            ),
+        ]
+        for shape_name, evidence in shapes:
+            # 本形态抽取救援正文，须带引用编号
+            rescued = validated(
+                question, evidence, expand(evidence),
+            )
+            with self.subTest(shape=shape_name):
+                # 三型号宽度重量数值齐全，不只剩首个
+                self.assertIn("130", rescued)
+                self.assertIn("175", rescued)
+                self.assertIn("0.85", rescued)
+                self.assertIn("1.1", rescued)
+                self.assertIn("[1]", rescued)
+                self.assertNotEqual(
+                    rescued,
+                    self.ns["_CANONICAL_REFUSAL"],
+                )
+        # 型号作列时表头映射随行交付，列归属可判
+        metric_rescued = validated(
+            question, shapes[1][1], expand(shapes[1][1]),
+        )
+        self.assertIn("AB12-40X", metric_rescued)
+        self.assertIn("宽度(mm)", metric_rescued)
+        # 别型号证据不硬凑：所问型号无依据保持拒答
+        other_evidence = [
+            "手册\n第10页\n"
+            "| 型号 | 宽度(mm) | 重量(kg) |\n"
+            "| CD34-14X | 90 | 0.45 |\n"
+            "| CD34-40X | 130 | 0.85 |",
+        ]
+        self.assertEqual(
+            validated(
+                question, other_evidence,
+                expand(other_evidence),
+            ),
+            "",
+        )
+        # 无依据问题不抽取沾边行，整答拒答口径不变
+        self.assertEqual(
+            validated(
+                "我们公司产品售价是多少？",
+                shapes[0][1], expand(shapes[0][1]),
             ),
             "",
         )

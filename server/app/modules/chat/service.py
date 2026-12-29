@@ -406,6 +406,81 @@ def _claim_model_tokens(
     return tokens
 
 
+def _question_entities(
+    # 用户问题原文，点名实体与缩写枚举都在其中
+    question_text: str,
+) -> set[str]:
+    """抽问题点名实体压紧集合，展开同族缩写枚举。
+
+    入参：question_text 问题原文。返回值：实体压紧
+    集合。多实体问题常只把首个型号写全、其余同族
+    型号缩写枚举（完整型号后接分隔符加数字尾字母
+    的缩写串）：缩写串形似数值加单位被型号抽取排
+    除，旧口径问题实体只剩首个，其余型号的证据行
+    实体不命中、还被当同族冲突实体，强证据拒答的
+    抽取兜底只救回首个型号甚至整题救不回（测评
+    tech-07 多型号宽度重量、命中八条仍零引用拒答
+    形态）。此处只认紧跟完整型号的分隔符枚举段：
+    缩写尾字母与完整型号末段数字后的尾字母相同
+    时，借完整型号的系列前缀重构缩写实体；无分隔
+    符枚举、尾字母不同（如数值加单位）一律不展开，
+    防把普通数值误认型号。只认标识符形态与枚举结
+    构，不硬编码型号、指标或领域词，换工业/医学/
+    法律资料同法适用。
+    """
+    # 完整型号位置表，缩写枚举紧跟其后才展开
+    full_tokens = _claim_model_tokens(question_text or "")
+    # 实体压紧集合：先收全部完整型号
+    entities = {
+        _compact_claim_entity(token)
+        for _start, _end, token in full_tokens
+    }
+    for _start, end, token in full_tokens:
+        # 完整型号拆分：系列前缀、末段数字与尾字母；
+        # 无尾字母的型号缩写形态与纯数值无法区分，
+        # 不展开，防把计数误认同族型号
+        stem_match = re.fullmatch(
+            r"(.+?)(\d+)([A-Za-z]{1,4})", token
+        )
+        if not stem_match or not any(
+            char.isalpha() for char in stem_match.group(1)
+        ):
+            continue
+        # 系列前缀原文，缩写重构时原样借用
+        stem = stem_match.group(1)
+        # 完整型号尾字母，缩写尾字母须与之相同
+        trailing = stem_match.group(3).lower()
+        # 枚举段：完整型号后紧跟的分隔符加缩写串
+        # 连续段，分隔符只认顿号/逗号/斜杠与并列
+        # 连接词，段外数值不借前缀重构
+        enum_match = re.match(
+            r"(?:\s*(?:[、，,/]|和|及|与)\s*"
+            r"\d+[A-Za-z]{1,4}(?![A-Za-z0-9]))+",
+            (question_text or "")[end:],
+        )
+        if not enum_match:
+            continue
+        # 枚举段内逐个缩写：数字与尾字母成对抽取
+        for number, suffix in re.findall(
+            r"(\d+)([A-Za-z]{1,4})(?![A-Za-z0-9])",
+            enum_match.group(),
+        ):
+            # 尾字母不同不是同族缩写（如单位写法），
+            # 不重构，防数值加单位混进实体集合
+            if suffix.lower() != trailing:
+                continue
+            # 原始缩写串本身可能被型号抽取收进集合，
+            # 展开后去掉，只留重构的完整实体，覆盖
+            # 比较不被缩写串虚增分母
+            entities.discard(_compact_claim_entity(
+                number + suffix
+            ))
+            entities.add(_compact_claim_entity(
+                stem + number + suffix
+            ))
+    return entities
+
+
 def _claim_numbers(
     # 待抽取文本，型号串在内部等长遮蔽
     text: str,
@@ -5382,11 +5457,10 @@ def _extractive_evidence_answer(
         word for word in _sentence_keywords(question_text)
         if re.search(r"[\u4e00-\u9fff]", word)
     }
-    # 问题点名实体压紧集合，片段实体命中加分用
-    question_entities = {
-        _compact_claim_entity(token)
-        for _s, _e, token in _claim_model_tokens(question_text)
-    }
+    # 问题点名实体压紧集合，含同族缩写枚举展开，
+    # 片段实体命中加分用；只认首个完整型号时其余
+    # 型号行实体不命中被门槛挡下（tech-07 形态）
+    question_entities = _question_entities(question_text)
     if not question_keywords and not question_entities:
         return ""
     # 问题所问单位：多少点/几站问法中的单位，数值
@@ -5684,11 +5758,36 @@ def _extractive_evidence_answer(
                     and not has_chinese_quantity \
                     and overlap < 4:
                 continue
+            # 行句自身中文重叠数：单指标行指标词只
+            # 是一个二元组（如宽度行只重叠宽度一词），
+            # 与上下文重叠分开判，防表头类目词冒充
+            unit_overlap = len(
+                question_keywords
+                & _sentence_keywords(unit)
+            )
             # 相关性门槛：中文重叠至少三个，或实体
-            # 命中且重叠至少两个；沾边片段不抽取，
-            # 无依据问题保持整答拒答不硬凑
+            # 命中且重叠至少两个，或实体命中且行句
+            # 自身含所问指标词并带数值声明。第三档
+            # 救单指标行：型号只在表头、指标词只在
+            # 行首时重叠只有一个二元组，旧门槛把宽
+            # 度/重量行整行挡在候选外，强证据拒答抽
+            # 取兜底无行可救（tech-07 形态）；实体与
+            # 指标词同行确证相关性，别实体行、指标
+            # 词只在上下文的沾边行仍不抽取；单裸数
+            # 值行不走第三档，解析拆格时标签链拼出
+            # 的单值行归属不可靠，无依据问题保持整
+            # 答拒答不硬凑
             if overlap < 3 and not (
                 entity_hit and overlap >= 2
+            ) and not (
+                entity_hit and unit_overlap >= 1
+                and (
+                    len(claims) >= 2
+                    or any(
+                        claim.get("unit")
+                        for claim in claims
+                    )
+                )
             ):
                 continue
             # 行标签确证长度：问题与行句加上下文的最长
@@ -5707,6 +5806,10 @@ def _extractive_evidence_answer(
             score = (
                 overlap * 2
                 + (3 if entity_hit else 0)
+                # 实体与所问指标词同行确证加分：单指
+                # 标行重叠词数天然少，不加分会被同表
+                # 沾边行靠表头类目词重叠挤出候选名额
+                + (2 if entity_hit and unit_overlap else 0)
                 + (3 if asked_units and any(
                     str(claim.get("unit") or "").lower()
                     in asked_units for claim in claims
@@ -5726,6 +5829,25 @@ def _extractive_evidence_answer(
                 question_keywords
                 & _sentence_keywords(context)
             ):
+                display = context + "：" + display
+            elif context and len(context) <= 90 \
+                    and len(claims) >= 2 and entity_hit \
+                    and unit_overlap \
+                    and not _entities_overlap(
+                        {
+                            _compact_claim_entity(token)
+                            for _s, _e, token
+                            in _claim_model_tokens(unit)
+                        },
+                        question_entities,
+                    ):
+                # 型号只在表头、数值按列排布的指标行：
+                # 只交付数值行读者无从判每列归属哪个
+                # 型号，校验也把整行数值绑到唯一问题
+                # 实体拦截。带回表头上下文作列名映射
+                # 前缀，数值与型号的对应关系由原文列
+                # 序确证（tech-07 宽度/重量行形态）；
+                # 行内已有问题实体时不重复拼上下文
                 display = context + "：" + display
             candidates.append((
                 -score, evidence_index, order,
@@ -5879,30 +6001,38 @@ def _extractive_line_is_verbatim(
     ).strip()
     if not line_body:
         return False
-    # 问题点名实体集合，冲突实体判定用
-    question_entities = {
-        _compact_claim_entity(token)
-        for _s, _e, token in _claim_model_tokens(
-            question_text or ""
-        )
-    }
+    # 问题点名实体集合，含同族缩写枚举展开，冲
+    # 突实体判定用；缩写型号不展开时其原文行被当
+    # 同族冲突实体挡下兜底（tech-07 形态）
+    question_entities = _question_entities(
+        question_text or ""
+    )
     # 行内实体集合：压紧形态，判与所问实体关系用
     line_entities = {
         _compact_claim_entity(token)
         for _s, _e, token in _claim_model_tokens(line_body)
     }
-    # 行内冲突实体：与所问同族别实体出现、或行内
-    # 实体与所问实体毫无重叠时不确证，原文行可能
-    # 是别型号规格，交校验过滤把关不作兜底交付
-    if question_entities and line_entities and (
-        any(
-            _entity_conflicts(entity, question_entities)
-            for entity in line_entities
-        )
-        or not _entities_overlap(
-            line_entities, question_entities
-        )
-    ):
+    # 行内实体与所问毫无重叠时不确证：原文行可能
+    # 是别型号规格，交校验过滤把关不作兜底交付。
+    # 行内同时含所问实体与同表未问实体时不挡：型
+    # 号作列名的指标行整行横跨多个型号，列序映射
+    # 由原文结构确证，未问列数值带型号标签交付不
+    # 冒充所问型号；旧口径任一同族别实体即整行不
+    # 确证，多型号表宽度/重量行永远兜底不了
+    # （tech-07 形态）
+    # 行压紧形态：问题实体作变体后缀型号的前缀
+    # 出现时同样认同一实体（问题写基础型号、证据
+    # 写带后缀变体型号），后缀判同的旧口径认不出
+    # 前缀形态，整行被当别实体挡下
+    line_compact = _compact_claim_entity(line_body)
+    if question_entities and line_entities and not \
+            _entities_overlap(
+                line_entities, question_entities
+            ) and not any(
+                len(entity) >= 5
+                and entity in line_compact
+                for entity in question_entities
+            ):
         return False
 
     def _verbatim_compact(
@@ -6044,8 +6174,11 @@ def _validated_extractive_answer(
     交付行、整题将回到拒答时，照抄证据原文且无
     冲突实体的行作最后兜底交付：原文行归属由原
     文结构确证，为模型改写句设计的归属校验误判
-    不该把有依据问题答成不知道。只照抄证据原
-    文，不生成新结论，领域无关。
+    不该把有依据问题答成不知道。多实体问题过滤
+    后只剩部分实体合规行、而原文确证行覆盖更多
+    点名实体时同样交付原文行，不把多型号问题答
+    成只剩首个型号（测评 tech-07 形态）。只照抄
+    证据原文，不生成新结论，领域无关。
     """
     # 校验回调：缺省走本层合并数值校验，展开证
     # 据与原始证据口径与模型回答校验完全一致
@@ -6073,6 +6206,103 @@ def _validated_extractive_answer(
             label for label in checker(checked_text)
             if label not in baseline_invalids
         ]
+
+    # 问题中文关键词集合，兜底行相关性复核用
+    question_keywords = {
+        word for word in _sentence_keywords(question_text)
+        if re.search(r"[\u4e00-\u9fff]", word)
+    }
+    # 问题所问单位集合：多少种/多少个一类问法中
+    # 的单位，兜底行带所问单位数值时重叠门槛放宽
+    asked_units = {
+        unit.lower()
+        for unit in re.findall(
+            r"(?:多少|几)\s*(" + _CLAIM_UNIT_PATTERN + r")",
+            question_text or "",
+        )
+    }
+    # 问题点名实体集合，含同族缩写枚举展开，兜底
+    # 行实体确证与多实体覆盖比较共用
+    question_entities = _question_entities(question_text)
+
+    def _verbatim_fallback_text(
+        # 原文确证候选行，按相关性顺序排列
+        lines: list[str],
+    ) -> str:
+        """挑相关性确证的原文兜底行，入参行表出参正文。
+
+        相关性三档：关键词重叠至少四个；或重叠至少
+        三个且带所问单位数值；或行内含问题点名实体、
+        重叠至少一个指标词且带数值声明。第三档救多
+        型号表行：宽度/重量行指标词各只有一个二元
+        组、问题又不带多少单位问法，旧两档永远达不
+        到，原文确证行被相关性复核二次挡下整题拒答
+        （tech-07 形态）；实体与指标词同在原文行内
+        即确证相关，别实体行已在原文确证判读挡下，
+        无实体无高重叠的沾边行仍不兜底。
+        """
+        # 确证行收集，保相关性顺序截交付上限
+        kept: list[str] = []
+        for line in lines or []:
+            # 本行中文关键词重叠数，相关性主信号
+            overlap = len(
+                question_keywords
+                & _sentence_keywords(line)
+            )
+            # 本行实体集合，判是否含问题点名实体
+            line_entities = {
+                _compact_claim_entity(token)
+                for _s, _e, token
+                in _claim_model_tokens(line)
+            }
+            # 本行数值声明，实体确证档须带数值结论
+            line_claims = _claim_numbers(line)
+            if overlap >= 4 or (
+                overlap >= 3 and any(
+                    str(claim.get("unit") or "").lower()
+                    in asked_units
+                    for claim in line_claims
+                )
+            ) or (
+                overlap >= 1 and line_claims
+                and (
+                    _entities_overlap(
+                        line_entities, question_entities
+                    )
+                    # 变体后缀形态：问题实体是行内型号
+                    # 前缀时压紧子串确证同一实体
+                    or any(
+                        len(entity) >= 5
+                        and entity
+                        in _compact_claim_entity(line)
+                        for entity in question_entities
+                    )
+                )
+            ):
+                kept.append(line)
+        return "\n".join(kept[:max(1, max_lines)])
+
+    def _covered_question_entities(
+        # 待判正文，抽取合规行或原文兜底行
+        text: str,
+    ) -> set[str]:
+        """算正文覆盖的问题点名实体，入参正文出参集合。"""
+        # 正文实体集合，压紧形态与问题实体可比对
+        text_entities = {
+            _compact_claim_entity(token)
+            for _s, _e, token
+            in _claim_model_tokens(text or "")
+        }
+        # 正文压紧形态，变体后缀型号前缀判同用
+        text_compact = _compact_claim_entity(text or "")
+        return {
+            entity for entity in question_entities
+            if _entities_overlap(text_entities, {entity})
+            or (
+                len(entity) >= 5
+                and entity in text_compact
+            )
+        }
 
     # 原文兜底行：最大候选池中照抄证据原文且无冲
     # 突实体的行，过滤扩池全失败时最后交付，防归
@@ -6125,48 +6355,49 @@ def _validated_extractive_answer(
         if extractive_text and not _new_invalids(
             extractive_text
         ) and not _is_skeleton_answer(extractive_text):
-            return "\n".join(
+            # 合规交付正文，截回交付行数上限
+            compliant_text = "\n".join(
                 extractive_text.splitlines()[
                     :max(1, max_lines)
                 ]
             )
+            # 多实体覆盖比较：校验按唯一实体绑定把
+            # 其余型号行过滤后，合规正文可能只剩首
+            # 个型号；原文确证行覆盖更多点名实体时
+            # 交付原文行，归属由原文行列结构确证，
+            # 不把多型号问题答成单型号（tech-07）。
+            # 补齐场景有前置回答不走此比较，防补齐
+            # 行替换口径漂移；单实体问题不比较
+            if not prefix_text \
+                    and len(question_entities) >= 2:
+                # 原文兜底正文，相关性确证行组成
+                fallback_candidate = \
+                    _verbatim_fallback_text(
+                        verbatim_fallback_lines
+                    )
+                if fallback_candidate and not \
+                        _is_skeleton_answer(
+                            fallback_candidate
+                        ) and len(
+                            _covered_question_entities(
+                                fallback_candidate
+                            )
+                        ) > len(
+                            _covered_question_entities(
+                                compliant_text
+                            )
+                        ):
+                    return fallback_candidate
+            return compliant_text
     # 最后兜底：过滤扩池全失败时交付原文确证行，
     # 不把证据确有高相关原文行的问题答成整题拒
-    # 答；只认与问题关键词高重叠的原文行，别类别
-    # 同指标沾边行重叠不足不兜底，防把别表数值
-    # 当所问类别交付。无高重叠原文行或只剩骨架
+    # 答；相关性三档见 _verbatim_fallback_text，
+    # 别类别同指标沾边行确证不足不兜底，防把别表
+    # 数值当所问类别交付。无确证原文行或只剩骨架
     # 时保持空串拒答口径，无依据问题不硬凑
-    # 问题中文关键词集合，兜底行相关性复核用
-    question_keywords = {
-        word for word in _sentence_keywords(question_text)
-        if re.search(r"[\u4e00-\u9fff]", word)
-    }
-    # 问题所问单位集合：多少种/多少个一类问法中
-    # 的单位，兜底行带所问单位数值时重叠门槛放宽
-    asked_units = {
-        unit.lower()
-        for unit in re.findall(
-            r"(?:多少|几)\s*(" + _CLAIM_UNIT_PATTERN + r")",
-            question_text or "",
-        )
-    }
-    fallback_text = "\n".join([
-        line for line in verbatim_fallback_lines
-        if len(
-            question_keywords
-            & _sentence_keywords(line)
-        ) >= 4 or (
-            len(
-                question_keywords
-                & _sentence_keywords(line)
-            ) >= 3
-            and any(
-                str(claim.get("unit") or "").lower()
-                in asked_units
-                for claim in _claim_numbers(line)
-            )
-        )
-    ][:max(1, max_lines)])
+    fallback_text = _verbatim_fallback_text(
+        verbatim_fallback_lines
+    )
     if fallback_text and not _is_skeleton_answer(
         fallback_text
     ):

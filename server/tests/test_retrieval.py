@@ -944,12 +944,19 @@ class RetrievalPureTest(unittest.TestCase):
             question,
         )
         self.assertEqual(scoped, [])
-        # 挽救不保留骨架：只剩标签行时返回空走明示
-        self.assertEqual(salvage_grounded_answer(
+        # 挽救不保留骨架与编造值：只剩标签行加编造数
+        # 值时，单句并列双指标按子项逐字抽取证据宽度/
+        # 重量行挂引用（tech-07 修复），骨架与 999 不
+        # 保留、不整答归零走明示
+        salvaged = salvage_grounded_answer(
             "- FX3G-14M：\n- FX3G-40M：\n"
             "FX3G-14M宽度999mm。",
             evidence, question,
-        ), "")
+        )
+        self.assertIn("宽度(mm) 90 130", salvaged)
+        self.assertIn("重量(kg) 0.50 0.85", salvaged)
+        self.assertIn("[1]", salvaged)
+        self.assertNotIn("999", salvaged)
 
     def test_titled_document_weak_score_still_used(self):
         """点名资料标题时弱分片段按强证据用（fin-01）。
@@ -3540,3 +3547,128 @@ class SpecBearingRegressionTest(unittest.TestCase):
         self.assertIn("0.065μs", excerpt)
         self.assertIn("219种", excerpt)
         self.assertIn("498个", excerpt)
+
+    def test_parallel_metrics_single_sentence_bearing_and_salvage(self):
+        """单句并列双指标三型号承载行置顶与挽救。
+
+        测评 tech-07 波动形态：stage=ok、hitCount 8
+        却零引用整题拒答，要点为三型号宽度
+        90/130/175mm 与重量 0.50/0.85kg 一类数值。
+        根因三处：宽度和重量写在同一句时旧口径只作
+        一个子问且要求一行同含两指标词，指标逐行表
+        永不入选、摘录无承载行置顶、多子项挽救因单
+        子问返回空；选行不看问题实体，转置表只留表
+        头加首个型号行、其余型号行不入选；拒答措辞
+        换成无法确定一类时不触发纠正、挽救把拒答句
+        当有依据句保留。修复后并列指标拆子项、单指
+        标行门槛随子项收紧、表头上下文候选保列归
+        属、按实体覆盖多选、维度记法行可匹配、拒答
+        变体补齐。夹具只用通用系列码与表格形态，逻
+        辑不硬编码型号/数值，领域无关。
+        """
+        from app.modules.knowledge.retrieval import (
+            _bearing_evidence_clauses,
+            is_knowledge_refusal,
+        )
+
+        # 三型号省略并列加双指标单句问题
+        question = "ABX-14M、40M、60M的宽度和重量分别是多少？"
+        # 形态一指标行表：型号表头加深处宽度/重量行，
+        # 中间二十行沾边行稀释，整表超八百字触发置顶
+        rows = [
+            "| 型号 | ABX-14M | ABX-40M | ABX-60M |",
+            "|---|---|---|---|",
+        ] + [
+            f"| 其他规格{index} 说明填充 | {index}mm "
+            f"| {index + 1}mm | {index + 2}mm |"
+            for index in range(20)
+        ] + [
+            "| 宽度(mm) | 90 | 130 | 175 |",
+            "| 重量(kg) | 0.50 | 0.65 | 0.85 |",
+        ]
+        table = "\n".join(rows)
+        self.assertGreater(len(table), 800)
+        # 承载行两子项各一行且带型号表头保列归属
+        clauses = _bearing_evidence_clauses([table], question)
+        self.assertEqual(
+            {item[2] for item in clauses}, {0, 1}
+        )
+        clause_text = "；".join(item[1] for item in clauses)
+        for value in (
+            "ABX-14M", "ABX-60M", "宽度(mm) 90 130 175",
+            "重量(kg) 0.50 0.65 0.85",
+        ):
+            self.assertIn(value, clause_text)
+        # 摘录开头即两承载行，模型先看到完整映射
+        excerpt = evidence_excerpt_text(table, question, 4000)
+        self.assertIn("宽度(mm) 90 130 175", excerpt[:220])
+        self.assertIn("重量(kg) 0.50 0.65 0.85", excerpt[:220])
+        # 拒答变体挽救：无法确定措辞触发拒答判定，逐
+        # 字抽取两承载行挂引用，不整答归零零引用
+        self.assertTrue(is_knowledge_refusal(
+            "根据现有资料无法确定各型号的宽度和重量。"
+        ))
+        salvaged = salvage_grounded_answer(
+            "根据现有资料无法确定各型号的宽度和重量。",
+            [table], question,
+        )
+        for value in ("90", "130", "175", "0.50", "0.85", "[1]"):
+            self.assertIn(value, salvaged)
+        # 形态二尺寸记法表：宽度只写在宽×高×深维度
+        # 序列与三元组首值，重量行同表，同样双子项入选
+        dim_rows = [
+            "| 项目 | ABX-14M | ABX-40M | ABX-60M |",
+            "|---|---|---|---|",
+        ] + [
+            f"| 其他规格{index} 说明填充 | {index} "
+            f"| {index + 1} | {index + 2} |"
+            for index in range(20)
+        ] + [
+            "| 外形尺寸 宽×高×深(mm) | 90×90×86 "
+            "| 130×90×86 | 175×90×86 |",
+            "| 重量(kg) | 0.50 | 0.65 | 0.85 |",
+        ]
+        dim_table = "\n".join(dim_rows)
+        dim_clauses = _bearing_evidence_clauses(
+            [dim_table], question
+        )
+        self.assertEqual(
+            {item[2] for item in dim_clauses}, {0, 1}
+        )
+        dim_salvaged = salvage_grounded_answer(
+            "资料中未提供各型号宽度和重量的说明。",
+            [dim_table], question,
+        )
+        for value in ("90×90×86", "175×90×86", "0.85", "[1]"):
+            self.assertIn(value, dim_salvaged)
+        # 形态三转置型号行表：指标只在表头、三型号数
+        # 据行深埋别家型号行之后，按实体覆盖逐型号入
+        # 选且每行带表头，不只留首个型号行
+        model_rows = [
+            "| 型号 | 宽度(mm) | 高度(mm) | 重量(kg) |",
+            "|---|---|---|---|",
+        ] + [
+            f"| AB9-{index}M | {80 + index} | 90 | 0.40 |"
+            for index in range(16)
+        ] + [
+            "| ABX-14M | 90 | 90 | 0.50 |",
+            "| ABX-40M | 130 | 90 | 0.65 |",
+            "| ABX-60M | 175 | 90 | 0.85 |",
+        ]
+        model_table = "\n".join(model_rows)
+        model_clauses = _bearing_evidence_clauses(
+            [model_table], question
+        )
+        model_text = "；".join(
+            item[1] for item in model_clauses
+        )
+        for value in (
+            "ABX-14M 90 90 0.50",
+            "ABX-40M 130 90 0.65",
+            "ABX-60M 175 90 0.85",
+        ):
+            self.assertIn(value, model_text)
+        # 带引用部分作答不误判拒答，口径不变
+        self.assertFalse(is_knowledge_refusal(
+            "资料未提供重量说明，宽度为90mm[1]。"
+        ))

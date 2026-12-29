@@ -4298,6 +4298,15 @@ _KNOWLEDGE_REFUSAL_PATTERN = re.compile(
     r"未找到|没有找到|未查到|查不到|无足够依据|没有足够依据"
     r"|无法回答|不能回答|没有.{0,10}相关内容|与.{0,10}无关"
     r"|没有详细说明|未提及|没有提及|未说明|没有说明"
+    # 无法确定一类同义拒答：小模型对同一强证据的拒答
+    # 措辞随机波动，旧表只认未找到/未提及一类，换成
+    # 无法确定/未提供即不触发纠正重生成、逐句挽救又
+    # 把无数值声明的拒答句当有依据句保留，整题零引
+    # 用拒答（测评 tech-07 stage=ok、hitCount 8 波动
+    # 拒答）。仍只看开头且带引用部分作答不算拒答，
+    # 只认拒答措辞形态不判断主题，领域无关
+    r"|无法确定|不能确定|无法确认|不能确认"
+    r"|未提供|没有提供|未给出|没有给出"
     r"|不知道这个问题的企业资料结论"
 )
 
@@ -7425,10 +7434,12 @@ def _bearing_evidence_clauses(
     """按子问抽取证据中逐字承载行，领域无关。
 
     入参：texts 证据原文列表、query 问题。返回值：
-    (片段下标, 承载行文, 子问下标) 列表，每子问至多
-    一行、按子问顺序。机制：问题按问号/分号拆子问
-    （无内容词的尾随子问并入前一子问，如「多少种、
-    多少个」的个数子问），逐子问在证据行/句/相邻行
+    (片段下标, 承载行文, 子问下标) 列表，按子问顺序，
+    同一子问可多行覆盖不同问题实体。机制：问题按问
+    号/分号拆子问（无内容词的尾随子问并入前一子问，
+    如「多少种、多少个」的个数子问），单句内并列指
+    标再按和/与/及/顿号拆子项，逐子问在证据行/句/
+    相邻行对与表头上下文行中
     对中找内容词与数值同行共现的承载行，所问单位
     （多少种/多少个一类）命中加权、短行密度优先，
     只复述指标词的泛称行与只带无关数值的样板行不
@@ -7450,17 +7461,43 @@ def _bearing_evidence_clauses(
     ]
     if not segments:
         return []
+    # 问题实体压紧串表：完整型号与省略展开型号，供承
+    # 载行实体覆盖判定（见下方选行）。旧口径选行完全
+    # 不看问题实体：多型号并列问时别家型号行、表头加
+    # 首个数据行都可能被选作承载行置顶/挽救，真正所
+    # 问型号行反被埋没，模型看不到列归属整题拒答
+    question_entities = [
+        compact
+        for compact, _series, _raw in _literal_query_parts(
+            query or ""
+        )[0]
+        if len(compact) >= 3
+    ]
+
+    def _segment_terms(
+        # 问题分段原文，整段或并列子项片段
+        part: str,
+    ) -> set[str]:
+        """抽分段内容词集。入参分段，出参内容词集。
+
+        内容词剔问法泛词与系列一类不区分行归属的词，
+        与整段口径一致；并列子项片段只含单个指标词时
+        返回单元素集，供单指标行门槛判定。
+        """
+        # 本段内容词元表，强实体已遮蔽不重复计权
+        _part_entities, part_terms, _part_numeric = (
+            _literal_query_parts(part)
+        )
+        return {
+            term for term in part_terms
+            if len(term) >= 2 and term not in _SPEC_ASK_TERMS
+        }
+
     # 子问表：(内容词集, 所问单位类集)，内容词剔问法
     # 泛词与系列一类不区分行归属的词
     sub_questions: list[tuple[set[str], frozenset]] = []
     for segment in segments:
-        _entities, content_terms, _numeric = (
-            _literal_query_parts(segment)
-        )
-        terms = {
-            term for term in content_terms
-            if len(term) >= 2 and term not in _SPEC_ASK_TERMS
-        }
+        terms = _segment_terms(segment)
         asked_units = _asked_unit_classes(segment)
         if not terms and sub_questions:
             # 无内容词尾随子问：所问单位并入前一子问，
@@ -7470,7 +7507,34 @@ def _bearing_evidence_clauses(
                 prev_terms, prev_units | asked_units,
             )
             continue
-        if terms:
+        if not terms:
+            continue
+        # 单句并列指标拆子项：宽度和重量、温度与压力
+        # 一类并列问法写在同一句时，旧口径整句只作一
+        # 个子问且要求一行同时命中两指标词，指标逐行
+        # 呈现的规格表（宽度行、重量行各一行）永不入
+        # 选，摘录无承载行置顶、多子项挽救又因只有一个
+        # 子问直接返回空，stage=ok、hitCount 8 仍波动
+        # 整题拒答零引用（测评 tech-07 三型号宽度重量）。
+        # 按并列连接词拆分后至少两段各有内容词才拆：
+        # 型号并列段无内容词自动落选，多少种/多少个一
+        # 类无指标词段同样不拆、原口径不变。只认并列
+        # 问法形态，不硬编码指标名，换领域同法适用
+        parallel_parts = [
+            part.strip()
+            for part in re.split(r"以及|和|与|及|、", segment)
+            if part.strip()
+        ]
+        parallel_subs = [
+            (_segment_terms(part), _asked_unit_classes(part))
+            for part in parallel_parts
+        ]
+        parallel_subs = [
+            item for item in parallel_subs if item[0]
+        ]
+        if len(parallel_subs) >= 2:
+            sub_questions.extend(parallel_subs)
+        else:
             sub_questions.append((terms, asked_units))
     if not sub_questions:
         return []
@@ -7515,39 +7579,108 @@ def _bearing_evidence_clauses(
                 )
             else:
                 clean_lines.append(cleaned)
-        # 候选收集：单行加相邻短行对，去重保序
+        # 表头上下文行：含至少两个问题实体（型号列名
+        # 行）或覆盖至少两个子问内容词（指标列名行）
+        # 的首个短行。转置规格表指标只在表头、数据行
+        # 只有型号与裸数值，深处数据行与表头不相邻，
+        # 旧口径相邻行对只拼到表头加首个数据行，其余
+        # 所问型号行永不入选；指标行表同理，型号表头
+        # 与深处指标行不相邻时承载行无列归属。表头加
+        # 逐数据行作候选，列义与数值同行呈现。只认实
+        # 体/内容词覆盖形态，不硬编码表头名，领域无关
+        header_line = ""
+        for line in clean_lines[:80]:
+            if len(line) > 120:
+                continue
+            compact_line = _compact_entity(line)
+            entity_count = sum(
+                1 for compact in question_entities
+                if compact in compact_line
+            )
+            covered_subs = sum(
+                1 for sub_terms, _units in sub_questions
+                if any(
+                    term in line.lower() for term in sub_terms
+                )
+            )
+            if entity_count >= 2 or covered_subs >= 2:
+                header_line = line
+                break
+        # 候选收集：单行、相邻短行对与表头上下文行，
+        # 去重保序；表头候选封顶八十行防长表计算失控
         seen_clauses: set[str] = set()
         clause_texts = list(clean_lines) + [
             clean_lines[index] + " " + clean_lines[index + 1]
             for index in range(len(clean_lines) - 1)
             if len(clean_lines[index]) <= 80
             and len(clean_lines[index + 1]) <= 80
-        ]
+        ] + (
+            [
+                header_line + " " + line
+                for line in clean_lines[:80]
+                if line != header_line and len(line) <= 120
+            ]
+            if header_line else []
+        )
         for clause in clause_texts:
             if clause and clause not in seen_clauses:
                 seen_clauses.add(clause)
                 candidates.append((text_index, clause))
-    # 逐子问选最佳承载行：内容词加权覆盖、所问单位
-    # 命中、数值形态共同计分，短行密度作 tie-break
+    # 逐子问选承载行：内容词加权覆盖、所问单位命中、
+    # 问题实体覆盖与数值形态共同计分，短行密度作
+    # tie-break；同一子问按实体覆盖贪心多选，所问多
+    # 型号各一行时逐型号行都入选、不只留首个型号行
     selected: list[tuple[int, str, int]] = []
     selected_clauses: set[str] = set()
     for sub_index, (terms, asked_units) in enumerate(
         sub_questions
     ):
-        # 本子问最佳候选：(分数, 片段下标, 行文)
-        best: tuple[float, int, str] | None = None
+        # 本子问内容词总权重与入选门槛：并列拆出的单
+        # 指标子项只有一个二字指标词，指标行命中该词
+        # 加数值即实质承载，门槛随子项总权重收至一分；
+        # 多词子项仍须两分，泛称行只沾一个短词不冒充
+        terms_weight = sum(
+            2.0 if len(term) >= 3 else 1.0 for term in terms
+        )
+        required_weight = min(2.0, terms_weight)
+        # 本子问候选表：(分数, 片段下标, 行文, 实体集)
+        scored: list[tuple[float, int, str, frozenset]] = []
         for text_index, clause in candidates:
             lowered = clause.lower()
-            # 内容词覆盖权重：长词更专、权重更高，至少
-            # 一个长词或两个短词才算实质命中指标
+            # 内容词覆盖权重：长词更专、权重更高，达到
+            # 本子问门槛才算实质命中指标（见上）
+            # 维度记法匹配：外形尺寸行常只写宽×高×深
+            # 一类单字维度序列、不写宽度全称，旧口径宽
+            # 度子项在该行零命中，承载行不置顶不挽救、
+            # 模型面对尺寸三元组不敢拆宽度整题拒答。
+            # 二字维度词（以度结尾）首字出现在乘号分
+            # 隔的维度序列中即算命中该指标；只认维度记
+            # 法形态，不硬编码具体指标表，领域无关
             matched = [
-                term for term in terms if term in lowered
+                term for term in terms
+                if term in lowered or (
+                    len(term) == 2 and term[1] == "度"
+                    and re.search(
+                        # 中文单字维度或英文维度字母（宽
+                        # W/高 H/深 D/长 L/厚 T 通用记法）
+                        # 出现在乘号分隔序列中
+                        r"(?:"
+                        + re.escape(term[0])
+                        + r"|"
+                        + {
+                            "宽": "w", "高": "h", "深": "d",
+                            "长": "l", "厚": "t",
+                        }.get(term[0], term[0])
+                        + r")\s*[×xX*]",
+                        lowered,
+                    )
+                )
             ]
             term_weight = sum(
                 2.0 if len(term) >= 3 else 1.0
                 for term in matched
             )
-            if term_weight < 2.0:
+            if term_weight < required_weight:
                 continue
             # 数值形态：带单位/计数数值 token 或裸小数，
             # 无数值行只是复述指标词的泛称行不入选
@@ -7562,43 +7695,87 @@ def _bearing_evidence_clauses(
                 str(token.get("unit_class") or "")
                 for token in tokens
             } & set(asked_units))
+            # 本行命中的问题实体集：压紧串包含判定与
+            # 校验作用域同口径，省略展开型号同样命中
+            compact_clause = _compact_entity(clause)
+            entity_hits = frozenset(
+                compact for compact in question_entities
+                if compact in compact_clause
+            )
             # 行分：覆盖权重封顶防 n 元组刷分，所问单
-            # 位每类加三分，长度惩罚认短行密度（规格行
-            # 短而密、样板行长而泛）
+            # 位每类加三分，问题实体每个加一点五分（所
+            # 问型号行优先于别家同指标行，表头上下文行
+            # 含全部型号列名分最高保列归属），长度惩罚
+            # 认短行密度（规格行短而密、样板行长而泛）
             score = (
                 min(6.0, term_weight)
                 + 3.0 * asked_hits
+                + 1.5 * min(4, len(entity_hits))
                 - min(2.0, len(clause) / 160.0)
             )
-            if best is None or score > best[0]:
-                best = (score, text_index, clause)
-        if best is None:
+            scored.append(
+                (score, text_index, clause, entity_hits)
+            )
+        if not scored:
             continue
-        _score, text_index, clause = best
-        # 超长行截取数值附近窗口保承载核心，指标词不
-        # 在窗口内时以最长命中词作行首标签保归属可读
-        if len(clause) > 260:
-            numeric_at = re.search(r"\d", clause)
-            start = max(
-                0,
-                (numeric_at.start() if numeric_at else 0)
-                - 80,
+        # 实体覆盖贪心多选：先选最高分行，再逐轮选带
+        # 来新问题实体覆盖的最高分行，至多覆盖全部实
+        # 体且封顶六行。旧口径每子问只选一行：转置表
+        # 三型号各一行时只留一行、其余型号数值不进摘
+        # 录置顶与挽救，模型只看到一个型号不敢整题作
+        # 答；指标行表一行含全部型号列名时首选即覆盖
+        # 全部实体、不多选。无实体问题只选最高分一行，
+        # 原口径不变。只认实体覆盖形态，领域无关
+        scored.sort(key=lambda item: -item[0])
+        picked: list[tuple[float, int, str, frozenset]] = [
+            scored[0]
+        ]
+        covered_entities = set(scored[0][3])
+        while (
+            question_entities
+            and len(picked) < 6
+            and len(covered_entities) < len(question_entities)
+        ):
+            # 下一覆盖行：带来新实体且分数最高者
+            next_pick = next(
+                (
+                    item for item in scored
+                    if item not in picked
+                    and item[3] - covered_entities
+                ),
+                None,
             )
-            window = clause[start:start + 260]
-            longest_term = max(
-                (term for term in terms if term in clause),
-                key=len, default="",
-            )
-            clause = (
-                window if longest_term in window
-                else f"{longest_term} {window}"
-            )
-        # 同一行同时承载多个子问时逐子问登记：摘要句
-        # 一行写全速度与种数个数是常态，只登记一次会
-        # 让多子问覆盖计数不足、挽救误判单子项返回空；
-        # 呈现层（摘录置顶/挽救组装）按行文去重不重复
-        selected_clauses.add(clause)
-        selected.append((text_index, clause, sub_index))
+            if next_pick is None:
+                break
+            picked.append(next_pick)
+            covered_entities.update(next_pick[3])
+        for _score, text_index, clause, _hits in picked:
+            # 超长行截取数值附近窗口保承载核心，指标
+            # 词不在窗口内时以最长命中词作行首标签保
+            # 归属可读
+            if len(clause) > 260:
+                numeric_at = re.search(r"\d", clause)
+                start = max(
+                    0,
+                    (numeric_at.start() if numeric_at else 0)
+                    - 80,
+                )
+                window = clause[start:start + 260]
+                longest_term = max(
+                    (term for term in terms if term in clause),
+                    key=len, default="",
+                )
+                clause = (
+                    window if longest_term in window
+                    else f"{longest_term} {window}"
+                )
+            # 同一行同时承载多个子问时逐子问登记：摘要
+            # 句一行写全速度与种数个数是常态，只登记一
+            # 次会让多子问覆盖计数不足、挽救误判单子项
+            # 返回空；呈现层（摘录置顶/挽救组装）按行
+            # 文去重不重复
+            selected_clauses.add(clause)
+            selected.append((text_index, clause, sub_index))
     return selected
 
 

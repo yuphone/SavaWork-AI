@@ -83,6 +83,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [问答测评方法](docs/serve/eval-method.md) | 60 题来源分布、通过判定、问题分析与环节定位、各环节解决办法，对应代码文件方法名与行号 |
 | [问答测评指标](docs/serve/eval-metrics.md) | 指标脚本口径与基线实测：检索/生成/端到端/延迟可算指标、代理指标标注、不能计算的指标与所缺数据 |
 | [批量删除测评会话执行说明](docs/serve/run-clean-eval.md) | 按标题/首问匹配题集批量删测评会话，先 --dry-run 看清单、输入 DELETE 确认，凭据走环境变量 |
+| [Excel 图表视觉优化执行说明](docs/serve/run-excel-chart-visual.md) | 039 升级 Excel 技能到 1.1.9：大画布 220 DPI、大字体、数值标注、中文标题轴名、高对比配色与网格，部署与桌面验证 |
 
 ## 目录结构
 

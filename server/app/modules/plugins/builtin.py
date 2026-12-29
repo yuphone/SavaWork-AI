@@ -288,35 +288,172 @@ if categories and values:
             break
         except Exception:
             continue
-    plt.figure(figsize=(10, 6))
+    # 带字号的中文字体：FontProperties 默认 10 号会覆盖
+    # fontsize 参数，必须把字号写进字体对象本身
+    def _fp(_size):
+        # 入参 _size 字号，出参对应字号的中文字体对象
+        if _font is None:
+            return None
+        from matplotlib.font_manager import FontProperties as _FP
+        return _FP(fname=_font.get_file(), size=_size)
+    # 视觉规格（2026-12-30 用户反馈图表太小看不清）：
+    # 大画布 14x8 英寸、220 DPI，聊天区缩放后仍清晰；
+    # 标题 22、轴名 16、刻度 14、数值标注 13 加粗，
+    # 高对比配色、浅色网格、去上右边框。
+    # 配色表：橙蓝绿红紫棕粉灰青黄，循环取用
+    _colors = ["#E86A17", "#2563EB", "#16A34A", "#DC2626",
+               "#7C3AED", "#92400E", "#DB2777", "#475569",
+               "#0891B2", "#CA8A04"]
+    # 数值格式化：千分位整数，小数保留两位去尾零
+    def _fmt(_v):
+        # 入参 _v 数值，出参带千分位的标注文本
+        if abs(_v) >= 100 or float(_v).is_integer():
+            return f"{_v:,.0f}"
+        return f"{_v:,.2f}".rstrip("0").rstrip(".")
+    # 轴名：优先用入参列名（中文），缺省中文兜底
+    _x_label = str(params.get("categoryColumn") or "分类")
+    _y_label = str(params.get("valueColumn") or "数值")
+    _title = str(params.get("title") or "数据图表")
+    # 全局字号：刻度与图例大字体
+    plt.rcParams.update({"font.size": 14, "axes.titlesize": 22,
+                         "axes.labelsize": 16, "xtick.labelsize": 14,
+                         "ytick.labelsize": 14, "legend.fontsize": 14})
+    # 饼图/雷达用近方形画布，其余宽幅
+    _figsize = (12, 9) if chart_type in ("pie", "radar") else (14, 8)
+    fig, ax = plt.subplots(figsize=_figsize)
+    fig.patch.set_facecolor("white")
     if second_values and len(second_values) == len(values):
-        fig, ax1 = plt.subplots(figsize=(10, 6))
-        ax1.bar(categories, values)
-        ax2 = ax1.twinx()
-        ax2.plot(categories, second_values, color="orange", marker="o")
+        # 双轴：柱状主指标 + 折线次指标，各带轴名与标注
+        _bars = ax.bar(categories, values, color=_colors[0],
+                       edgecolor="white", linewidth=1.2, label=_y_label)
+        ax.bar_label(_bars, labels=[_fmt(v) for v in values],
+                     fontsize=13, fontweight="bold", padding=4,
+                     fontproperties=_fp(16))
+        ax2 = ax.twinx()
+        _second_label = str(params.get("secondValueColumn") or "次指标")
+        ax2.plot(categories, second_values, color=_colors[1],
+                 linewidth=3.5, marker="o", markersize=10,
+                 markerfacecolor="white", markeredgewidth=2.5,
+                 label=_second_label)
+        for _x, _v in zip(categories, second_values):
+            ax2.annotate(_fmt(_v), (_x, _v), textcoords="offset points",
+                         xytext=(0, 10), ha="center", fontsize=13,
+                         fontweight="bold", color=_colors[1],
+                         fontproperties=_fp(16))
+        ax.set_ylabel(_y_label, fontproperties=_fp(16))
+        ax2.set_ylabel(_second_label, fontproperties=_fp(16))
+        ax2.tick_params(labelsize=14)
+        # 合并双轴图例放左上
+        _h1, _l1 = ax.get_legend_handles_labels()
+        _h2, _l2 = ax2.get_legend_handles_labels()
+        ax.legend(_h1 + _h2, _l1 + _l2, loc="upper left",
+                  prop=_fp(14), framealpha=0.95)
     elif chart_type == "line":
-        plt.plot(categories, values, marker="o")
+        # 折线：粗线大标记，每点标数值
+        ax.plot(categories, values, color=_colors[0], linewidth=3.5,
+                marker="o", markersize=11, markerfacecolor="white",
+                markeredgewidth=3)
+        ax.fill_between(range(len(values)), values, alpha=0.12,
+                        color=_colors[0])
+        for _x, _v in zip(categories, values):
+            ax.annotate(_fmt(_v), (_x, _v), textcoords="offset points",
+                        xytext=(0, 12), ha="center", fontsize=13,
+                        fontweight="bold", fontproperties=_fp(16))
+        ax.set_xlabel(_x_label, fontproperties=_fp(16))
+        ax.set_ylabel(_y_label, fontproperties=_fp(16))
     elif chart_type in ("hbar", "horizontal_bar"):
-        plt.barh(categories, values)
+        # 横条：每类一色，条端标数值，最大值在上
+        _bars = ax.barh(categories, values,
+                        color=[_colors[i % len(_colors)]
+                               for i in range(len(values))],
+                        edgecolor="white", linewidth=1.2)
+        ax.bar_label(_bars, labels=[_fmt(v) for v in values],
+                     fontsize=13, fontweight="bold", padding=6,
+                     fontproperties=_fp(16))
+        ax.invert_yaxis()
+        ax.set_xlabel(_y_label, fontproperties=_fp(16))
+        ax.set_ylabel(_x_label, fontproperties=_fp(16))
     elif chart_type == "pie":
-        plt.pie(values, labels=categories, autopct="%1.1f%%", textprops={"fontproperties": _font})
+        # 饼图：大字标签与百分比，白边分隔
+        _wedges, _texts, _auto = ax.pie(
+            values, labels=categories, autopct="%1.1f%%",
+            startangle=90, counterclock=False,
+            colors=[_colors[i % len(_colors)] for i in range(len(values))],
+            wedgeprops={"edgecolor": "white", "linewidth": 2.5},
+            textprops={"fontproperties": _fp(15)})
+        for _t in _auto:
+            _t.set_fontsize(15)
+            _t.set_fontweight("bold")
+            _t.set_color("white")
+        ax.axis("equal")
     elif chart_type == "radar":
+        # 雷达：关普通轴重建极坐标轴，粗线大字
         import math
-        angles = [i * 2 * math.pi / len(categories) for i in range(len(categories))]
-        ax = plt.subplot(111, polar=True)
-        ax.plot(angles + angles[:1], values + values[:1], marker="o")
-        ax.fill(angles + angles[:1], values + values[:1], alpha=0.25)
+        fig.delaxes(ax)
+        ax = fig.add_subplot(111, polar=True)
+        angles = [i * 2 * math.pi / len(categories)
+                  for i in range(len(categories))]
+        ax.plot(angles + angles[:1], values + values[:1],
+                color=_colors[0], linewidth=3.5, marker="o",
+                markersize=9)
+        ax.fill(angles + angles[:1], values + values[:1],
+                color=_colors[0], alpha=0.22)
         ax.set_xticks(angles)
-        ax.set_xticklabels(categories, fontproperties=_font)
+        ax.set_xticklabels(categories, fontproperties=_fp(16), fontsize=15)
+        ax.tick_params(labelsize=13)
+        ax.grid(color="#94A3B8", alpha=0.45, linewidth=1)
     else:
-        plt.bar(categories, values)
-    plt.title(str(params.get("title") or "数据图表"), fontproperties=_font)
-    if chart_type != "pie":
-        plt.xticks(rotation=30, ha="right", fontproperties=_font)
-    plt.yticks(fontproperties=_font)
+        # 柱状：每类一色，柱顶标数值
+        _bars = ax.bar(categories, values,
+                       color=[_colors[i % len(_colors)]
+                              for i in range(len(values))],
+                       edgecolor="white", linewidth=1.2, width=0.68)
+        ax.bar_label(_bars, labels=[_fmt(v) for v in values],
+                     fontsize=13, fontweight="bold", padding=4,
+                     fontproperties=_fp(16))
+        ax.set_xlabel(_x_label, fontproperties=_fp(16))
+        ax.set_ylabel(_y_label, fontproperties=_fp(16))
+    # 标题：大字加粗
+    ax.set_title(_title, fontproperties=_fp(16), fontsize=22,
+                 fontweight="bold", pad=18)
+    if chart_type not in ("pie", "radar"):
+        # 网格：横向浅虚线辅助读数，置于数据之下
+        ax.grid(axis="y" if chart_type not in ("hbar", "horizontal_bar")
+                else "x", color="#94A3B8", alpha=0.35,
+                linestyle="--", linewidth=1)
+        ax.set_axisbelow(True)
+        # 去上右边框，左下边框加深
+        for _side in ("top", "right"):
+            ax.spines[_side].set_visible(False)
+        for _side in ("left", "bottom"):
+            ax.spines[_side].set_color("#334155")
+            ax.spines[_side].set_linewidth(1.4)
+        # 纵轴刻度千分位，避免科学计数法小字
+        from matplotlib.ticker import FuncFormatter
+        ax.yaxis.set_major_formatter(
+            FuncFormatter(lambda v, pos: f"{v:,.0f}"))
+        # 分类刻度：中文大字，横条图不旋转
+        if chart_type in ("hbar", "horizontal_bar"):
+            ax.tick_params(axis="y", labelsize=14)
+            for _label in ax.get_yticklabels():
+                _label.set_fontproperties(_fp(14))
+            for _label in ax.get_xticklabels():
+                _label.set_fontproperties(_fp(14))
+        else:
+            plt.setp(ax.get_xticklabels(), rotation=25, ha="right",
+                     fontproperties=_fp(16), fontsize=14)
+            for _label in ax.get_yticklabels():
+                _label.set_fontproperties(_fp(14))
+        # 数值轴留白：标注不贴边
+        if chart_type in ("hbar", "horizontal_bar"):
+            ax.set_xlim(0, max(values) * 1.18 if max(values) > 0 else 1)
+        elif min(values) >= 0:
+            ax.set_ylim(0, max(values) * 1.18 if max(values) > 0 else 1)
     plt.tight_layout()
     chart_path = output_dir / "chart.png"
-    plt.savefig(chart_path, dpi=150)
+    # 高 DPI 保存：220，紧边距白底
+    plt.savefig(chart_path, dpi=220, bbox_inches="tight",
+                facecolor="white")
     plt.close()
 # 汇总结果
 summary = {
@@ -382,7 +519,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.1.8",
+        "skillVersion": "1.1.9",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

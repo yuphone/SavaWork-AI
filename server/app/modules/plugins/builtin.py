@@ -226,7 +226,7 @@ if category_column and value_column:
         if category is not None and str(category).strip() not in ("合计", "总计") and value is not None:
             categories.append(str(category))
             _second_col = headers.get(str(params.get("secondValueColumn") or ""))
-            if _second_col is None and "转化率" in str(params.get("title") or ""):
+            if _second_col is None and str(params.get("valueColumn") or "") in ("访客数",) and "转化率" in headers:
                 _second_col = headers.get("转化率")
             if _second_col:
                 _sv = _cell_number(sheet.cell(row=row, column=_second_col), values_book[sheet.title])
@@ -343,7 +343,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.1.3",
+        "skillVersion": "1.1.4",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -364,7 +364,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.1.3",
+        "skillVersion": "1.1.4",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

@@ -190,6 +190,57 @@ EXCERPT_MAX_SCORED_ROWS = 12
 # ok 后进上下文的条数与优先序。枚举问法需多条目不
 # 聚焦，无承载确证时原口径不变
 BEARING_FOCUS_MAX_HITS = 8
+# 混合枚举聚焦最终证据上限：问题同时含枚举子问与
+# 数值子问（如「支持哪些传输速度？最多连接多少
+# 站？」）时聚焦上限放宽到十条。旧口径只要出现
+# 「哪些」就整题不聚焦、不摘录聚焦，数值子问的承
+# 载行与十余条未聚焦证据（每条摘录可达四千字）一
+# 起进上下文被稀释，模型整题拒答零引用（测评
+# tech-14 stage=ok、hitCount 18、neighborCount 6
+# 仍拒答）；纯枚举问法清单条目多，仍不聚焦保条目
+# 完整。十条比纯数值八条多留两条给清单条目段，
+# 承载段居首与摘录聚焦共同防稀释。只认问法形态，
+# 不看资料主题，换领域同法适用
+MIXED_ENUMERATION_FOCUS_MAX_HITS = 10
+# 枚举问法形态正则：清单型子问的确定性问法标记，
+# 只决定聚焦与摘录口径，不判断资料主题与相关性
+_ENUMERATION_ASK_PATTERN = re.compile(
+    r"有哪些|哪些|列出|列举|包括什么|有什么"
+)
+# 数值问法形态正则：数量/规格型子问的确定性问法
+# 标记，与枚举标记组合判定纯枚举还是混合问法；
+# 只认通用问法词，不含领域主题词
+_NUMERIC_ASK_PATTERN = re.compile(
+    r"多少|几|多大|多长|多高|多重|多快|多久|何时"
+    r"|最多|最少|最大|最小|上限|下限|范围|编号"
+    r"|分别|规格|参数|是什么"
+)
+
+
+def _enumeration_ask_kind(
+    # 用户问题原文，问法形态判定用
+    query: str,
+) -> str:
+    """判定枚举问法种类：纯枚举、混合枚举或非枚举。
+
+    入参：query 问题原文。返回值："pure" 纯枚举（只有
+    清单子问）、"mixed" 混合枚举（清单子问与数值子
+    问并存）、"" 非枚举。旧口径见「哪些」即整题按
+    纯枚举处理：最终证据不聚焦、表格摘录不聚焦，
+    混合问题中数值子问的承载行被十余条样板证据稀
+    释整题拒答（测评 tech-14 hitCount 18 零引用）。
+    纯枚举仍不聚焦保清单完整；混合枚举聚焦但上限
+    放宽（见 MIXED_ENUMERATION_FOCUS_MAX_HITS），
+    摘录行数上限仍按枚举放宽保条目。问法形态是确
+    定性状态，不做主题语义分类，领域无关。
+    """
+    # 枚举标记命中与否：无标记即非枚举，原口径不变
+    if not _ENUMERATION_ASK_PATTERN.search(query or ""):
+        return ""
+    # 同时含数值子问标记即混合枚举，否则纯枚举
+    if _NUMERIC_ASK_PATTERN.search(query or ""):
+        return "mixed"
+    return "pure"
 # 承载聚焦中承载段本身上限：多子项/多实体各子项承
 # 载段都保留，至多六条，剩余名额给同资料支持/邻居
 # 补表头与标签行，不让承载段把上下文补齐名额占满
@@ -4104,27 +4155,46 @@ async def correct_knowledge_refusal(
     # 接依赖模型调用层
     regenerate: Callable[[str], Awaitable[str]],
 ) -> tuple[str, bool, bool]:
-    """强证据下模型拒答时纠正重生成一次，仍拒答才明示。
+    """强证据下模型拒答时纠正重生成，仍拒答才明示。
 
     入参：content 首答、evidence_level 证据等级、hit_count
     命中条数、regenerate 重生成回调。返回值：(最终正文,
     是否纠正成功, 是否仍拒答)。weak/none 不触发重生成，
-    原样返回保留未找到明示；strong 拒答重生成一次，重答
-    不再拒答才采用，仍拒答或重答为空则返回已检索到依据
-    但生成失败的明示，绝不回落未找到文案。回调抛异常由
-    调用方捕获并按仍拒答明示处理。
+    原样返回保留未找到明示；strong 拒答最多纠正重生成
+    两次，重答不再拒答才采用，两次仍拒答或重答为空则
+    返回已检索到依据但生成失败的明示，绝不回落未找到
+    文案。旧口径只重生成一次：小模型对同一证据的拒答
+    带有随机性，一次纠正仍拒答即整题零引用（测评
+    tech-01/02 stage=ok、hitCount 8 仍整题拒答）；
+    第二次回调入参为上一次拒答正文，调用方可在纠正
+    指令中据此加强约束。两次上限防拒答问题无限重试
+    拖长响应，回调抛异常由调用方捕获并按仍拒答明示
+    处理（不得回落首答拒答文案，见下方明示口径）。
     """
     # 不矛盾直接原样返回，不产生额外模型调用
     if not knowledge_refusal_correction_needed(
         evidence_level, hit_count, content
     ):
         return content, False, False
-    # 带证据纠正重生成一次（回调内组装纠正指令）
-    retry_text = (await regenerate(content) or "").strip()
-    # 重答已基于证据作答才采用
-    if retry_text and not is_knowledge_refusal(retry_text):
-        return retry_text, True, False
-    # 仍拒答：明示已检索到依据但生成失败，不谎称未找到
+    # 上一次拒答正文：首轮为首答，次轮为首轮重答，
+    # 供调用方组装逐轮加强的纠正指令
+    last_refusal = content
+    # 最多两轮纠正重生成，任一轮基于证据作答即采用
+    for _attempt in range(2):
+        # 带证据纠正重生成（回调内组装纠正指令）
+        retry_text = (
+            await regenerate(last_refusal) or ""
+        ).strip()
+        # 重答已基于证据作答才采用，不再继续重试
+        if retry_text and not is_knowledge_refusal(retry_text):
+            return retry_text, True, False
+        # 仍拒答或为空：记下本轮正文供下一轮纠正，
+        # 空正文时保留上一轮拒答原文作纠正依据
+        if retry_text:
+            last_refusal = retry_text
+    # 两轮仍拒答：明示已检索到依据但生成失败，不谎
+    # 称未找到，更不回落首答的未找到文案误导用户以
+    # 为资料不存在
     return STRONG_EVIDENCE_GENERATION_FAILED_ANSWER, False, True
 
 
@@ -6833,7 +6903,12 @@ def rerank_document_text(
             # tech-01/13 均为多子项数值题）；覆盖优先保
             # 证各子项行先各入选一行，重复行随后补位。
             # 只认关键词覆盖形态，领域无关
-            ordered_rows: list[tuple[float, int, str]] = []
+            # 有序行表保留命中关键词集：入选阶段据此判
+            # 定本行是否带来新增子项覆盖（见下方行分
+            # 下限豁免），只留行分与行文会丢覆盖信息
+            ordered_rows: list[
+                tuple[float, int, str, frozenset]
+            ] = []
             # 已覆盖关键词集合，逐轮贪心更新
             covered_keywords: set[str] = set()
             # 待选行表，选一行移一行直至排完
@@ -6850,16 +6925,40 @@ def rerank_document_text(
                 )
                 pending_rows.remove(best_row)
                 covered_keywords.update(best_row[3])
-                ordered_rows.append(best_row[:3])
-            for row_score, row_index, row in ordered_rows:
+                ordered_rows.append(best_row)
+            # 已入选行覆盖的关键词集合：行分下限豁免
+            # 判定用，与上方排序阶段的覆盖集合分开计
+            chosen_keywords: set[str] = set()
+            for (
+                row_score, row_index, row, row_keywords
+            ) in ordered_rows:
                 if remaining <= 80:
                     break
                 if row_index in header_indexes:
                     continue
-                if row_score < row_score_floor:
+                # 行分下限只挡冗余低分行：带来新增关键
+                # 词覆盖的行是另一子项的承载行（如第一
+                # 子项行关键词密集行分极高、第二子项行
+                # 只写二字指标名加计数数值行分偏低），
+                # 旧口径一律按最高行分比例过滤，第二子
+                # 项行被下限砍掉、模型只看到一半结论整
+                # 题拒答。新增覆盖行豁免下限先入选，覆
+                # 盖不再增长的低分沾边行仍被下限挡住，
+                # 摘录聚焦口径不变。只认覆盖形态，领域
+                # 无关，换医学/法律表格同法适用
+                adds_coverage = bool(
+                    row_keywords - chosen_keywords
+                )
+                if (
+                    row_score < row_score_floor
+                    and not adds_coverage
+                ):
                     continue
                 if len(chosen) >= max_scored_rows:
                     break
+                # 本行入选即登记其关键词覆盖，后续同子
+                # 项低分行不再凭新增覆盖豁免行分下限
+                chosen_keywords.update(row_keywords)
                 if len(row) <= remaining:
                     chosen.append((row_index, row))
                     remaining -= len(row) + 4
@@ -7072,16 +7171,18 @@ def evidence_excerpt_text(
     if not text:
         return ""
     # 承载型问法判定：数值/编号/规格类问题才聚焦，
-    # 枚举问法清单条目多不聚焦保条目完整。问法形态
-    # 是确定性状态，不判断资料主题，领域无关
-    bearing_ask = bool(re.search(
-        r"多少|几|多大|多长|多高|多重|多快|多久|何时"
-        r"|上限|下限|范围|编号|分别|规格|参数|是什么",
-        query or "",
-    )) and not re.search(
-        r"有哪些|哪些|列出|列举|包括什么|有什么",
-        query or "",
-    )
+    # 纯枚举问法清单条目多不聚焦保条目完整。混合枚
+    # 举（含数值子问，如「支持哪些传输速度？最多连
+    # 接多少站？」）同样聚焦：旧口径见「哪些」整题
+    # 不聚焦，每条证据整表四千字进上下文、十余条叠
+    # 加稀释承载行整题拒答（测评 tech-14 hitCount
+    # 18 零引用）；聚焦摘录行数上限仍按枚举放宽两
+    # 倍（见 rerank_document_text），清单条目不因
+    # 聚焦被砍。问法形态是确定性状态，不判断资料主
+    # 题，领域无关
+    bearing_ask = bool(
+        _NUMERIC_ASK_PATTERN.search(query or "")
+    ) and _enumeration_ask_kind(query) != "pure"
     # 表格聚焦判定：承载型问法且表格行数达到密集整
     # 表下限即聚焦摘行，不再只认整表超过精排摘录预
     # 算。旧口径八至三十行的短密表（整表一千字上下）
@@ -7430,30 +7531,34 @@ def _focus_bearing_hits(
 
     入参：hits 最终证据、query 问题。返回值：聚焦后
     证据列表，承载段居首（引用编号与呈现一致）。
-    机制：问题非枚举问法且命中中存在规格承载确证段
-    （内容词与带单位数值/编号端点共现且归属确证，见
-    _spec_bearing_details）时，最终证据收敛到
-    BEARING_FOCUS_MAX_HITS 条：先按问题内容词覆盖贪
-    心选承载段（多子项/多实体各子项承载段先各入选一
-    条，同子项重复承载段不占名额，至多
-    BEARING_FOCUS_MAX_BEARING 条），其次同资料支持
-    片段与邻居（补表头/标签行），再剩余承载段，最后
-    其他资料命中补位；条数已在上限内同样按此序呈现，
-    承载段居首不被样板证据埋没。旧口径按原序保留前
-    六条承载段加同资料支持：同一子项的重复承载段与
-    同资料样板先填满八条，另一子项（或另一资料）的
-    承载段被裁掉，模型只看到一半结论不敢作答整题拒
-    答零引用（测评 tech-01/13 diagnostics stage=ok、
-    hitCount 已收敛八条仍拒答，均为多子项数值题）。
-    聚焦只决定已判 ok 后进上下文的条数与优先序，不
-    改变证据门槛、拒答与数字校验口径；枚举问法需多
-    条目不聚焦，无承载确证原样返回。覆盖词从问题自
-    动抽取，不硬编码型号/数值/主题，领域无关。
+    机制：问题非纯枚举问法且命中中存在规格承载确证
+    段（内容词与带单位数值/编号端点共现且归属确证，
+    见 _spec_bearing_details）时，最终证据收敛到
+    BEARING_FOCUS_MAX_HITS 条（混合枚举放宽到
+    MIXED_ENUMERATION_FOCUS_MAX_HITS 条）：先按问题
+    内容词覆盖贪心选承载段（多子项/多实体各子项承
+    载段先各入选一条，同子项重复承载段不占首选名
+    额，至多 BEARING_FOCUS_MAX_BEARING 条），其次
+    同资料邻居补齐（补表头/标签行），再剩余承载段，
+    再同资料非邻居支持，最后其他资料命中补位；条数
+    已在上限内同样按此序呈现，承载段居首不被样板证
+    据埋没。旧口径两处漏洞：其一见「哪些」整题不聚
+    焦，混合枚举数值子问承载行被十余条证据稀释
+    （测评 tech-14 hitCount 18 整题拒答）；其二同资
+    料非承载支持段排在剩余承载段之前，首选承载段全
+    文已覆盖全部问题词时另一子项承载段因无新增覆盖
+    落入剩余档、被同资料样板填满上限裁掉，模型只看
+    到一半结论不敢作答（测评 tech-01/02 hitCount 8
+    仍拒答的多子项形态）。聚焦只决定已判 ok 后进上
+    下文的条数与优先序，不改变证据门槛、拒答与数字
+    校验口径；纯枚举问法需多条目不聚焦，无承载确证
+    原样返回。覆盖词从问题自动抽取，不硬编码型号/
+    数值/主题，领域无关。
     """
-    # 枚举问法清单条目多，聚焦会砍条目，原样返回
-    if re.search(
-        r"有哪些|哪些|列出|列举|包括什么|有什么", query or ""
-    ):
+    # 纯枚举问法清单条目多，聚焦会砍条目，原样返回；
+    # 混合枚举含数值子问，聚焦上限放宽见下方组装
+    enumeration_kind = _enumeration_ask_kind(query)
+    if enumeration_kind == "pure":
         return list(hits)
     # 承载确证命中下标：随候选下传标记优先，缺失时
     # 按问题现算，兄弟系列冲突在确证判定内排除
@@ -7544,36 +7649,62 @@ def _focus_bearing_hits(
     }
     # 已首选下标集合，分档组装时去重用
     greedy_set = set(greedy_bearing)
-    # 同资料支持/邻居：非首选承载、属首选承载资料者
-    # 按原序，表头与标签行紧随承载段呈现
+    # 同资料邻居补齐：非承载、属首选承载资料且带邻
+    # 居标记者按原序，表头与标签行紧随承载段呈现。
+    # 邻居的语义是补齐其命中的列义与归属，优先于剩
+    # 余承载段之外的普通支持段，但不挤承载段本身
+    same_document_neighbors = [
+        index for index in range(len(hits))
+        if index not in greedy_set
+        and index not in bearing_indexes
+        and hits[index].get("neighbor")
+        and str(hits[index].get("documentId") or "")
+        in bearing_documents
+    ]
+    # 剩余承载段：无新增覆盖或超首选上限的承载确证
+    # 段。旧口径排在全部同资料支持段之后：首选承载
+    # 段全文覆盖全部问题词时，另一子项承载段无新增
+    # 覆盖落入本档，同资料样板先填满上限将其裁掉，
+    # 模型只看到一半结论整题拒答。承载确证段本身写
+    # 明数值结论，优先序必须高于非承载支持段；同资
+    # 料邻居补齐已在上一档保住表头/标签行不丢
+    remaining_bearing = [
+        index for index in pending_bearing
+    ]
+    # 同资料非邻居支持：非承载、属首选承载资料的普
+    # 通命中，排在全部承载段之后补位，不再挤承载段
     same_document = [
         index for index in range(len(hits))
         if index not in greedy_set
         and index not in bearing_indexes
+        and index not in same_document_neighbors
         and str(hits[index].get("documentId") or "")
         in bearing_documents
-    ]
-    # 剩余承载段：同子项重复段与超上限承载段按覆盖
-    # 贪心余序补位，仍排在无关样板证据之前
-    remaining_bearing = [
-        index for index in pending_bearing
     ]
     # 其他命中：别家样板证据最后补位，不挤承载段
     others = [
         index for index in range(len(hits))
         if index not in greedy_set
+        and index not in same_document_neighbors
         and index not in same_document
         and index not in remaining_bearing
     ]
-    # 按档组装并收敛到上限条数：承载首选、同资料补
-    # 齐、剩余承载、其他补位，引用编号与呈现一致
+    # 聚焦上限：混合枚举多留两条给清单条目段，纯数
+    # 值问题维持既有上限，防上下文膨胀口径不变
+    focus_cap = (
+        MIXED_ENUMERATION_FOCUS_MAX_HITS
+        if enumeration_kind == "mixed"
+        else BEARING_FOCUS_MAX_HITS
+    )
+    # 按档组装并收敛到上限条数：承载首选、同资料邻
+    # 居补齐、剩余承载、同资料支持、其他补位，引用
+    # 编号与呈现一致
     ordered = (
-        greedy_bearing + same_document
-        + remaining_bearing + others
+        greedy_bearing + same_document_neighbors
+        + remaining_bearing + same_document + others
     )
     return [
-        hits[index]
-        for index in ordered[:BEARING_FOCUS_MAX_HITS]
+        hits[index] for index in ordered[:focus_cap]
     ]
 
 

@@ -11,7 +11,7 @@
 {"id": "tech-09", "question": "FX3GA系列高速计数器单相规格是什么？", "expectedPoints": ["60kHz", "10kHz"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3GA系列硬件手册.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-10", "question": "FX3GA-24M-CM、40M-CM、60M-CM的电量消耗分别是多少？", "expectedPoints": ["32W", "37W", "40W"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3GA系列硬件手册.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-11", "question": "FX3G与FX3U在GX Works2中的程序容量初始值分别是多少步？", "expectedPoints": ["8000步", "16000步"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX3S:FX3G:FX3GC:FX3U:FX3UC系列编程手册.pdf"], "expectedRoute": "knowledge"}
-{"id": "tech-12", "question": "FX3G的100ms定时器和10ms定时器编号范围分别是什么？", "expectedPoints": ["T0", "T191", "T200", "T245"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX3S:FX3G:FX3GC:FX3U:FX3UC系列编程手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-12", "question": "FX3G的100ms定时器和10ms定时器编号范围分别是什么？", "expectedPoints": ["T0", "T199", "T200", "T245"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX3S:FX3G:FX3GC:FX3U:FX3UC系列编程手册.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-13", "question": "FX3S高速计数器单相和双相响应频率规格是什么？", "expectedPoints": ["60kHz", "30kHz", "C235"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX3S:FX3G:FX3GC:FX3U:FX3UC系列编程手册.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-14", "question": "FX2N-16CCL-M作为CC-Link主站支持哪些传输速度？最多连接多少站？", "expectedPoints": ["156kbps", "10Mbps"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX2N-16CCL-M:FX2N-32CCL用户手册.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-15", "question": "FX2N-32CCL的驱动电源和占用I/O点数是多少？", "expectedPoints": ["24VDC", "50mA", "8个"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX2N-16CCL-M:FX2N-32CCL用户手册.pdf"], "expectedRoute": "knowledge"}

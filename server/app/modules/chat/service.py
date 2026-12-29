@@ -2669,14 +2669,173 @@ def _split_subquestions(
     return parts or [(question_text or "").strip()]
 
 
+def _enumeration_subject(
+    # 用户问题原文，枚举类问题才有主体
+    question_text: str,
+) -> str:
+    """抽枚举问题主体短语，领域无关。
+
+    入参：question_text 问题。返回值：枚举词（有哪些/
+    哪些/包括什么/有什么/列出/列举）之前的主体短语，
+    无枚举词或主体过长返回空串。主体只作同源限定：
+    清单标签与问题类目对应、且证据原文含主体时，才
+    认整组零覆盖漏项，防同类目标签在他人/别份资料
+    中被硬塞进回答（测评 hr-09 证书段与同库其他
+    简历同有证书标签）。主体超过十二字多半是整句背
+    景而非实体名，返回空串走保守覆盖门槛，不硬编码
+    人名/机构名，换领域同法适用。
+    """
+    # 枚举词匹配位置，主体取其之前文本
+    match = re.search(
+        r"有哪些|哪些|包括什么|有什么|列出|列举",
+        question_text or "",
+    )
+    if not match:
+        return ""
+    # 主体短语：去首尾标点与尾部助词的
+    subject = (question_text or "")[:match.start()].strip(
+        " ，,、：:？?《》"
+    ).rstrip("的")
+    if not subject or len(subject) > 12:
+        return ""
+    return subject
+
+
+def _enumeration_subqueries(
+    # 用户问题原文，枚举多类目问题才拆子查询
+    question_text: str,
+) -> list[str]:
+    """把枚举多类目问题拆成逐类目检索子查询，领域无关。
+
+    入参：question_text 问题。返回值：子查询列表，
+    最多三条；非枚举问题、单类目问题返回空列表。
+    整句一次检索时类目词互相稀释，同一资料中某一
+    类目段（如技能段、证书段）可能未进证据，回答
+    与确定性补齐都无从补起（测评 hr-09 出处只有
+    监控项目段、技能证书段未进证据）。此处按并列
+    连接词拆类目尾巴，每类目拼主体成子查询逐个补
+    召回；只认枚举问法与并列形态，不硬编码类目词，
+    换工业/医学/法律资料同法适用。内容/事项/信息
+    一类泛称类目不拆，防无意义补召回引入噪声段。
+    """
+    # 枚举词匹配位置，类目尾巴取其之后文本
+    match = re.search(
+        r"有哪些|哪些|包括什么|有什么|列出|列举",
+        question_text or "",
+    )
+    if not match:
+        return []
+    # 类目尾巴：枚举词后至首个问号分号之前
+    tail = re.split(
+        r"[？?；;]", (question_text or "")[match.end():]
+    )[0]
+    # 泛称类目词集合：拆了也召不回确切段落
+    generic_categories = {
+        "什么", "内容", "事项", "信息", "步骤", "方面",
+        "情况", "要求", "规定", "对象", "条目",
+    }
+    # 类目片段收集，保序去重
+    categories: list[str] = []
+    for fragment in re.split(r"[和与及、，,/／]", tail):
+        # 类目片段清洗：去空白标点与尾部助词
+        category = fragment.strip(
+            " ，,、：:？?。的等"
+        )
+        if (
+            len(category) < 2 or len(category) > 12
+            or category in generic_categories
+            or category in categories
+        ):
+            continue
+        categories.append(category)
+    # 单类目原查询已覆盖，不额外补召回
+    if len(categories) < 2:
+        return []
+    # 问题主体短语，子查询同源限定用，可为空
+    subject = _enumeration_subject(question_text)
+    # 子查询列表：主体加类目，最多三条封顶耗时
+    subqueries: list[str] = []
+    for category in categories[:3]:
+        # 单条子查询文本，主体为空时只查类目
+        subquery = f"{subject} {category}".strip()
+        if subquery and subquery not in subqueries:
+            subqueries.append(subquery)
+    return subqueries
+
+
+def _merge_same_document_hits(
+    # 已有命中列表，合并结果以其为底保序
+    existing_hits: list[dict],
+    # 候选命中列表，子查询补召回结果
+    candidate_hits: list[dict],
+    # 本轮最多新增条数，防证据膨胀挤占上下文
+    max_extra: int,
+) -> list[dict]:
+    """把补召回命中合并进已有命中，领域无关。
+
+    入参：existing_hits 已有命中、candidate_hits 候选
+    命中、max_extra 新增上限。返回值：合并后命中
+    列表。已有命中非空时只收同一资料（documentId
+    相同）的候选段：枚举漏段多是同份资料的另一类
+    目段未进证据，跨资料同类目段收进来会串人串文
+    档；已有命中为空（原检索弱/无命中、子查询强
+    命中救援）时不做同文档限定。按 elementId 去
+    重，无元素标识时按资料加正文前缀去重。
+    """
+    # 合并结果收集，已有命中保序在前
+    merged: list[dict] = list(existing_hits or [])
+    if max_extra <= 0:
+        return merged
+    # 已有资料标识集合，同文档限定判定用
+    existing_document_ids = {
+        hit.get("documentId")
+        for hit in merged if hit.get("documentId")
+    }
+    # 已登记命中键集合，去重用
+    seen_keys: set = set()
+    for hit in merged:
+        # 已有命中去重键：元素标识优先
+        seen_keys.add(
+            hit.get("elementId")
+            or (
+                hit.get("documentId"),
+                (hit.get("content") or "")[:200],
+            )
+        )
+    # 本轮已新增条数，达上限即停
+    added = 0
+    for hit in candidate_hits or []:
+        if added >= max_extra:
+            break
+        # 跨资料候选不收，防同类目串人串文档
+        if existing_document_ids and hit.get(
+            "documentId"
+        ) not in existing_document_ids:
+            continue
+        # 候选命中去重键，与已有同口径
+        key = hit.get("elementId") or (
+            hit.get("documentId"),
+            (hit.get("content") or "")[:200],
+        )
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        merged.append(hit)
+        added += 1
+    return merged
+
+
 def _evidence_enumeration_groups(
     # 证据原文列表，未展开的原始出处文本
     evidence_texts: list[str],
-) -> list[tuple[list[str], int, str]]:
+) -> list[tuple[list[str], int, str, str]]:
     """抽证据中的枚举清单组，领域无关。
 
     入参：evidence_texts 证据。返回值：(条目列表,
-    最少已覆盖数, 清单标签) 列表，标签为冒号前类目
+    最少已覆盖数, 清单标签, 来源原文) 列表，标签为
+    冒号前类目，来源原文供主体同源限定判定（标签
+    类目与问题对应且来源含问题主体才认零覆盖漏
+    项，防同库别份资料同标签清单被硬塞）；
     文本、无标签为空串。认两种清单形态：一行顿号/
     逗号/斜杠分隔（技能：甲、乙、丙）；逐行条目清单
     （每行以英文专名开头加中文说明，连续三行以上，
@@ -2698,8 +2857,9 @@ def _evidence_enumeration_groups(
     缺口也无人补齐（测评 hr-09）。只认标题/分块与
     逐行形态，不硬编码类目词，换领域同法适用。
     """
-    # 清单组收集：(条目列表, 最少已覆盖数, 清单标签)
-    groups: list[tuple[list[str], int, str]] = []
+    # 清单组收集：(条目列表, 最少已覆盖数, 清单标签,
+    # 来源原文)，来源原文随组带回供同源限定判定
+    groups: list[tuple[list[str], int, str, str]] = []
     for raw_text in evidence_texts or []:
         # 表格形态归一：简历/清单类资料解析产物常是
         # HTML 表或竖线表（类目格加条目格），旧口径
@@ -2790,6 +2950,22 @@ def _evidence_enumeration_groups(
                     )
                 ):
                     items.append(item)
+            # 标签描述句专名成组：标签后是描述句而非
+            # 分隔清单时（资格证书：持有甲与乙证书、
+            # 容器编排：熟练使用甲进行部署并用乙管理
+            # 集群），逐项清洗只剩零一项不成组，整组
+            # 漏答无人补齐（测评 hr-09 技能证书段以
+            # 描述句形态进证据时如此）。标签本身确证
+            # 类目，句中英文专名即该类目条目，至少两
+            # 个才成组；无标签描述句不走此路，防散文
+            # 专名被误认清单，领域无关
+            if line_label and len(items) < 2:
+                # 标签后描述句中的英文专名列表
+                body_names = _evidence_english_proper_names(
+                    body
+                )
+                if len(body_names) >= 2:
+                    items = body_names
             # 成组门槛：三项以上直接成组；带标签两项
             # 成组（标签确证同组类目），无标签两项不
             # 成组防散文并列短语误报漏项
@@ -2805,7 +2981,7 @@ def _evidence_enumeration_groups(
             ) and not re.search(
                 r"的总称|是指|称为|定义为", body
             ):
-                groups.append((items, 1, line_label))
+                groups.append((items, 1, line_label, raw_text))
             # 逐行条目：行首专名后跟冒号或中文说明，
             # 说明可先跟一个英文词再接中文（如缩写后
             # 跟平台名加中文类目），或括号中文说明；
@@ -2856,12 +3032,12 @@ def _evidence_enumeration_groups(
         # 除标题页码外只有该两行，分块形态确证同组
         # 且覆盖门槛为零，整组漏答也报缺口补齐
         if len(bullet_items) >= 3:
-            groups.append((bullet_items, 2, bullet_label))
+            groups.append((bullet_items, 2, bullet_label, raw_text))
         elif len(bullet_items) == 2 and bullet_label:
-            groups.append((bullet_items, 1, bullet_label))
+            groups.append((bullet_items, 1, bullet_label, raw_text))
         elif len(bullet_items) == 2 and \
                 len(nonempty_lines) <= 4:
-            groups.append((bullet_items, 0, ""))
+            groups.append((bullet_items, 0, "", raw_text))
     return groups
 
 
@@ -2957,9 +3133,16 @@ def _missing_english_enumeration_items(
         word for word in _sentence_keywords(question_text)
         if re.search(r"[\u4e00-\u9fff]", word)
     }
+    # 问题主体短语，标签锚定同源限定用，可为空
+    subject = _enumeration_subject(question_text)
     # 漏项收集，保序去重
     missing: list[str] = []
     for text in evidence_texts or []:
+        # 主体同源标记：证据原文含问题主体才认标签
+        # 锚定，防同库别份资料同类目段串人补齐（他
+        # 人简历的证书段与问题类目相同、回答零覆盖
+        # 时旧口径整组硬塞）；主体为空不另加限定
+        subject_scoped = not subject or subject in (text or "")
         # 证据段落：空行分段，超长段按八行切块，防整
         # 份资料专名混成一组误报无关专名漏项
         blocks: list[str] = []
@@ -3000,6 +3183,25 @@ def _missing_english_enumeration_items(
                     r"</?t(?:able|r|d|h)\b", line, re.I
                 )
             )
+            # 标题与页码元数据行不作锚定依据：证据原
+            # 文首行是资料名（含问题主体人名）、次行
+            # 是页码，旧口径拿标题主体二元组当类目标
+            # 签锚定，同份资料任意两专名段都被认作所
+            # 问类目补进回答（测评 hr-09 误补流水线
+            # 工具、真技能证书段反而未补）。文件名行
+            # 与页码行先剥掉，锚定只看正文类目词，
+            # 领域无关
+            block = "\n".join(
+                line for line in block.splitlines()
+                if not re.fullmatch(
+                    r"\s*第[^页]{0,8}页\s*", line
+                )
+                and not re.search(
+                    r"\.(?:pdf|docx?|xlsx?|pptx?|md|txt|csv)"
+                    r"\s*$",
+                    line.strip(), re.I,
+                )
+            )
             if not block.strip():
                 continue
             # 段内英文专名，至少三个才成清单段；两专
@@ -3014,7 +3216,7 @@ def _missing_english_enumeration_items(
             # 类目词按问题中文二元组取：问题整句中文
             # 串不会原样出现在证据段落中，二元组类目
             # （证书/技能一类）才是可锚定的最小单位
-            denied_anchored = any(
+            denied_anchored = subject_scoped and any(
                 word in block
                 and re.search(
                     r"(?:无|没有|未持有|未取得|不具备|暂无|没"
@@ -3032,7 +3234,8 @@ def _missing_english_enumeration_items(
             # 另一段）时，类目本身确证同组，零覆盖也
             # 是漏项；旧口径只认否认锚定，回答不否认
             # 只是整组漏答时无人补齐（hr09 证书根源）
-            label_anchored = len(names) <= 4 and any(
+            label_anchored = subject_scoped and \
+                len(names) <= 4 and any(
                 word in block and word in (question_text or "")
                 for word in question_keywords
             )
@@ -3048,14 +3251,18 @@ def _missing_english_enumeration_items(
             overlap = len(
                 question_keywords & _sentence_keywords(block)
             )
-            # 覆盖门槛：确定性补齐至少两项；缺口判定下
-            # 重叠高时一项即可锚定，重叠低须两项防误
-            # 报；否认锚定时零覆盖即漏项，补齐同样
-            # 放行（标签类目确证同组，不算硬塞）
+            # 覆盖门槛：与问题关键词重叠至少三词且回
+            # 答已覆盖同段一项，缺口判定已认确证漏项，
+            # 确定性补齐同门槛放行；旧口径补齐另要求
+            # 覆盖两项，重答仍漏时确证漏项也补不进回
+            # 答（测评 hr-09 技能证书同段、回答只覆盖
+            # 监控一项时整组漏项交付）。重叠低仍须两
+            # 项防误报；否认/标签锚定时零覆盖即漏项
             required = (
                 0 if denied_anchored or label_anchored
+                else 1 if overlap >= 3
                 else max(2, min_covered) if min_covered
-                else (1 if overlap >= 3 else 2)
+                else 2
             )
             if len(covered) < required:
                 continue
@@ -3106,7 +3313,15 @@ def _missing_enumeration_items(
     }
     # 漏项收集，保序去重
     missing: list[str] = []
-    for items, group_min, group_label in (
+    # 问题主体短语，标签确证同源限定用，可为空
+    subject = _enumeration_subject(question_text)
+    # 通用疑问二元组集合：标签锚定排除问法词本身，
+    # 防相关/哪些一类词把无关标签认作所问类目
+    generic_bigrams = {
+        "哪些", "有哪", "什么", "包括", "列出", "列举",
+        "相关", "分别", "多少", "如何", "是否", "请问",
+    }
+    for items, group_min, group_label, source_text in (
         _evidence_enumeration_groups(evidence_texts)
     ):
         # 已覆盖条目数，达到门槛才认同组漏项
@@ -3137,16 +3352,41 @@ def _missing_enumeration_items(
                 r"[\u4e00-\u9fff]{2,}", group_label
             )
         )
-        # 标签确证：标签中文串原文出现在问题中
-        # （问题问证书、清单标签正是证书），类目
-        # 本身确证同组，整组零覆盖也是漏项；旧口径
-        # 确定性补齐要求已覆盖至少一项，证书清单与
-        # 技能清单分段时整组漏答无人补齐（hr09）
-        label_exact = bool(group_label) and any(
-            run in (question_text or "")
-            for run in re.findall(
-                r"[\u4e00-\u9fff]{2,}", group_label
+        # 标签确证：标签类目词与问题对应即确证同组，
+        # 整组零覆盖也是漏项。旧口径要求标签中文串
+        # 整串出现在问题中，复合标签（资格证书、
+        # 专业技能、容器编排）与问题问法（技能和证
+        # 书、容器与监控）整串对不上，零覆盖组被覆
+        # 盖门槛挡下无人补齐（测评 hr-09）。改认标
+        # 签任一非问法二元组出现在问题中，并加主体
+        # 同源限定：证据来源须含问题主体，防同库别
+        # 份资料同标签清单串人硬塞；主体为空或回答
+        # 已覆盖同组一项时不另加限定，领域无关
+        # 标签类目锚定：中文二元组或英文词与问题对应
+        label_category = bool(group_label) and (
+            any(
+                bigram in (question_text or "")
+                for run in re.findall(
+                    r"[\u4e00-\u9fff]{2,}", group_label
+                )
+                for bigram in (
+                    run[pos:pos + 2]
+                    for pos in range(len(run) - 1)
+                )
+                if bigram not in generic_bigrams
             )
+            or any(
+                word.lower() in (question_text or "").lower()
+                for word in re.findall(
+                    r"[A-Za-z]{3,}", group_label
+                )
+            )
+        )
+        # 标签确证成立：类目锚定且主体同源或已覆盖
+        label_exact = label_category and (
+            not subject
+            or subject in (source_text or "")
+            or bool(covered)
         )
         # 有效覆盖门槛：标签确证或明确否认时零覆盖
         # 放行；整段只有两项逐行清单的分块确证组
@@ -3191,7 +3431,7 @@ def _missing_identifier_ranges(
 
     入参：question_text 问题、content 回答、
     evidence_texts 证据。返回值：漏答编号区间列表
-    （如 T0～T191），按相关性排名保序去重。只在问
+    （如 T0～T199），按相关性排名保序去重。只在问
     题含编号时判：证据行句带标题/表头上下文判定，
     与问题中文关键词重叠至少两个、或含问题数值实
     体（100ms 一类子问题锚点，含裸数值加单位形
@@ -4336,14 +4576,16 @@ def _deterministic_completion_suffix(
     无漏项返回空串。完整性重答靠模型自觉补齐，
     漏项仍在时原回答交付、要点继续缺失（测评
     hr09/hr10/tech12 多轮如此）。此处只补确证漏项：
-    枚举清单条目（回答已覆盖同组至少两项）、编号
+    枚举清单条目（同组覆盖或标签类目确证）、编号
     区间端点、与问题同短语证据句的带单位数值，
     全部照抄证据原文、不引入新结论；调用方只在
     已有完整性缺口时追加，完整回答不加后缀。
     """
     # 后缀分句收集，逐类补齐互不混排
     parts: list[str] = []
-    # 枚举漏项：覆盖门槛两项，防无关清单硬塞
+    # 枚举漏项：覆盖门槛下限两项，强锚定组另行
+    # 放行（标签类目确证、强重叠覆盖一项），防无
+    # 关清单硬塞又不挡确证漏项
     enumeration_missing = _missing_enumeration_items(
         question_text, content, evidence_texts,
         min_covered=2,
@@ -9137,6 +9379,105 @@ async def _run_generation(
                 retrieval = await search_knowledge(
                     session, user, context["content"]
                 )
+                # 枚举多类目补召回：整句检索类目词互相
+                # 稀释时，同一资料的某一类目段未进证据，
+                # 模型与确定性补齐都无从补起（测评
+                # hr-09 出处只有监控项目段、技能证书段
+                # 未进证据，漏 Docker/Kubernetes/RHCE/
+                # CKA）。逐类目子查询补召回，只合并可
+                # 用命中且同文档段，防串人串文档；原
+                # 检索弱/无命中时子查询可用命中可救援升
+                # 级。补召回在公司指定模型校验之前只存
+                # 上下文、不进模型上下文，校验口径不变；
+                # 子查询失败不拖垮原检索，领域无关
+                # 枚举类目子查询列表，单类目为空不补召回
+                enumeration_subqueries = \
+                    _enumeration_subqueries(context["content"])
+                if enumeration_subqueries and retrieval.get(
+                    "status"
+                ) in ("ok", "weak", "none"):
+                    # 合并底命中：原检索可用才保留其命中，
+                    # 弱/无命中时以子查询可用命中为底救援
+                    merged_hits: list[dict] = list(
+                        retrieval.get("hits") or []
+                    ) if retrieval.get("status") == "ok" else []
+                    # 补召回累计新增条数，上限六条封顶
+                    added_total = 0
+                    for subquery in enumeration_subqueries:
+                        if added_total >= 6:
+                            break
+                        try:
+                            # 单类目子查询检索结果
+                            sub_retrieval = \
+                                await search_knowledge(
+                                    session, user, subquery
+                                )
+                        except Exception:
+                            # 子查询失败只记标识不记问题正文
+                            logger.warning(
+                                "knowledge enumeration "
+                                "subquery failed"
+                            )
+                            continue
+                        # 只收可用子查询：与主流程同口径，
+                        # status 为 ok 才算证据可用，弱/无
+                        # 命中子查询不引入噪声段
+                        if sub_retrieval.get(
+                            "status"
+                        ) != "ok":
+                            continue
+                        # 合并前命中数，算本轮新增条数
+                        before_count = len(merged_hits)
+                        merged_hits = \
+                            _merge_same_document_hits(
+                                merged_hits,
+                                sub_retrieval.get("hits")
+                                or [],
+                                6 - added_total,
+                            )
+                        added_total += (
+                            len(merged_hits) - before_count
+                        )
+                        # 原检索不可用而子查询可用命中救援：
+                        # 状态升级为可用，披露文案随子查询
+                        if retrieval.get(
+                            "status"
+                        ) != "ok" and len(
+                            merged_hits
+                        ) > before_count:
+                            retrieval = {
+                                **retrieval,
+                                "status": "ok",
+                                "evidenceLevel": (
+                                    sub_retrieval.get(
+                                        "evidenceLevel"
+                                    ) or "strong"
+                                ),
+                                "notice": sub_retrieval.get(
+                                    "notice"
+                                ) or retrieval.get(
+                                    "notice"
+                                ) or "",
+                            }
+                    if added_total:
+                        retrieval = {
+                            **retrieval,
+                            "hits": merged_hits,
+                        }
+                        # 诊断命中数同步合并后口径，排查时
+                        # 可见补召回是否真的进了证据
+                        diagnostics = retrieval.get(
+                            "diagnostics"
+                        )
+                        if isinstance(diagnostics, dict):
+                            retrieval["diagnostics"] = {
+                                **diagnostics,
+                                "hitCount": len(merged_hits),
+                            }
+                        logger.info(
+                            "knowledge enumeration subquery "
+                            "merged added=%s", added_total,
+                        )
                 context["knowledgeHits"] = retrieval.get("hits") or []
                 # 检索诊断存上下文供终态事件下发：只存
                 # 清洗口径（阶段与各阶段计数），topItems
@@ -10486,13 +10827,32 @@ async def _run_generation(
                             "knowledge answer regen failed"
                         )
                 if invalid_claims:
-                    # 挽救后仍无依据：确定性明示不知道，不给结论，
-                    # 出处不落库，避免无依据回答挂企业资料出处
-                    # 整答拒答统一措辞，与模型自发拒答
-                    # 规范化同一句，用户一眼可辨是整答
-                    # 无依据而非部分回答
-                    final_content = _CANONICAL_REFUSAL
-                    context["knowledgeHits"] = []
+                    # 强证据校验失败先抽取兜底：模型答错行或
+                    # 校验误剥时，证据原句照抄交付并复核归
+                    # 属，不把 stage=ok 有命中问题答成未找
+                    # 到（tech-01/02/14 整题拒答根源之一）。
+                    # 抽取无高相关片段或校验不过才统一拒答
+                    extractive_text = ""
+                    if knowledge_evidence_level == "strong":
+                        extractive_text = \
+                            _extractive_evidence_answer(
+                                context["content"], evidence_texts,
+                            )
+                        if extractive_text and \
+                                _knowledge_claim_invalids(
+                                    extractive_text,
+                                    expanded_evidence,
+                                    evidence_texts,
+                                    context["content"],
+                                ):
+                            extractive_text = ""
+                    if extractive_text:
+                        final_content = extractive_text
+                    else:
+                        # 挽救后仍无依据：确定性明示不知道，
+                        # 不给结论，出处不落库
+                        final_content = _CANONICAL_REFUSAL
+                        context["knowledgeHits"] = []
         # 完整性核对重生成：校验通过不等于答全，多子
         # 问题漏答子项、枚举漏条目、称未明确但证据有
         # 数值时，带缺口清单重生成一次；重答须校验

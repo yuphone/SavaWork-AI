@@ -213,6 +213,14 @@ def _cell_number(cell, values_sheet):
                     v = src.cell(row=r, column=sum_col).value
                     if isinstance(v, (int, float)): total += float(v)
             return total
+    # IF 除法公式：=IF(B2=0,"",C2/B2)
+    if isinstance(cell.value, str) and cell.value.upper().startswith("=IF("):
+        match = _re.search(r"([A-Z]+)(\d+)/([A-Z]+)(\d+)", cell.value, _re.IGNORECASE)
+        if match:
+            num = _cell_number(sheet.cell(row=int(match.group(2)), column=_col_idx(match.group(1).upper())), values_sheet)
+            den = _cell_number(sheet.cell(row=int(match.group(4)), column=_col_idx(match.group(3).upper())), values_sheet)
+            if num is not None and den:
+                return num / den
     return None
 
 if category_column and value_column:
@@ -343,7 +351,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.1.4",
+        "skillVersion": "1.1.5",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -364,7 +372,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.1.4",
+        "skillVersion": "1.1.5",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

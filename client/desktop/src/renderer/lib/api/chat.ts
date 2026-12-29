@@ -982,3 +982,21 @@ export async function resolveToolConfirmation(
     },
   )
 }
+
+/**
+ * 本地工具执行后回写终态（POST /messages/{messageId}/local-confirmation）：
+ * 桌面端已执行或取消后调用，服务端清确认并把任务状态置 completed，
+ * 左侧列表不再停在待确认。
+ * @param messageId 带本地待确认的回答消息标识。
+ * @param approved true 本地已执行、false 已取消。
+ * @returns 服务端返回的更新后回答消息。
+ */
+export async function resolveLocalConfirmation(
+  messageId: string,
+  approved: boolean,
+): Promise<ChatMessage | undefined> {
+  return apiFetch<ChatMessage | undefined>(
+    `/messages/${encodeURIComponent(messageId)}/local-confirmation`,
+    { method: 'POST', body: JSON.stringify({ approved }) },
+  )
+}

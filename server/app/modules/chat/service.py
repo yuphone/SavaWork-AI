@@ -5173,6 +5173,15 @@ async def decide_tool_confirmation(
     message.confirmation = None
     message.updated_at = _now()
     message.updated_platform = platform
+    # 会话任务状态同步终态：确认已处理不再待确认，
+    # 工具失败记 failed，成功或取消记 completed
+    conversation = await session.get(Conversation, message.conversation_id)
+    if conversation is not None and conversation.kind == "task":
+        conversation.task_status = (
+            "failed" if outcome is not None and not outcome.ok else "completed"
+        )
+        conversation.updated_at = _now()
+        conversation.updated_platform = platform
     # 审计确认决定，不记参数
     _audit(
         session, user.id, "chat.tool_confirmation_decided", platform,
@@ -5181,4 +5190,71 @@ async def decide_tool_confirmation(
     )
     await session.commit()
     # 返回完整回答
+    return await _message_out_full(session, message)
+
+
+async def decide_local_confirmation(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 待确认回答消息标识
+    message_id: str,
+    # true 本地已执行 false 已取消
+    approved: bool,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> MessageOut:
+    """本地工具执行后回写终态，防任务状态停在待确认。
+
+    入参：session、user、message_id、approved、platform、ip。
+    返回值：更新后回答 MessageOut。本地动作在桌面端执行，
+    服务端只校验本人消息确为 local 待确认后清确认、
+    消息与会话任务状态置 completed。
+    """
+    # 门禁与归一化
+    _ensure_can_use_chat(user)
+    platform = _normalize_platform(platform)
+    # 查本人回答消息
+    message = (
+        await session.execute(
+            select(Message)
+            .join(Conversation, Conversation.id == Message.conversation_id)
+            .where(
+                Message.id == message_id,
+                Message.role == "assistant",
+                Message.deleted_at.is_(None),
+                Conversation.owner_user_id == user.id,
+                Conversation.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if message is None:
+        raise _not_found("消息")
+    # 只接受 local 待确认，防重复回写
+    confirmation = message.confirmation if isinstance(message.confirmation, dict) else {}
+    if confirmation.get("kind") != "local":
+        raise ApiError(409, "confirmation_not_pending", "该本地操作已处理或不存在。")
+    # 消息终态：执行成功或取消都已处理
+    message.content = (
+        "已在本地工作区执行完成。" if approved else "已取消，未执行本地操作。"
+    )
+    message.status = "completed"
+    message.confirmation = None
+    message.updated_at = _now()
+    message.updated_platform = platform
+    # 会话任务状态同步 completed，左侧列表不再待确认
+    conversation = await session.get(Conversation, message.conversation_id)
+    if conversation is not None and conversation.kind == "task":
+        conversation.task_status = "completed"
+        conversation.updated_at = _now()
+        conversation.updated_platform = platform
+    # 审计本地确认决定，不记动作参数
+    _audit(
+        session, user.id, "chat.local_confirmation_decided", platform,
+        "message", message_id, ip, {"approved": approved},
+    )
+    await session.commit()
     return await _message_out_full(session, message)

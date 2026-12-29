@@ -813,3 +813,34 @@ async def decide_tool_confirmation(
         session, user, message_id, confirmation_id, body.approved,
         platform or "desktop", _client_ip(request),
     )
+
+
+@router.post(
+    "/messages/{message_id}/local-confirmation",
+    response_model=MessageOut,
+    response_model_exclude_none=True,
+)
+async def decide_local_confirmation(
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 待确认回答消息标识
+    message_id: str,
+    # 确认决定入参，approved 表示本地已执行
+    body: ToolConfirmationDecisionIn,
+    # 当前请求取 IP
+    request: Request,
+    # 来源端
+    platform: ClientPlatform = None,
+) -> MessageOut:
+    """本地工具桌面端执行后回写终态。
+
+    入参：session、current、message_id、body、request、platform。
+    返回值：MessageOut。清确认并把任务状态置 completed。
+    """
+    user, _device_id = current
+    return await service.decide_local_confirmation(
+        session, user, message_id, body.approved,
+        platform or "desktop", _client_ip(request),
+    )

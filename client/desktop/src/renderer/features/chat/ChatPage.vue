@@ -25,6 +25,7 @@ import {
   exportConversation,
   listShares,
   revokeShare,
+  resolveLocalConfirmation,
   type ChatAttachment,
   type ChatMessage,
   type ConfirmationOption,
@@ -323,6 +324,9 @@ function editQ(msg: ChatMessage): void {
 async function chooseConfirmation(msg: ChatMessage, option: ConfirmationOption): Promise<void> {
   // 取消本地动作：只提示，不执行、不发送
   if (option.id === 'reject_local') {
+    // 回写取消终态并刷新列表，任务不再待确认
+    await resolveLocalConfirmation(msg.id, false).catch(() => undefined)
+    await chat.loadConversations()
     demo.toast('已取消本地操作')
     return
   }
@@ -386,7 +390,9 @@ async function runLocalAction(msg: ChatMessage): Promise<void> {
         (result.stdout ? `\n输出：\n${result.stdout.slice(0, 4000)}` : '') +
         (result.stderr ? `\n错误输出：\n${result.stderr.slice(0, 2000)}` : '')
     }
-    // 只提示结果不回传消息：回传会再次触发工具路线重复执行
+    // 回写执行终态并刷新列表；不回传聊天消息防重复触发工具
+    await resolveLocalConfirmation(msg.id, true).catch(() => undefined)
+    await chat.loadConversations()
     demo.toast(resultText.slice(0, 200))
   } catch (err) {
     demo.toast(`本地操作失败：${err instanceof Error ? err.message : '未知错误'}`)

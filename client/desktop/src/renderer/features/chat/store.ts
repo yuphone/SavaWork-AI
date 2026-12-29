@@ -856,6 +856,8 @@ export const useChatStore = defineStore('chat', () => {
         pending.detail.confirmationId,
       ])
       if (updated) upsertMessage(updated)
+      // 刷新会话列表：任务状态已终态，不再显示待确认
+      await loadConversations()
       // 回答仍生成中：恢复订阅承接工具执行结果与后续正文
       if (currentId.value) {
         void subscribeLoop(pending.message.id, currentId.value)

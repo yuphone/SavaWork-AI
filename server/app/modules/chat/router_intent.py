@@ -534,15 +534,23 @@ def route_intent(
     # 词，资料类问题不会误入此分支。
     # 自动化执行无人在场上传附件：附件引用误判不进等待
     # 上传分支，按工具/普通路线执行预设指令
-    # 附件分数须不低于工具分数才等待上传：本地建文件类
-    # 请求 tool=0.692、attachment=0.525，附件只是主题接近
+    # 附件分数须明显占优才等待上传：不低于工具分数、高于
+    # 普通聊天、且高于内部指向至少 0.03。本地建文件类请求
+    # tool=0.692、attachment=0.525，附件只是主题接近；私有
+    # 向量分数压缩时资料类问题 general=0.547、attachment=
+    # 0.496、internal=0.482，附件仅微高于内部指向曾误走等
+    # 附件、资料库已有文件却答非所问（2026-12-29 真机）。
+    # 未明显占优时不猜附件，落到下方默认知识探测，由检索
+    # 证据裁决，领域无关、不加主题例句。
     if (
         not has_attachment and not automation_execution
         and "attachment_reference" in label_set
         and semantic_scores.get("attachment_reference", 0.0)
         >= max(tool_action_score, immediate_tool_score)
         and semantic_scores.get("attachment_reference", 0.0)
-        > semantic_scores.get("internal_reference", 0.0)
+        > semantic_scores.get("general", 0.0)
+        and semantic_scores.get("attachment_reference", 0.0)
+        >= semantic_scores.get("internal_reference", 0.0) + 0.03
     ):
         return RouteDecision(
             primary="attachment",

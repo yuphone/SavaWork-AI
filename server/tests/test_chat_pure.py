@@ -366,6 +366,34 @@ class IntentRouteTest(unittest.TestCase):
         self.assertEqual(decision.status_label, "等待上传附件")
         self.assertFalse(decision.knowledge_probe)
 
+    def test_weak_attachment_score_probes_knowledge(self) -> None:
+        """附件分数未明显占优时不等待附件，默认知识探测。
+
+        2026-12-29 真机分数：general=0.547、negated_
+        knowledge=0.511、attachment=0.496、tool=0.496、
+        internal=0.482。资料库已有对应文件且解析成功，
+        却因附件分微高于内部指向误走等附件。修复后应
+        落到知识探测，由检索证据裁决，与资料领域无关。
+        """
+        # 真机语义分数原样构造，不依赖问题措辞
+        decision = route_intent(
+            "介绍一下某份内部资料", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.547, negated_knowledge=0.511,
+                attachment_reference=0.496, tool_action=0.496,
+                automation_create=0.496, negated_tool=0.488,
+                internal_reference=0.482, immediate_tool=0.459,
+                negated_automation=0.453, web_realtime=0.444,
+                negated_web=0.433, injection=0.511,
+            ),
+            semantic_status="available",
+        )
+        # 不等待附件、正常调用模型并先检索企业资料
+        self.assertNotEqual(decision.status_label, "等待上传附件")
+        self.assertEqual(decision.action, "model")
+        self.assertTrue(decision.knowledge_probe)
+        self.assertIn("knowledge", decision.routes)
+
     def test_confirmation_answer_general_disclaimer(self) -> None:
         """选择通用回答后标明不是公司规定且不探测。"""
         decision = route_intent(

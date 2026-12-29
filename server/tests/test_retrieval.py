@@ -11,6 +11,7 @@ from app.modules.knowledge.retrieval import (
     apply_document_quota,
     apply_literal_rerank_bonus,
     bm25_index_tokens,
+    bm25_query_tokens,
     cited_source_hits,
     correct_knowledge_refusal,
     ensure_answer_citations,
@@ -847,9 +848,10 @@ class RetrievalPureTest(unittest.TestCase):
         ]
         scores = literal_match_scores(question, probe)
         self.assertEqual(scores["full"], 1.0)
-        # 系列段部分命中 0.5 加主题词宽度覆盖补分
-        # (1-0.5)*0.3*1.0，合计 0.65，仍低于完整确证
-        self.assertAlmostEqual(scores["series"], 0.65)
+        # 系列段标题命中按位置与稀有度折算（0.35 层级
+        # 乘稀有度系数）加主题词宽度覆盖补分，合计约
+        # 0.60，仍明显低于正文完整型号确证
+        self.assertAlmostEqual(scores["series"], 0.60, places=2)
         self.assertEqual(scores["none"], 0.0)
         # 纯虚词问题无字面信号全零，不冒充语义相关性；
         # 中文主题问题靠专名/主题词元命中（测评修复口
@@ -1164,6 +1166,189 @@ class RetrievalPureTest(unittest.TestCase):
             title="人事档案.md",
         )
         self.assertIn("王小明", excerpt)
+
+    def test_title_anchor_name_fields_not_cross_person(self):
+        """人名标题锚定：多字段弱片段聚合、他人强片段排除。
+
+        测评 hr 类失败：问题问某人岗位/年限/学历专业，
+        字段标签在所有同构档案中都有，逐片段字面分被
+        问题措辞稀释到预过滤门槛以下，本人资料未召回
+        或他人字段串答。修复后姓名在本人资料标题中确
+        证锚定：本人字段行字面保底、他人降权，证据门
+        槛只用锚定资料并聚合多字段弱片段。姓名只出现
+        在测试夹具，代码不硬编码任何人名。
+        """
+        question = "甲小明的岗位是什么，工作年限和学历专业分别是什么？"
+        # 候选：本人与他人同构字段片段各三条
+        candidates = []
+        for doc, name, job in (
+            ("doc-a", "甲小明", "工程师"),
+            ("doc-b", "乙小红", "设计师"),
+        ):
+            title = f"{name}档案-{job}.docx"
+            for index, text in enumerate((
+                f"求职岗位：{job}", "工作年限：4年",
+                "学历：本科 专业：计算机",
+            )):
+                candidates.append({
+                    "elementId": f"{doc}-{index}",
+                    "documentId": doc, "title": title,
+                    "content": text, "text": title + "\n" + text,
+                    "vectorScore": 0.10, "bm25Norm": 0.0,
+                    # 本人精排弱分、他人模板片段精排强分，
+                    # 模拟小模型分不清同构档案的串人场景
+                    "score": 0.18 if doc == "doc-a" else 0.60,
+                })
+        scores = literal_match_scores(question, candidates)
+        # 本人字段行锚定保底过预过滤门槛，他人同字段
+        # 行降权后明显更低
+        self.assertGreater(scores["doc-a-0"], 0.55)
+        self.assertLess(scores["doc-b-0"], scores["doc-a-0"] - 0.3)
+        kept_ids = [
+            item["elementId"]
+            for item in prefilter_candidates(
+                candidates, 0.45, question
+            )
+        ]
+        self.assertIn("doc-a-0", kept_ids)
+        # 证据门槛：锚定资料弱分聚合为强证据且只用本
+        # 人资料三字段，他人强分片段不进上下文串答
+        status, hits, level, _top = evidence_gate(
+            candidates, True, 0.30, 0.10, 0.60, 8,
+            query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(
+            {hit["documentId"] for hit in hits}, {"doc-a"}
+        )
+        self.assertEqual(len(hits), 3)
+        # 查询聚焦路与 BM25 标题 n 元组：专名整段可召回
+        self.assertTrue(any(
+            "甲小明" in item for item in query_variants(question)
+        ))
+        self.assertIn("甲小明", bm25_query_tokens(question))
+
+    def test_series_entity_rarity_spec_terms_distinguish(self):
+        """系列名多手册共有时靠规格主题词区分目标片段。
+
+        测评 tech 类失败：系列名出现在多份手册标题中，
+        旧口径强实体对所有片段都满分，通用运算片段与
+        规格数值行同档、目标行被挤出。修复后实体分按
+        稀有度与命中位置折算，规格主题词完整覆盖的数
+        值行明显高于只沾通用词的片段并居配额排序首位。
+        型号只出现在测试夹具，代码不硬编码型号。
+        """
+        question = "AB1系列的运算处理速度是多少？应用指令有多少种？"
+        candidates = [
+            {"elementId": "generic", "documentId": "prog",
+             "title": "AB1系列编程手册.pdf",
+             "content": "1个运算周期", "score": 0.03},
+            {"elementId": "spec", "documentId": "hw",
+             "title": "AB1系列用户手册硬件篇.pdf",
+             "content": "运算处理速度 0.065μs 应用指令 219种",
+             "score": 0.001},
+            {"elementId": "other", "documentId": "hw2",
+             "title": "AB2-AB1系列硬件手册.pdf",
+             "content": "请向销售商店询问", "score": 0.02},
+        ]
+        scores = literal_match_scores(question, candidates)
+        self.assertGreater(scores["spec"], scores["generic"] + 0.25)
+        ranked = sort_candidates_for_quota(candidates, question)
+        self.assertEqual(ranked[0]["elementId"], "spec")
+
+    def test_omitted_model_variants_anchor_evidence(self):
+        """省略型号展开与系列锚定限定证据资料。
+
+        测评 tech 类失败：并列型号只写全第一个、后续
+        省略写法被当容量数值，规格行只命中一个型号；
+        同系列别家手册的宽度重量行串答。修复后省略型
+        号按同前缀展开为强实体，完整覆盖三型号的规格
+        行满分，证据门槛限定在系列锚定资料内。
+        """
+        question = "AB3-14M、40M、60M的宽度和重量分别是多少？"
+        candidates = [
+            {"elementId": "spec", "documentId": "ab3",
+             "title": "AB3系列硬件手册.pdf",
+             "content": (
+                 "AB3-14M 宽度90mm 重量0.35kg AB3-40M 宽度130mm "
+                 "重量0.50kg AB3-60M 宽度175mm 重量0.85kg"
+             ), "score": 0.20},
+            {"elementId": "wrong", "documentId": "ab4",
+             "title": "AB4系列硬件手册.pdf",
+             "content": "AB4-16M 宽度90mm 重量0.40kg",
+             "score": 0.60},
+            {"elementId": "noise", "documentId": "misc",
+             "title": "通用说明.pdf",
+             "content": "宽度与重量见包装", "score": 0.55},
+        ]
+        scores = literal_match_scores(question, candidates)
+        self.assertGreater(scores["spec"], 0.85)
+        self.assertLess(scores["wrong"], scores["spec"] - 0.3)
+        # 系列锚定：锚定资料弱分可用，别家强分不串答
+        status, hits, level, _top = evidence_gate(
+            candidates, True, 0.30, 0.10, 0.60, 8,
+            query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(
+            [hit["elementId"] for hit in hits], ["spec"]
+        )
+
+    def test_topic_title_anchor_not_cross_doc(self):
+        """主题词标题锚定：同构制度资料不串文档。
+
+        测评 fin 类失败：问题主题词只在目标资料标题中
+        确证，正文通用审批片段却来自别家资料。修复后
+        目标资料字面保底、别家降权，证据只用锚定资料。
+        主题词只出现在测试夹具，代码不硬编码主题。
+        """
+        question = "对公转账支付前要复核什么，审批通过后多久支付？"
+        candidates = [
+            {"elementId": "target", "documentId": "pay",
+             "title": "财务部_对公转账审核流程.md",
+             "content": "支付前复核收款人信息，审批通过后支付",
+             "score": 0.18},
+            {"elementId": "seal", "documentId": "seal",
+             "title": "财务部_银行印鉴分管办法.md",
+             "content": "付款申请审批通过后支付",
+             "score": 0.60},
+            {"elementId": "arch", "documentId": "arch",
+             "title": "财务部_档案移交流程.md",
+             "content": "单据审核后反馈", "score": 0.55},
+        ]
+        scores = literal_match_scores(question, candidates)
+        self.assertGreater(scores["target"], 0.55)
+        self.assertLess(scores["seal"], scores["target"] - 0.3)
+        status, hits, level, _top = evidence_gate(
+            candidates, True, 0.30, 0.10, 0.60, 8,
+            query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(
+            [hit["elementId"] for hit in hits], ["target"]
+        )
+
+    def test_rerank_window_density_prefers_spec_row(self):
+        """精排窗口按密度选：深处数值规格行不被通用词挤掉。
+
+        长表前部多个通用词窗口、深处一行专名加指标加
+        多个数值，旧口径按关键词顺序取前四窗口截掉规
+        格行；修复后窗口分计不同关键词与数值密度，深
+        处规格行必进精排摘录。
+        """
+        long_text = (
+            "宽度说明与重量说明。" * 200
+            + "AB3-14M 宽度90mm 重量0.35kg "
+              "AB3-40M 宽度130mm 重量0.50kg"
+            + "尾注说明。" * 200
+        )
+        excerpt = rerank_document_text(
+            long_text,
+            query="AB3-14M、40M的宽度和重量分别是多少？",
+            title="AB3系列硬件手册.pdf",
+        )
+        self.assertIn("130mm", excerpt)
+        self.assertLessEqual(len(excerpt), 1200)
 
     def test_knowledge_prompt_lists_all_and_cites(self):
         """提示词要求分型号列全、逐行标注引用。"""

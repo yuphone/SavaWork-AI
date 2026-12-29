@@ -99,11 +99,29 @@ LITERAL_RERANK_BONUS = 0.15
 # 只沾标题词的无关片段压过正文确证片段
 LITERAL_CONTENT_WEIGHT = 0.75
 LITERAL_TITLE_WEIGHT = 0.25
-# 有强实体时内容信号补分比例：强实体（型号/点名）为
-# 主，中文主题词与数值命中只补 (1-强实体分) 的三成
-# 作档内 tie-break，防通用主题词把无型号片段抬到型
-# 号确证同档串答
+# 强实体完全未命中的候选内容补分比例：问题点名型号
+# 时，无型号片段只沾通用主题词（如宽度/重量）不得抬
+# 到型号确证同档串答，内容合成只计三成；实体在标题
+# 或正文命中时内容信号按命中层级放大（见
+# literal_match_scores），系列名在多份资料标题中都
+# 出现时实体分按稀有度打折、由规格主题词区分哪一份
 LITERAL_STRONG_EXTRA_WEIGHT = 0.30
+# 标题锚定资料占比上限：问题专名/主题词（至少三字）
+# 或完整型号只出现在不超过 15% 候选资料的标题中时，
+# 该资料被标题字面确证为问题所指资料（人名简历、主
+# 题流程、型号手册同法），锚定片段字面分保底、非锚
+# 定片段降权、证据门槛只用锚定资料，防模板同构资料
+# 串人串文档；对比提问点名多份资料时锚定集合为并集
+TITLE_ANCHOR_MAX_DOC_RATIO = 0.15
+# 标题锚定片段字面分保底：锚定只证明资料对题、不证
+# 明每个片段都相关，保底随片段内容覆盖上浮
+# （0.55 加 0.45 乘内容合成），相关字段/规格行接近
+# 满分、无关片段只到保底送精排裁决，不直接作证据
+TITLE_ANCHOR_LITERAL_FLOOR = 0.55
+# 非锚定片段字面分保留比例：已有标题确证资料时，别
+# 家模板片段只沾通用字段词的字面分打四折，精排加成
+# 与配额排序不再与确证资料同档竞争
+NON_ANCHOR_LITERAL_FACTOR = 0.40
 # 字面命中预过滤放行门槛：字面分达到此值才凭字面确
 # 证送精排。中文词元加入后任意二元组沾边都会有小额
 # 字面分，无门槛放行等于预过滤失效；0.30 要求专名/
@@ -190,6 +208,59 @@ def query_variants(
     keyword_query = " ".join(keywords)
     if keyword_query and keyword_query.lower() != query.strip().lower():
         variants.append(keyword_query)
+    # 专名主题聚焦路：强实体原文加最长中文内容片段
+    # （人名/主题短语、指标短语整段保留，不被分词切碎
+    # 稀释）。人名加通用字段词、系列名加规格指标词的
+    # 问题里，目标资料标题含专名、字段/数值行含指标，
+    # 聚焦路让向量与 BM25 同时按专名加指标召回，防模
+    # 板同构资料的通用字段片段挤满候选。片段只按通用
+    # 虚词切分自动抽取，不含领域词表
+    entities, _terms, _numeric = _literal_query_parts(query)
+    # 聚焦路切分词：通用虚词加疑问副词，防把疑问尾巴
+    # 拼进聚焦查询稀释专名权重
+    focus_splitter = re.compile(
+        "|".join(
+            re.escape(word)
+            for word in sorted(
+                set(_LITERAL_FUNCTION_WORDS)
+                | {"分别", "多少", "多大", "多长", "多高",
+                   "什么", "怎么", "如何", "哪些", "哪个",
+                   "是否", "多久", "哪些"},
+                key=len, reverse=True,
+            )
+        )
+        + "|[" + "".join(
+            re.escape(char) for char in _LITERAL_FUNCTION_CHARS
+        ) + "]"
+    )
+    # 内容片段保序收集：至少两字，最长五段作聚焦主题
+    segments: list[tuple[int, str]] = []
+    for run in re.findall(r"[\u4e00-\u9fff]+", query):
+        for segment in focus_splitter.split(run):
+            if len(segment) >= 2:
+                segments.append((len(segments), segment))
+    # 按长度取前五段再恢复原序，长片段多为专名与指标
+    focused_segments = [
+        segment for _order, segment in sorted(
+            sorted(segments, key=lambda item: -len(item[1]))[:5]
+        )
+    ]
+    # 聚焦查询：实体原文在前、内容片段随后，保序去重
+    focused_parts: list[str] = []
+    for part in [raw for _c, _s, raw in entities] + focused_segments:
+        if part and part not in focused_parts:
+            focused_parts.append(part)
+    focused_query = " ".join(focused_parts)
+    if (
+        focused_query
+        and focused_query.lower() not in {
+            item.strip().lower() for item in variants
+        }
+        and (entities or any(
+            len(segment) >= 4 for segment in focused_segments
+        ))
+    ):
+        variants.append(focused_query)
     return variants
 
 
@@ -362,6 +433,59 @@ def bm25_index_tokens(
         tokens = tokens + title_tokens * (
             BM25_TITLE_TOKEN_WEIGHT - 1
         )
+    # 标题中文二/三元组补两份：分词口径下人名与资料
+    # 名常被切碎（标题里专名与后缀连写、问题里专名与
+    # 动词连写，切分结果不一致就召不回），n 元组让专
+    # 名整段子串可被 BM25 精确命中；只加标题不加正文，
+    # 语料规模可控，查询侧同口径见 bm25_query_tokens
+    tokens = tokens + _chinese_ngrams(title or "") * 2
+    return tokens
+
+
+def _chinese_ngrams(
+    # 待切 n 元组的文本
+    text: str,
+) -> list[str]:
+    """抽中文连续段的二/三元组，专名子串精确召回用。
+
+    入参：text 文本。返回值：保序去重 n 元组列表。只
+    做通用字面切分，不识别人名/主题词本身，换资料领
+    域同法适用。
+    """
+    # n 元组收集表，保序去重
+    grams: list[str] = []
+    for run in re.findall(r"[\u4e00-\u9fff]+", text or ""):
+        for size in (2, 3):
+            for index in range(len(run) - size + 1):
+                gram = run[index:index + size]
+                if gram not in grams:
+                    grams.append(gram)
+    return grams
+
+
+def bm25_query_tokens(
+    # 用户问题或查询改写文本
+    query: str,
+) -> list[str]:
+    """组装 BM25 查询词元：分词加中文二/三元组。
+
+    入参：query 查询文本。返回值：词元列表。与语料侧
+    bm25_index_tokens 的标题 n 元组同口径：问题专名
+    与动词连写时三元组仍能命中标题中的专名整段，防
+    模板资料通用字段词把目标资料挤出 BM25 召回。虚
+    词 n 元组剔除，防通用片段稀释专名权重。
+    """
+    # 基础分词词元与已登记集合
+    tokens = tokenize(query)
+    seen = set(tokens)
+    # 补中文 n 元组：虚词与泛词不补
+    for gram in _chinese_ngrams(query):
+        if gram in seen or gram in _QUERY_STOPWORDS:
+            continue
+        if gram in _LITERAL_FUNCTION_WORDS:
+            continue
+        seen.add(gram)
+        tokens.append(gram)
     return tokens
 
 
@@ -2132,6 +2256,48 @@ def _literal_query_parts(
     for start, end, token in _specific_model_tokens(text):
         _add_entity(token)
         mask_spans.append((start, end))
+    # 省略型号展开：同系列并列提问常只写全第一个型号
+    # （如「ABC-14M、40M、60M」），后续数字加字母尾缀
+    # 是同前缀型号的省略写法，不展开会被当容量数值
+    # token 误计、规格行只命中第一个型号。尾缀字母与
+    # 已登记型号尾缀相同才展开，前缀取该型号压紧串去
+    # 掉尾部数字字母段；只认形态不认具体型号，换领域
+    # 同法适用
+    if entities:
+        # 已遮蔽区间集合，省略 token 不与完整型号重叠
+        masked_spans = list(mask_spans)
+        for match in re.finditer(
+            r"(?<![A-Za-z0-9])(\d{1,4}[A-Za-z]{1,3})"
+            r"(?![A-Za-z0-9])",
+            text,
+        ):
+            if any(
+                start <= match.start() < end
+                for start, end in masked_spans
+            ):
+                continue
+            # 省略尾缀的字母部分，须与某完整型号尾缀相同
+            suffix_letters = re.search(
+                r"[A-Za-z]+$", match.group(1)
+            ).group().lower()
+            for compact, series, _raw in list(entities):
+                tail = re.search(r"(\d+)([a-z]+)$", compact)
+                if not tail or tail.group(2) != suffix_letters:
+                    continue
+                # 展开压紧串：完整型号前缀加省略尾缀
+                expanded = (
+                    compact[:tail.start()]
+                    + match.group(1).lower()
+                )
+                if expanded not in seen_entities:
+                    seen_entities.add(expanded)
+                    entities.append(
+                        (expanded, series, match.group(1))
+                    )
+                    mask_spans.append(
+                        (match.start(), match.end())
+                    )
+                break
     # 引号/书名号内名称：用户显式点名的资料名或专名，
     # 两字中文名压紧仍 2 字符，单独放宽登记下限
     for match in re.finditer(
@@ -2167,6 +2333,106 @@ def _literal_query_parts(
     return entities, content_terms, numeric_tokens
 
 
+def _candidate_document_key(
+    # 候选命中字典
+    item: dict,
+    # 候选在列表中的下标，无标识时兜底
+    index: int,
+) -> str:
+    """取候选所属资料键，文档级统计统一口径。
+
+    入参：item 候选、index 下标。返回值：资料标识，
+    缺失时用标题、再缺失用元素标识或下标，各自独立
+    不互相挤占（纯逻辑测试与旧数据兼容）。
+    """
+    return str(
+        item.get("documentId") or item.get("title")
+        or item.get("elementId") or index
+    )
+
+
+def _title_anchor_document_ids(
+    # 用户问题原文，锚定词从问题自动抽取
+    query: str,
+    # 候选命中字典列表，含 title 与 documentId
+    candidates: list[dict],
+) -> tuple[set[str], set[str]]:
+    """找问题专名/主题词在标题中确证的资料集合。
+
+    入参：query 问题、candidates 候选。返回值：
+    (boost_ids, restrict_ids) 两组资料键。boost 为中
+    文专名/主题词（至少三字）或完整型号在少数资料标
+    题中确证者，字面分保底与非锚定降权用；restrict
+    再含系列段确证者，证据门槛限定资料范围用。判定
+    只看标题字面与候选集文档频率：锚定词出现在不超
+    过 TITLE_ANCHOR_MAX_DOC_RATIO 比例资料的标题中
+    才算确证，系列名/套话词在多份标题中出现不锚定。
+    人名简历靠姓名锚定、主题流程靠主题词锚定、型号
+    手册靠型号锚定，机制与资料领域无关，不硬编码任
+    何人名、型号或主题词。候选只有一份资料时无区分
+    必要，返回空集不改变原口径。
+    """
+    # 资料键到标题压紧串：同资料多片段标题相同只记一
+    document_titles: dict[str, str] = {}
+    for index, item in enumerate(candidates):
+        key = _candidate_document_key(item, index)
+        document_titles.setdefault(
+            key, _compact_entity(str(item.get("title") or ""))
+        )
+    document_count = len(document_titles)
+    if document_count < 2 or not query:
+        return set(), set()
+    # 问题三路信号：强实体与中文内容词元作锚定词候选
+    entities, content_terms, _numeric = _literal_query_parts(
+        query
+    )
+    # 确证资料数上限：至少一份，比例随候选规模放大
+    max_anchor_docs = max(
+        1, math.ceil(document_count * TITLE_ANCHOR_MAX_DOC_RATIO)
+    )
+
+    def _anchored_by(
+        # 锚定词集合（压紧形态）
+        terms: set[str],
+    ) -> set[str]:
+        """返回被任一锚定词在标题中确证的资料键集合。"""
+        anchored: set[str] = set()
+        for term in terms:
+            # 命中该词的资料集合，超上限说明是套话不锚定
+            hit_documents = {
+                key for key, title in document_titles.items()
+                if term and term in title
+            }
+            if 0 < len(hit_documents) <= max_anchor_docs:
+                anchored.update(hit_documents)
+        return anchored
+
+    # boost 锚定词：完整型号（至少四字符）与三字以上
+    # 中文专名/主题词、四字以上英文专名；二元组太泛
+    # 不锚定，防通用词误锁资料
+    boost_terms = {
+        compact for compact, _series, _raw in entities
+        if len(compact) >= 4
+    }
+    for term in content_terms:
+        if re.search(r"[\u4e00-\u9fff]", term):
+            if len(term) >= 3:
+                boost_terms.add(term)
+        elif len(term) >= 4:
+            boost_terms.add(term)
+    boost_ids = _anchored_by(boost_terms)
+    # restrict 锚定词再加系列段：问题型号的系列只在
+    # 少数手册标题中出现时，证据限定在该系列资料内，
+    # 但系列确证不给字面保底（同系列多份资料仍靠规
+    # 格主题词与精排区分）
+    series_terms = {
+        series for _compact, series, _raw in entities
+        if len(series) >= 3
+    }
+    restrict_ids = boost_ids | _anchored_by(series_terms)
+    return boost_ids, restrict_ids
+
+
 def literal_match_scores(
     # 用户问题原文，实体与词元从问题自动抽取不靠领域词表
     query: str,
@@ -2190,9 +2456,17 @@ def literal_match_scores(
     是哪一份资料。无强实体时总分 = 正文覆盖与标题
     重叠按 LITERAL_CONTENT_WEIGHT/TITLE_WEIGHT 合成
     （全部候选标题均未命中时标题分不稀释总分，退化
-    为纯正文覆盖）；有强实体时强实体为主、内容补分
-    补 (1-强实体分) 的三成，防通用主题词把无型号片段
-    抬到型号确证同档。问题无任何字面信号时全为 0.0
+    为纯正文覆盖）；覆盖分母只计至少一个候选命中的
+    词元/数值，问题措辞与跨词 n 元组无人命中不稀释
+    确证片段。有强实体时实体分按命中位置（正文完整
+    最高、标题完整次之、系列段更低）与资料稀有度折
+    算：系列名在多份手册标题中都出现时实体分打折、
+    由规格主题词覆盖区分哪一份，完整型号只在一份资
+    料中确证时实体分接近满分；实体完全未命中的片段
+    内容合成只计三成防串档。专名/主题词在少数资料标
+    题中确证时锚定片段保底、非锚定片段降权（见
+    _title_anchor_document_ids）。问题无字面信号时全
+    为 0.0
     不改变原有口径。权限已在召回层前置，本判定不放行
     无权资料；不硬编码人名/部门/主题词，换工业/医学/
     法律资料同法适用，不改代码。
@@ -2211,6 +2485,10 @@ def literal_match_scores(
     # 合并压紧供词元/实体子串核对；原文拼接保留单位
     # 相邻关系供数值 token 抽取；标题单独压紧供标题分
     haystacks: list[str] = []
+    # 正文压紧串：章节、原文与摘要，不含标题与索引文
+    # 本的标题前缀，强实体命中位置（正文对标题）据此
+    # 区分；无原文时退回索引文本（纯逻辑调用兼容）
+    body_haystacks: list[str] = []
     title_haystacks: list[str] = []
     candidate_numerics: list[list[dict]] = []
     # 候选所属资料键：文档级 IDF 按资料计数，同一资料
@@ -2226,14 +2504,21 @@ def literal_match_scores(
             )
         )
         haystacks.append(_compact_entity(raw_text))
+        # 正文文本：原文优先，摘要与章节为辅；索引文本
+        # 含标题前缀只在无原文时兜底，防标题命中冒充
+        # 正文型号行确证
+        body_text = " ".join(
+            str(item.get(field) or "")
+            for field in ("sectionPath", "content", "summary")
+        ).strip() or str(item.get("text") or "")
+        body_haystacks.append(_compact_entity(body_text))
         title_haystacks.append(
             _compact_entity(str(item.get("title") or ""))
         )
         candidate_numerics.append(_numeric_literal_tokens(raw_text))
-        document_keys.append(str(
-            item.get("documentId") or item.get("title")
-            or item.get("elementId") or index
-        ))
+        document_keys.append(
+            _candidate_document_key(item, index)
+        )
     # 资料总数与候选片段总数：两套 IDF 分母口径，
     # 至少 1 防除零。正文覆盖按片段计数：模板套话与
     # 相同数值区间在多片段重复出现自动降权，专名只
@@ -2256,8 +2541,8 @@ def literal_match_scores(
         入参：base_weight 基础权重、hit_count 命中数、
         total_count 总数。返回值：加权权重。全部命中
         的模板套话 IDF 为 1 只保留基础权重；只命中一
-        处的专名/主题词权重放大数倍；无人命中的词元
-        按最高 IDF 计入分母，缺失核心词的候选被重罚。
+        处的专名/主题词权重放大数倍。无人命中的词元
+        不进覆盖分母（调用方处理），问题措辞不稀释。
         """
         return base_weight * (
             1.0 + math.log(
@@ -2274,9 +2559,14 @@ def literal_match_scores(
         hit_fragments = sum(
             1 for haystack in haystacks if term in haystack
         )
-        term_weights[term] = _idf_weight(
-            base_weight, hit_fragments, candidate_count
-        )
+        # 无人命中的词元（问题措辞、跨词边界 n 元组）
+        # 不进正文覆盖分母：旧口径按最高 IDF 计入，确
+        # 证片段也被稀释到预过滤门槛以下误拒；能命中
+        # 的核心词缺失仍由分母中其高权重惩罚
+        if hit_fragments:
+            term_weights[term] = _idf_weight(
+                base_weight, hit_fragments, candidate_count
+            )
         hit_documents = {
             document_keys[index]
             for index, haystack in enumerate(haystacks)
@@ -2293,31 +2583,81 @@ def literal_match_scores(
             1 for tokens in candidate_numerics
             if _numeric_token_match(token, tokens) > 0
         )
-        numeric_weights.append(_idf_weight(
-            float(token["weight"]), hit_fragments,
-            candidate_count,
-        ))
+        # 无人命中的数值 token 同样不进分母，权重记 0
+        # 保持与问题 token 同序对齐
+        numeric_weights.append(
+            _idf_weight(
+                float(token["weight"]), hit_fragments,
+                candidate_count,
+            ) if hit_fragments else 0.0
+        )
     # 覆盖分母：内容词元与数值 token 权重总和；标题
     # 分母只含内容词元标题权重，数值不在标题里不
     # 稀释标题分
     content_total = sum(term_weights.values()) + sum(numeric_weights)
     title_total = sum(title_term_weights.values())
+    # 强实体资料频率：实体（完整或系列段）在多少份资
+    # 料中出现，稀有度据此折算。系列名在多份手册标
+    # 题中都出现时频率接近资料总数、稀有度接近 0，实
+    # 体分打折后由规格主题词区分；完整型号只在一份
+    # 资料中出现时稀有度接近 1、实体确证接近满分
+    entity_rarities: list[float] = []
+    for compact, series, _raw in entities:
+        hit_documents = {
+            document_keys[index]
+            for index, haystack in enumerate(haystacks)
+            if compact in haystack
+            or (series and series in haystack)
+        }
+        entity_rarities.append(
+            1.0 - len(hit_documents) / document_count
+            if document_count > 1 else 1.0
+        )
+    # 标题锚定资料：专名/主题词确证者保底、其余降权
+    anchor_boost_ids, _anchor_restrict_ids = (
+        _title_anchor_document_ids(query, candidates)
+    )
     # 逐候选先算三路分量，标题是否激活需看全部候选
-    # 标题命中情况，合成在第二遍统一做
-    components: list[tuple[float, float, float]] = []
+    # 标题命中情况，合成在第二遍统一做；分量含强实
+    # 体分、内容补分系数、正文覆盖分与标题重叠分
+    components: list[tuple[float, float, float, float]] = []
     for index, item in enumerate(candidates):
         element_id = str(item.get("elementId") or index)
         haystack = haystacks[index]
-        # 强实体分：完整命中 1、系列段命中 0.5、未中 0，
-        # 取各实体均值，与既有口径一致
+        # 强实体分：按命中位置分层（正文完整 1、标题
+        # 完整 0.7、正文系列段 0.5、标题系列段 0.35）
+        # 再乘稀有度折算（0.35 加 0.65 乘稀有度），取
+        # 各实体均值；内容补分系数取最高命中层级对应
+        # 值（正文完整 1、标题完整 0.8、系列段 0.5、
+        # 未命中三成），实体未命中的通用主题片段不与
+        # 确证片段同档
         strong_score = 0.0
+        combined_factor = LITERAL_STRONG_EXTRA_WEIGHT
         if entities:
             strong_total = 0.0
-            for compact, series, _raw in entities:
-                if compact in haystack:
-                    strong_total += 1.0
+            for (compact, series, _raw), rarity in zip(
+                entities, entity_rarities
+            ):
+                # 本实体命中层级与内容补分系数
+                if compact in body_haystacks[index]:
+                    level, factor = 1.0, 1.0
+                elif compact in title_haystacks[index]:
+                    level, factor = 0.7, 0.8
+                elif series and series in body_haystacks[index]:
+                    level, factor = 0.5, 0.5
+                elif series and series in title_haystacks[index]:
+                    level, factor = 0.35, 0.5
+                elif compact in haystack:
+                    # 索引文本等其余字段完整命中，按标题层
+                    level, factor = 0.7, 0.8
                 elif series and series in haystack:
-                    strong_total += 0.5
+                    level, factor = 0.35, 0.5
+                else:
+                    level, factor = 0.0, (
+                        LITERAL_STRONG_EXTRA_WEIGHT
+                    )
+                strong_total += level * (0.35 + 0.65 * rarity)
+                combined_factor = max(combined_factor, factor)
             strong_score = strong_total / len(entities)
         # 正文覆盖分：内容词元命中权重加数值 token 命中
         # 系数折算权重，占总权重比例
@@ -2346,19 +2686,26 @@ def literal_match_scores(
                 for term, weight in title_term_weights.items()
                 if term in title_haystacks[index]
             ) / title_total
-        components.append((strong_score, content_score, title_score))
+        components.append((
+            strong_score, combined_factor,
+            content_score, title_score,
+        ))
     # 标题信号是否激活：任一候选标题命中主题词才参与
     # 合成；全部未命中（如人名问题标题只是档案名）时
     # 标题分恒 0 只会等比稀释所有候选、压低确证片段
     # 加成，退化为纯正文覆盖不打折
     title_active = title_total > 0 and any(
         title_score > 0
-        for _strong, _content, title_score in components
+        for _strong, _factor, _content, title_score
+        in components
     )
     # 第二遍合成总分并回填
     for index, item in enumerate(candidates):
         element_id = str(item.get("elementId") or index)
-        strong_score, content_score, title_score = components[index]
+        (
+            strong_score, combined_factor,
+            content_score, title_score,
+        ) = components[index]
         # 内容合成：正文覆盖为主、标题重叠强化双重计权
         if title_active:
             combined = (
@@ -2367,14 +2714,30 @@ def literal_match_scores(
             )
         else:
             combined = content_score
-        # 总分合成：有强实体时内容只作档内补分，无强
-        # 实体时内容合成即总分；封顶 1.0 与阈值同量纲
+        # 总分合成：有强实体时实体分加内容补分（补分
+        # 系数按实体命中层级，见上），无强实体时内容
+        # 合成即总分；封顶 1.0 与阈值同量纲
         if entities:
             score = strong_score + (
                 1.0 - strong_score
-            ) * LITERAL_STRONG_EXTRA_WEIGHT * combined
+            ) * combined_factor * combined
         else:
             score = combined
+        # 标题锚定保底与非锚定降权：专名/主题词确证
+        # 的资料片段按内容覆盖保底（字段/规格行接近
+        # 满分），别家模板片段打四折防串人串文档；实
+        # 体正文完整确证的片段不降权（型号行本身即确
+        # 证，不因标题未锚定被压）
+        if anchor_boost_ids:
+            if document_keys[index] in anchor_boost_ids:
+                score = max(
+                    score,
+                    TITLE_ANCHOR_LITERAL_FLOOR
+                    + (1.0 - TITLE_ANCHOR_LITERAL_FLOOR)
+                    * combined,
+                )
+            elif combined_factor < 1.0:
+                score *= NON_ANCHOR_LITERAL_FACTOR
         scores[element_id] = min(1.0, max(0.0, score))
     return scores
 
@@ -2401,17 +2764,29 @@ def sort_candidates_for_quota(
     """
     # 逐条算字面命中分并回填候选，预过滤与精排加成复用
     literal_scores = literal_match_scores(query, candidates)
+    # 标题锚定资料集合：确证资料片段先过配额，防目标
+    # 资料字段/规格行融合名次靠后被模板资料挤出候选
+    _boost_ids, anchor_ids = _title_anchor_document_ids(
+        query, candidates
+    )
     ranked: list[dict] = []
     for index, item in enumerate(candidates):
         copied = dict(item)
         copied["literalScore"] = literal_scores.get(
             str(item.get("elementId") or index), 0.0
         )
+        # 锚定标记随候选下传，预过滤与日志复用
+        copied["titleAnchor"] = (
+            _candidate_document_key(item, index) in anchor_ids
+        )
         ranked.append(copied)
-    # 字面分分档降序优先（每 0.05 一档），档内按融合
-    # 分降序（稳定排序保原序），微小字面差不打乱召回序
+    # 锚定资料优先，其后字面分分档降序（每 0.05 一
+    # 档），档内按融合分降序（稳定排序保原序），微小
+    # 字面差不打乱召回序；单文档配额随后截取，锚定资
+    # 料最多占配额上限、其余资料仍有机会进精排
     ranked.sort(
         key=lambda item: (
+            1 if item.get("titleAnchor") else 0,
             int(float(item.get("literalScore") or 0.0) * 20),
             float(item.get("score") or 0.0),
         ),
@@ -2497,6 +2872,11 @@ def prefilter_candidates(
     # 字面命中分：候选已带 literalScore 时直接用，缺失
     # （纯逻辑调用/旧候选）按问题现算，口径一致
     literal_scores = literal_match_scores(query, candidates)
+    # 标题锚定资料：确证资料内有实质字面覆盖的片段送
+    # 精排（系列锚定无字面保底，规格行靠此放行）
+    _boost_ids, anchor_ids = _title_anchor_document_ids(
+        query, candidates
+    )
     # 逐条按向量、BM25、图路、点名标题与字面命中保留
     return [
         item for index, item in enumerate(candidates)
@@ -2524,6 +2904,19 @@ def prefilter_candidates(
                 str(item.get("elementId") or index), 0.0
             )
         ) >= LITERAL_PREFILTER_MIN_SCORE
+        # 标题锚定资料内片段：字面分达到 0.15 即送精
+        # 排，确证资料的字段行/规格行向量分常偏低，不
+        # 被向量下限挡住；完全无关片段字面近零仍被滤
+        or (
+            _candidate_document_key(item, index) in anchor_ids
+            and float(
+                item.get("literalScore")
+                if item.get("literalScore") is not None
+                else literal_scores.get(
+                    str(item.get("elementId") or index), 0.0
+                )
+            ) >= 0.15
+        )
     ]
 
 
@@ -2801,11 +3194,38 @@ def evidence_gate(
     使用阈值才进上下文；最高分只到弱阈值判 weak；精排降
     级时改用更高的向量余弦下限逐条过滤，达不到不拿融合
     序冒充相关性。最终命中过单文档配额，支持片段只取与
-    强证据同一资料的片段，防别家弱片段串答。
+    强证据同一资料的片段，防别家弱片段串答。问题专名/
+    主题词/型号在少数资料标题中确证（标题锚定）且锚定
+    资料有弱分以上片段时，证据只取锚定资料并按文档聚
+    合补齐多字段/规格行：逐片段精排弱分不误拒整份确证
+    资料，别家模板强片段不进上下文串人串文档；锚定资
+    料无弱分片段时不启用限定，退回通用门槛防误锚定。
     """
     # 无候选直接无证据
     if not candidates:
         return "no_evidence", [], "none", 0.0
+    # 标题锚定资料集合（restrict 口径含系列段确证）
+    _boost_ids, anchor_ids = _title_anchor_document_ids(
+        query, candidates
+    )
+
+    def _anchored(
+        # 候选命中字典
+        item: dict,
+        # 候选下标，无资料标识时兜底键
+        index: int,
+    ) -> bool:
+        """判候选是否属于标题锚定资料。"""
+        return (
+            _candidate_document_key(item, index) in anchor_ids
+        )
+
+    # 锚定资料单文档配额：证据限定在锚定资料内时多字
+    # 段/多规格行需要更多片段，配额放宽到至多 6 条，
+    # 总条数仍受 final_top_k 约束不挤占上下文
+    anchored_per_doc = min(
+        final_top_k, max(per_document_limit, 6)
+    ) if final_top_k > 0 else per_document_limit
     if reranked:
         # 精排最高分与逐条过滤后的强证据
         top_score = max(float(item.get("score") or 0.0) for item in candidates)
@@ -2813,6 +3233,55 @@ def evidence_gate(
             item for item in candidates
             if float(item.get("score") or 0.0) >= relevance_threshold
         ]
+        # 标题锚定聚合：锚定资料有弱分以上片段时只用
+        # 锚定资料。强片段优先，弱片段按字面分补齐同
+        # 资料多字段/规格行（支持下限放宽到弱阈值减
+        # 0.05 与使用阈值减 0.25 的较高者）；别家资料
+        # 即使精排强分也不进上下文，防模板串人串文档
+        if anchor_ids:
+            anchored_items = [
+                item for index, item in enumerate(candidates)
+                if _anchored(item, index)
+            ]
+            anchored_admissible = [
+                item for item in anchored_items
+                if float(item.get("score") or 0.0)
+                >= weak_threshold
+            ]
+            if anchored_admissible:
+                anchored_strong = [
+                    item for item in anchored_items
+                    if float(item.get("score") or 0.0)
+                    >= relevance_threshold
+                ] or anchored_admissible
+                # 支持下限：锚定资料内放宽，补齐字段行
+                anchored_floor = max(
+                    weak_threshold - 0.05,
+                    relevance_threshold - 0.25,
+                )
+                # 支持片段按字面分优先排序：字段/规格行
+                # 字面确证高、精排弱分靠后时仍先补齐
+                anchored_support = sorted(
+                    (
+                        item for item in anchored_items
+                        if id(item) not in {
+                            id(strong_item)
+                            for strong_item in anchored_strong
+                        }
+                        and float(item.get("score") or 0.0)
+                        >= anchored_floor
+                    ),
+                    key=lambda item: (
+                        float(item.get("literalScore") or 0.0),
+                        float(item.get("score") or 0.0),
+                    ),
+                    reverse=True,
+                )
+                hits = _select_hits_with_quota(
+                    anchored_strong, anchored_support,
+                    final_top_k, anchored_per_doc,
+                )
+                return "ok", hits, "strong", top_score
         if strong:
             # 已有强证据时纳入略低于使用阈值的支持片段
             # （下限为使用阈值减 0.15 且不低于弱阈值）：
@@ -2863,6 +3332,42 @@ def evidence_gate(
         >= degraded_vector_min_score
         or float(item.get("graphScore") or 0.0) >= 0.5
     ]
+    # 精排降级同样认标题锚定聚合：锚定资料片段向量分
+    # 达到下限减 0.20 即按强证据用且只用锚定资料，支
+    # 持片段放宽到下限减 0.30 补齐同资料字段/规格行
+    if anchor_ids:
+        anchored_items = [
+            item for index, item in enumerate(candidates)
+            if _anchored(item, index)
+        ]
+        anchored_admissible = [
+            item for item in anchored_items
+            if float(item.get("vectorScore") or 0.0)
+            >= degraded_vector_min_score - 0.20
+            or float(item.get("graphScore") or 0.0) >= 0.5
+        ]
+        if anchored_admissible:
+            anchored_support = sorted(
+                (
+                    item for item in anchored_items
+                    if id(item) not in {
+                        id(strong_item)
+                        for strong_item in anchored_admissible
+                    }
+                    and float(item.get("vectorScore") or 0.0)
+                    >= degraded_vector_min_score - 0.30
+                ),
+                key=lambda item: (
+                    float(item.get("literalScore") or 0.0),
+                    float(item.get("vectorScore") or 0.0),
+                ),
+                reverse=True,
+            )
+            hits = _select_hits_with_quota(
+                anchored_admissible, anchored_support,
+                final_top_k, anchored_per_doc,
+            )
+            return "ok", hits, "strong", top_score
     if strong:
         # 降级同理：已有强片段时纳入下限减 0.10 的支持
         # 片段补齐规格表行，单独弱片段仍判无足够依据；
@@ -3424,7 +3929,7 @@ async def _bm25_search(
     if bm25 is None:
         return []
     # 查询分词打分取前 top_k 且分数大于 0
-    scores = bm25.get_scores(tokenize(query))
+    scores = bm25.get_scores(bm25_query_tokens(query))
     ranked = sorted(
         zip(element_ids, scores), key=lambda item: item[1], reverse=True
     )
@@ -3585,20 +4090,67 @@ def rerank_document_text(
         if lowered_keyword and lowered_keyword not in keywords:
             keywords.append(lowered_keyword)
     lowered = text.lower()
-    # 收集关键词命中窗口：命中点前后各 200 字
-    windows: list[str] = []
-    seen_starts: set[int] = set()
+    # 收集全部关键词命中点，按窗口密度选摘录：旧口径
+    # 按关键词顺序取前四个窗口，长表前部通用词窗口占
+    # 满预算、深处数值规格行被截掉精排判不相关。窗口
+    # 分 = 窗口内不同关键词数加数值 token 数折算（规
+    # 格行数值密集、字段行专名与字段词共现），密度高
+    # 者优先且窗口不重叠，最终按原文顺序拼接保可读性
+    hit_points: list[int] = []
     for keyword in keywords:
         start = lowered.find(keyword)
-        while start >= 0 and len(windows) < 4:
-            window_start = max(0, start - 200)
-            if window_start not in seen_starts:
-                seen_starts.add(window_start)
-                windows.append(text[window_start:start + 200])
+        # 每词至多记二十个命中点，防高频词计算失控
+        for _ in range(20):
+            if start < 0:
+                break
+            hit_points.append(start)
             start = lowered.find(keyword, start + len(keyword))
-    if not windows:
+    # 窗口候选表：(窗口分, 起始位置, 窗口文本)
+    window_candidates: list[tuple[float, int, str]] = []
+    seen_starts: set[int] = set()
+    for point in hit_points:
+        window_start = max(0, point - 200)
+        if window_start in seen_starts:
+            continue
+        seen_starts.add(window_start)
+        window_text = text[window_start:point + 200]
+        lowered_window = window_text.lower()
+        # 不同关键词命中数：专名与指标共现的窗口优先
+        keyword_hits = sum(
+            1 for keyword in keywords
+            if keyword in lowered_window
+        )
+        # 数值密度：带单位数值越多越像规格/金额行，
+        # 封顶六个防纯数字表挤掉专名窗口
+        numeric_hits = min(
+            6, len(_numeric_literal_tokens(window_text))
+        )
+        window_candidates.append((
+            keyword_hits + 0.5 * numeric_hits,
+            window_start, window_text,
+        ))
+    if not window_candidates:
         # 无命中窗口退回前段，标题章节前缀保主题信息
         return (prefix + text[:body_budget])[:max_chars]
+    # 按窗口分降序选至多四个不重叠窗口（起始位置差
+    # 超过 200 字才算不重叠），再按原文顺序排列
+    selected: list[tuple[float, int, str]] = []
+    for candidate in sorted(
+        window_candidates, key=lambda item: -item[0]
+    ):
+        if len(selected) >= 4:
+            break
+        if any(
+            abs(candidate[1] - chosen[1]) <= 200
+            for chosen in selected
+        ):
+            continue
+        selected.append(candidate)
+    windows = [
+        item[2] for item in sorted(
+            selected, key=lambda item: item[1]
+        )
+    ]
     # 前段保表头，其余预算给命中窗口，省略号分隔；
     # 标题章节前缀始终在最前，截断只截正文部分
     head = text[:300]

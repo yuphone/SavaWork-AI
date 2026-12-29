@@ -642,6 +642,92 @@ class IntentRouteTest(unittest.TestCase):
         self.assertEqual(sending.primary, "tool")
         self.assertFalse(sending.knowledge_probe)
 
+    def test_entity_question_probe_primary_knowledge(self) -> None:
+        """专名实体问题探测优先：主路线知识库，不停 general。
+
+        2026-12-29 测评 hr-02/03/05/08：问某人求职岗位、
+        年限与学历专业，语义层只命中否定查资料等噪声标
+        签、general 未达真实阈值、内部指向也未成立，默认
+        探测其实已做，但主路线停在 general 被记为未查知
+        识库。修复后 general 未达阈值且无附件/联网/工具
+        组合时探测即第一动作，主路线知识库优先、general
+        作无证据兜底保留；判定只看通用意图分数形态，不
+        硬编码人名、岗位，换工业型号、医学实体同法。
+        分数按测评置信度（顶分约 0.40）与标签序构造。
+        """
+        # 四种测评标签形态：仅否定查资料、否定加附件、
+        # 否定加否定工具/联网（抑制后 label_set 补 general
+        # 也不算普通聊天意图成立，判定看原始分数）
+        for question, overrides in (
+            ("某人求职的岗位、年限和学历专业分别是什么", {
+                "negated_knowledge": 0.40, "general": 0.36,
+                "internal_reference": 0.34,
+            }),
+            ("某人求职的岗位、年限和学历专业分别是什么", {
+                "negated_knowledge": 0.41, "attachment_reference": 0.39,
+                "general": 0.36, "internal_reference": 0.34,
+            }),
+            ("某人求职的岗位、年限和学历专业分别是什么", {
+                "negated_knowledge": 0.42, "negated_web": 0.41,
+                "negated_tool": 0.40, "tool_action": 0.38,
+                "web_realtime": 0.37, "general": 0.36,
+                "internal_reference": 0.34,
+            }),
+            # 换领域实体：工业型号参数、医学实体属性同形态
+            ("某型号模块的点数和功耗分别是多少", {
+                "negated_knowledge": 0.40, "general": 0.35,
+                "internal_reference": 0.33,
+            }),
+        ):
+            decision = route_intent(
+                question, False, False, False, "chat",
+                semantic_scores=semantic_scores(**overrides),
+                semantic_status="available", tool_available=True,
+            )
+            self.assertTrue(decision.knowledge_probe, question)
+            self.assertEqual(decision.primary, "knowledge", question)
+            self.assertEqual(
+                decision.routes, ["knowledge", "general"], question
+            )
+            self.assertIn(
+                "knowledge_probe_primary", decision.reason_codes, question
+            )
+            self.assertEqual(decision.status_label, "正在查企业资料")
+            # 未明确指向内部来源：弱/无证据业务层口径不变，
+            # 不因主路线优先就冒充内部指向拒答或外发拦截
+            self.assertFalse(decision.internal_reference, question)
+            self.assertFalse(decision.general_dominant, question)
+            self.assertFalse(decision.general_disclaimer, question)
+        # 对照一：general 达到真实阈值但未占优（与内部指
+        # 向贴近）仍普通聊天为主、探测为辅，不抢主路线
+        close = route_intent(
+            "任意改写表达", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.55, internal_reference=0.48,
+                attachment_reference=0.50, tool_action=0.48,
+                web_realtime=0.47,
+            ),
+            semantic_status="available",
+        )
+        self.assertTrue(close.knowledge_probe)
+        self.assertEqual(close.primary, "general")
+        self.assertEqual(close.routes, ["general", "knowledge"])
+        self.assertNotIn("knowledge_probe_primary", close.reason_codes)
+        # 对照二：general 明显占优的纯通用生成仍不探测、
+        # 主路线 general，不被探测优先误伤
+        dominant = route_intent(
+            "把这句话翻译成英文", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.78, internal_reference=0.42,
+                attachment_reference=0.40, tool_action=0.38,
+                web_realtime=0.35,
+            ),
+            semantic_status="available",
+        )
+        self.assertFalse(dominant.knowledge_probe)
+        self.assertEqual(dominant.primary, "general")
+        self.assertEqual(dominant.routes, ["general"])
+
     def test_confirmation_answer_general_disclaimer(self) -> None:
         """选择通用回答后标明不是公司规定且不探测。"""
         decision = route_intent(
@@ -869,6 +955,13 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_expand_table_evidence_texts",
             "_misattributed_numeric_claims",
             "_is_skeleton_answer",
+            "_filter_grounded_invalids",
+            "_sentence_keywords",
+            "_wrong_fragment_claims",
+            "_is_opening_refusal",
+            "_split_subquestions",
+            "_answer_completeness_gaps",
+            "_completeness_instruction",
         }
         # 源码语法树顶层节点筛选
         nodes = []
@@ -974,12 +1067,170 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "AB12宽度为90mm[1]。", "AB12宽度为90mm"
         ))
 
+    def test_unit_formats_not_overstripped(self) -> None:
+        """速率/电压/计数/k步缩写不被过度剥离成拒答。
+
+        测评 tech07/14/15 整答拒答、tech11 程序容量
+        缩写口径：156kbps、24VDC、248点须识别为数值
+        声明，16000步与证据 16k步判等值，检索层误拦
+        标签经本层复核过滤，确无依据标签保留。
+        """
+        # 数值抽取：速率、电压、计数单位齐全
+        claims = self.ns["_claim_numbers"](
+            "速度156kbps至10Mbps，电源24VDC，248点"
+        )
+        self.assertEqual(
+            [claim["raw"] for claim in claims],
+            ["156kbps", "10Mbps", "24VDC", "248点"],
+        )
+        # 误拦过滤：证据确有数值放行，无依据保留
+        self.assertEqual(
+            self.ns["_filter_grounded_invalids"](
+                ["156kbps", "24VDC", "16000步", "999点"],
+                ["传输速度156kbps，驱动电源24VDC，"
+                 "程序容量16k步"],
+                "",
+            ),
+            ["999点"],
+        )
+
+    def test_salvaged_answer_sources_not_cleared(self) -> None:
+        """挽救省略说明不误判开头拒答，来源保留。
+
+        测评 tech02/03 挽救正文带省略说明被旧口径
+        前 200 字搜词误判拒答、来源整表清空；先给
+        结论后明示子项未找到同样不判整答拒答。
+        """
+        # 开头拒答判定函数
+        is_refusal = self.ns["_is_opening_refusal"]
+        # 挽救正文加省略说明不是拒答
+        self.assertFalse(is_refusal(
+            "- 输入继电器：248点\n"
+            "（部分内容因企业资料中无足够依据已省略。）"
+        ))
+        # 部分回答先给结论后明示未明确不是整答拒答
+        self.assertFalse(is_refusal(
+            "报销会计负责查重。初审时限未在资料中明确说明。"
+        ))
+        # 首句整答拒答仍判拒答
+        self.assertTrue(is_refusal(
+            "企业资料中未找到足够相关的依据，本次没有回答。"
+        ))
+
+    def test_completeness_gaps_detected(self) -> None:
+        """多子问题与枚举漏答被完整性核对发现。
+
+        测评 hr09 漏 Docker、hr10 漏 Milvus/FastAPI、
+        fin06 称未明确漏时限、tech08 漏每点 2A、
+        fin11 多子问题过短漏复核对象；完整回答无缺口。
+        """
+        # 完整性缺口判定函数
+        gaps = self.ns["_answer_completeness_gaps"]
+        # 枚举清单只答一部分：缺口点名漏项
+        list_gaps = gaps(
+            "某人有哪些容器与监控相关技能和证书？",
+            "技能包括Kubernetes、Prometheus，证书RHCE、CKA。",
+            ["技能：Docker、Kubernetes、Prometheus、Grafana\n"
+             "证书：RHCE、CKA"],
+        )
+        self.assertTrue(any("Docker" in gap for gap in list_gaps))
+        # 英文条目带中文后缀不丢项
+        rag_gaps = gaps(
+            "某人有哪些Agent与RAG相关技能？",
+            "熟悉LangChain、RAG检索。",
+            ["Python、LangChain / LlamaIndex、RAG 检索增强、"
+             "Chroma / Milvus 向量库、FastAPI、MySQL / Redis"],
+        )
+        self.assertTrue(any(
+            "Milvus" in gap and "FastAPI" in gap
+            for gap in rag_gaps
+        ))
+        # 称未明确但证据有数值：触发逐子问题复核
+        fin_gaps = gaps(
+            "重复报销查重由哪个岗位负责，初审时限是多少？",
+            "报销会计负责重复报销查重。"
+            "初审时限未在提供的资料中明确说明。",
+            ["报销会计负责重复报销查重。",
+             "单据审核提交后1个工作日内反馈，"
+             "初审时限为1个工作日。"],
+        )
+        self.assertTrue(any("未明确" in gap for gap in fin_gaps))
+        # 高相关证据数值未进回答：每点限定值漏答
+        spec_gaps = gaps(
+            "继电器输出的最大负载和响应时间规格是什么？",
+            "最大负载每公共端8A，感应负载80VA，响应时间10ms。",
+            ["继电器输出最大负载：电阻负载每点2A，"
+             "每公共端8A，感应负载80VA。",
+             "响应时间10ms。"],
+        )
+        self.assertTrue(any("2A" in gap for gap in spec_gaps))
+        # 多子问题回答过短疑似漏答子项
+        short_gaps = gaps(
+            "对公转账支付前要复核什么，审批通过后多久支付？",
+            "支付前需要复核，审批通过后2个工作日内支付。",
+            ["对公转账支付前复核收款人信息与金额。",
+             "审批通过后2个工作日内支付。"],
+        )
+        self.assertTrue(any("过短" in gap for gap in short_gaps))
+        # 完整回答无缺口不触发无谓重答
+        self.assertEqual(gaps(
+            "AB12宽度是多少？",
+            "AB12宽度为90mm，重量为2kg，功率为30W，说明完整。",
+            ["AB12宽度90mm。"],
+        ), [])
+        # 子问题拆分逐项清单
+        self.assertEqual(
+            self.ns["_split_subquestions"](
+                "输入、输出继电器各多少点？系统最大合计多少点？"
+            ),
+            ["输入、输出继电器各多少点", "系统最大合计多少点"],
+        )
+
+    def test_wrong_fragment_values_blocked(self) -> None:
+        """散文错片段数值/编号被拦截，正确值放行。
+
+        测评 tech11 程序容量取错片段、tech12 定时器
+        范围取错系列片段、fin08 时限取错制度片段；
+        表格错配之外的散文与标题实体上下文一并核对。
+        """
+        # 错片段判定函数
+        check = self.ns["_wrong_fragment_claims"]
+        # 程序容量取别类别片段数值
+        self.assertEqual(check(
+            "甲型设备程序容量初始值为500步。",
+            ["甲型设备程序容量初始值为8000步。",
+             "乙型设备通信缓冲区容量为500步。"],
+            "甲型程序容量",
+        ), ["500步"])
+        # 定时器范围取错系列片段，实体只在片段标题
+        self.assertEqual(check(
+            "100ms定时器编号范围为T0至T62。",
+            ["AB12手册\n100ms定时器编号范围为T0至T191。",
+             "CD34手册\n100ms定时器编号范围为T0至T62。"],
+            "AB12的100ms定时器编号范围",
+        ), ["T62"])
+        # 时限取错制度片段数值
+        self.assertEqual(check(
+            "日常报销办理时限为1个工作日。",
+            ["日常报销办理时限为3个工作日。",
+             "单据审核提交后1个工作日内反馈。"],
+            "日常报销时限",
+        ), ["1个"])
+        # 正确归属数值不误拦
+        self.assertEqual(check(
+            "甲型设备程序容量初始值为8000步。",
+            ["甲型设备程序容量初始值为8000步。",
+             "乙型设备通信缓冲区容量为500步。"],
+            "",
+        ), [])
+
     def test_generation_wiring_uses_expanded_and_regen(self) -> None:
         """生成流程接线：展开校验、错配合并、骨架重生成。"""
-        # 合并校验三处调用加定义共四次出现
+        # 合并校验六处调用加定义共七次出现：首答、重答、
+        # 挽救复核、重生成、重生成挽救复核、完整性重答
         self.assertEqual(
             self.service_text.count("_knowledge_claim_invalids("),
-            4,
+            7,
         )
         # 挽救走展开证据且骨架挽救不直接交付
         self.assertIn(
@@ -989,8 +1240,22 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             self.service_text,
         )
         self.assertIn(
-            "_is_skeleton_answer(\n"
-            "                        salvaged, final_content",
+            "not _is_skeleton_answer(",
+            self.service_text,
+        )
+        # 挽救句复核归属且省略说明单独成行，来源不清空
+        self.assertIn("salvaged_invalid", self.service_text)
+        self.assertIn(
+            "\\n（部分内容因企业资料中无足够",
+            self.service_text,
+        )
+        # 开头拒答只判首句，完整性缺口触发重生成
+        self.assertIn(
+            "_is_opening_refusal(\n            final_content",
+            self.service_text,
+        )
+        self.assertIn(
+            "_answer_completeness_gaps(",
             self.service_text,
         )
         # 骨架化后带证据重生成提示存在

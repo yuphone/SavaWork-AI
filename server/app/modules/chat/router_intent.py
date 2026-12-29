@@ -10,7 +10,13 @@
 网、等附件、注入拦截分流的问题，默认先检索企业资料
 （knowledge_probe），再由检索相关性分数决定用不用资料：
 证据强带引用回答，明确指向内部来源且证据弱时明示无依
-据，其余按通用知识回答且不冒充企业资料结论。附件等待、
+据，其余按通用知识回答且不冒充企业资料结论。普通聊天
+分数未达真实阈值、又无附件/联网/工具组合时，语义层并
+未识别出普通聊天意图（如问某个专名实体的属性），探测
+即第一动作，主路线以知识库优先、普通聊天只作无证据时
+的兜底保留在路线列表，不让 general 名义占优掩盖已探测
+的事实；general 达到真实阈值但未占优时仍以普通聊天为
+主、探测为辅。附件等待、
 工具执行、联网确认等会阻断普通生成的动作，必须达到各自
 真实阈值并相对 general 占优，近阈值保留标签本身不触发；
 用户手动选中智能搜索是确定性状态，豁免联网分数门槛。换
@@ -885,9 +891,33 @@ def route_intent(
     )
     if knowledge_probe:
         reasons.append("knowledge_probe_default")
-    # 主路线：明确指向内部来源以知识库为主，带附件以附件为
-    # 主（证据汇合），其余普通聊天为主、探测为辅
-    if internal_reference:
+    # 探测优先主路线：默认探测、无附件/联网/工具组合，且
+    # general 分数未达真实阈值时，语义层没有识别出普通
+    # 聊天意图，问题更像在问某个专名实体的属性或某项具
+    # 体事实（2026-12-29 测评 hr-02/03/05/08：只命中否
+    # 定查资料等噪声标签、general 未达阈值，探测已做却
+    # 因主路线停在 general 被记为未查知识库）。此时第一
+    # 动作就是查企业资料，主路线以知识库优先；不看问题
+    # 里的人名、岗位或任何领域词，只看通用意图分数形态，
+    # 换工业型号、医学、法律实体同法。general 达到真实
+    # 阈值但未占优（如普通问题与内部指向贴近）不进本分
+    # 支，仍普通聊天为主、探测为辅，无证据时通用回答的
+    # 路线名义与实际一致。否定工具/联网时 label_set 会
+    # 补入 general，但判定用原始分数，补入不算意图成立
+    probe_primary = (
+        knowledge_probe
+        and not internal_reference
+        and not has_attachment
+        and not web
+        and not tool
+        and general_score < LABEL_THRESHOLDS["general"]
+    )
+    if probe_primary:
+        reasons.append("knowledge_probe_primary")
+    # 主路线：明确指向内部来源或探测优先以知识库为主，
+    # 带附件以附件为主（证据汇合），其余普通聊天为主、
+    # 探测为辅
+    if internal_reference or probe_primary:
         primary = "knowledge"
     elif has_attachment:
         primary = "attachment"
@@ -899,6 +929,12 @@ def route_intent(
         routes.append("attachment")
     if knowledge_probe and "knowledge" not in routes:
         routes.append("knowledge")
+    # 探测优先时普通聊天作兜底保留：探测无相关证据时业
+    # 务层仍按通用知识回答，路线列表如实披露兜底去向，
+    # 不冒充企业资料结论（internal_reference 仍为 False，
+    # 弱证据与无证据的业务层口径不变）
+    if probe_primary and "general" not in routes:
+        routes.append("general")
     # 联网路线保留在组合中，生成层据此真联网；
     # 明确指向内部来源时生成层不外发问题，只查资料
     if web and "web" not in routes:
@@ -928,7 +964,9 @@ def route_intent(
         availability="partially_available" if unavailable else "available",
         action="model", unavailable_routes=unavailable,
         reason_codes=reasons,
-        status_label="正在查企业资料" if internal_reference else (
+        # 状态文案与主路线一致：明确内部指向与探测优先的
+        # 第一动作都是查企业资料，不再显示正在回答
+        status_label="正在查企业资料" if primary == "knowledge" else (
             "正在执行任务" if tool and tool_available else (
             "正在分析附件" if has_attachment else (
                 "正在联网搜索" if web else (

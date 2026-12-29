@@ -180,7 +180,9 @@ _CLAIM_UNIT_PATTERN = (
     r"|千瓦|千欧|欧姆|赫兹|微秒|毫安|瓦|伏|安|米|克|吨|秒|%"
     r"|KiB|MiB|GiB|TiB|Kbytes|Kbyte|Mbytes|Mbyte|Gbytes|Gbyte"
     r"|KB|MB|GB|TB|bytes|byte|mm|cm|km|kHz|MHz|Hz|kVA|VA|kW"
-    r"|mV|kV|mA|kΩ|MΩ|Ω|μs|us|ns|mg|kg|ms|min|sec|hr"
+    r"|Gbps|Mbps|kbps|bps|VDC|VAC|mV|kV|mA|kΩ|MΩ|Ω|μs|us|ns"
+    r"|mg|kg|ms|min|sec|hr"
+    r"|[KMGk]步|万步|步|点|个|种|站|台|次|人|天|年"
     r"|[KMG]|[BbtshgmWVA])(?![A-Za-z])"
 )
 # 型号串通用正则：字母或数字开头、字母数字混合，
@@ -244,6 +246,22 @@ _CLAIM_UNIT_BASE: dict[str, tuple[str, float]] = {
     "ω": ("resistance", 1), "欧姆": ("resistance", 1),
     "kω": ("resistance", 1000), "千欧": ("resistance", 1000),
     "mω": ("resistance", 1000000),
+    # 速率，基准 bps：156kbps、10Mbps 是数值声明不是型号，
+    # 旧表缺速率单位时整串被当型号遮蔽/误拦（tech14）
+    "bps": ("rate", 1), "kbps": ("rate", 1000),
+    "mbps": ("rate", 1000000), "gbps": ("rate", 1000000000),
+    # 直流/交流电压与伏同量纲：24VDC 不再被当型号（tech15）
+    "vdc": ("voltage", 1), "vac": ("voltage", 1),
+    # 步数与计数单位：k步缩写展开判等（16k步=16000步，
+    # tech11），点/个/种/站各为独立量纲不互认（tech02/03）
+    "步": ("steps", 1), "k步": ("steps", 1000),
+    "万步": ("steps", 10000),
+    "m步": ("steps", 1000000),
+    "点": ("count_point", 1), "个": ("count_item", 1),
+    "种": ("count_kind", 1), "站": ("count_station", 1),
+    "台": ("count_machine", 1), "次": ("count_times", 1),
+    "人": ("count_person", 1), "天": ("count_day", 1),
+    "年": ("count_year", 1),
 }
 
 
@@ -283,9 +301,13 @@ def _claim_model_tokens(
             continue
         # 数值加单位词形排除：数字开头且尾部是单位别名
         numeric_unit = re.fullmatch(r"\d+(?:\.\d+)?(.+)", token)
-        if numeric_unit and numeric_unit.group(1).replace(
-            " ", ""
-        ).lower() in _CLAIM_UNIT_BASE:
+        # 单字母容量缩写（16k步的 k）同样是数值不是型号
+        if numeric_unit and (
+            numeric_unit.group(1).replace(
+                " ", ""
+            ).lower() in _CLAIM_UNIT_BASE
+            or numeric_unit.group(1) in ("K", "M", "G", "k")
+        ):
             continue
         tokens.append((match.start(), match.end(), token))
     return tokens
@@ -975,6 +997,553 @@ def _is_skeleton_answer(
 
 
 
+def _filter_grounded_invalids(
+    # 检索层校验返回的无依据声明标签列表
+    invalid: list[str],
+    # 展开后证据列表，含表格逐格事实片段
+    expanded_evidence: list[str],
+    # 用户问题原文，问题已给数值型号允许复述
+    question_text: str = "",
+) -> list[str]:
+    """过滤格式口径差异造成的误拦，防校验过度剥离。
+
+    入参：invalid 检索层无依据标签、expanded_evidence
+    展开证据、question_text 问题。返回值：确无依据的
+    标签列表。检索层与本层单位口径不完全一致时，
+    156kbps、24VDC、0.50kg、16000步（证据写 16k步）
+    这类证据原文确有的数值会被误判无依据，整答随之
+    被剥成拒答（测评 tech07/14/15）。此处只按本层
+    归一口径复核：标签数值连单位在展开证据或问题中
+    等值出现、或型号串压紧形态出现，即视为有据放行；
+    数值归属是否用错行/错片段仍由错配与错片段判定
+    把关，本过滤不放行归属错误。带加号的错配标签
+    不在此过滤。
+    """
+    # 允许数值声明：展开证据与问题逐片段抽取
+    allowed_claims: list[dict] = []
+    # 允许型号压紧集合
+    allowed_models: set[str] = set()
+    for text in [question_text] + list(expanded_evidence or []):
+        allowed_claims.extend(_claim_numbers(text))
+        allowed_models.update(
+            _compact_claim_entity(token)
+            for _s, _e, token in _claim_model_tokens(text)
+        )
+    # 保留确无依据标签，保序
+    kept: list[str] = []
+    for label in invalid or []:
+        # 错配标签（型号+数值）不走本过滤
+        if "+" in label:
+            kept.append(label)
+            continue
+        # 标签本身的数值声明，恰好一个时按数值复核
+        label_claims = _claim_numbers(label)
+        if len(label_claims) == 1 and any(
+            _claim_value_equal(label_claims[0], allowed)
+            for allowed in allowed_claims
+        ):
+            continue
+        # 型号标签压紧形态在证据中出现即有据
+        if _compact_claim_entity(label) in allowed_models:
+            continue
+        kept.append(label)
+    return kept
+
+
+def _sentence_keywords(
+    # 待抽关键词的句子原文
+    text: str,
+) -> set[str]:
+    """抽句子可比对关键词：中文二元组加英文词。
+
+    入参：text 句子。返回值：关键词集合，中文连续串
+    切二元组、英文词小写且长度至少 2，单位词不算
+    关键词。只作同句/同片段上下文重叠的粗粒度信号，
+    不含任何领域主题词，换资料领域同法适用。
+    """
+    # 关键词收集
+    keywords: set[str] = set()
+    for run in re.findall(r"[\u4e00-\u9fff]+", text or ""):
+        for pos in range(len(run) - 1):
+            keywords.add(run[pos:pos + 2])
+    for word in re.findall(r"[A-Za-z]{2,}", text or ""):
+        if word.lower() not in _CLAIM_UNIT_BASE:
+            keywords.add(word.lower())
+    return keywords
+
+
+def _wrong_fragment_claims(
+    # 模型回答正文
+    content: str,
+    # 证据原文列表，未展开的原始出处文本
+    evidence_texts: list[str],
+    # 用户问题原文，子问题关键词作上下文补充
+    question_text: str = "",
+) -> list[str]:
+    """拦截数值/编号取自错片段的回答，领域无关。
+
+    入参：content 回答、evidence_texts 证据、question_text
+    问题。返回值：错片段声明标签列表，空表示未发现
+    确证错片段。表格错配判定只覆盖表格事实；散文与
+    列表证据中模型把别类别/别型号片段的数值安到本
+    子问题上时（测评 tech11 程序容量取错片段、tech12
+    定时器范围取错系列片段、fin08 时限取错制度片段），
+    数值本身真实、池校验放行。此处只在证据给出确证
+    对照时拦截：回答声明在证据中的全部出现句与回答
+    句关键词重叠都很低，而另一证据句与回答句重叠
+    明显更高、且含同单位不同数值（或同字母前缀不同
+    编号），才判错片段；声明任一出现句重叠足够高
+    即放行，上下文太少不判，不猜主题不硬编码型号。
+    """
+    # 证据句表：按行与句末标点切分，保留足够长句子；
+    # 每句带所属片段前三行上下文（标题/页码/章节），
+    # 系列实体常只写在标题行、正文句不复述，实体
+    # 不一致判定须看片段上下文而非只看本句
+    evidence_sentences: list[str] = []
+    # 与证据句一一对应的片段上下文表
+    evidence_contexts: list[str] = []
+    for text in evidence_texts or []:
+        # 片段上下文：前三行拼接
+        context_text = " ".join(
+            (text or "").splitlines()[:3]
+        )
+        for part in re.split(r"[。；;\n]", text or ""):
+            if len(part.strip()) >= 4:
+                evidence_sentences.append(part.strip())
+                evidence_contexts.append(context_text)
+    if not evidence_sentences:
+        return []
+    # 证据句关键词预计算，与回答句重叠判定共用
+    evidence_keywords = [
+        _sentence_keywords(sentence)
+        for sentence in evidence_sentences
+    ]
+    # 错片段标签收集，保序去重
+    invalid: list[str] = []
+    for sentence in re.split(r"[。；;\n]", content or ""):
+        # 回答句关键词，太少时上下文不足不判
+        answer_keywords = _sentence_keywords(sentence)
+        if len(answer_keywords) < 3:
+            continue
+        # 各证据句与回答句的关键词重叠数
+        overlaps = [
+            len(answer_keywords & keywords)
+            for keywords in evidence_keywords
+        ]
+        # 待判声明：数值声明与编号型型号串（字母前缀加
+        # 数字，如范围端点），逐个核对出现句重叠
+        # 裸数值无单位归属太弱不判，只判带单位数值
+        claims: list[dict] = [
+            {"kind": "number", "raw": claim["raw"],
+             "value": claim["value"], "unit": claim["unit"]}
+            for claim in _claim_numbers(sentence)
+            if claim["unit"]
+        ]
+        for _s, _e, token in _claim_model_tokens(sentence):
+            # 编号前缀：首个数字前的字母部分
+            prefix_match = re.match(r"[A-Za-z]+", token)
+            if prefix_match:
+                claims.append({
+                    "kind": "token", "raw": token,
+                    "prefix": prefix_match.group().lower(),
+                })
+        for claim in claims:
+            # 声明出现句下标：数值按等值、编号按压紧形态
+            occurrence_indexes: list[int] = []
+            for index, evidence_sentence in enumerate(
+                evidence_sentences
+            ):
+                if claim["kind"] == "number":
+                    if any(
+                        _claim_value_equal(claim, other)
+                        for other in _claim_numbers(
+                            evidence_sentence
+                        )
+                    ):
+                        occurrence_indexes.append(index)
+                elif _compact_claim_entity(claim["raw"]) in {
+                    _compact_claim_entity(token)
+                    for _s, _e, token in _claim_model_tokens(
+                        evidence_sentence
+                    )
+                }:
+                    occurrence_indexes.append(index)
+            if not occurrence_indexes:
+                # 证据中根本没有的声明交池校验，不重复判
+                continue
+            # 出现句最高重叠比例，足够高说明取自对口
+            # 片段；只看绝对数会被单位周边泛词二元组
+            # （个工作日、设备容量）抬过门槛漏判错片段
+            best_occurrence = max(
+                overlaps[index] for index in occurrence_indexes
+            )
+            occurrence_ratio = best_occurrence / max(
+                1, len(answer_keywords)
+            )
+            # 回答句点名实体与问题唯一点名实体：出现句
+            # 均不含该实体、对照句含实体且另有数值时，
+            # 即使泛词重叠高也判取错系列/类别片段
+            sentence_entities = {
+                _compact_claim_entity(token)
+                for _s, _e, token in _claim_model_tokens(sentence)
+                if _compact_claim_entity(token)
+                != _compact_claim_entity(claim["raw"])
+            }
+            question_entities = {
+                _compact_claim_entity(token)
+                for _s, _e, token in _claim_model_tokens(
+                    question_text
+                )
+            }
+            if len(question_entities) == 1:
+                sentence_entities |= question_entities
+            occurrence_has_entity = not sentence_entities or any(
+                entity in _compact_claim_entity(
+                    evidence_sentences[index]
+                    + evidence_contexts[index]
+                )
+                for index in occurrence_indexes
+                for entity in sentence_entities
+            )
+            if occurrence_ratio >= 0.5 and occurrence_has_entity:
+                continue
+            # 对照句：重叠明显更高且含同类不同声明，
+            # 证明对口片段另有数值、本声明取错片段
+            borrowed = False
+            for index, evidence_sentence in enumerate(
+                evidence_sentences
+            ):
+                # 对照句须重叠比例明显更高，或含回答句
+                # 点名实体而出现句不含（错系列片段）
+                overlap_ratio = overlaps[index] / max(
+                    1, len(answer_keywords)
+                )
+                entity_contrast = (
+                    not occurrence_has_entity
+                    and any(
+                        entity in _compact_claim_entity(
+                            evidence_sentence
+                            + evidence_contexts[index]
+                        )
+                        for entity in sentence_entities
+                    )
+                )
+                if not entity_contrast and (
+                    overlap_ratio < 0.6
+                    or overlaps[index] < best_occurrence + 3
+                ):
+                    continue
+                if claim["kind"] == "number":
+                    if any(
+                        other["unit"] == claim["unit"]
+                        and not _claim_value_equal(claim, other)
+                        for other in _claim_numbers(
+                            evidence_sentence
+                        )
+                    ):
+                        borrowed = True
+                        break
+                elif any(
+                    re.match(r"[A-Za-z]+", token)
+                    and re.match(
+                        r"[A-Za-z]+", token
+                    ).group().lower() == claim["prefix"]
+                    and _compact_claim_entity(token)
+                    != _compact_claim_entity(claim["raw"])
+                    for _s, _e, token in _claim_model_tokens(
+                        evidence_sentence
+                    )
+                ):
+                    borrowed = True
+                    break
+            if borrowed and claim["raw"] not in invalid:
+                invalid.append(claim["raw"])
+    return invalid
+
+
+def _is_opening_refusal(
+    # 回答正文，可能带挽救省略说明
+    content: str,
+) -> bool:
+    """判回答是否以拒答开头且无实质结论。
+
+    入参：content 回答。返回值：开头拒答为 True。
+    旧口径在正文前 200 字搜拒答词，挽救回答的省略
+    说明「部分内容因企业资料中无足够依据已省略」
+    含拒答词，合法挽救正文被误判拒答、引用编号被
+    剥、来源整表清空（测评 tech02/03 来源为空根源）。
+    此处先去掉省略说明，只看首句：首句含拒答表述
+    且首句无数值结论才判开头拒答；先给结论、后明示
+    某子项未找到的部分回答不判拒答，来源保留。
+    """
+    # 去省略说明后的正文
+    cleaned = re.sub(
+        r"（部分内容因企业资料中无足够依据已省略。）", "",
+        content or "",
+    ).strip()
+    if not cleaned:
+        return True
+    # 首句：首个句末标点或换行之前部分
+    first_sentence = re.split(r"[。；;\n]", cleaned, maxsplit=1)[0]
+    # 首句拒答表述，确定性状态护栏不含领域词
+    refused = bool(re.search(
+        r"未找到|没有找到|未查到|无足够依据|无法回答"
+        r"|没有.{0,10}相关内容|与.{0,10}无关|没有详细说明"
+        r"|未提及|没有提及|未说明|没有说明|不知道",
+        first_sentence,
+    ))
+    # 首句已有数值结论则不是整答拒答
+    return refused and not _claim_numbers(first_sentence)
+
+
+def _split_subquestions(
+    # 用户问题原文
+    question_text: str,
+) -> list[str]:
+    """把多子问题拆成逐项清单，领域无关。
+
+    入参：question_text 问题。返回值：子问题文本列表，
+    至少一项。先按问号分号拆，仍为一项时按逗号拆
+    且只保留含疑问或并列结构的片段；拆分只服务完整
+    性核对与重答清单，不改变原问题语义与路由判定。
+    """
+    # 按问号分号拆分并去空
+    parts = [
+        part.strip(" ，,、")
+        for part in re.split(r"[？?；;]", question_text or "")
+        if part.strip(" ，,、")
+    ]
+    if len(parts) <= 1 and parts:
+        # 单问句内逗号并列子项，如时限各是多少、哪两天
+        comma_parts = [
+            part.strip()
+            for part in re.split(r"[，,]", parts[0])
+            if len(part.strip()) >= 4
+        ]
+        if len(comma_parts) >= 2:
+            parts = comma_parts
+    return parts or [(question_text or "").strip()]
+
+
+def _answer_completeness_gaps(
+    # 用户问题原文
+    question_text: str,
+    # 模型回答正文，校验已通过的候选回答
+    content: str,
+    # 证据原文列表，未展开的原始出处文本
+    evidence_texts: list[str],
+) -> list[str]:
+    """核对多子问题与证据覆盖完整性，返回缺口清单。
+
+    入参：question_text 问题、content 回答、evidence_texts
+    证据。返回值：缺口描述列表，空表示未发现确证
+    缺口。只查可确定性核对的缺口，不做语义主题判断：
+    问题点名实体未在回答出现；枚举类问题证据清单
+    条目只答一部分（测评 hr09 漏 Docker、hr10 漏
+    Milvus/FastAPI）；回答称某子项未明确但证据含
+    数值（fin06 漏初审时限）；与问题高重叠证据句
+    中的数值/编号/英文条目未进回答（tech08 漏每点
+    2A、fin08 漏 3 个工作日）；多子问题回答过短
+    疑似只答一部分（fin11 漏复核对象）。缺口只触发
+    带清单重生成并比较覆盖，不直接改写回答，证据
+    条目与问题无关时重答指令要求不硬塞。
+    """
+    # 缺口收集，保序去重
+    gaps: list[str] = []
+
+    def _add_gap(
+        # 缺口描述文本
+        gap: str,
+    ) -> None:
+        """追加缺口并去重。入参描述，出参无。"""
+        if gap and gap not in gaps:
+            gaps.append(gap)
+
+    # 回答压紧形态，实体与条目出现判定共用
+    answer_compact = _compact_claim_entity(content or "")
+    # 问题点名实体：含数字的字母数字串，数值加单位
+    # 形（100ms）同样要求回答复述对应子项
+    for token in re.findall(
+        r"[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)*", question_text or ""
+    ):
+        if len(token) < 3 or not any(
+            char.isdigit() for char in token
+        ):
+            continue
+        if _compact_claim_entity(token) not in answer_compact:
+            _add_gap(f"问题点名实体未在回答中出现：{token}")
+    # 子问题清单，多子问题完整性判定用
+    subquestions = _split_subquestions(question_text)
+    # 回答部分拒答表述：称未明确/未提及/未找到
+    partial_refusal = bool(re.search(
+        r"未明确|未提及|没有说明|未说明|未找到|无法提供"
+        r"|没有详细说明|未在.{0,12}说明",
+        content or "",
+    ))
+    # 证据数值声明全集，部分拒答与覆盖判定共用
+    evidence_claims: list[dict] = []
+    for text in evidence_texts or []:
+        evidence_claims.extend(_claim_numbers(text))
+    if partial_refusal and evidence_claims:
+        _add_gap(
+            "回答称某子项未明确，但证据中存在数值声明，"
+            "须逐子问题复核全部证据片段"
+        )
+    # 枚举类问题：证据清单条目部分覆盖判定。清单行
+    # 以顿号/逗号/斜杠分隔三项以上，条目为英文词组
+    # 或短中文短语；回答已覆盖其中至少一项、仍漏
+    # 其他项时报缺口，整行与问题无关时回答通常一
+    # 项都不覆盖，不误触发
+    if re.search(r"有哪些|哪些|包括什么|有什么|列出|列举",
+                 question_text or ""):
+        for text in evidence_texts or []:
+            for line in (text or "").splitlines():
+                # 清单行条目：去冒号前标签后逐项清洗
+                body = re.split(r"[：:]", line, maxsplit=1)[-1]
+                items: list[str] = []
+                for raw_item in re.split(r"[、，,；;/／|]", body):
+                    # 条目去列表符号与空白
+                    item = raw_item.strip().strip("-*•· ").strip()
+                    # 英文条目带中文后缀（如 Milvus 向量库）
+                    # 只取英文部分作条目名，漏答判定不丢项
+                    english_prefix = re.match(
+                        r"([A-Za-z][A-Za-z0-9 .+#-]*?)"
+                        r"\s*[\u4e00-\u9fff]", item,
+                    )
+                    if english_prefix:
+                        item = english_prefix.group(1).strip()
+                    # 只认英文词组或短中文短语条目，长句
+                    # 与含动词表述不算清单条目防误报
+                    if re.fullmatch(
+                        r"[A-Za-z][A-Za-z0-9 .+#-]{1,30}", item
+                    ) or (
+                        re.fullmatch(r"[\u4e00-\u9fff]{2,8}", item)
+                        and not re.search(
+                            r"负责|包括|相关|技能|证书", item
+                        )
+                    ):
+                        items.append(item)
+                if len(items) < 3:
+                    continue
+                # 已覆盖与未覆盖条目，按压紧形态判定
+                covered = [
+                    item for item in items
+                    if _compact_claim_entity(item) in answer_compact
+                ]
+                missing = [
+                    item for item in items
+                    if _compact_claim_entity(item)
+                    not in answer_compact
+                ]
+                if covered and missing:
+                    _add_gap(
+                        "证据清单条目未列全，待核对补入："
+                        + "、".join(missing[:12])
+                    )
+    # 高重叠证据句显著声明覆盖：证据句与问题关键词
+    # 重叠足够高时，其数值/编号未进回答疑似漏答
+    # 子项数值；只在回答已覆盖同池至少一个显著声明
+    # 或部分拒答/多子问题时报缺口，防规格表多余
+    # 数值把完整回答拖进无谓重答
+    question_keywords = _sentence_keywords(question_text)
+    # 回答数值声明，覆盖判定共用
+    answer_claims = _claim_numbers(content or "")
+    # 显著缺失声明收集，保序限量
+    salient_missing: list[str] = []
+    # 同池已覆盖显著声明计数
+    salient_covered = 0
+    for text in evidence_texts or []:
+        for sentence in re.split(r"[。；;\n]", text or ""):
+            # 证据句与问题关键词重叠数
+            overlap = len(
+                question_keywords
+                & _sentence_keywords(sentence)
+            )
+            if overlap < 3:
+                continue
+            for claim in _claim_numbers(sentence):
+                if any(
+                    _claim_value_equal(claim, answered)
+                    for answered in answer_claims
+                ):
+                    salient_covered += 1
+                elif claim["raw"] not in salient_missing:
+                    salient_missing.append(claim["raw"])
+            for _s, _e, token in _claim_model_tokens(sentence):
+                if _compact_claim_entity(token) in answer_compact:
+                    salient_covered += 1
+                elif token not in salient_missing:
+                    salient_missing.append(token)
+    if salient_missing and (
+        salient_covered > 0 or partial_refusal
+        or len(subquestions) >= 2
+    ):
+        _add_gap(
+            "与问题高相关证据中的数值/编号未进回答，"
+            "待逐项核对是否为子问题答案："
+            + "、".join(salient_missing[:8])
+        )
+    # 多子问题回答过短：子问题两项以上而回答不足
+    # 120 字，疑似只答一部分或答非所问，触发带
+    # 清单重答比较覆盖，不直接判错
+    if len(subquestions) >= 2 and len(
+        re.sub(r"\s", "", content or "")
+    ) < 120:
+        _add_gap(
+            "多子问题回答过短，须逐子问题核对是否每项"
+            "都已回答"
+        )
+    return gaps
+
+
+def _completeness_instruction(
+    # 用户问题原文，拆子问题清单用
+    question_text: str,
+    # 完整性缺口清单，可为空表示通用逐项核对
+    gaps: list[str] | None = None,
+) -> str:
+    """生成逐子问题完整性重答指令，领域无关。
+
+    入参：question_text 问题、gaps 缺口清单。返回值：
+    重答指令文本。测评多题只答一部分、漏枚举条目或
+    取错片段数值，根源是模型未逐子问题扫全部证据；
+    指令把子问题逐项列出并要求逐项作答、枚举列全、
+    数值照抄小数位与单位、缩写展开完整数字、冲突
+    数值优先与问题实体和子问题关键词同句同表的
+    片段、限定范围逐项对应；证据确未覆盖的子项
+    明示未覆盖，不得整答拒答或用别片段数值凑答。
+    """
+    # 子问题逐项清单文本
+    checklist = "；".join(
+        f"子问题{index}：{part}"
+        for index, part in enumerate(
+            _split_subquestions(question_text), 1
+        )
+    )
+    # 缺口待核对文本，无缺口时为空
+    gap_text = (
+        "完整性核对发现以下缺口，逐项核对证据后补齐"
+        "或说明与问题无关：" + "；".join(gaps) + "。"
+        if gaps else ""
+    )
+    return (
+        "请逐子问题完整回答，不得只答一部分。"
+        + checklist + "。" + gap_text
+        + "每个子问题单独成行作答并标注引用编号如[1]；"
+        "问题问有哪些/哪些时，证据清单中与问题相关的"
+        "条目逐项列全，不得只列一部分；"
+        "数值照抄证据原文的小数位与单位，k、M、万等"
+        "缩写数值展开为完整数字并保留单位；"
+        "同一指标在不同片段数值不同时，优先采用与"
+        "问题实体、子问题关键词同句或同表的片段数值，"
+        "不得用其他实体、其他类别片段的数值凑答；"
+        "每点、每行、每类、合计等限定范围逐项对应"
+        "作答，不得只给总量或公共部分；"
+        "证据确未覆盖某个子项时，只明示该子项未找到"
+        "依据，其余子项照常回答，不得整答拒答。"
+    )
+
+
 def _knowledge_claim_invalids(
     # 模型回答正文
     content: str,
@@ -991,16 +1560,25 @@ def _knowledge_claim_invalids(
     evidence_texts 原始证据、question_text 问题。
     返回值：无依据或错配声明列表，空表示全部有据且
     归属正确。检索层校验判数值是否在证据中出现，
-    本层错配判定补判数值是否属于句中型号与指标，
-    两者任一命中即走重答/挽救，不直接交付。
+    本层先过滤单位格式口径差异造成的误拦防过度剥
+    离，再以表格错配与散文错片段判定补判数值是否
+    属于句中型号、指标与子问题，任一命中即走重答/
+    挽救，不直接交付。
     """
     # 检索层无依据声明，用展开证据使表题型号与表头
     # 单位已带回数值行，合法表格数值不被整行剥离
-    invalid = validate_answer_claims(
-        content, expanded_evidence, question_text
+    invalid = _filter_grounded_invalids(
+        validate_answer_claims(
+            content, expanded_evidence, question_text
+        ),
+        expanded_evidence, question_text,
     )
-    # 错行/错片段数值错配声明，保序合并去重
+    # 错行/错片段数值错配声明，保序合并去重；表格
+    # 错配与散文错片段两路都查，归属错误不因数值
+    # 在证据池中出现就放行
     for label in _misattributed_numeric_claims(
+        content, evidence_texts, question_text
+    ) + _wrong_fragment_claims(
         content, evidence_texts, question_text
     ):
         if label not in invalid:
@@ -5015,6 +5593,9 @@ async def _run_generation(
                                 "写明的直接说明"
                                 "企业资料中未找到依据、不知道，不要"
                                 "推测或补全。"
+                                + _completeness_instruction(
+                                    context["content"]
+                                )
                             )},
                         ],
                     )
@@ -5068,13 +5649,26 @@ async def _run_generation(
                     # 挽救后只剩骨架不交付：数字全被剥离、
                     # 正文几乎为空时走下方带证据重生成，
                     # 不把型号标签加省略说明当结论交付
-                    if salvaged and not _is_skeleton_answer(
-                        salvaged, final_content
-                    ):
+                    # 挽救句复核归属：逐句挽救只判数值在
+                    # 证据池出现，用错行/错片段的句子仍
+                    # 可能被保留（tech02 输入输出点数取
+                    # 错片段），复核不过不交付走重生成
+                    salvaged_invalid = (
+                        _knowledge_claim_invalids(
+                            salvaged, expanded_evidence,
+                            evidence_texts, context["content"],
+                        ) if salvaged else []
+                    )
+                    if salvaged and not salvaged_invalid \
+                            and not _is_skeleton_answer(
+                                salvaged, final_content
+                            ):
+                        # 省略说明单独成行：与正文同行时
+                        # 补引用按行跳过、来源整表清空
                         final_content = (
                             salvaged
-                            + "（部分内容因企业资料中无足够依据"
-                            "已省略。）"
+                            + "\n（部分内容因企业资料中无足够"
+                            "依据已省略。）"
                         )
                         invalid_claims = []
                 if invalid_claims:
@@ -5102,6 +5696,9 @@ async def _run_generation(
                                         "的指标直接说明未找到依据，"
                                         "不要推测，不要只写标题或"
                                         "标签行。"
+                                        + _completeness_instruction(
+                                            context["content"]
+                                        )
                                     )},
                                 ],
                             )
@@ -5157,13 +5754,24 @@ async def _run_generation(
                                     regen_text, expanded_evidence,
                                     context["content"],
                                 )
+                            # 重生成挽救句同样复核归属，
+                            # 错行/错片段句不因挽救放行
+                            regen_salvaged_invalid = (
+                                _knowledge_claim_invalids(
+                                    regen_salvaged,
+                                    expanded_evidence,
+                                    evidence_texts,
+                                    context["content"],
+                                ) if regen_salvaged else []
+                            )
                             if regen_salvaged and \
-                                    not _is_skeleton_answer(
+                                    not regen_salvaged_invalid \
+                                    and not _is_skeleton_answer(
                                         regen_salvaged, regen_text
                                     ):
                                 final_content = (
                                     regen_salvaged
-                                    + "（部分内容因企业资料中"
+                                    + "\n（部分内容因企业资料中"
                                     "无足够依据已省略。）"
                                 )
                                 invalid_claims = []
@@ -5189,15 +5797,125 @@ async def _run_generation(
                         "你可以换个说法再问，或明确回复“按通用知识回答”。"
                     )
                     context["knowledgeHits"] = []
+        # 完整性核对重生成：校验通过不等于答全，多子
+        # 问题漏答子项、枚举漏条目、称未明确但证据有
+        # 数值时，带缺口清单重生成一次；重答须校验
+        # 通过且缺口减少才替换，变差保留原回答不降级
+        if context.get("knowledgeHits") and \
+                not _is_opening_refusal(final_content):
+            # 当前回答完整性缺口清单
+            completeness_gaps = _answer_completeness_gaps(
+                context["content"], final_content,
+                evidence_texts,
+            )
+            if completeness_gaps:
+                # 只记缺口个数，不记问题与证据正文
+                logger.warning(
+                    "knowledge answer completeness gaps "
+                    "count=%s", len(completeness_gaps),
+                )
+                try:
+                    # 带缺口清单重生成完整回答
+                    complete_text, complete_usage = \
+                        await collect_model_text(
+                            model, validated_url, api_key,
+                            model_messages + [
+                                {
+                                    "role": "assistant",
+                                    "content": final_content,
+                                },
+                                {"role": "user", "content": (
+                                    "上一回答可能未答全。"
+                                    + _completeness_instruction(
+                                        context["content"],
+                                        completeness_gaps,
+                                    )
+                                    + "保留上一回答中已有依据"
+                                    "且正确的部分，只依据企业"
+                                    "资料证据补齐缺口，不要"
+                                    "编造证据中没有的内容。"
+                                )},
+                            ],
+                        )
+                    # 完整性重答用量并入本次用量
+                    if complete_usage:
+                        usage = {
+                            "prompt_tokens": int(
+                                (usage or {}).get(
+                                    "prompt_tokens"
+                                ) or 0
+                            ) + int(
+                                complete_usage.get(
+                                    "prompt_tokens"
+                                ) or 0
+                            ),
+                            "completion_tokens": int(
+                                (usage or {}).get(
+                                    "completion_tokens"
+                                ) or 0
+                            ) + int(
+                                complete_usage.get(
+                                    "completion_tokens"
+                                ) or 0
+                            ),
+                        }
+                    complete_text, _complete_citation_invalid = \
+                        validate_citations(
+                            complete_text,
+                            len(
+                                context.get("knowledgeHits")
+                                or []
+                            ),
+                        )
+                    # 重答同样补型号限定后合并校验
+                    complete_text = qualify_numeric_claims(
+                        complete_text, expanded_evidence,
+                        context["content"],
+                    )
+                    # 重答无依据/错配声明与剩余缺口
+                    complete_invalid = \
+                        _knowledge_claim_invalids(
+                            complete_text, expanded_evidence,
+                            evidence_texts, context["content"],
+                        )
+                    complete_gaps = _answer_completeness_gaps(
+                        context["content"], complete_text,
+                        evidence_texts,
+                    )
+                    # 校验通过、非骨架且缺口减少才替换
+                    if not complete_invalid and \
+                            not _is_skeleton_answer(
+                                complete_text
+                            ) and len(complete_gaps) < len(
+                                completeness_gaps
+                            ):
+                        final_content = complete_text
+                    else:
+                        logger.warning(
+                            "knowledge completeness regen "
+                            "not accepted invalid=%s "
+                            "gapsBefore=%s gapsAfter=%s",
+                            len(complete_invalid),
+                            len(completeness_gaps),
+                            len(complete_gaps),
+                        )
+                except Exception:
+                    # 完整性重答失败保留原回答，不降级
+                    logger.warning(
+                        "knowledge completeness regen failed"
+                    )
         # 出处只挂实际引用片段：进上下文的命中可能多条，
         # 回答只引用其中几条（或明示未找到依据一条未引）
         # 时出处随之收窄，不挂一堆未用资料冒充依据；
         # 路线与历史判权由 knowledgeUsed 标记保持不变
         # 回答开头明示未找到/无依据：剥掉引用编号并清出处，
         # 不挂无关资料冒充依据（报销问题曾挂 10 份 PLC 手册）
-        if context.get("knowledgeHits") and re.search(
-            r"未找到|没有找到|未查到|无足够依据|无法回答|没有.{0,10}相关内容|与.{0,10}无关|没有详细说明|未提及|没有提及|未说明|没有说明",
-            final_content[:200],
+        # 只判首句整答拒答：挽救省略说明含无足够依据
+        # 字样，旧口径前 200 字搜词误判拒答、剥引用
+        # 清来源（tech02/03 来源为空）；先给结论后明示
+        # 子项未找到的部分回答保留来源
+        if context.get("knowledgeHits") and _is_opening_refusal(
+            final_content
         ):
             final_content = re.sub(r"\[\d+\]", "", final_content)
             context["knowledgeHits"] = []

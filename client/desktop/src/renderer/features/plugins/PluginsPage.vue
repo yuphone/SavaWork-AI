@@ -595,7 +595,18 @@ function openEditSkill(plugin: PluginEntry): void {
 }
 
 /** 保存个人技能：创建或编辑后刷新我的插件并切页签。 */
+/** 脚本语言自动识别：按脚本内容特征判断，用户不用选。 */
+function detectScriptLanguage(content: string): string {
+  const text = content.trim()
+  if (!text) return ''
+  if (/^(import |from |def |class |print\(|#)/m.test(text)) return 'python'
+  if (/^(const |let |var |function |console\.|\/\/)/m.test(text)) return 'javascript'
+  return 'python'
+}
+
 async function saveSkill(): Promise<void> {
+  // 脚本语言自动识别，不让用户选（2026-12-29 用户要求）
+  skillForm.value.scriptLanguage = detectScriptLanguage(skillForm.value.scriptContent)
   // error：本地校验首个失败原因
   const error = validateSkillForm(skillForm.value)
   if (error) {
@@ -1057,13 +1068,6 @@ onBeforeUnmount(stopOAuthPolling)
         v-model="skillForm.skillContent"
         rows="8"
         :placeholder="t('plugins.fieldSkillContentPlaceholder')"
-      />
-      <label class="flab">{{ t('plugins.fieldScriptLanguage') }}</label>
-      <PluginDropdown
-        :model-value="skillForm.scriptLanguage"
-        :options="scriptLanguageOptions"
-        :label="t('plugins.fieldScriptLanguage')"
-        @update:model-value="skillForm.scriptLanguage = $event"
       />
       <label class="flab">{{ t('plugins.fieldScriptContent') }}</label>
       <textarea

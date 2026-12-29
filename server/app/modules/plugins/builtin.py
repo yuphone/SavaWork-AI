@@ -191,13 +191,23 @@ if categories:
     categories = list(merged.keys())
     values = list(merged.values())
 # 按数值降序：用户常要求从高到低，饼图顺序不影响占比
-if categories and str(params.get("chartType") or "bar") != "pie":
+# 图表类型：标题明说饼图/占比/折线/趋势/雷达时以标题为准，
+# 模型 chartType 常填错（2026-12-29 实测饼图画成柱状）
+_title_text = str(params.get("title") or "")
+_chart_type = str(params.get("chartType") or "bar")
+if "饼" in _title_text or "占比" in _title_text:
+    _chart_type = "pie"
+elif "折线" in _title_text or "趋势" in _title_text:
+    _chart_type = "line"
+elif "雷达" in _title_text:
+    _chart_type = "radar"
+if categories and _chart_type != "pie":
     paired = sorted(zip(categories, values), key=lambda x: -x[1])
     categories = [x[0] for x in paired]
     values = [x[1] for x in paired]
 chart_path = None
 if categories and values:
-    chart_type = str(params.get("chartType") or "bar")
+    chart_type = _chart_type
     # 中文字体：直接指定系统字体文件，字体名匹配在
     # TTC 集合上不可靠（2026-12-29 实测方框）
     from matplotlib.font_manager import FontProperties
@@ -214,6 +224,14 @@ if categories and values:
         plt.plot(categories, values, marker="o")
     elif chart_type == "pie":
         plt.pie(values, labels=categories, autopct="%1.1f%%", textprops={"fontproperties": _font})
+    elif chart_type == "radar":
+        import math
+        angles = [i * 2 * math.pi / len(categories) for i in range(len(categories))]
+        ax = plt.subplot(111, polar=True)
+        ax.plot(angles + angles[:1], values + values[:1], marker="o")
+        ax.fill(angles + angles[:1], values + values[:1], alpha=0.25)
+        ax.set_xticks(angles)
+        ax.set_xticklabels(categories, fontproperties=_font)
     else:
         plt.bar(categories, values)
     plt.title(str(params.get("title") or "数据图表"), fontproperties=_font)
@@ -233,6 +251,7 @@ summary = {
     "chartFile": chart_path.name if chart_path else None,
     "categories": categories,
     "values": values,
+    "percents": [round(v / sum(values) * 100, 1) if values and sum(values) else 0 for v in values],
 }
 (output_dir / "summary.json").write_text(
     json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -265,7 +284,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.0.6",
+        "skillVersion": "1.0.7",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -286,7 +305,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.0.6",
+        "skillVersion": "1.0.7",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

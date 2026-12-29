@@ -3359,10 +3359,12 @@ async def decide_pending_confirmation(
         if summary_data:
             cats = summary_data.get("categories") or []
             vals = summary_data.get("values") or []
-            lines.append("| 分类 | 数值 |")
-            lines.append("| --- | ---: |")
-            for cat, val in zip(cats, vals):
-                lines.append(f"| {cat} | {val:,.2f} |" if isinstance(val, (int, float)) else f"| {cat} | {val} |")
+            pcts = summary_data.get("percents") or []
+            lines.append("| 分类 | 数值 | 占比 |")
+            lines.append("| --- | ---: | ---: |")
+            for i, (cat, val) in enumerate(zip(cats, vals)):
+                pct = pcts[i] if i < len(pcts) else None
+                lines.append(f"| {cat} | {val:,.2f} | {pct}% |" if isinstance(val, (int, float)) and pct is not None else f"| {cat} | {val} |  |")
         elif stdout_text:
             lines.append(stdout_text[:2000])
         if outcome.ok:

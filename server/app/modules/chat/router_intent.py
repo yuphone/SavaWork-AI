@@ -339,7 +339,11 @@ def route_intent(
         # 分数不低于排期本身时仍抑制。
         if route == "automation" and negated_score < positive_score:
             continue
-        if negated_label in label_set and negated_score >= positive_score - 0.06:
+        # 否定抑制门槛：否定分数不低于正向才抑制。原 -0.06
+        # 容差在千问在线向量下误杀：immediate=0.490、
+        # negated=0.453 差 0.037 被抑制，技能没进编排
+        # （2026-12-29 千问Max 实测）
+        if negated_label in label_set and negated_score >= positive_score:
             suppressed_routes.add(route)
             label_set.discard(positive_label)
             reasons.append(f"semantic_{negated_label}_suppresses_{route}")

@@ -33,7 +33,7 @@ RouteAvailability = Literal[
 # 消息角色枚举，契约只下发 user 与 assistant
 MessageRole = Literal["user", "assistant"]
 # 回答状态枚举
-MessageStatus = Literal["generating", "completed", "stopped", "failed"]
+MessageStatus = Literal["generating", "completed", "stopped", "failed", "waiting_confirmation"]
 # 来源端枚举
 PlatformName = Literal["desktop", "web", "mobile"]
 # 附件类别枚举

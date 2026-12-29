@@ -3360,6 +3360,9 @@ async def decide_pending_confirmation(
             cats = summary_data.get("categories") or []
             vals = summary_data.get("values") or []
             pcts = summary_data.get("percents") or []
+            # 脚本没给占比时服务端按数值算，不留空列
+            if not pcts and vals and all(isinstance(v, (int, float)) for v in vals) and sum(vals):
+                pcts = [round(v / sum(vals) * 100, 1) for v in vals]
             lines.append("| 分类 | 数值 | 占比 |")
             lines.append("| --- | ---: | ---: |")
             for i, (cat, val) in enumerate(zip(cats, vals)):

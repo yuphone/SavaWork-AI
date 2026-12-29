@@ -140,10 +140,12 @@ async function hydrateArtifacts(): Promise<void> {
     const path = img.getAttribute('src') || ''
     if (!path || img.dataset.hydrated) return
     img.dataset.hydrated = '1'
-    void apiFetchBlob(path.replace(/^\/api\/v1/, '')).then((blob) => { const reader = new FileReader(); reader.onload = () => { img.src = String(reader.result || ''); img.style.maxWidth = '100%' }; reader.readAsDataURL(blob) }).catch(() => {})
+    void apiFetchBlob(path.replace(/^\/api\/v1/, '')).then((blob) => { const reader = new FileReader(); reader.onload = () => { img.src = String(reader.result || ''); img.style.maxWidth = '100%' }; reader.readAsDataURL(blob) }).catch(() => { delete img.dataset.hydrated })
   })
 }
 watch(() => chat.messages, () => { void hydrateArtifacts() }, { deep: true })
+// 产物图兜底轮询：流式渲染时序下 watch 可能错过图片节点
+setInterval(() => { void hydrateArtifacts() }, 2000)
 /** 消息区点击：产物链接拦截下载，其余链接阻止应用内导航。 */
 async function onMsgsClick(e: MouseEvent): Promise<void> {
   const anchor = (e.target as HTMLElement).closest('a')

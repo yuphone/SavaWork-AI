@@ -201,7 +201,7 @@ paths:
     get:
       tags: [管理统计]
       summary: 员工对话列表（管理员）
-      description: 管理员查看全企业对话，支持按员工、类型筛选与标题搜索，页码分页；含已逻辑删除的会话并标明状态，供追溯。
+      description: 管理员查看全企业对话（应答审计），支持按员工、类型、日期筛选与关键词搜索，页码分页；含已逻辑删除的会话并标明状态，供追溯。日期按最近活跃时间，from/to 都不传时不限日期。
       operationId: listAdminConversations
       parameters:
         - name: userId
@@ -217,9 +217,11 @@ paths:
             enum: [chat, task]
         - name: keyword
           in: query
-          description: 标题搜索关键词
+          description: 关键词，匹配标题、员工姓名或邮箱
           schema:
             type: string
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
         - $ref: '../openapi.yaml#/components/parameters/Page'
         - $ref: '../openapi.yaml#/components/parameters/PageSize'
       responses:
@@ -242,12 +244,12 @@ paths:
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '403':
           $ref: '../openapi.yaml#/components/responses/Forbidden'
-  /admin/conversations/{conversationId}/messages:
+  /admin/conversations/{conversationId}:
     get:
       tags: [管理统计]
       summary: 查看员工对话内容（管理员）
-      description: 游标分页读取某会话全部消息；查看动作本身记入审计。
-      operationId: listAdminConversationMessages
+      description: 读取某会话当前分支全部消息（封顶 500 条）按时间正序；查看动作本身记入审计 admin.conversation_view，详情不记正文。
+      operationId: getAdminConversation
       parameters:
         - name: conversationId
           in: path
@@ -255,24 +257,13 @@ paths:
           description: 会话标识
           schema:
             type: string
-        - $ref: '../openapi.yaml#/components/parameters/Cursor'
-        - $ref: '../openapi.yaml#/components/parameters/Limit'
       responses:
         '200':
-          description: 消息页
+          description: 会话详情
           content:
             application/json:
               schema:
-                allOf:
-                  - $ref: '../openapi.yaml#/components/schemas/CursorInfo'
-                  - type: object
-                    required: [items]
-                    properties:
-                      # 本页消息，页内按时间正序，结构同聊天域 Message。
-                      items:
-                        type: array
-                        items:
-                          $ref: './chat.yaml#/components/schemas/Message'
+                $ref: '#/components/schemas/AdminConversationDetail'
         '401':
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
         '403':
@@ -557,6 +548,9 @@ components:
             # 员工姓名。
             name:
               type: string
+            # 员工邮箱。
+            email:
+              type: string
         # 是否已被员工逻辑删除，管理员仍可查看追溯。
         deleted:
           type: boolean
@@ -572,6 +566,49 @@ components:
         createdPlatform:
           type: string
           enum: [desktop, web, mobile]
+        # 当前分支未删除消息数。
+        messageCount:
+          type: integer
+        # 最后消息时间，无消息时省略。
+        lastMessageAt:
+          type: string
+          format: date-time
+    # 应答审计消息条目。
+    AdminMessage:
+      type: object
+      required: [id, conversationId, role, content, createdAt]
+      properties:
+        # 消息唯一标识。
+        id: { type: string }
+        # 所属会话标识。
+        conversationId: { type: string }
+        # 发送方：user 员工、assistant 随应AI。
+        role: { type: string, enum: [user, assistant] }
+        # 消息正文。
+        content: { type: string }
+        # 回答状态，仅 assistant 有。
+        status: { type: string }
+        # 员工评分 0 到 10，未评分时省略。
+        rating: { type: integer }
+        # 员工纠错反馈。
+        feedback: { type: string }
+        # 实际生成模型标识。
+        modelId: { type: string }
+        # 消息时间。
+        createdAt: { type: string, format: date-time }
+    # 应答审计会话详情。
+    AdminConversationDetail:
+      type: object
+      required: [conversation, items]
+      properties:
+        # 会话条目。
+        conversation:
+          $ref: '#/components/schemas/AdminConversation'
+        # 消息列表，按时间正序。
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminMessage'
     # 审计日志条目：谁、在哪个端、做了什么。
     AuditLog:
       type: object

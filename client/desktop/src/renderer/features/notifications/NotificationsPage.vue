@@ -239,7 +239,6 @@ async function open(item: AppNotification): Promise<void> {
   <!-- 页面主体：标题、说明、筛选与全部已读、通知列表与分页 -->
   <section class="page">
     <h2>{{ t('notifications.title') }}</h2>
-    <p class="muted">{{ t('notifications.subtitle') }}</p>
     <!-- 筛选与操作行：全部/只看未读、全部标为已读、刷新；按钮复用 ghostBtn/primary 既有样式 -->
     <div class="filterRow">
       <select v-model="unreadOnly">
@@ -317,8 +316,10 @@ async function open(item: AppNotification): Promise<void> {
         </tr>
       </tbody>
     </table>
-    <!-- 分页控件：与 page/per 双向绑定，总数以服务端返回为准 -->
-    <Pager v-model:page="page" v-model:per="per" :total="total" />
+    <!-- 分页控件：固定右下角，总页数大于 1（total > per）才显示，单页不占位 -->
+    <div v-if="total > per" class="pagerDock">
+      <Pager v-model:page="page" v-model:per="per" :total="total" />
+    </div>
   </section>
 </template>
 
@@ -351,6 +352,13 @@ async function open(item: AppNotification): Promise<void> {
 .bodyText {
   margin-top: 4px;
   overflow-wrap: break-word;
+}
+// 分页停靠：固定页面右下角（避开底部状态栏），与插件/定时任务页一致
+.pagerDock {
+  position: fixed;
+  right: 24px;
+  bottom: 36px;
+  z-index: 5;
 }
 // 行内操作：状态文字与按钮同行、允许折行，按钮样式复用全局 ghostBtn
 .rowActions {

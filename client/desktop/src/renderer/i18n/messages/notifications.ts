@@ -11,7 +11,6 @@ export default {
     // 通知页：标题、说明、筛选、操作按钮、空状态与类型标签
     notifications: {
       title: '通知',
-      subtitle: '权限申请、授权变化、任务与系统消息都在这里；点开通知直达相关页面。',
       // 表头：类型、内容、时间、状态与操作
       colType: '类型',
       colContent: '内容',
@@ -55,8 +54,6 @@ export default {
     // Notifications page: title, subtitle, filters, actions, empty states and type labels
     notifications: {
       title: 'Notifications',
-      subtitle:
-        'Access requests, grant changes, task updates and system messages. Open a notification to go straight to the related page.',
       // Table headers: type, content, time, status and actions
       colType: 'Type',
       colContent: 'Content',

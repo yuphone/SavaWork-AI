@@ -27,10 +27,19 @@ const emit = defineEmits<{
 }>()
 /** 总页数：向上取整，且至少为 1，避免无数据时显示「第 1 / 0 页」 */
 const pages = computed(() => Math.max(1, Math.ceil(props.total / props.per)))
+/**
+ * 是否显示整行分页：全站统一口径——总数为 0 时不显示
+ * 「共 0 条·每页…」整行；总数大于 0 且总页数大于 1
+ * 才显示，总页数小于等于 1 时同样不显示。规则收进
+ * 组件本身，各页外层已有的 total > per 判断与此一致，
+ * 不会互相破坏。
+ */
+const visible = computed(() => props.total > 0 && pages.value > 1)
 </script>
 
 <template>
-  <div class="pager">
+  <!-- 总数为 0 或总页数小于等于 1 时整行不渲染 -->
+  <div v-if="visible" class="pager">
     <!-- 总条数与每页条数选择 -->
     <span class="muted">{{ t('shell.pagerTotal', { total, unit: unit ?? t('shell.pagerUnitDefault') }) }}</span>
     <!-- 改每页条数后回到第 1 页，避免停留在已不存在的页码上 -->

@@ -111,7 +111,7 @@ export default {
       workspaceLabel: '工作区：',
       permissionLabel: '权限：',
       taskSteps:
-        '执行步骤：① 理解目标 → ② 主 Agent 拆解 → ③ 子 Agent 协作 → ④ 交付物生成 → ⑤ 完成汇报（事事有回应）',
+        '执行步骤：① 理解目标 → ② 主 Agent 拆解 → ③ 子 Agent 协作 → ④ 交付物生成 → ⑤ 完成汇报',
       // 会话列表：标题、新建按钮、搜索占位与分组名
       convListTitle: '聊天 / 任务列表',
       newChatBtn: '＋ 新建聊天',
@@ -400,7 +400,7 @@ export default {
       workspaceLabel: 'Workspace: ',
       permissionLabel: 'Permission: ',
       taskSteps:
-        'Steps: ① Understand the goal → ② Lead agent breaks it down → ③ Sub-agents collaborate → ④ Deliverables generated → ⑤ Completion report (everything answered)',
+        'Steps: ① Understand the goal → ② Lead agent breaks it down → ③ Sub-agents collaborate → ④ Deliverables generated → ⑤ Completion report',
       // Conversation list: title, new buttons, search placeholder and group names
       convListTitle: 'Chats / Tasks',
       newChatBtn: '＋ New chat',

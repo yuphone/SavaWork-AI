@@ -3,7 +3,7 @@
 对应契约 docs/api/paths/admin.yaml，本批实现六个接口，
 路径挂在 /api/v1 下：用量总览、按员工统计、用量导出
 （CSV 与 XLSX）、低分回答列表、标记低分已复盘、操作
-审计日志。员工对话查看两个接口不在本批，未挂载。
+审计日志、应答审计员工对话列表与详情。
 接口层只做参数与响应转换，业务规则在 service，成功
 直接返回数据，出错抛 ApiError 走统一 Error；全部接口
 仅管理员，复用权限域 CurrentAdmin 以数据库当前 role
@@ -38,6 +38,8 @@ from app.modules.admin.schemas import (
     LowScoreMessageOut,
     StatsOverviewOut,
     UserStatsOut,
+    AdminConversationDetailOut,
+    AdminConversationOut,
 )
 # 权限域管理员校验依赖别名，复用同一 403 口径
 from app.modules.permissions.router import CurrentAdmin
@@ -308,4 +310,72 @@ async def list_audit_logs(
         to_date,
         page,
         pageSize,
+    )
+
+
+@router.get(
+    "/admin/conversations",
+    response_model=PageResult[AdminConversationOut],
+    response_model_exclude_none=True,
+)
+async def list_admin_conversations(
+    # 数据库会话
+    session: DbSession,
+    # 当前管理员，仅判权
+    admin: CurrentAdmin,
+    # 按员工标识筛选
+    userId: str | None = Query(default=None),
+    # 关键词：标题、员工姓名或邮箱
+    keyword: str | None = Query(default=None),
+    # 按类型筛选
+    kind: Literal["chat", "task"] | None = Query(default=None),
+    # 起始日期，上海自然日，与结束日都空时不限
+    from_date: FromDate = None,
+    # 结束日期，上海自然日
+    to_date: ToDate = None,
+    # 页码，从 1 开始
+    page: PageQuery = 1,
+    # 每页条数，五档之一
+    pageSize: PageSizeQuery = 10,
+) -> PageResult[AdminConversationOut]:
+    """应答审计对话列表（管理员）：含已删除会话。
+
+    入参：session 会话、admin 管理员、userId 员工、
+    keyword 关键词、kind 类型、from_date/to_date 日期、
+    page 页码、pageSize 每页条数。返回值：分页会话。
+    """
+    # 管理员对象仅作判权
+    _ = admin
+    # 业务层查询会话列表
+    return await service.list_admin_conversations(
+        session, userId, keyword, kind, from_date, to_date, page, pageSize
+    )
+
+
+@router.get(
+    "/admin/conversations/{conversationId}",
+    response_model=AdminConversationDetailOut,
+    response_model_exclude_none=True,
+)
+async def get_admin_conversation(
+    # 会话标识路径参数
+    conversationId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前管理员，查看审计落款
+    admin: CurrentAdmin,
+    # 当前请求，取来源 IP 记审计
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> AdminConversationDetailOut:
+    """应答审计对话详情（管理员）：查看记审计。
+
+    入参：conversationId 会话标识、session 会话、
+    admin 管理员、request 请求、platform 来源端。
+    返回值：会话加消息列表；不存在 404。
+    """
+    # 业务层查详情并记审计
+    return await service.get_admin_conversation_detail(
+        session, admin, conversationId, platform, _client_ip(request)
     )

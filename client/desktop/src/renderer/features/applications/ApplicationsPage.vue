@@ -21,6 +21,14 @@ const page = ref(1)
 const per = ref(10)
 // statusFilter：状态筛选，空串为全部，其余为契约状态枚举 pending/approved/rejected。
 const statusFilter = ref<'' | AccessRequest['status']>('')
+// statusTabs：状态页签按钮定义，顺序为全部、待审批、已批准、已驳回；
+// value 为点击后写入 statusFilter 的筛选值，labelKey 为按钮文案的 i18n 键。
+const statusTabs: Array<{ value: '' | AccessRequest['status']; labelKey: string }> = [
+  { value: '', labelKey: 'applications.allStatus' },
+  { value: 'pending', labelKey: 'applications.statusPending' },
+  { value: 'approved', labelKey: 'applications.statusApproved' },
+  { value: 'rejected', labelKey: 'applications.statusRejected' },
+]
 // rows：当前页申请条目，来自服务端分页响应。
 const rows = ref<AccessRequest[]>([])
 // total：符合筛选的申请总条数，分页器据此算总页数。
@@ -80,18 +88,22 @@ function statusLabel(a: AccessRequest): string {
 </script>
 
 <template>
-  <!-- 页面主体：标题、说明、状态筛选、申请表格与分页；只看进度，无提交表单 -->
+  <!-- 页面主体：标题、状态页签、申请表格与分页；只看进度，无提交表单 -->
   <section class="page">
     <h2>{{ t('applications.title') }}</h2>
-    <p class="muted">{{ t('applications.subtitle') }}</p>
-    <!-- 状态筛选行：全部/待审批/已批准/已驳回 -->
-    <div class="filterRow">
-      <select v-model="statusFilter">
-        <option value="">{{ t('applications.allStatus') }}</option>
-        <option value="pending">{{ t('applications.statusPending') }}</option>
-        <option value="approved">{{ t('applications.statusApproved') }}</option>
-        <option value="rejected">{{ t('applications.statusRejected') }}</option>
-      </select>
+    <!-- 状态页签行：全部/待审批/已批准/已驳回，复用 ghostBtn、选中态浅橙底橙边 -->
+    <div class="tabRow" role="tablist">
+      <button
+        v-for="tabItem in statusTabs"
+        :key="tabItem.value"
+        class="ghostBtn tabBtn"
+        :class="{ on: statusFilter === tabItem.value }"
+        role="tab"
+        :aria-selected="statusFilter === tabItem.value"
+        @click="statusFilter = tabItem.value"
+      >
+        {{ t(tabItem.labelKey) }}
+      </button>
     </div>
     <!-- 申请列表表格：申请查看对象、理由（超长截断、悬停看全文）、申请时间、状态 -->
     <table>
@@ -119,7 +131,37 @@ function statusLabel(a: AccessRequest): string {
         </tr>
       </tbody>
     </table>
-    <!-- 分页控件：与 page/per 双向绑定，总数以服务端返回为准 -->
-    <Pager v-model:page="page" v-model:per="per" :total="total" />
+    <!-- 分页控件：固定右下角，总页数大于 1（total > per）才显示 -->
+    <div v-if="total > per" class="pagerDock">
+      <Pager v-model:page="page" v-model:per="per" :total="total" />
+    </div>
   </section>
 </template>
+
+<style scoped lang="scss">
+// 状态页签行：四页签横排，与插件市场页签行同口径
+.tabRow {
+  display: flex;
+  gap: 10px;
+  margin: 14px 0;
+  flex-wrap: wrap;
+  align-items: center;
+}
+// 页签选中态：浅橙底、橙色边框、加粗，与插件市场一致
+.tabBtn.on {
+  background: #fff3e8;
+  border-color: var(--sw-accent);
+  font-weight: 600;
+}
+// 分页固定右下角：悬浮于内容之上，底色与页面一致防文字重叠
+.pagerDock {
+  position: fixed;
+  right: 24px;
+  bottom: 36px;
+  z-index: 20;
+  background: var(--sw-bg, #faf9f7);
+  padding: 6px 10px;
+  border-radius: 12px;
+  box-shadow: 0 2px 12px #1f293714;
+}
+</style>

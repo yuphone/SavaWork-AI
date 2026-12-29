@@ -1,5 +1,5 @@
 /**
- * 管理统计域 API 封装：用量总览、按员工统计、CSV 导出、低分回答复盘与操作审计。
+ * 管理统计域 API 封装：用量总览、按员工统计、CSV 导出、低分回答复盘、操作审计与应答审计。
  *
  * 接口与字段按契约 docs/api/paths/admin.yaml，统一经 apiFetch / apiFetchBlob
  * 发出（自动带 access 令牌与 X-Client-Platform 来源端标记）。全部接口仅管理员
@@ -419,4 +419,103 @@ export async function listAuditLogs(
     pageSize: params.pageSize ?? 10,
   })
   return apiFetch<PageResult<AuditLog>>(`/admin/audit-logs?${query}`)
+}
+
+/** 应答审计会话条目（契约 AdminConversation）。 */
+export interface AdminConversation {
+  /** 会话唯一标识。 */
+  id: string
+  /** 类型：chat 聊天、task 任务。 */
+  kind: 'chat' | 'task'
+  /** 会话标题。 */
+  title: string
+  /** 会话归属员工。 */
+  owner: {
+    /** 员工标识。 */
+    id: string
+    /** 员工姓名。 */
+    name: string
+    /** 员工邮箱。 */
+    email: string
+  }
+  /** 是否已被员工逻辑删除。 */
+  deleted: boolean
+  /** 当前分支未删除消息数。 */
+  messageCount: number
+  /** 最后消息时间，ISO 8601；无消息时缺省。 */
+  lastMessageAt?: string | null
+  /** 创建时间，ISO 8601。 */
+  createdAt: string
+  /** 最近更新时间，ISO 8601。 */
+  updatedAt: string
+  /** 创建来源端。 */
+  createdPlatform: AdminPlatform
+}
+
+/** 应答审计消息条目（契约 AdminMessage）。 */
+export interface AdminMessage {
+  /** 消息唯一标识。 */
+  id: string
+  /** 所属会话标识。 */
+  conversationId: string
+  /** 发送方：user 员工、assistant 随应AI。 */
+  role: 'user' | 'assistant'
+  /** 消息正文。 */
+  content: string
+  /** 回答状态，仅 assistant 有。 */
+  status?: string | null
+  /** 员工评分 0–10，未评分时缺省。 */
+  rating?: number | null
+  /** 员工纠错反馈。 */
+  feedback?: string | null
+  /** 实际生成模型标识。 */
+  modelId?: string | null
+  /** 消息时间，ISO 8601。 */
+  createdAt: string
+}
+
+/** 应答审计会话列表查询参数（契约 GET /admin/conversations）。 */
+export interface ListAdminConversationsParams extends StatsDateRange {
+  /** 按员工标识筛选。 */
+  userId?: string
+  /** 关键词，匹配标题、员工姓名或邮箱。 */
+  keyword?: string
+  /** 按类型筛选。 */
+  kind?: 'chat' | 'task'
+  /** 页码，从 1 开始；缺省 1。 */
+  page?: number
+  /** 每页条数，可选 10/20/30/50/100；缺省 10。 */
+  pageSize?: number
+}
+
+/**
+ * 应答审计会话列表（管理员）：含已删除会话，分页。
+ * @param params 筛选与分页参数。
+ * @returns 分页会话条目。
+ */
+export async function listAdminConversations(
+  params: ListAdminConversationsParams = {},
+): Promise<PageResult<AdminConversation>> {
+  // query：筛选、日期与分页查询串，空筛选不传
+  const query = buildAdminQuery({
+    userId: params.userId,
+    keyword: params.keyword,
+    kind: params.kind,
+    from: params.from,
+    to: params.to,
+    page: params.page ?? 1,
+    pageSize: params.pageSize ?? 10,
+  })
+  return apiFetch<PageResult<AdminConversation>>(`/admin/conversations?${query}`)
+}
+
+/**
+ * 应答审计会话详情（管理员）：查看动作服务端记审计。
+ * @param conversationId 会话标识。
+ * @returns 会话与消息列表。
+ */
+export async function getAdminConversation(
+  conversationId: string,
+): Promise<{ conversation: AdminConversation; items: AdminMessage[] }> {
+  return apiFetch(`/admin/conversations/${encodeURIComponent(conversationId)}`)
 }

@@ -5,7 +5,7 @@
 低分回答列表、标记低分已复盘、操作审计日志。
 字段小驼峰、ID 字符串不透明、时间 ISO 8601 带时区（UTC），
 可选字段为空时由接口层 exclude_none 省略，与契约一致。
-员工对话查看两个接口不在本批，模型待该批补齐。
+员工对话查看（应答审计）两个接口模型在本文件末尾。
 """
 
 # pydantic 基础模型与字段约束
@@ -173,3 +173,71 @@ class AuditLogOut(BaseModel):
     platform: str
     # 操作时间，ISO 8601 带时区
     createdAt: str
+
+
+class AdminConversationOwnerOut(BaseModel):
+    """应答审计会话归属员工简要信息。"""
+
+    # 员工标识
+    id: str
+    # 员工姓名，无显示名时取邮箱
+    name: str
+    # 员工邮箱
+    email: str
+
+
+class AdminConversationOut(BaseModel):
+    """应答审计会话条目：归属员工、标题与删除状态。"""
+
+    # 会话唯一标识
+    id: str
+    # 类型：chat 聊天、task 任务
+    kind: str
+    # 会话标题，无标题时为新对话或新任务
+    title: str
+    # 会话归属员工
+    owner: AdminConversationOwnerOut
+    # 是否已被员工逻辑删除，管理员仍可查看追溯
+    deleted: bool
+    # 当前分支未删除消息数
+    messageCount: int
+    # 最后消息时间，无消息时省略，ISO 8601 带时区
+    lastMessageAt: str | None = None
+    # 创建时间，ISO 8601 带时区
+    createdAt: str
+    # 最近更新时间，ISO 8601 带时区
+    updatedAt: str
+    # 创建来源端：desktop 桌面端、web 网页端、mobile 手机端
+    createdPlatform: str
+
+
+class AdminMessageOut(BaseModel):
+    """应答审计消息条目：提问或回答正文与状态。"""
+
+    # 消息唯一标识
+    id: str
+    # 所属会话标识
+    conversationId: str
+    # 发送方：user 员工、assistant 随应AI
+    role: str
+    # 消息正文，渲染时转义不执行
+    content: str
+    # 回答状态，仅 assistant 有
+    status: str | None = None
+    # 员工评分 0 到 10，未评分时省略
+    rating: int | None = None
+    # 员工纠错反馈，有则下发
+    feedback: str | None = None
+    # 实际生成模型标识，未调用模型时省略
+    modelId: str | None = None
+    # 消息时间，ISO 8601 带时区
+    createdAt: str
+
+
+class AdminConversationDetailOut(BaseModel):
+    """应答审计会话详情：会话信息加全部当前分支消息。"""
+
+    # 会话条目
+    conversation: AdminConversationOut
+    # 消息列表，按时间正序
+    items: list[AdminMessageOut]

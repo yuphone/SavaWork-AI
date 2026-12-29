@@ -82,8 +82,15 @@ const busyId = ref('')
 const allowPersonal = ref<boolean | null>(null)
 // personalDisabled：开关明确关闭时禁用个人添加入口并展示原因
 const personalDisabled = computed(() => allowPersonal.value === false)
-// myGroups：我的插件按 MCP/Skills 分组展示
-const myGroups = computed(() => groupMyPlugins(myItems.value))
+// minePage/minePer：我的插件分页当前页与每页条数（与市场同口径，默认 10）
+const minePage = ref(1)
+const minePer = ref(10)
+// myPageItems：我的插件当前页切片，分页在前端完成（接口一次返回全部）
+const myPageItems = computed(() =>
+  myItems.value.slice((minePage.value - 1) * minePer.value, minePage.value * minePer.value),
+)
+// myGroups：我的插件当前页按 MCP/Skills 分组展示
+const myGroups = computed(() => groupMyPlugins(myPageItems.value))
 
 /**
  * 拉取当前市场页签列表：按类型、关键词与分页调真实接口；
@@ -147,6 +154,7 @@ function refresh(): void {
 // 切页签回第一页并拉对应列表；分页变化重拉市场列表
 watch(tab, () => {
   page.value = 1
+  minePage.value = 1
   refresh()
 })
 watch([page, per], () => {
@@ -726,7 +734,6 @@ onBeforeUnmount(stopOAuthPolling)
   <!-- 插件页主体：标题、三页签、市场/我的插件列表与各类弹窗 -->
   <section class="page">
     <h2>{{ t('plugins.title') }}</h2>
-    <p class="muted">{{ t('plugins.subtitle') }}</p>
 
     <!-- 顶部三页签：MCP 连接器 / Skills 技能 / 我的插件，按钮复用 ghostBtn、选中态浅橙 -->
     <div class="tabRow" role="tablist">
@@ -757,38 +764,37 @@ onBeforeUnmount(stopOAuthPolling)
       >
         {{ t('plugins.tabMine') }}
       </button>
+      <!-- 市场页签工具：搜索框、搜索、刷新与页签同一排 -->
+      <template v-if="tab !== 'mine'">
+        <input
+          v-model="keyword"
+          class="tabSearch"
+          type="text"
+          :placeholder="t('plugins.searchPlaceholder')"
+          @keyup.enter="page = 1; loadMarket()"
+        />
+        <button class="primary" @click="page = 1; loadMarket()">{{ t('plugins.search') }}</button>
+        <button class="ghostBtn" :disabled="loading" @click="loadMarket()">
+          {{ t('plugins.refresh') }}
+        </button>
+      </template>
+      <!-- 我的插件工具：添加个人 MCP、创建个人技能、上传技能包、刷新与页签同一排 -->
+      <template v-else>
+        <button class="primary" :disabled="personalDisabled" @click="openAddMcp">
+          {{ t('plugins.addPersonalMcp') }}
+        </button>
+        <button class="primary" :disabled="personalDisabled" @click="openAddSkill">
+          {{ t('plugins.addPersonalSkill') }}
+        </button>
+        <button class="ghostBtn" :disabled="personalDisabled" @click="openUpload">
+          {{ t('plugins.uploadPersonalSkill') }}
+        </button>
+        <button class="ghostBtn" :disabled="loading" @click="loadMine()">
+          {{ t('plugins.refresh') }}
+        </button>
+      </template>
     </div>
 
-    <!-- 市场页签工具行：名称搜索与刷新 -->
-    <div v-if="tab !== 'mine'" class="filterRow">
-      <input
-        v-model="keyword"
-        type="text"
-        :placeholder="t('plugins.searchPlaceholder')"
-        @keyup.enter="page = 1; loadMarket()"
-      />
-      <button class="primary" @click="page = 1; loadMarket()">{{ t('plugins.search') }}</button>
-      <button class="ghostBtn" :disabled="loading" @click="loadMarket()">
-        {{ t('plugins.refresh') }}
-      </button>
-    </div>
-
-    <!-- 我的插件工具行：个人添加入口与全局开关关闭说明 -->
-    <div v-else class="filterRow">
-      <button class="primary" :disabled="personalDisabled" @click="openAddMcp">
-        {{ t('plugins.addPersonalMcp') }}
-      </button>
-      <button class="primary" :disabled="personalDisabled" @click="openAddSkill">
-        {{ t('plugins.addPersonalSkill') }}
-      </button>
-      <button class="ghostBtn" :disabled="personalDisabled" @click="openUpload">
-        {{ t('plugins.uploadPersonalSkill') }}
-      </button>
-      <button class="ghostBtn" :disabled="loading" @click="loadMine()">
-        {{ t('plugins.refresh') }}
-      </button>
-      <span class="muted metaText">{{ t('plugins.personalHint') }}</span>
-    </div>
     <div v-if="tab === 'mine' && personalDisabled" class="noticeBar" role="note">
       {{ t('plugins.personalDisabledNotice') }}
     </div>
@@ -805,7 +811,8 @@ onBeforeUnmount(stopOAuthPolling)
 
     <!-- 市场卡片网格 -->
     <template v-if="tab !== 'mine'">
-      <p v-if="!loading && !marketItems.length" class="muted">
+      <!-- 空状态居中：无数据提示放内容区中心 -->
+      <p v-if="!loading && !marketItems.length" class="muted emptyCenter">
         {{ tab === 'mcp' ? t('plugins.emptyMarketMcp') : t('plugins.emptyMarketSkill') }}
       </p>
       <div class="grid">
@@ -857,17 +864,20 @@ onBeforeUnmount(stopOAuthPolling)
           </div>
         </div>
       </div>
-      <Pager v-model:page="page" v-model:per="per" :total="marketTotal" />
+      <!-- 分页固定右下角：总页数大于 1 才显示 -->
+      <div v-if="marketTotal > per" class="pagerDock">
+        <Pager v-model:page="page" v-model:per="per" :total="marketTotal" />
+      </div>
     </template>
 
     <!-- 我的插件：按 MCP / Skills 分组 -->
     <template v-else>
-      <p v-if="!loading && !myItems.length" class="muted">{{ t('plugins.emptyMine') }}</p>
+      <!-- 空状态居中：与市场两页一致放内容区中心 -->
+      <p v-if="!loading && !myItems.length" class="muted emptyCenter">{{ t('plugins.emptyMine') }}</p>
       <template v-for="group in [
-        { key: 'mcp' as PluginType, title: t('plugins.myMcpGroup'), items: myGroups.mcp },
-        { key: 'skill' as PluginType, title: t('plugins.mySkillGroup'), items: myGroups.skill },
+        { key: 'mcp' as PluginType, items: myGroups.mcp },
+        { key: 'skill' as PluginType, items: myGroups.skill },
       ]" :key="group.key">
-        <h3 v-if="group.items.length" class="groupTitle">{{ group.title }}</h3>
         <div v-if="group.items.length" class="grid">
           <div v-for="plugin in group.items" :key="plugin.id" class="mcard">
             <div class="cardHead">
@@ -944,6 +954,10 @@ onBeforeUnmount(stopOAuthPolling)
           </div>
         </div>
       </template>
+      <!-- 分页固定右下角：总页数大于 1 才显示，与市场页统一 -->
+      <div v-if="myItems.length > minePer" class="pagerDock">
+        <Pager v-model:page="minePage" v-model:per="minePer" :total="myItems.length" />
+      </div>
     </template>
 
     <!-- 工具清单 / 技能说明详情弹窗 -->
@@ -1034,7 +1048,8 @@ onBeforeUnmount(stopOAuthPolling)
       </template>
       <p v-if="mcpTestResult" class="muted metaText" role="status">{{ mcpTestResult }}</p>
       <p v-if="mcpFormError" class="formError" role="alert">{{ mcpFormError }}</p>
-      <div class="modalBtns">
+      <!-- 按钮行居中：本弹窗单独类，不影响全局右对齐 -->
+      <div class="modalBtns mcpBtns">
         <button class="ghostBtn" :disabled="mcpTesting || mcpSaving" @click="testMcp">
           {{ mcpTesting ? t('plugins.testing') : t('plugins.testConnection') }}
         </button>
@@ -1050,6 +1065,7 @@ onBeforeUnmount(stopOAuthPolling)
     <!-- 个人技能创建/编辑弹窗 -->
     <Modal
       v-if="skillFormOpen"
+      :width="640"
       :title="skillEditingId ? t('plugins.skillFormTitleEdit') : t('plugins.skillFormTitleAdd')"
       @close="skillFormOpen = false"
     >
@@ -1059,7 +1075,7 @@ onBeforeUnmount(stopOAuthPolling)
       <input
         v-model="skillForm.description"
         type="text"
-        :placeholder="t('plugins.fieldDescriptionPlaceholder')"
+        :placeholder="t('plugins.skillDescriptionPlaceholder')"
       />
       <label class="flab">{{ t('plugins.fieldVersion') }}</label>
       <input v-model="skillForm.version" type="text" :placeholder="t('plugins.fieldVersionPlaceholder')" />
@@ -1075,9 +1091,9 @@ onBeforeUnmount(stopOAuthPolling)
         rows="6"
         :placeholder="t('plugins.fieldScriptPlaceholder')"
       />
-      <p class="muted metaText">{{ t('plugins.skillScriptHint') }}</p>
       <p v-if="skillFormError" class="formError" role="alert">{{ skillFormError }}</p>
-      <div class="modalBtns">
+      <!-- 取消/保存居中：复用居中按钮行样式 -->
+      <div class="modalBtns mcpBtns">
         <button class="ghostBtn" :disabled="skillSaving" @click="skillFormOpen = false">
           {{ t('plugins.cancel') }}
         </button>
@@ -1130,12 +1146,45 @@ onBeforeUnmount(stopOAuthPolling)
 </template>
 
 <style scoped lang="scss">
-// 页签行：三页签横排，选中态浅橙底（与自绘菜单选中口径一致）
+// 页签行：三页签与当前页工具控件同一排横排，选中态浅橙底
 .tabRow {
   display: flex;
   gap: 10px;
   margin: 14px 0;
   flex-wrap: wrap;
+  align-items: center;
+}
+// 页签行内搜索框：宽度与原工具行一致，不撑满整行
+.tabSearch {
+  width: 220px;
+}
+// 空状态居中：占内容区高度，文字水平垂直居中
+.emptyCenter {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 50vh;
+  text-align: center;
+}
+// 个人 MCP 弹窗按钮行：测试连通性/取消/保存居中，
+// 按钮间距 12px，与上方表单、下方弹窗底边留合理边距；
+// 覆盖全局 .modalBtns 右对齐，仅本弹窗生效
+.mcpBtns {
+  justify-content: center;
+  gap: 12px;
+  margin-top: 20px;
+  margin-bottom: 4px;
+}
+// 分页固定右下角：悬浮于内容之上，底色与页面一致防文字重叠
+.pagerDock {
+  position: fixed;
+  right: 24px;
+  bottom: 36px;
+  z-index: 20;
+  background: var(--sw-bg, #faf9f7);
+  padding: 6px 10px;
+  border-radius: 12px;
+  box-shadow: 0 2px 12px #1f293714;
 }
 .tabBtn.on {
   background: #fff3e8;
@@ -1181,10 +1230,6 @@ onBeforeUnmount(stopOAuthPolling)
   flex-wrap: wrap;
   margin-top: auto;
   padding-top: 12px;
-}
-// 分组标题：我的插件 MCP/Skills 两组
-.groupTitle {
-  margin: 20px 0 10px;
 }
 // 元信息小字：版本/脚本/域名等
 .metaText {

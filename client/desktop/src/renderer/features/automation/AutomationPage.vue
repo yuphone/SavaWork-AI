@@ -594,7 +594,6 @@ async function openResultConversation(run: AutomationRun): Promise<void> {
   <!-- 任务列表页：标题、说明、筛选与新建、任务表格、分页、新建/编辑弹框；执行记录整页切换不弹窗 -->
   <section v-if="!runsOpen" class="page">
     <h2>{{ t('automation.title') }}</h2>
-    <p class="muted">{{ t('automation.subtitle') }}</p>
     <!-- 筛选与操作行：全部/启用/暂停、新建、刷新与已用数量提示；按钮复用 ghostBtn/primary 既有样式 -->
     <div class="filterRow">
       <select v-model="filter">
@@ -708,8 +707,10 @@ async function openResultConversation(run: AutomationRun): Promise<void> {
         </tr>
       </tbody>
     </table>
-    <!-- 分页控件：与 page/per 双向绑定，总数以服务端返回为准 -->
-    <Pager v-model:page="page" v-model:per="per" :total="total" />
+    <!-- 分页控件：固定右下角，总页数大于 1（总数超过每页条数）才显示，单页不占位 -->
+    <div v-if="total > per" class="pagerDock">
+      <Pager v-model:page="page" v-model:per="per" :total="total" />
+    </div>
 
     <!-- 新建/编辑弹框：名称、指令、频率与排期细节、模型、联网搜索开关 -->
     <Modal
@@ -876,12 +877,25 @@ async function openResultConversation(run: AutomationRun): Promise<void> {
           </tr>
         </tbody>
       </table>
-    <!-- 执行记录分页：与 runPage/runPer 双向绑定 -->
-    <Pager v-model:page="runPage" v-model:per="runPer" :total="runTotal" />
+    <!-- 执行记录分页：同任务列表，固定右下角且总页数大于 1 才显示 -->
+    <div v-if="runTotal > runPer" class="pagerDock">
+      <Pager v-model:page="runPage" v-model:per="runPer" :total="runTotal" />
+    </div>
   </section>
 </template>
 
 <style scoped lang="scss">
+// 分页浮层：固定页面右下角，与插件市场页 pagerDock 同一口径
+.pagerDock {
+  position: fixed;
+  right: 24px;
+  bottom: 36px;
+  z-index: 20;
+  background: var(--sw-bg, #faf9f7);
+  padding: 6px 10px;
+  border-radius: 12px;
+  box-shadow: 0 2px 12px #1f293714;
+}
 // 指令/结果摘要：名称下方弱化展示，长文断行不撑破表格
 .promptText {
   margin-top: 4px;

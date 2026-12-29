@@ -2,7 +2,7 @@
 
 本批实现六个接口的业务规则：用量总览、按员工统计、
 用量导出（CSV 与 XLSX）、低分回答列表、标记低分已复盘、
-操作审计日志查询。员工对话查看不在本批。
+操作审计日志查询、应答审计员工对话列表与详情。
 全部接口仅管理员可调用，判权在接口层复用权限域
 CurrentAdmin（数据库当前 role 为 admin 才放行，403 口径一致），
 本层只接收已判权的管理员对象做审计落款。
@@ -70,6 +70,10 @@ from app.modules.admin.schemas import (
     StatsOverviewOut,
     StatsUserOut,
     UserStatsOut,
+    AdminConversationDetailOut,
+    AdminConversationOut,
+    AdminConversationOwnerOut,
+    AdminMessageOut,
 )
 
 # 上海时区，统计自然日口径，固定 UTC+8 无夏令时
@@ -1621,4 +1625,218 @@ async def list_audit_logs(
     # 返回分页结果
     return PageResult(
         items=items, total=int(total), page=page, pageSize=page_size
+    )
+
+
+def _admin_conversation_out(
+    # 会话行
+    conv: Conversation,
+    # 归属员工行，可为空（员工已删除）
+    owner: User | None,
+    # 当前分支未删除消息数
+    message_count: int,
+) -> AdminConversationOut:
+    """组装应答审计会话出参。
+
+    入参：conv 会话、owner 归属员工、message_count 消息数。
+    返回值：AdminConversationOut，标题为空时按类型兜底。
+    """
+    # 标题兜底与聊天域一致：任务为新任务、聊天为新对话
+    title = (conv.title or "").strip() or ("新任务" if conv.kind == "task" else "新对话")
+    # 组装出参，员工已删除时姓名邮箱留空不编造
+    return AdminConversationOut(
+        id=conv.id,
+        kind=conv.kind,
+        title=title,
+        owner=AdminConversationOwnerOut(
+            id=conv.owner_user_id,
+            name=_user_name(owner),
+            email=owner.email if owner else "",
+        ),
+        deleted=conv.deleted_at is not None,
+        messageCount=message_count,
+        lastMessageAt=_iso_utc(conv.last_message_at),
+        createdAt=_iso_utc(conv.created_at) or "",
+        updatedAt=_iso_utc(conv.updated_at) or "",
+        createdPlatform=conv.created_platform,
+    )
+
+
+async def list_admin_conversations(
+    # 数据库会话
+    session: AsyncSession,
+    # 按员工标识筛选，可为空
+    user_id: str | None,
+    # 关键词：匹配标题、员工姓名或邮箱，可为空
+    keyword: str | None,
+    # 类型筛选 chat/task，可为空
+    kind: str | None,
+    # 起始日期上海自然日，可为空（与结束日都空时不限日期）
+    from_date: date | None,
+    # 结束日期上海自然日，可为空
+    to_date: date | None,
+    # 页码，从 1 开始
+    page: int,
+    # 每页条数，五档之一业务层归一化
+    page_size: int,
+) -> PageResult[AdminConversationOut]:
+    """应答审计会话列表（管理员）：含已删除会话供追溯。
+
+    入参：session 会话、user_id 员工、keyword 关键词、
+    kind 类型、from_date/to_date 日期、page 页码、
+    page_size 每页条数。返回值：分页会话，最近活跃倒序。
+    """
+    # 条件：含逻辑删除会话，不加 deleted 过滤
+    conditions: list = []
+    # 按员工精确筛选
+    if user_id:
+        conditions.append(Conversation.owner_user_id == user_id)
+    # 按类型筛选
+    if kind:
+        conditions.append(Conversation.kind == kind)
+    # 关键词匹配标题或员工姓名邮箱，方便按员工名搜索
+    kw = (keyword or "").strip()
+    if kw:
+        like = f"%{kw}%"
+        conditions.append(
+            or_(
+                Conversation.title.like(like),
+                User.display_name.like(like),
+                User.email.like(like),
+            )
+        )
+    # 日期任一传了才按最近活跃时间过滤，口径同统计自然日
+    if from_date is not None or to_date is not None:
+        _, _, start_utc, end_utc = resolve_date_range(from_date, to_date)
+        # 最近活跃时间为空时回落更新时间
+        active_at = func.coalesce(Conversation.last_message_at, Conversation.updated_at)
+        conditions.append(active_at >= start_utc)
+        conditions.append(active_at < end_utc)
+    # 总数：连员工表保证关键词条件可算
+    total = (
+        await session.execute(
+            select(func.count(Conversation.id))
+            .outerjoin(User, User.id == Conversation.owner_user_id)
+            .where(*conditions)
+        )
+    ).scalar_one()
+    # 每页条数归一化到五档
+    size = normalize_page_size(page_size)
+    # 本页会话连归属员工，最近活跃倒序
+    rows = (
+        await session.execute(
+            select(Conversation, User)
+            .outerjoin(User, User.id == Conversation.owner_user_id)
+            .where(*conditions)
+            .order_by(
+                func.coalesce(Conversation.last_message_at, Conversation.updated_at).desc(),
+                Conversation.id.desc(),
+            )
+            .offset(page_offset(page, size))
+            .limit(size)
+        )
+    ).all()
+    # 本页会话消息数一次聚合，避免逐条查询
+    counts: dict[str, int] = {}
+    if rows:
+        count_rows = (
+            await session.execute(
+                select(Message.conversation_id, func.count(Message.id))
+                .where(
+                    Message.conversation_id.in_([c.id for c, _ in rows]),
+                    Message.deleted_at.is_(None),
+                    Message.superseded_at.is_(None),
+                )
+                .group_by(Message.conversation_id)
+            )
+        ).all()
+        counts = {cid: int(n) for cid, n in count_rows}
+    # 组装分页结果
+    return PageResult(
+        items=[_admin_conversation_out(c, u, counts.get(c.id, 0)) for c, u in rows],
+        total=int(total),
+        page=page,
+        pageSize=size,
+    )
+
+
+async def get_admin_conversation_detail(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前管理员，查看审计落款
+    admin: User,
+    # 会话标识
+    conversation_id: str,
+    # 来源端请求头，可为空
+    platform: str | None,
+    # 操作 IP，可为空
+    ip: str | None,
+) -> AdminConversationDetailOut:
+    """应答审计会话详情（管理员）：查看动作记审计。
+
+    入参：session 会话、admin 管理员、conversation_id
+    会话标识、platform 来源端、ip 操作 IP。
+    返回值：会话加当前分支消息正序列表；会话不存在 404。
+    审计详情只记归属员工与标题，不记消息正文。
+    """
+    # 查会话连归属员工，含已删除会话
+    row = (
+        await session.execute(
+            select(Conversation, User)
+            .outerjoin(User, User.id == Conversation.owner_user_id)
+            .where(Conversation.id == conversation_id)
+        )
+    ).first()
+    # 不存在返回 404，不泄露更多信息
+    if row is None:
+        raise ApiError(404, "not_found", "对话不存在")
+    conv, owner = row
+    # 当前分支未删除消息正序，封顶 500 条防超长会话拖垮响应
+    messages = (
+        await session.execute(
+            select(Message)
+            .where(
+                Message.conversation_id == conv.id,
+                Message.deleted_at.is_(None),
+                Message.superseded_at.is_(None),
+            )
+            .order_by(Message.created_at.asc(), Message.id.asc())
+            .limit(500)
+        )
+    ).scalars().all()
+    # 查看留痕：谁看了谁的哪段对话，详情不记正文
+    _audit(
+        session,
+        admin.id,
+        "admin.conversation_view",
+        _normalize_platform(platform),
+        "conversation",
+        conv.id,
+        ip,
+        {
+            "conversationTitle": (conv.title or "").strip(),
+            "ownerUserId": conv.owner_user_id,
+            "ownerName": _user_name(owner),
+            "messageCount": len(messages),
+        },
+    )
+    # 审计与查看同事务提交
+    await session.commit()
+    # 组装详情出参
+    return AdminConversationDetailOut(
+        conversation=_admin_conversation_out(conv, owner, len(messages)),
+        items=[
+            AdminMessageOut(
+                id=m.id,
+                conversationId=m.conversation_id,
+                role=m.role,
+                content=m.content or "",
+                status=m.status if m.role == "assistant" else None,
+                rating=m.score,
+                feedback=m.feedback,
+                modelId=m.model_id,
+                createdAt=_iso_utc(m.created_at) or "",
+            )
+            for m in messages
+        ],
     )

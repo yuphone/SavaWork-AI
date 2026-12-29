@@ -2284,7 +2284,6 @@ async def send_message(
                     Message.role == "user",
                     Message.deleted_at.is_(None),
                     ChatAttachment.deleted_at.is_(None),
-                    ChatAttachment.user_id == user.id,
                 )
                 .order_by(ChatAttachment.created_at.desc())
                 .limit(1)

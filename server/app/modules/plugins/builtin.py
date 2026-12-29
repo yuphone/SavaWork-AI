@@ -93,7 +93,15 @@ workbook = load_workbook(source)
 values_book = load_workbook(source, data_only=True)
 # 定位工作表
 sheet_name = params.get("sheet")
-sheet = workbook[sheet_name] if sheet_name else workbook.active
+# 表名模糊匹配：模型常多写「表」字或少字，按去表后缀
+# 与包含关系找真实工作表（2026-12-29 实测渠道汇总表）
+if sheet_name and sheet_name not in workbook.sheetnames:
+    wanted = str(sheet_name).removesuffix("表")
+    for name in workbook.sheetnames:
+        if name.removesuffix("表") == wanted or wanted in name or name in wanted:
+            sheet_name = name
+            break
+sheet = workbook[sheet_name] if sheet_name in workbook.sheetnames else workbook.active
 # 表头行列名到列号映射
 headers = {}
 for cell in sheet[1]:
@@ -257,7 +265,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.0.5",
+        "skillVersion": "1.0.6",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -278,7 +286,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.0.5",
+        "skillVersion": "1.0.6",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

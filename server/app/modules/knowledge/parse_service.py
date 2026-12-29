@@ -55,6 +55,8 @@ import httpx
 from sqlalchemy import func, select, update
 # SQLAlchemy 异步会话类型
 from sqlalchemy.ext.asyncio import AsyncSession
+# SQLAlchemy 列延迟加载：排序查询不带大字段进排序内存
+from sqlalchemy.orm import defer
 
 # 全局配置：解析服务地址、共享密钥、重试与超时参数
 from app.core.config import get_settings
@@ -444,6 +446,12 @@ async def ensure_parse_task_async(
             IngestionTask.deleted_at.is_(None),
         )
         .order_by(IngestionTask.created_at.desc())
+        # 只取最新一条，大字段延迟加载不进排序内存防 sort memory 溢出
+        .limit(1)
+        .options(
+            defer(IngestionTask.result_manifest),
+            defer(IngestionTask.error_message),
+        )
     )
     # 已有任务复用，不重复建不重复派
     existing = result.scalars().first()
@@ -494,6 +502,12 @@ async def ensure_summary_task_async(
             IngestionTask.deleted_at.is_(None),
         )
         .order_by(IngestionTask.created_at.desc())
+        # 只取最新一条，大字段延迟加载不进排序内存防 sort memory 溢出
+        .limit(1)
+        .options(
+            defer(IngestionTask.result_manifest),
+            defer(IngestionTask.error_message),
+        )
     )
     # 已有复用
     existing = result.scalars().first()
@@ -2179,6 +2193,11 @@ async def patrol_once(
         )
         .order_by(IngestionTask.created_at.asc())
         .limit(200)
+        # 大字段延迟加载，巡检只用标识与重试时间，不带清单进排序
+        .options(
+            defer(IngestionTask.result_manifest),
+            defer(IngestionTask.error_message),
+        )
     )
     # 队列现有成员，标记残留但不在队列的任务强制补派防卡死
     queued_ids = await _queued_task_ids()
@@ -2213,6 +2232,11 @@ async def patrol_once(
         )
         .order_by(IngestionTask.started_at.asc())
         .limit(100)
+        # 大字段延迟加载，巡检只用状态时间，不带清单进排序
+        .options(
+            defer(IngestionTask.result_manifest),
+            defer(IngestionTask.error_message),
+        )
     )
     # 逐个判超时
     for task in result.scalars().all():

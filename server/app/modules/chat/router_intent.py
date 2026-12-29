@@ -461,9 +461,12 @@ def route_intent(
     web = "web" not in suppressed_routes and (
         "web_realtime" in label_set or smart_search
     )
+    # 工具绝对门槛：私有向量分数整体偏低，相对命中
+    # 0.416 曾把知识问题误判工具；低于 0.45 不进工具
     tool = (
         ("tool_action" in label_set or immediate_tool)
         and "tool" not in suppressed_routes
+        and max(tool_action_score, immediate_tool_score) >= 0.45
     )
     # 上一轮工具任务延续：助手上一轮走工具路线追问补充时，
     # 用户本轮补充内容本身可能只是陈述、语义像普通聊天，

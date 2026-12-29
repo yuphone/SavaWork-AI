@@ -414,6 +414,37 @@ class EvalJudgeTest(unittest.TestCase):
         source = _SCRIPT.read_text(encoding="utf-8")
         self.assertIn('default="eval/questions.jsonl"', source)
 
+    def test_chinese_number_and_partial_omission_not_refusal(self) -> None:
+        """中文数字等价且部分省略说明不判整答拒答。
+
+        hr-04 回答“三年”应命中期望“3年”；tech-04 要点全中
+        但带部分省略说明时，整答不算拒答。refuse-01 的
+        “无法直接确定”应识别为拒答。
+        """
+        # verdict_hr：中文数字回答的判定结果
+        verdict_hr = eval_qa.judge(
+            {"id": "hr-x", "question": "几年经验？",
+             "expectedPoints": ["3年"], "expectedRoute": "knowledge"},
+            {"answer": "有三年经验。", "route": {"primary": "knowledge"},
+             "sources": [], "confirmation": None, "error": None})
+        self.assertEqual(verdict_hr["hitPoints"], ["3年"])
+        # verdict_partial：要点全中带部分省略说明的判定结果
+        verdict_partial = eval_qa.judge(
+            {"id": "tech-x", "question": "功率？",
+             "expectedPoints": ["30W"], "expectedRoute": "knowledge"},
+            {"answer": "功率30W。（部分内容因企业资料中无足够依据已省略。）",
+             "route": {"primary": "knowledge"}, "sources": [],
+             "confirmation": None, "error": None})
+        self.assertFalse(verdict_partial["refused"])
+        # verdict_refuse：含糊拒答措辞的判定结果
+        verdict_refuse = eval_qa.judge(
+            {"id": "refuse-x", "question": "创始人？",
+             "expectRefusal": True, "expectedRoute": "knowledge"},
+            {"answer": "无法直接确定创始人是谁。",
+             "route": {"primary": "knowledge"}, "sources": [],
+             "confirmation": None, "error": None})
+        self.assertTrue(verdict_refuse["refused"])
+
 
 if __name__ == "__main__":
     unittest.main()

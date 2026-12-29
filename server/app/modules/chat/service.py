@@ -940,6 +940,233 @@ def _misattributed_numeric_claims(
     return invalid
 
 
+
+# 部分回答说明：挽救/剥离后只交付证据可核对部分时附在
+# 文末。措辞只陈述覆盖范围，不含未找到/无足够依据/不
+# 知道等整答拒答词——旧说明「部分内容因企业资料中无足
+# 够依据已省略」被外部测评与用户都读成整答拒答，已答
+# 出全部要点的回答（测评 tech04）也因此误判拒答。部分
+# 回答与整答拒答必须措辞可区分，领域无关。
+_PARTIAL_ANSWER_NOTE = "（注：回答仅列出企业资料证据可核对的部分。）"
+# 部分说明匹配式：新旧两种说明都认，骨架/拒答判定与
+# 剥离清理时一并去掉，不把说明本身当结论或拒答
+_PARTIAL_NOTE_PATTERN = (
+    r"（部分内容因企业资料中无足够依据已省略。）"
+    r"|（注：回答仅列出企业资料证据可核对的部分。）"
+)
+# 待确认占位符匹配式：模型把模板占位当结论交付的形态
+# （测评 fin02 四个子项全是【待确认】）。知识库回答中
+# 占位符不是结论：有证据数值须填数值，无对应数值须
+# 明示暂无对应数值，绝不交付占位符本身，领域无关
+_PLACEHOLDER_PATTERN = (
+    r"【\s*待(?:确认|填写|补充|核对)\s*】"
+    r"|\[\s*待(?:确认|填写|补充|核对)\s*\]"
+    r"|（\s*待(?:确认|填写|补充)\s*）"
+)
+# 整答拒答统一措辞：证据确无依据、整题无结论时只用
+# 这一句明示。模型自发拒答措辞五花八门（无法直接确
+# 定/没有直接提到/未提及），用户与测评都难以判读是
+# 否拒答（测评 refuse01 无法直接确定未被识别为拒答）；
+# 统一为未找到依据加不知道，整答拒答一眼可辨。部分
+# 回答不用此句，改用部分说明与暂无对应数值表述
+_CANONICAL_REFUSAL = (
+    "企业资料中未找到足够依据，我不知道这个问题的"
+    "企业资料结论，本次不给出该结论。"
+    "你可以换个说法再问，或明确回复“按通用知识回答”。"
+)
+# 非结论匹配式分两类：拒答类（未找到/暂无对应/无法
+# 确定等）所在句不承载子项结论，即使句中带实体型号
+# 数字也不算已作答；套话类（摘要未完整/仅覆盖范围）
+# 只在无数值结论时才排除——小模型常把多条数值结论与
+# 覆盖套话挤在同一行同一句（测评 tech04 六个型号功
+# 率加请注意仅覆盖范围），整行排除会把合法结论误剥
+# 成骨架。两类合一供拒答规范化判读，领域无关
+_REFUSAL_LINE_PATTERN = (
+    r"未找到|没有找到|未查到|无足够依据|暂无对应"
+    r"|无法确定|无法直接确定|没有直接提到|未提及"
+    r"|没有提及|无法获取|无法从.{0,8}获取|资料中没有"
+    r"|没有提供具体"
+)
+# 覆盖套话匹配式：无数值结论时不计入实质行
+_META_LINE_PATTERN = (
+    r"部分资料摘要未完整|回答可能不完整"
+    r"|仅覆盖了证据中出现的|请注意.*仅覆盖"
+    r"|建议查阅|进一步查阅|联系相关部门|换个说法再问"
+    r"|按通用知识回答"
+)
+# 非结论合一匹配式，整答拒答规范化判读用
+_NON_CONCLUSION_PATTERN = (
+    _REFUSAL_LINE_PATTERN + "|" + _META_LINE_PATTERN
+)
+
+
+def _placeholder_count(
+    # 待判回答正文
+    text: str,
+) -> int:
+    """数回答中待确认占位符个数。
+
+    入参：text 回答。返回值：占位符个数，零表示无占位。
+    占位符个数供完整性缺口与重答接受判定比较：重答占
+    位减少即视为实质改善，不只看缺口条数。
+    """
+    # 按占位符匹配式计数，空正文为零
+    return len(re.findall(_PLACEHOLDER_PATTERN, text or ""))
+
+
+def _substantive_lines(
+    # 待判回答正文，可含标题、引用与部分说明
+    text: str,
+) -> list[str]:
+    """抽回答中真正承载结论的实质行，领域无关。
+
+    入参：text 回答。返回值：实质行列表，保留引用编号
+    供交付清理复用。排除：标题行、子问题复述行（复述
+    问题不算作答，实体只出现在复述行不算已答该子项，
+    测评 tech10 第三子项即如此）、标签冒号结尾行、含
+    占位符且无数值结论的行（fin02 待确认行）、拒答与
+    覆盖套话行。数字校验剥离后只剩这类行即骨架，调用
+    方据此重生成或剥离，不把骨架当结论交付。
+    """
+    # 实质行收集，保序；按句切分后逐句判读，一行挤多
+    # 条结论又带拒答/套话尾句时只剥尾句不误剥结论句
+    lines: list[str] = []
+    # 句段列表：先按行去部分说明与标题，再按句末标点切
+    segments: list[str] = []
+    for raw_line in (text or "").splitlines():
+        # 当前行去掉部分说明，说明本身不是结论
+        raw_cleaned = re.sub(
+            _PARTIAL_NOTE_PATTERN, "", raw_line
+        ).strip()
+        if not raw_cleaned or raw_cleaned.startswith("#"):
+            # 空行与标题行不承载结论，标题型号数字不算结论
+            continue
+        for segment in re.split(r"[。；;]", raw_cleaned):
+            # 当前句段去空白，空段跳过
+            part = segment.strip()
+            if not part:
+                continue
+            if re.fullmatch(r"(\[\d+\]\s*)+", part) and segments:
+                # 纯引用编号段是上一句的出处标记，拼回
+                # 上一句，不单独成行冒充实质内容
+                segments[-1] = segments[-1] + part
+            else:
+                segments.append(part)
+    for line in segments:
+        # 去列表符号后判句形态，交付时保留原句文本
+        stripped = line.strip("-*•· ").strip()
+        if not stripped:
+            continue
+        # 子问题复述行：去掉子问题编号前缀后仍是问句
+        # （含疑问词或以问号结尾）即复述，不算作答；
+        # 子问题前缀后直接给结论的行保留为实质行
+        sub_match = re.match(r"子问题\d+\s*[:：]\s*(.*)", stripped)
+        if sub_match:
+            # 子问题前缀之后的正文
+            rest = sub_match.group(1).strip()
+            if rest.endswith(("？", "?")) or re.search(
+                r"多少|什么|哪些|如何|是否|谁|几|哪", rest
+            ) and not _claim_numbers(rest):
+                continue
+        # 去引用编号后的句文本：标签冒号后挂引用编号
+        # （如「情况：[1]」）仍只是标签不是结论，形态
+        # 与数值判定一律按去编号文本，防引用冒充结论
+        bare = re.sub(r"\[\d+\]", "", stripped).strip()
+        # 标签冒号结尾行只有类目没有结论
+        if bare.endswith((":", "：")):
+            continue
+        # 含占位符且无数值结论的行没有给出任何子项答案
+        if re.search(_PLACEHOLDER_PATTERN, bare) and not (
+            _claim_numbers(bare)
+        ):
+            continue
+        # 拒答句不承载子项结论，句中实体型号数字不算作答
+        if re.search(_REFUSAL_LINE_PATTERN, stripped):
+            continue
+        # 覆盖套话句无数值结论时不计入；与数值结论同句
+        # 时保留整句，防合法结论被套话尾巴连带误剥
+        if re.search(_META_LINE_PATTERN, stripped) and not (
+            _claim_numbers(bare)
+        ):
+            continue
+        lines.append(line)
+    return lines
+
+
+def _strip_skeleton_lines(
+    # 待清理回答正文，挽救结果或含占位/部分拒答行
+    text: str,
+) -> str:
+    """剥掉骨架行，只留实质结论行，领域无关。
+
+    入参：text 回答。返回值：清理后正文，无实质行时为
+    空串。数字校验逐句挽救后常剩标题、子问题复述、标
+    签、占位与某子项未找到之类骨架行，混在结论中既误
+    导用户、又让部分回答被读成整答拒答；交付前统一剥
+    离，覆盖范围改由部分说明一句交代。占位符 token 本
+    身也一并去掉，知识库回答不交付模板占位。
+    """
+    # 实质行逐行去掉占位符残留后拼回正文
+    cleaned_lines = [
+        re.sub(_PLACEHOLDER_PATTERN, "", line).strip(" ：:，,")
+        for line in _substantive_lines(text)
+    ]
+    # 去掉清理后变空的行再拼接
+    return "\n".join(line for line in cleaned_lines if line)
+
+
+def _normalize_refusal_wording(
+    # 模型回答正文，知识库路线候选回答
+    content: str,
+) -> str:
+    """把整答拒答统一为规范措辞，部分回答原样返回。
+
+    入参：content 回答。返回值：整答拒答时返回统一拒
+    答句，否则返回原文。判定口径：无数值结论、含拒答
+    表述、且去掉拒答/套话/建议句后几乎无实质内容。已
+    给出子项结论、只是某子项暂无对应的部分回答不改写，
+    防把部分回答误升为整答拒答。调用方须在证据非强相
+    关时才用：强证据与拒答矛盾走纠正重生成，不在此处
+    把有依据的问题改写成未找到。
+    """
+    # 去部分说明与引用编号后的正文，判读口径统一
+    cleaned = re.sub(_PARTIAL_NOTE_PATTERN, "", content or "")
+    cleaned = re.sub(r"\[\d+\]", "", cleaned).strip()
+    if not cleaned:
+        return content
+    # 已有数值结论的是部分或完整回答，不改写
+    if _claim_numbers(cleaned):
+        return content
+    # 无拒答表述不改写，普通短回答原样交付
+    if not re.search(
+        r"未找到|没有找到|未查到|无足够依据|不知道"
+        r"|无法确定|无法直接确定|无法提供|无法回答"
+        r"|没有直接提到|未提及|没有提及|未说明|无法获取"
+        r"|资料中没有|没有提供具体"
+        r"|没有说明|没有.{0,10}相关内容",
+        cleaned,
+    ):
+        return content
+    # 实质句：去掉拒答、套话与建议句后仍有内容的句子；
+    # 存在足够长实质句说明已给出子项结论，不改写
+    for sentence in re.split(r"[。；;\n]", cleaned):
+        # 当前句去空白后的文本
+        part = sentence.strip()
+        if len(part) < 10:
+            continue
+        if re.search(_NON_CONCLUSION_PATTERN, part):
+            continue
+        if re.search(
+            r"无法|未找到|不知道|建议|查阅|联系|换个说法"
+            r"|按通用知识|根据提供的资料|根据企业资料",
+            part,
+        ):
+            continue
+        return content
+    # 只剩拒答与套话：统一为规范整答拒答措辞
+    return _CANONICAL_REFUSAL
+
+
 def _is_skeleton_answer(
     # 待判回答或挽救后正文
     text: str,
@@ -954,41 +1181,40 @@ def _is_skeleton_answer(
     数值而挽救后一个不剩；实质内容不足原回答两成。
     骨架回答直接交付比明示不知道更误导，调用方应
     带证据重生成而非交付。短而有数值结论的回答
-    （如「25KB（AB12）」）不是骨架。
+    （如「25KB（AB12）」）不是骨架。数值与字符只数
+    实质行：标题、子问题复述、标签、占位与拒答套话
+    行中的型号数字不算结论，数字校验剥掉结论句后只
+    剩这类行即骨架（测评 tech07/14 整答被剥成拒答、
+    fin02 全占位行冒充结论的共同根源）。
     """
-    # 去省略说明与引用编号后的正文
-    cleaned = re.sub(
-        r"（部分内容因企业资料中无足够依据已省略。）", "",
-        text or "",
-    )
-    cleaned = re.sub(r"\[\d+\]", "", cleaned).strip()
-    if not cleaned:
-        return True
-    # 实质行：非标题、非标签冒号结尾的行
-    substantive_lines: list[str] = []
-    for line in cleaned.splitlines():
-        # 当前行去列表符号与空白
-        stripped = line.strip().strip("#-*• ").strip()
-        if not stripped:
-            continue
-        if line.strip().startswith("#"):
-            continue
-        if stripped.endswith((":", "：")):
-            continue
-        substantive_lines.append(stripped)
+    # 实质行：真正承载结论的行，骨架行已排除
+    substantive_lines = _substantive_lines(text)
     if not substantive_lines:
         return True
-    # 实质字符数与数值个数
-    substantive_chars = sum(len(line) for line in substantive_lines)
-    number_count = len(_claim_numbers(cleaned))
+    # 实质行去引用编号后的文本，字符与数值判定共用
+    substantive_text = re.sub(
+        r"\[\d+\]", "", "\n".join(substantive_lines)
+    )
+    # 实质字符数与实质行数值个数
+    substantive_chars = len(
+        re.sub(r"\s", "", substantive_text)
+    )
+    number_count = len(_claim_numbers(substantive_text))
     # 原回答数值个数，判整行数字被剥
     original_numbers = len(_claim_numbers(original)) if original else 0
     if original_numbers >= 2 and number_count == 0:
         return True
     if number_count == 0 and substantive_chars < 15:
         return True
-    # 原回答较长而实质内容不足两成：挽救只剩零星残句
-    original_chars = len(re.sub(r"\s", "", original or ""))
+    # 原回答实质内容较长而挽救后不足两成：只剩零星残句；
+    # 分母同样只数原回答实质行，标题套话不稀释比例
+    original_chars = len(re.sub(
+        r"\s", "",
+        re.sub(
+            r"\[\d+\]", "",
+            "\n".join(_substantive_lines(original)),
+        ),
+    )) if original else 0
     if original_chars >= 80 and substantive_chars < original_chars * 0.2:
         return True
     return False
@@ -1268,19 +1494,23 @@ def _is_opening_refusal(
     """判回答是否以拒答开头且无实质结论。
 
     入参：content 回答。返回值：开头拒答为 True。
-    旧口径在正文前 200 字搜拒答词，挽救回答的省略
-    说明「部分内容因企业资料中无足够依据已省略」
-    含拒答词，合法挽救正文被误判拒答、引用编号被
-    剥、来源整表清空（测评 tech02/03 来源为空根源）。
-    此处先去掉省略说明，只看首句：首句含拒答表述
-    且首句无数值结论才判开头拒答；先给结论、后明示
-    某子项未找到的部分回答不判拒答，来源保留。
+    旧口径在正文前 200 字搜拒答词，挽救回答的旧省略
+    说明含无足够依据字样，合法挽救正文被误判拒答、
+    引用编号被剥、来源整表清空（测评 tech02/03 来源
+    为空根源），外部测评同样把部分说明误判整答拒答
+    （tech04 要点全中仍判拒答）。部分说明已改中性措
+    辞，此处再兼容剥掉新旧两种说明，并去掉摘要未完
+    整提示行，只看首个实质句：首句含拒答表述且无数
+    值结论才判开头拒答；先给结论、后明示某子项暂无
+    对应的部分回答不判拒答，来源保留。
     """
-    # 去省略说明后的正文
+    # 去部分说明与摘要未完整提示行后的正文
+    cleaned = re.sub(_PARTIAL_NOTE_PATTERN, "", content or "")
     cleaned = re.sub(
-        r"（部分内容因企业资料中无足够依据已省略。）", "",
-        content or "",
-    ).strip()
+        r"部分资料摘要未完整，回答可能不完整。?", "", cleaned
+    )
+    # 剥引用编号残留，防首句只剩编号误判非拒答
+    cleaned = re.sub(r"\[\d+\]", "", cleaned).strip()
     if not cleaned:
         return True
     # 首句：首个句末标点或换行之前部分
@@ -1288,6 +1518,7 @@ def _is_opening_refusal(
     # 首句拒答表述，确定性状态护栏不含领域词
     refused = bool(re.search(
         r"未找到|没有找到|未查到|无足够依据|无法回答"
+        r"|无法确定|无法直接确定|无法提供|没有直接提到"
         r"|没有.{0,10}相关内容|与.{0,10}无关|没有详细说明"
         r"|未提及|没有提及|未说明|没有说明|不知道",
         first_sentence,
@@ -1322,6 +1553,25 @@ def _split_subquestions(
         ]
         if len(comma_parts) >= 2:
             parts = comma_parts
+    # 顿号并列实体逐项拆开：分别问多个实体同一指标时
+    # （测评 tech10 三个型号电量消耗、tech04 三个型号
+    # 功率），不拆则完整性核对只看到一个子问题，漏答
+    # 某个实体也无从报缺口。只在含分别/各或顿号两处
+    # 以上时拆，普通枚举名词短语不拆碎
+    expanded_parts: list[str] = []
+    for part in parts:
+        # 当前片段是否顿号并列多实体
+        if "、" in part and (
+            re.search(r"分别|各", part) or part.count("、") >= 2
+        ):
+            expanded_parts.extend(
+                segment.strip(" ，,")
+                for segment in re.split(r"、", part)
+                if len(segment.strip(" ，,")) >= 2
+            )
+        else:
+            expanded_parts.append(part)
+    parts = expanded_parts or parts
     return parts or [(question_text or "").strip()]
 
 
@@ -1359,8 +1609,20 @@ def _answer_completeness_gaps(
         if gap and gap not in gaps:
             gaps.append(gap)
 
-    # 回答压紧形态，实体与条目出现判定共用
-    answer_compact = _compact_claim_entity(content or "")
+    # 回答实质行与压紧形态：实体/条目只出现在标题、
+    # 子问题复述、占位或拒答行不算已作答（tech10 第
+    # 三子项实体只在复述行、正文称未找到，旧口径按全
+    # 文判定误认已覆盖），覆盖判定一律只看实质行
+    substantive_lines = _substantive_lines(content)
+    substantive_text = "\n".join(substantive_lines)
+    answer_compact = _compact_claim_entity(substantive_text)
+    # 待确认占位缺口：占位符不是结论，须填证据数值或
+    # 明示暂无对应数值（fin02 四子项全占位交付根源）
+    if _placeholder_count(content):
+        _add_gap(
+            "回答含待确认占位符，须逐项用证据数值替换，"
+            "证据无对应数值时明示暂无对应数值，不得交付占位符"
+        )
     # 问题点名实体：含数字的字母数字串，数值加单位
     # 形（100ms）同样要求回答复述对应子项
     for token in re.findall(
@@ -1372,12 +1634,31 @@ def _answer_completeness_gaps(
             continue
         if _compact_claim_entity(token) not in answer_compact:
             _add_gap(f"问题点名实体未在回答中出现：{token}")
+        elif re.search(
+            r"多少|几|规格|范围|时限|分别|各", question_text or ""
+        ) and re.search(r"[A-Za-z]", token):
+            # 实体已提及但与数值不同行：问数值类问题时
+            # 每个点名实体须有同行数值结论，只在标题或
+            # 概述句提名、数值另行罗列无法判读归属，漏
+            # 答某实体数值也藏得住，报缺口触发逐项重答
+            entity_lines = [
+                line for line in substantive_lines
+                if _compact_claim_entity(token)
+                in _compact_claim_entity(line)
+            ]
+            if entity_lines and not any(
+                _claim_numbers(re.sub(r"\[\d+\]", "", line))
+                for line in entity_lines
+            ):
+                _add_gap(
+                    f"实体已提及但未给出同行数值结论：{token}"
+                )
     # 子问题清单，多子问题完整性判定用
     subquestions = _split_subquestions(question_text)
     # 回答部分拒答表述：称未明确/未提及/未找到
     partial_refusal = bool(re.search(
         r"未明确|未提及|没有说明|未说明|未找到|无法提供"
-        r"|没有详细说明|未在.{0,12}说明",
+        r"|没有详细说明|未在.{0,12}说明|暂无对应|无法确定",
         content or "",
     ))
     # 证据数值声明全集，部分拒答与覆盖判定共用
@@ -1446,8 +1727,9 @@ def _answer_completeness_gaps(
     # 或部分拒答/多子问题时报缺口，防规格表多余
     # 数值把完整回答拖进无谓重答
     question_keywords = _sentence_keywords(question_text)
-    # 回答数值声明，覆盖判定共用
-    answer_claims = _claim_numbers(content or "")
+    # 回答数值声明，只数实质行数值，标题复述行中的
+    # 型号数字不算已覆盖子项数值
+    answer_claims = _claim_numbers(substantive_text)
     # 显著缺失声明收集，保序限量
     salient_missing: list[str] = []
     # 同池已覆盖显著声明计数
@@ -1539,8 +1821,17 @@ def _completeness_instruction(
         "不得用其他实体、其他类别片段的数值凑答；"
         "每点、每行、每类、合计等限定范围逐项对应"
         "作答，不得只给总量或公共部分；"
-        "证据确未覆盖某个子项时，只明示该子项未找到"
-        "依据，其余子项照常回答，不得整答拒答。"
+        "每个点名实体单独一行、实体与数值同行写明，"
+        "不得把一个实体的数值复制给另一个实体，不同"
+        "实体数值相同时须分别核对各自证据同行数值；"
+        "数值用阿拉伯数字照抄证据，不要改写成中文数字，"
+        "英文专名条目原样保留不要泛称替代；"
+        "严禁使用【待确认】等占位符充当结论；"
+        "证据确未覆盖某个子项时，只写明该子项在当前"
+        "证据中暂无对应数值或条目，其余子项照常回答，"
+        "不得在已答出其余子项时使用整答拒答措辞；"
+        "全部子项都无证据覆盖时才整答明示未找到依据、"
+        "不知道，不得整答拒答已覆盖的子项。"
     )
 
 
@@ -5561,6 +5852,12 @@ async def _run_generation(
                 _claim_numbers(text) for text in evidence_texts
             ):
                 invalid_claims = ["骨架回答无数值结论"]
+            # 待确认占位不交付：占位行无数值声明可拦，
+            # 校验看似通过却整答无结论（fin02），占位
+            # 存在即按无依据声明走重答/挽救/重生成链，
+            # 要求填证据数值或明示暂无对应数值
+            if _placeholder_count(final_content):
+                invalid_claims = invalid_claims + ["待确认占位符"]
             if invalid_claims:
                 # 记无依据声明本身便于排查误拦：声明只是
                 # 回答中的数字/型号串，不记回答正文与资料
@@ -5589,10 +5886,14 @@ async def _run_generation(
                                 "其他片段的数值；单位只写在表头"
                                 "时回答中也要写出单位；"
                                 "每一句每一行末尾标注引用编号如[1]；"
-                                "只回答证据能支撑的部分，证据没有"
-                                "写明的直接说明"
-                                "企业资料中未找到依据、不知道，不要"
-                                "推测或补全。"
+                                "只回答证据能支撑的部分；严禁使用"
+                                "【待确认】等占位符；某个子项证据"
+                                "没有写明时，只写明该子项在当前"
+                                "证据中暂无对应数值或条目，其余"
+                                "子项照常回答，不要在已答出其余"
+                                "子项时使用整答拒答措辞；全部子项"
+                                "都无证据时才明示未找到依据、不"
+                                "知道。不要推测或补全。"
                                 + _completeness_instruction(
                                     context["content"]
                                 )
@@ -5625,6 +5926,9 @@ async def _run_generation(
                         retry_text
                     ):
                         retry_invalid = ["骨架回答无数值结论"]
+                    # 重答仍含占位符同样不用，防占位换皮交付
+                    if _placeholder_count(retry_text):
+                        retry_invalid = retry_invalid + ["待确认占位符"]
                     if retry_invalid:
                         logger.warning(
                             "knowledge answer retry claims "
@@ -5642,9 +5946,11 @@ async def _run_generation(
                     # 一句合法一句越界，整答全弃会把有资料
                     # 的问题答成不知道；挽救成功明示省略，
                     # 出处只挂保留部分
-                    salvaged = salvage_grounded_answer(
-                        final_content, expanded_evidence,
-                        context["content"],
+                    salvaged = _strip_skeleton_lines(
+                        salvage_grounded_answer(
+                            final_content, expanded_evidence,
+                            context["content"],
+                        )
                     )
                     # 挽救后只剩骨架不交付：数字全被剥离、
                     # 正文几乎为空时走下方带证据重生成，
@@ -5663,12 +5969,13 @@ async def _run_generation(
                             and not _is_skeleton_answer(
                                 salvaged, final_content
                             ):
-                        # 省略说明单独成行：与正文同行时
-                        # 补引用按行跳过、来源整表清空
+                        # 部分说明单独成行且用中性措辞：
+                        # 旧说明含无足够依据被误判整答拒
+                        # 答（tech04 要点全中仍判拒答），
+                        # 新说明只陈述覆盖范围；单独成行
+                        # 防补引用按行跳过、来源整表清空
                         final_content = (
-                            salvaged
-                            + "\n（部分内容因企业资料中无足够"
-                            "依据已省略。）"
+                            salvaged + "\n" + _PARTIAL_ANSWER_NOTE
                         )
                         invalid_claims = []
                 if invalid_claims:
@@ -5692,10 +5999,12 @@ async def _run_generation(
                                         "指标、数值与单位，数值照抄"
                                         "该型号同行或同列表格行，单位"
                                         "在表头时也要写出；每一行末尾"
-                                        "标注引用编号如[1]；证据没有"
-                                        "的指标直接说明未找到依据，"
-                                        "不要推测，不要只写标题或"
-                                        "标签行。"
+                                        "标注引用编号如[1]；严禁使用"
+                                        "【待确认】等占位符；某个子项"
+                                        "证据没有对应数值时只写明该"
+                                        "子项暂无对应数值，其余子项"
+                                        "照常回答，不要推测，不要只"
+                                        "写标题、标签或子问题复述行。"
                                         + _completeness_instruction(
                                             context["content"]
                                         )
@@ -5742,6 +6051,11 @@ async def _run_generation(
                             regen_text, expanded_evidence,
                             evidence_texts, context["content"],
                         )
+                        # 重生成含占位同样不合格，走挽救/明示
+                        if _placeholder_count(regen_text):
+                            regen_invalid = regen_invalid + [
+                                "待确认占位符"
+                            ]
                         if not regen_invalid and \
                                 not _is_skeleton_answer(regen_text):
                             final_content = regen_text
@@ -5749,11 +6063,12 @@ async def _run_generation(
                         else:
                             # 重生成仍不合格：逐句挽救其有
                             # 依据部分，非骨架才交付并明示
-                            regen_salvaged = \
+                            regen_salvaged = _strip_skeleton_lines(
                                 salvage_grounded_answer(
                                     regen_text, expanded_evidence,
                                     context["content"],
                                 )
+                            )
                             # 重生成挽救句同样复核归属，
                             # 错行/错片段句不因挽救放行
                             regen_salvaged_invalid = (
@@ -5769,10 +6084,10 @@ async def _run_generation(
                                     and not _is_skeleton_answer(
                                         regen_salvaged, regen_text
                                     ):
+                                # 部分说明中性措辞，口径同前
                                 final_content = (
                                     regen_salvaged
-                                    + "\n（部分内容因企业资料中"
-                                    "无足够依据已省略。）"
+                                    + "\n" + _PARTIAL_ANSWER_NOTE
                                 )
                                 invalid_claims = []
                             else:
@@ -5791,11 +6106,10 @@ async def _run_generation(
                 if invalid_claims:
                     # 挽救后仍无依据：确定性明示不知道，不给结论，
                     # 出处不落库，避免无依据回答挂企业资料出处
-                    final_content = (
-                        "企业资料中未找到足够依据支撑回答中的数字或型号，"
-                        "我不知道这个问题的企业资料结论，本次不给出该结论。"
-                        "你可以换个说法再问，或明确回复“按通用知识回答”。"
-                    )
+                    # 整答拒答统一措辞，与模型自发拒答
+                    # 规范化同一句，用户一眼可辨是整答
+                    # 无依据而非部分回答
+                    final_content = _CANONICAL_REFUSAL
                     context["knowledgeHits"] = []
         # 完整性核对重生成：校验通过不等于答全，多子
         # 问题漏答子项、枚举漏条目、称未明确但证据有
@@ -5882,13 +6196,22 @@ async def _run_generation(
                         context["content"], complete_text,
                         evidence_texts,
                     )
-                    # 校验通过、非骨架且缺口减少才替换
+                    # 校验通过、非骨架且有实质改善才替换：
+                    # 缺口减少，或占位符减少且缺口不增。
+                    # 只看缺口条数时，占位被填成数值但
+                    # 新报一条待核对缺口的重答会被误弃，
+                    # 原占位回答反而交付（fin02 根源之一）
+                    improved = len(complete_gaps) < len(
+                        completeness_gaps
+                    ) or (
+                        len(complete_gaps) <= len(completeness_gaps)
+                        and _placeholder_count(complete_text)
+                        < _placeholder_count(final_content)
+                    )
                     if not complete_invalid and \
                             not _is_skeleton_answer(
                                 complete_text
-                            ) and len(complete_gaps) < len(
-                                completeness_gaps
-                            ):
+                            ) and improved:
                         final_content = complete_text
                     else:
                         logger.warning(
@@ -5914,6 +6237,46 @@ async def _run_generation(
         # 字样，旧口径前 200 字搜词误判拒答、剥引用
         # 清来源（tech02/03 来源为空）；先给结论后明示
         # 子项未找到的部分回答保留来源
+        # 交付前收口一：含占位或子项未找到行但已有实质
+        # 结论时，剥掉骨架行只留结论并附中性部分说明，
+        # 不让占位/部分拒答行把部分回答拖成整答拒答观
+        # 感（tech10 第三子项未找到行、fin02 占位行）；
+        # 剥后无实质结论则整答统一拒答并清出处
+        if context.get("knowledgeHits") and (
+            _placeholder_count(final_content)
+            or re.search(
+                r"未找到依据|暂无对应数值|暂无对应条目",
+                final_content,
+            )
+        ):
+            # 剥骨架后的实质结论正文
+            stripped_final = _strip_skeleton_lines(final_content)
+            if stripped_final and not _is_skeleton_answer(
+                stripped_final
+            ):
+                final_content = stripped_final
+                if _PARTIAL_ANSWER_NOTE not in final_content:
+                    final_content = (
+                        final_content + "\n" + _PARTIAL_ANSWER_NOTE
+                    )
+            elif _placeholder_count(final_content):
+                # 只剩占位无结论：统一拒答，不交付占位符
+                final_content = _CANONICAL_REFUSAL
+                context["knowledgeHits"] = []
+        # 交付前收口二：整答拒答措辞规范化。证据非强相
+        # 关且模型只给出无法直接确定/没有直接提到之类
+        # 含糊拒答时，统一为未找到依据加不知道并清出
+        # 处（refuse01）；强证据矛盾已走纠正重生成，
+        # 不在此把有依据问题改写成未找到
+        if context.get("knowledgeHits") and \
+                knowledge_evidence_level != "strong":
+            # 规范化后的正文，未改写时与原文相同
+            normalized_final = _normalize_refusal_wording(
+                final_content
+            )
+            if normalized_final != final_content:
+                final_content = normalized_final
+                context["knowledgeHits"] = []
         if context.get("knowledgeHits") and _is_opening_refusal(
             final_content
         ):

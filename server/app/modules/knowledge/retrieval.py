@@ -71,11 +71,14 @@ settings = get_settings()
 # BM25 内存索引缓存：键为可见集合指纹，值为 (元素标识列表, BM25 对象, 文本列表)
 _bm25_cache: dict = {}
 # 索引文本组装版本：v2 起表格/图片整表原文入索引，v3 起
-# 资料标题一并入索引（见 element_index_text）；版本写入
-# 元素 index_model 后缀，worker 据此自动重向量化全部存量
-# 元素（标题对所有元素类型都新增，不只表格/图片），
-# 不需人工清库；BM25 缓存键同样含版本号自动失效重建
-INDEX_TEXT_VERSION = "v3"
+# 资料标题一并入索引（见 element_index_text），v4 起超长
+# 表格按行分块且每块重复表头行（见 split_index_chunks）、
+# BM25 语料补标识符压紧词元（见 bm25_index_tokens）；版本
+# 写入元素 index_model 后缀，worker 据此自动重向量化全部
+# 存量元素，不需人工清库；BM25 缓存键同样含版本号自动
+# 失效重建。部署后须等存量重向量化完成再测评，否则深处
+# 规格行仍是旧字符窗口子块、测评结论不代表新口径
+INDEX_TEXT_VERSION = "v4"
 # BM25 标题词元权重：标题词元在 BM25 语料中总计出现
 # 3 次（索引文本本身含 1 次，bm25_index_tokens 再补 2
 # 次）。模板化资料正文高度相似、只靠正文分不清是哪一份，
@@ -408,6 +411,91 @@ def element_index_text(
     return "\n".join(part.strip() for part in parts if part and part.strip())
 
 
+# 标识符范围正则：字母前缀加数字编号到同前缀编号的区间
+# 写法（如 X000~X005、T0～T191、A12~A20），右端可省略
+# 前缀（X000~005）。只认形态不认具体编号体系，换工业/
+# 医学/法律资料的编号范围同法适用；纯数值区间（500~3000）
+# 不在此列，由数值 token 处理
+_IDENTIFIER_RANGE_PATTERN = re.compile(
+    r"([A-Za-z]{1,6})(\d{1,6})\s*[~～〜]\s*"
+    r"(?:([A-Za-z]{1,6}))?(\d{1,6})"
+)
+# 连字符字母标识正则：无数字的连字符专名（如 CC-Link、
+# PROFI-NET 一类协议/产品名形态）。至少两段、每段至少
+# 两字母，防 I/O、A-B 一类过泛写法冒充强实体
+_HYPHEN_ALPHA_PATTERN = re.compile(
+    r"[A-Za-z]{2,}(?:-[A-Za-z]{2,})+"
+)
+
+
+def _identifier_range_compact(
+    # 范围正则匹配对象，组为左前缀/左编号/右前缀/右编号
+    match: re.Match,
+) -> str:
+    """把标识符范围匹配归一为压紧串，如 x000~x005。
+
+    入参：match 范围正则匹配。返回值：左端压紧串加 ~ 加
+    右端压紧串；右端省略前缀时补左前缀，右端前缀与左端
+    不同时返回空串表示不是同一编号体系的范围（调用方
+    跳过）。编号保留原文位数不补零：X005 与 X5 是资料里
+    的不同写法，补零归一会把不同编号体系误判同范围。
+    """
+    # 左前缀与右前缀统一小写比对，右端省略时沿用左前缀
+    left_prefix = match.group(1).lower()
+    right_prefix = (match.group(3) or left_prefix).lower()
+    if right_prefix != left_prefix:
+        return ""
+    return (
+        f"{left_prefix}{match.group(2)}"
+        f"~{right_prefix}{match.group(4)}"
+    )
+
+
+def _identifier_tokens(
+    # 待抽取文本，问题或元素索引文本
+    text: str,
+) -> list[str]:
+    """抽标识符压紧词元供 BM25 精确召回，保序去重。
+
+    入参：text 文本。返回值：型号串压紧形、标识符范围
+    压紧形、连字符专名压紧形的词元列表。分词口径下
+    X000~X005 被切成 x000 与 x005 两词，X000~X007 的
+    错误行同样命中 x000、BM25 分不清哪一行是问题所问
+    范围；整段范围词元只命中确切范围行。型号同理：
+    FX3G-14M 切成 fx3g 与 14m 后别家型号行也沾边，压紧
+    词元 fx3g14m 只命中本型号行（通配符写法行靠字面分
+    的通配匹配补，见 _entity_in_text）。只认标识符形态，
+    不含任何领域词表。
+    """
+    # 词元收集表，保序去重
+    tokens: list[str] = []
+    # 范围词元优先登记，范围端点不再单独登记防错误行沾边
+    range_spans: list[tuple[int, int]] = []
+    for match in _IDENTIFIER_RANGE_PATTERN.finditer(text or ""):
+        compact = _identifier_range_compact(match)
+        if compact:
+            range_spans.append((match.start(), match.end()))
+            if compact not in tokens:
+                tokens.append(compact)
+    # 型号串压紧词元：范围内的端点跳过，已由范围词元覆盖
+    for start, end, token in _specific_model_tokens(text or ""):
+        if any(
+            span_start <= start < span_end
+            for span_start, span_end in range_spans
+        ):
+            continue
+        compact = _compact_entity(token)
+        if compact and compact not in tokens:
+            tokens.append(compact)
+    # 连字符专名压紧词元：分词会切成两段通用词，压紧形
+    # 才区分得了同名协议/产品行与沾边片段
+    for match in _HYPHEN_ALPHA_PATTERN.finditer(text or ""):
+        compact = _compact_entity(match.group())
+        if compact and compact not in tokens:
+            tokens.append(compact)
+    return tokens
+
+
 def bm25_index_tokens(
     # 解析元素行
     element: DocumentElement,
@@ -439,6 +527,14 @@ def bm25_index_tokens(
     # 名整段子串可被 BM25 精确命中；只加标题不加正文，
     # 语料规模可控，查询侧同口径见 bm25_query_tokens
     tokens = tokens + _chinese_ngrams(title or "") * 2
+    # 标识符压紧词元补两份：型号/编号范围/连字符专名
+    # 整段入语料，问题点名时确切规格行 BM25 排前；整表
+    # 元素词元多、长度归一化惩罚重，深处规格行靠标识符
+    # 词元的高 IDF 拉回候选。查询侧同口径见
+    # bm25_query_tokens，两侧缺一侧都命中不了
+    tokens = tokens + _identifier_tokens(
+        element_index_text(element, title)
+    ) * 2
     return tokens
 
 
@@ -486,6 +582,13 @@ def bm25_query_tokens(
             continue
         seen.add(gram)
         tokens.append(gram)
+    # 补标识符压紧词元：与语料侧 bm25_index_tokens 同
+    # 口径，型号/编号范围/连字符专名整段命中确切行，
+    # 范围端点单字词不再让相邻错误范围行同分竞争
+    for token in _identifier_tokens(query):
+        if token not in seen:
+            seen.add(token)
+            tokens.append(token)
     return tokens
 
 
@@ -500,16 +603,73 @@ def split_index_chunks(
     """超长文本拆子块向量化，命中回查原元素。
 
     入参：text 文本、max_chars 单块上限、overlap 重叠。
-    返回值：子块列表；短文本单块，长文本按字符窗口拆分
-    并保留重叠防语义切断。
+    返回值：子块列表；短文本单块。超长表格（HTML 或
+    Markdown）按行分块且每块重复表头行：旧字符窗口把
+    深处规格行切成无表头、无行首标签的碎片，数值与所
+    属型号/项目脱钩，向量语义被整表 HTML 标签稀释，
+    规格行排不进召回（测评多题整表在库却未召回）。按
+    行分块后每块是表头加若干完整行，行内型号、项目与
+    数值同块共现。非表格长文本仍按字符窗口拆分并保留
+    重叠防语义切断。只认表格形态，不看资料领域。
     """
     # 短文本直接单块
     if len(text) <= max_chars:
         return [text] if text else []
-    # 子块列表与步长
-    chunks: list[str] = []
+    # 表格行抽取：HTML 行或 Markdown 行，行数至少三行
+    # （表头加两行数据）才按行分块，零星竖线文本不误判
+    rows = _table_rows(text)
+    if len(rows) >= 3:
+        # 表头行：首行；Markdown 分隔行紧随表头一并带上
+        header = rows[0]
+        data_rows = rows[1:]
+        if data_rows and _is_table_separator_row(data_rows[0]):
+            header = header + "\n" + data_rows[0]
+            data_rows = data_rows[1:]
+        # 表格外前置文本（标题/章节/摘要）取前段作每块
+        # 前缀，保资料与章节语义；过长只取前 200 字，
+        # 预算优先给表头与数据行
+        first_row_at = text.find(rows[0][:40])
+        preamble = text[:first_row_at].strip()[-200:] \
+            if first_row_at > 0 else ""
+        # 逐行组块：前缀加表头为每块固定开销，数据行
+        # 累积到上限换块；单行本身超上限时该行单独成块
+        # 再按字符窗口切，防一行巨表整块超模型输入
+        chunks: list[str] = []
+        fixed = "\n".join(
+            part for part in (preamble, header) if part
+        )
+        current: list[str] = []
+        current_len = len(fixed)
+        for row in data_rows:
+            if current and current_len + len(row) + 1 > max_chars:
+                chunks.append(
+                    "\n".join([fixed] + current)
+                    if fixed else "\n".join(current)
+                )
+                current = []
+                current_len = len(fixed)
+            current.append(row)
+            current_len += len(row) + 1
+        if current:
+            chunks.append(
+                "\n".join([fixed] + current)
+                if fixed else "\n".join(current)
+            )
+        # 超上限块（单行巨表）再字符切分兜底，其余原样
+        result: list[str] = []
+        for chunk in chunks:
+            if len(chunk) <= max_chars:
+                result.append(chunk)
+            else:
+                step = max(1, max_chars - overlap)
+                for start in range(0, len(chunk), step):
+                    result.append(chunk[start:start + max_chars])
+                    if start + max_chars >= len(chunk):
+                        break
+        return result
+    # 非表格长文本：子块列表与步长，窗口滑动拆分
+    chunks = []
     step = max(1, max_chars - overlap)
-    # 窗口滑动拆分
     for start in range(0, len(text), step):
         chunk = text[start:start + max_chars]
         if chunk:
@@ -517,6 +677,51 @@ def split_index_chunks(
         if start + max_chars >= len(text):
             break
     return chunks
+
+
+def _table_rows(
+    # 待抽取文本，可能含 HTML 或 Markdown 表格
+    text: str,
+) -> list[str]:
+    """抽取文本中的表格行原文列表，保序。
+
+    入参：text 文本。返回值：HTML 表格的 tr 行或
+    Markdown 表格的竖线行列表；无表格返回空。HTML 行
+    优先：MinerU 整表多为 HTML，行内标签保留原样供向
+    量与精排理解列结构。Markdown 行只认以竖线起止的
+    整行，防正文偶然竖线误判成表。只认形态不看领域。
+    """
+    # HTML 行：tr 起止整段，跨行匹配
+    html_rows = re.findall(
+        r"<tr\b.*?</tr>", text or "",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if len(html_rows) >= 3:
+        return [row.strip() for row in html_rows if row.strip()]
+    # Markdown 行：整行竖线起止且至少两个竖线分隔列
+    markdown_rows = [
+        line.strip() for line in (text or "").splitlines()
+        if line.strip().startswith("|")
+        and line.strip().endswith("|")
+        and line.count("|") >= 3
+    ]
+    return markdown_rows if len(markdown_rows) >= 3 else []
+
+
+def _is_table_separator_row(
+    # 表格行原文
+    row: str,
+) -> bool:
+    """判 Markdown 分隔行（竖线加连字符冒号组成）。
+
+    入参：row 行原文。返回值：整行只含竖线、连字符、
+    冒号与空白且含连字符时 True。分块与精排摘录时分
+    隔行随表头走，不单独占数据行预算。
+    """
+    stripped = (row or "").strip()
+    return bool(stripped) and "-" in stripped and all(
+        char in "|-: " for char in stripped
+    )
 
 
 def validate_citations(
@@ -699,6 +904,12 @@ _UNIT_EQUIVALENTS: dict[str, tuple[str, float, float | None]] = {
     "μs": ("time", 0.000001, None), "us": ("time", 0.000001, None),
     "ns": ("time", 0.000000001, None),
     "微秒": ("time", 0.000001, None),
+    # 传输速率，基准 bit/s：通信规格表常用 kbps/Mbps
+    # 写法，旧表缺此量纲时速率数值只剩裸数字、字面
+    # 匹配与声明校验都分不清速率与其它同值数字
+    "bps": ("rate", 1, None), "kbps": ("rate", 1000, None),
+    "mbps": ("rate", 1000000, None),
+    "gbps": ("rate", 1000000000, None),
 }
 
 # 单位别名正则：长别名优先，防 MB 被 M 先截走；英文别名
@@ -709,6 +920,7 @@ _UNIT_PATTERN = (
     r"|千瓦|千欧|欧姆|赫兹|微秒|毫安|瓦|伏|安|米|克|吨|秒|%"
     r"|KiB|MiB|GiB|TiB|Kbytes|Kbyte|Mbytes|Mbyte|Gbytes|Gbyte|KB|MB|GB|TB|bytes|byte|mm|cm|km"
     r"|kHz|MHz|Hz|kVA|VA|kW|mV|kV|mA|kΩ|MΩ|Ω|μs|us|ns"
+    r"|Gbps|Mbps|kbps|bps"
     r"|mg|kg|ms|min|sec|hr|[KMG]|[BbtshgmWVA])(?![A-Za-z])"
 )
 
@@ -957,9 +1169,133 @@ def _compact_entity(
     """型号串压紧形态：小写去空格连字符等分隔符。
 
     入参：token 型号原文。返回值：压紧串，供写法差异
-    （S7-1200 与 S71200）下判同与判已出现。
+    （S7-1200 与 S71200）下判同与判已出现。全半角先
+    NFKC 归一（全角字母数字、～波浪线），范围分隔符
+    ～〜统一为 ~ 并保留：范围是实体范围本身，删掉就
+    分不清 X000~X005 与 X000X005 拼接串；连字符仍删，
+    型号写法差异靠压紧判同。表格通配符 □ 保留，供
+    _entity_in_text 通配匹配。
     """
-    return re.sub(r"[\s\-/_ ,，]", "", token.lower())
+    normalized = unicodedata.normalize("NFKC", token or "")
+    normalized = normalized.replace("～", "~").replace("〜", "~")
+    return re.sub(r"[\s\-/_ ,，]", "", normalized.lower())
+
+
+def _entity_in_text(
+    # 实体压紧串，如 fx3g、fx3ga60mcm、x000~x005
+    compact: str,
+    # 候选压紧文本（标题/正文/全文，_compact_entity 口径）
+    haystack: str,
+) -> bool:
+    """判实体是否在候选压紧文本中确证出现（带边界与通配）。
+
+    入参：compact 实体压紧串、haystack 候选压紧文本。
+    返回值：存在一处确证出现时 True。旧口径纯子串判
+    定有两类误判：系列名是别家系列名前缀时子串误命中
+    （问 FX3G、FX3GA 手册标题含 fx3g 子串即算正文确
+    证，别家规格表与本家同档竞争串答）；表格通配写法
+    （FX3GA-60M□-CM）与问题完整型号压紧串对不上、
+    确切行反而不算命中。本判定：左邻为字母数字说明
+    嵌在更长标识符内不算；实体以数字结尾且右邻为字
+    母、或实体是字母加数字加单字母的系列码形态
+    （fx3g 后跟 a 延续成另一系列 fx3ga）不算，含第
+    二组数字的完整型号右邻字母是后缀变体写法
+    （fx3u128m 后跟 r）仍算；候选中的 □/* 通配符可顶替
+    实体任一字符、也可作为实体字符间多出的占位符
+    （60M□-CM 对 60M-CM）。只认标识符形态，换资料
+    领域同法适用。
+    """
+    if not compact or not haystack:
+        return False
+
+    def _boundary_ok(
+        # 命中起始位置
+        start: int,
+        # 命中结束位置（不含）
+        end: int,
+    ) -> bool:
+        """判一处命中的左右边界是否确证（见函数说明）。"""
+        # 左边界：左邻字母数字即嵌在更长标识符内
+        if start > 0 and haystack[start - 1].isascii() \
+                and haystack[start - 1].isalnum():
+            return False
+        # 右边界：实体数字结尾且右邻字母、或系列码形态
+        # （字母加数字加单字母，如 fx3g|a）右邻字母，
+        # 标识符延续成另一编号/系列；含第二组数字的
+        # 完整型号右邻字母是后缀变体，仍算确证
+        if end < len(haystack) \
+                and haystack[end].isascii() \
+                and haystack[end].isalpha() and (
+                    compact[-1].isdigit()
+                    or re.fullmatch(r"[a-z]+\d+[a-z]", compact)
+                ):
+            return False
+        return True
+
+    # 快路径：精确子串逐处查边界，整表大文本不跑正则
+    search_from = 0
+    while True:
+        found_at = haystack.find(compact, search_from)
+        if found_at < 0:
+            break
+        if _boundary_ok(found_at, found_at + len(compact)):
+            return True
+        search_from = found_at + 1
+    # 慢路径：候选含通配符才跑通配正则，无通配符时
+    # 精确子串未命中即未出现，不做无谓全扫
+    if "□" not in haystack and "*" not in haystack:
+        return False
+    # 通配正则：实体每字符可被候选通配符顶替，字符间
+    # 允许候选多出一个通配占位符；其余字符精确匹配
+    pattern = "[□*]?".join(
+        f"(?:{re.escape(char)}|[□*])" for char in compact
+    )
+    for match in re.finditer(pattern, haystack):
+        # 边界判定与快路径同口径，通配命中不放宽边界
+        if _boundary_ok(match.start(), match.end()):
+            return True
+    return False
+
+
+def _range_overlap_in_text(
+    # 问题范围实体压紧串，如 x000~x005
+    compact: str,
+    # 候选压紧文本
+    haystack: str,
+) -> bool:
+    """判候选是否含与问题范围同前缀且区间重叠的范围。
+
+    入参：compact 范围压紧串、haystack 候选压紧文本。
+    返回值：候选有同字母前缀、编号区间与问题区间重叠
+    的范围写法时 True。确切范围未命中时给部分信用：
+    X000~X007 行与所问 X000~X005 同族相关、值得进精
+    排裁决，但不得与确切行同档（调用方给低层级分）。
+    只认编号区间形态，不看编号体系含义。
+    """
+    # 问题范围两端拆前缀与编号，形态不符直接 False
+    query_match = re.fullmatch(
+        r"([a-z]+)(\d+)~([a-z]+)(\d+)", compact or ""
+    )
+    if not query_match or query_match.group(1) != query_match.group(3):
+        return False
+    prefix = query_match.group(1)
+    query_low = int(query_match.group(2))
+    query_high = int(query_match.group(4))
+    if query_low > query_high:
+        query_low, query_high = query_high, query_low
+    # 候选全部同前缀范围逐个判区间重叠
+    for match in re.finditer(
+        r"([a-z]+)(\d+)~([a-z]+)(\d+)", haystack or ""
+    ):
+        if match.group(1) != prefix or match.group(3) != prefix:
+            continue
+        low = int(match.group(2))
+        high = int(match.group(4))
+        if low > high:
+            low, high = high, low
+        if low <= query_high and query_low <= high:
+            return True
+    return False
 
 
 def _specific_model_tokens(
@@ -1900,7 +2236,7 @@ _LITERAL_UNIT_CLASSES: dict[str, tuple[str, float]] = {
 # 作量纲类，只认同量词数值相等不跨量词冒充
 _LITERAL_UNIT_PATTERN = (
     r"(?:亿元|万元|千元|星期|小时|分钟|元|块|天|日|周"
-    r"|月|年|倍|级|步|次|人|个|项|条|页|份|台|章|节|款"
+    r"|月|年|倍|级|步|次|人|个|项|条|页|份|台|章|节|款|点|站"
     r"|" + _UNIT_PATTERN + r")"
 )
 # 通用数量短语：一次/一个等日常量词短语不区分资料，
@@ -2213,9 +2549,11 @@ def _literal_query_parts(
 
     入参：query 问题。返回值：(强实体列表, 内容词元表,
     数值 token 列表)。强实体为 (压紧全串, 系列段压紧串,
-    原文)：具体型号串与引号/书名号内显式点名，口径与
-    既有实现一致；内容词元与数值 token 从遮蔽强实体
-    片段后的问题抽取，防型号数字与点名名称重复计权。
+    原文)：标识符范围（X000~X005 一类编号区间整段为
+    一个实体，端点不拆开）、连字符字母专名（CC-Link
+    一类无数字协议/产品名）、具体型号串与引号/书名号
+    内显式点名；内容词元与数值 token 从遮蔽强实体片
+    段后的问题抽取，防型号数字与点名名称重复计权。
     三路均只从问题形态自动抽取，不靠领域词表。
     """
     text = query or ""
@@ -2252,8 +2590,48 @@ def _literal_query_parts(
         )
         entities.append((compact, series, raw))
 
-    # 型号串实体：问题点名的具体型号/编号
+    # 标识符范围实体：编号区间整段登记、端点不拆开。
+    # 旧口径 X000～X005 拆成 X000 与 X005 两个实体，
+    # X000~X007 的错误行命中左端点即拿满内容补分系数、
+    # 与确切行同档甚至靠主题词覆盖反超串答；整段范围
+    # 实体只认确切范围行，重叠范围只给部分信用（见
+    # literal_match_scores）。系列段留空：范围本身即
+    # 范围限定，不再用左端点作部分命中依据
+    for match in _IDENTIFIER_RANGE_PATTERN.finditer(text):
+        compact_range = _identifier_range_compact(match)
+        if compact_range and compact_range not in seen_entities:
+            seen_entities.add(compact_range)
+            entities.append(
+                (compact_range, "", match.group())
+            )
+            mask_spans.append((match.start(), match.end()))
+    # 连字符字母专名实体：无数字的协议/产品名旧口径只
+    # 被切成两段通用英文词（cc 与 link），字面分与标题
+    # 锚定都认不出这是点名实体，规格表靠通用主题词与
+    # 沾边片段同分竞争；整段登记后压紧串确证命中。只
+    # 认含全大写段的写法（CC-Link、PROFI-NET 形态），
+    # 普通英文连字符词（well-known）不冒充强实体
+    for match in _HYPHEN_ALPHA_PATTERN.finditer(text):
+        if not any(
+            len(segment) >= 2 and segment.isupper()
+            for segment in match.group().split("-")
+        ):
+            continue
+        if any(
+            start <= match.start() < end
+            for start, end in mask_spans
+        ):
+            continue
+        _add_entity(match.group())
+        mask_spans.append((match.start(), match.end()))
+    # 型号串实体：问题点名的具体型号/编号；范围与连字
+    # 符专名已遮蔽片段内的端点/分段不重复登记
     for start, end, token in _specific_model_tokens(text):
+        if any(
+            span_start <= start < span_end
+            for span_start, span_end in mask_spans
+        ):
+            continue
         _add_entity(token)
         mask_spans.append((start, end))
     # 省略型号展开：同系列并列提问常只写全第一个型号
@@ -2398,10 +2776,16 @@ def _title_anchor_document_ids(
         """返回被任一锚定词在标题中确证的资料键集合。"""
         anchored: set[str] = set()
         for term in terms:
-            # 命中该词的资料集合，超上限说明是套话不锚定
+            # 命中该词的资料集合，超上限说明是套话不锚定；
+            # 字母数字锚定词走边界匹配，系列名是别家系列
+            # 名前缀时（FX3G 对 FX3GA 标题）不误锚定别家
+            # 资料，中文专名/主题词仍子串确证
             hit_documents = {
                 key for key, title in document_titles.items()
-                if term and term in title
+                if term and (
+                    _entity_in_text(term, title)
+                    if term.isascii() else term in title
+                )
             }
             if 0 < len(hit_documents) <= max_anchor_docs:
                 anchored.update(hit_documents)
@@ -2603,11 +2987,14 @@ def literal_match_scores(
     # 资料中出现时稀有度接近 1、实体确证接近满分
     entity_rarities: list[float] = []
     for compact, series, _raw in entities:
+        # 实体出现判定走边界/通配匹配：别家系列名前缀
+        # 子串不算出现（稀有度不被误命中稀释），表格
+        # 通配写法算出现（确切行稀有度不被低估）
         hit_documents = {
             document_keys[index]
             for index, haystack in enumerate(haystacks)
-            if compact in haystack
-            or (series and series in haystack)
+            if _entity_in_text(compact, haystack)
+            or (series and _entity_in_text(series, haystack))
         }
         entity_rarities.append(
             1.0 - len(hit_documents) / document_count
@@ -2638,19 +3025,36 @@ def literal_match_scores(
             for (compact, series, _raw), rarity in zip(
                 entities, entity_rarities
             ):
-                # 本实体命中层级与内容补分系数
-                if compact in body_haystacks[index]:
+                # 本实体命中层级与内容补分系数；出现判定
+                # 走边界/通配匹配（见 _entity_in_text），
+                # 系列名前缀子串不算确证、通配写法算确证
+                if _entity_in_text(
+                    compact, body_haystacks[index]
+                ):
                     level, factor = 1.0, 1.0
-                elif compact in title_haystacks[index]:
+                elif _entity_in_text(
+                    compact, title_haystacks[index]
+                ):
                     level, factor = 0.7, 0.8
-                elif series and series in body_haystacks[index]:
+                elif series and _entity_in_text(
+                    series, body_haystacks[index]
+                ):
                     level, factor = 0.5, 0.5
-                elif series and series in title_haystacks[index]:
+                elif series and _entity_in_text(
+                    series, title_haystacks[index]
+                ):
                     level, factor = 0.35, 0.5
-                elif compact in haystack:
+                elif _entity_in_text(compact, haystack):
                     # 索引文本等其余字段完整命中，按标题层
                     level, factor = 0.7, 0.8
-                elif series and series in haystack:
+                elif series and _entity_in_text(series, haystack):
+                    level, factor = 0.35, 0.5
+                elif "~" in compact and _range_overlap_in_text(
+                    compact, haystack
+                ):
+                    # 范围实体未确切命中但有同前缀重叠范
+                    # 围行：同族相关给系列段档部分信用送
+                    # 精排裁决，不与确切范围行同档串答
                     level, factor = 0.35, 0.5
                 else:
                     level, factor = 0.0, (
@@ -3083,37 +3487,87 @@ def apply_document_quota(
     total_limit: int,
     # 同一资料保留条数上限
     per_document_limit: int,
+    # 用户问题原文，多强实体时做实体覆盖优先（可选）
+    query: str = "",
 ) -> list[dict]:
     """按单文档配额截取已排序候选，保持原相对顺序。
 
     入参：items 已排序列表（含 documentId）、total_limit
-    总上限、per_document_limit 单文档上限。返回值：配额
-    内条目列表。无 documentId 的条目各自独立计数不互相
-    挤占（纯逻辑测试与旧数据兼容）；配额小于 1 时按 1
-    处理防误配置把证据全滤掉。只计数不看主题，领域无关。
+    总上限、per_document_limit 单文档上限、query 问题
+    原文。返回值：配额内条目列表。无 documentId 的条目
+    各自独立计数不互相挤占（纯逻辑测试与旧数据兼容）；
+    配额小于 1 时按 1 处理防误配置把证据全滤掉。问题含
+    至少两个强实体（并列型号/编号范围分别问规格）时先
+    做实体覆盖：每个实体在正文中确证出现的最佳候选先
+    占一个配额名额，再按原序填满。旧口径纯按排序截取，
+    同一资料多张规格表竞争单文档配额时，某一型号的表
+    （如继电器输出表）会被另一型号表与通用表挤出候选
+    池/最终命中，回答只剩一半实体。覆盖只换入选顺序、
+    不放宽配额与证据门槛，入选后仍按原相对顺序返回。
+    只认实体形态，不看主题，领域无关。
     """
     # 总上限非正直接返回空，调用方配置错误时不猜
     if total_limit <= 0:
         return []
     # 单文档上限至少 1
     per_doc = max(1, per_document_limit)
-    # 每份资料已保留条数
+    # 每份资料已保留条数与已选下标集合
     counts: dict[str, int] = {}
-    # 配额内结果
-    kept: list[dict] = []
-    for item in items:
-        if len(kept) >= total_limit:
-            break
+    kept_indexes: set[int] = set()
+
+    def _try_keep(
+        # 候选下标
+        index: int,
+    ) -> bool:
+        """配额允许时选入该候选，返回是否选入。"""
+        if index in kept_indexes or len(kept_indexes) >= total_limit:
+            return False
+        item = items[index]
         # 文档标识：缺失时用元素标识兜底，各自独立
         document_id = str(
             item.get("documentId") or item.get("elementId") or ""
         )
         if document_id and counts.get(document_id, 0) >= per_doc:
-            continue
+            return False
         if document_id:
             counts[document_id] = counts.get(document_id, 0) + 1
-        kept.append(item)
-    return kept
+        kept_indexes.add(index)
+        return True
+
+    # 实体覆盖优先：多强实体时逐实体选最佳确证候选。
+    # 正文口径与字面分一致（章节/原文/摘要，无原文退
+    # 索引文本），标题命中不算覆盖，防同资料全部片段
+    # 靠标题冒充每个实体的规格表
+    entities = _literal_query_parts(query)[0] if query else []
+    if len(entities) >= 2:
+        body_compacts = [
+            _compact_entity(
+                " ".join(
+                    str(item.get(field) or "")
+                    for field in (
+                        "sectionPath", "content", "summary",
+                    )
+                ).strip() or str(item.get("text") or "")
+            )
+            for item in items
+        ]
+        for compact, _series, _raw in entities:
+            for index, body_compact in enumerate(body_compacts):
+                if index in kept_indexes:
+                    continue
+                if _entity_in_text(compact, body_compact):
+                    _try_keep(index)
+                    break
+    # 按原序填满剩余配额
+    for index in range(len(items)):
+        if len(kept_indexes) >= total_limit:
+            break
+        _try_keep(index)
+    # 按原相对顺序返回，排序口径不被覆盖优先打乱
+    return [
+        item for index, item in enumerate(items)
+        if index in kept_indexes
+    ]
 
 
 def _select_hits_with_quota(
@@ -3125,6 +3579,8 @@ def _select_hits_with_quota(
     final_top_k: int,
     # 同一资料条数上限
     per_document_limit: int,
+    # 用户问题原文，多强实体覆盖优先用（可选）
+    query: str = "",
 ) -> list[dict]:
     """强证据优先、支持片段只取同文档，按配额组装命中。
 
@@ -3136,9 +3592,9 @@ def _select_hits_with_quota(
     （借别家数字冒充本资料结论），一律不用。无强证据时
     返回空，弱证据单独出现仍判无足够依据，门槛不变。
     """
-    # 先按单文档配额选强证据
+    # 先按单文档配额选强证据，多实体问题做覆盖优先
     selected = apply_document_quota(
-        strong, final_top_k, per_document_limit
+        strong, final_top_k, per_document_limit, query=query
     )
     if not selected:
         return []
@@ -3163,6 +3619,7 @@ def _select_hits_with_quota(
         selected + same_document_support,
         final_top_k,
         per_document_limit,
+        query=query,
     )
 
 
@@ -3279,7 +3736,7 @@ def evidence_gate(
                 )
                 hits = _select_hits_with_quota(
                     anchored_strong, anchored_support,
-                    final_top_k, anchored_per_doc,
+                    final_top_k, anchored_per_doc, query=query,
                 )
                 return "ok", hits, "strong", top_score
         if strong:
@@ -3301,7 +3758,8 @@ def evidence_gate(
                 < relevance_threshold
             ]
             hits = _select_hits_with_quota(
-                strong, support, final_top_k, per_document_limit
+                strong, support, final_top_k, per_document_limit,
+                query=query,
             )
             return "ok", hits, "strong", top_score
         # 点名资料弱分确证：问题精确点名资料标题且该
@@ -3315,7 +3773,8 @@ def evidence_gate(
         ]
         if titled:
             hits = _select_hits_with_quota(
-                titled, [], final_top_k, per_document_limit
+                titled, [], final_top_k, per_document_limit,
+                query=query,
             )
             return "ok", hits, "strong", top_score
         # 弱相关：有点关系但不足以作答依据，明示不用
@@ -3365,7 +3824,7 @@ def evidence_gate(
             )
             hits = _select_hits_with_quota(
                 anchored_admissible, anchored_support,
-                final_top_k, anchored_per_doc,
+                final_top_k, anchored_per_doc, query=query,
             )
             return "ok", hits, "strong", top_score
     if strong:
@@ -3384,7 +3843,8 @@ def evidence_gate(
             )
         ]
         hits = _select_hits_with_quota(
-            strong, support, final_top_k, per_document_limit
+            strong, support, final_top_k, per_document_limit,
+            query=query,
         )
         return "ok", hits, "strong", top_score
     # 精排降级同样认点名确证：点名资料片段向量分达到
@@ -3397,7 +3857,8 @@ def evidence_gate(
     ]
     if titled:
         hits = _select_hits_with_quota(
-            titled, [], final_top_k, per_document_limit
+            titled, [], final_top_k, per_document_limit,
+            query=query,
         )
         return "ok", hits, "strong", top_score
     if top_score >= degraded_vector_min_score - 0.15:
@@ -4039,7 +4500,11 @@ def rerank_document_text(
     把深处数值行截掉、精排判不相关；改为标题章节加前段
     （表头）加关键词命中窗口摘录，让精排看得到问题所问
     那一行。无关键词命中时退回取前段，防超模型上下文整
-    批被拒。
+    批被拒。表格候选按行摘录（表头行加关键词命中行），
+    行内型号/项目/数值不被字符窗口切散、列归属可判；
+    非表格按命中窗口摘录且预算预先分配，旧口径前段加
+    四个窗口拼完再整体截断，深处命中窗口常被截尾丢掉、
+    精排根本看不到所问行。
     """
     # 标题章节前缀：非空才拼，索引文本已含章节时重复一
     # 次无妨，精排更易定位；前缀计入上限且截断时保留
@@ -4064,6 +4529,15 @@ def rerank_document_text(
     )
     literal_keywords = (
         [raw for _compact, _series, raw in entities]
+        # 实体分段词：表格通配写法（60M□-CM）与范围
+        # 写法差异下实体原文整段找不到，分段（60m、cm、
+        # x000、x005）仍能定位到确切行附近
+        + [
+            segment
+            for _compact, _series, raw in entities
+            for segment in re.split(r"[-/～〜~]", raw)
+            if len(segment) >= 2
+        ]
         + sorted(
             content_terms,
             key=lambda term: (len(term), content_terms[term]),
@@ -4086,10 +4560,89 @@ def rerank_document_text(
         token for token in tokenize(query)
         if token not in _QUERY_STOPWORDS and len(token) >= 2
     ]:
-        lowered_keyword = keyword.strip().lower()
+        lowered_keyword = keyword.strip().lower() \
+            .replace("～", "~").replace("〜", "~")
         if lowered_keyword and lowered_keyword not in keywords:
             keywords.append(lowered_keyword)
-    lowered = text.lower()
+    # 搜索文本小写并归一范围分隔符，与关键词同口径；
+    # 逐字等长替换，命中位置与原文一一对应
+    lowered = text.lower().replace("～", "~").replace("〜", "~")
+    # 表格候选按行摘录：表头行加命中行，行结构完整、
+    # 数值列归属可判；字符窗口会把一行切成半截、精排
+    # 分不清数值属于哪一列哪一型号
+    table_rows = _table_rows(text)
+    if len(table_rows) >= 3:
+        # 行分表：(行分, 行序, 行原文)，只收有命中行
+        scored_rows: list[tuple[float, int, str]] = []
+        for row_index, row in enumerate(table_rows):
+            if row_index == 0 or _is_table_separator_row(row):
+                continue
+            lowered_row = row.lower() \
+                .replace("～", "~").replace("〜", "~")
+            keyword_hits = sum(
+                1 for keyword in keywords
+                if keyword in lowered_row
+            )
+            if not keyword_hits:
+                continue
+            # 实体确证加权：确切型号/范围行优先于只沾
+            # 主题词的行；数值密度为辅，封顶防纯数字行
+            compact_row = _compact_entity(row)
+            entity_hits = sum(
+                1 for compact, _series, _raw in entities
+                if _entity_in_text(compact, compact_row)
+            )
+            numeric_hits = min(
+                6, len(_numeric_literal_tokens(row))
+            )
+            scored_rows.append((
+                keyword_hits + 2.0 * entity_hits
+                + 0.5 * numeric_hits,
+                row_index, row,
+            ))
+        if scored_rows:
+            # 表头预算至多三分之一，剩余给命中行；命中
+            # 行按行分降序装入预算、超长行截取关键词
+            # 附近片段，最终按原行序拼接保表格可读性
+            header = table_rows[0]
+            if len(table_rows) > 1 and _is_table_separator_row(
+                table_rows[1]
+            ):
+                header = header + "\n" + table_rows[1]
+            header = header[:max(200, body_budget // 3)]
+            remaining = body_budget - len(header) - 4
+            chosen: list[tuple[int, str]] = []
+            for _score, row_index, row in sorted(
+                scored_rows, key=lambda item: -item[0]
+            ):
+                if remaining <= 80:
+                    break
+                if len(row) <= remaining:
+                    chosen.append((row_index, row))
+                    remaining -= len(row) + 4
+                else:
+                    # 超长行：取首个关键词命中点附近片段，
+                    # 预算内保住所问行核心而非整行丢弃
+                    lowered_row = row.lower() \
+                        .replace("～", "~").replace("〜", "~")
+                    hit_at = min(
+                        (
+                            lowered_row.find(keyword)
+                            for keyword in keywords
+                            if keyword in lowered_row
+                        ),
+                        default=0,
+                    )
+                    start = max(0, hit_at - remaining // 3)
+                    chosen.append((
+                        row_index,
+                        row[start:start + remaining],
+                    ))
+                    remaining = 0
+            excerpt = header + " … " + " … ".join(
+                row for _index, row in sorted(chosen)
+            )
+            return (prefix + excerpt[:body_budget])[:max_chars]
     # 收集全部关键词命中点，按窗口密度选摘录：旧口径
     # 按关键词顺序取前四个窗口，长表前部通用词窗口占
     # 满预算、深处数值规格行被截掉精排判不相关。窗口
@@ -4105,8 +4658,9 @@ def rerank_document_text(
                 break
             hit_points.append(start)
             start = lowered.find(keyword, start + len(keyword))
-    # 窗口候选表：(窗口分, 起始位置, 窗口文本)
-    window_candidates: list[tuple[float, int, str]] = []
+    # 窗口候选表：(窗口分, 命中点位置)，窗口文本在
+    # 预算分配后按份额截取，评分仍看命中点前后 200 字
+    window_candidates: list[tuple[float, int]] = []
     seen_starts: set[int] = set()
     for point in hit_points:
         window_start = max(0, point - 200)
@@ -4114,7 +4668,8 @@ def rerank_document_text(
             continue
         seen_starts.add(window_start)
         window_text = text[window_start:point + 200]
-        lowered_window = window_text.lower()
+        lowered_window = window_text.lower() \
+            .replace("～", "~").replace("〜", "~")
         # 不同关键词命中数：专名与指标共现的窗口优先
         keyword_hits = sum(
             1 for keyword in keywords
@@ -4127,14 +4682,14 @@ def rerank_document_text(
         )
         window_candidates.append((
             keyword_hits + 0.5 * numeric_hits,
-            window_start, window_text,
+            point,
         ))
     if not window_candidates:
         # 无命中窗口退回前段，标题章节前缀保主题信息
         return (prefix + text[:body_budget])[:max_chars]
-    # 按窗口分降序选至多四个不重叠窗口（起始位置差
-    # 超过 200 字才算不重叠），再按原文顺序排列
-    selected: list[tuple[float, int, str]] = []
+    # 按窗口分降序选至多四个不重叠窗口（命中点差超过
+    # 200 字才算不重叠），再按原文顺序排列
+    selected: list[tuple[float, int]] = []
     for candidate in sorted(
         window_candidates, key=lambda item: -item[0]
     ):
@@ -4146,15 +4701,24 @@ def rerank_document_text(
         ):
             continue
         selected.append(candidate)
-    windows = [
-        item[2] for item in sorted(
-            selected, key=lambda item: item[1]
-        )
-    ]
-    # 前段保表头，其余预算给命中窗口，省略号分隔；
-    # 标题章节前缀始终在最前，截断只截正文部分
-    head = text[:300]
-    excerpt = head + " … " + " … ".join(windows)
+    # 预算预先分配：前段至多占五分之一（保开头主题），
+    # 剩余均分给每个选中窗口并以命中点为中心截取。
+    # 旧口径前段 300 字加四个 400 字窗口拼完再整体截
+    # 断到预算，深处窗口排在尾部被整段截掉，精排看不
+    # 到所问行判弱分；预分配保证每个选中窗口都出现
+    head_budget = min(200, body_budget // 5)
+    window_budget = max(
+        80,
+        (body_budget - head_budget - 4 * len(selected))
+        // max(1, len(selected)),
+    )
+    windows = []
+    for _score, point in sorted(
+        selected, key=lambda item: item[1]
+    ):
+        start = max(0, point - window_budget // 3)
+        windows.append(text[start:start + window_budget])
+    excerpt = text[:head_budget] + " … " + " … ".join(windows)
     return (prefix + excerpt[:body_budget])[:max_chars]
 
 
@@ -4531,11 +5095,14 @@ async def search_knowledge(
     # 退化为原融合序，literalScore 随候选下传复用
     candidates = sort_candidates_for_quota(candidates, query)
     # 单文档候选配额：同一资料最多 8 条进预过滤/精排，
-    # 总数收回候选上限，保证多份资料都有机会被精排裁决
+    # 总数收回候选上限，保证多份资料都有机会被精排裁决；
+    # 多强实体问题先做实体覆盖，并列型号各自规格表不被
+    # 同资料其它片段挤出候选池（见 apply_document_quota）
     candidates = apply_document_quota(
         candidates,
         settings.retrieval_candidate_top_k,
         CANDIDATE_PER_DOCUMENT_LIMIT,
+        query=query,
     )
     # 预过滤：无关候选不送精排，普通问题在此判无证据
     filtered = prefilter_candidates(

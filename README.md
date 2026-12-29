@@ -77,6 +77,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [自动化立即运行修复执行说明](docs/serve/run-automation-fix.md) | 017 任务状态字段加宽 varchar(32)、自动化执行路由不进等附件待确认，备份执行重启与立即运行验证，含 macOS 通知图标说明 |
 | [全部服务启动说明](docs/serve/run-start-all.md) | 两台机器重启后按顺序启动全部服务：GPU 机 WireGuard+六个 systemd 服务+Milvus/Neo4j 容器，腾讯云 WireGuard+MySQL+Redis+主服务，含健康检查与桌面验证 |
 | [Excel 图表技能修复执行说明](docs/serve/run-excel-skill-fix.md) | 弱否定误抑制工具路线修复、SUMIF 公式求值与 018 技能包升级、输入框拖拽添加文件，部署与桌面验证 |
+| [数据清理与新企业重置执行说明](docs/serve/run-clean-data.md) | 清空业务数据保留插件/模型/企业设置与验证码邮箱，脚本删 Milvus 旧向量与 Neo4j 旧图谱，清完从注册管理员重新开始 |
 
 ## 目录结构
 

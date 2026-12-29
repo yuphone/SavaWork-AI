@@ -1088,6 +1088,10 @@ def _table_cell_facts(
                     # 类别标签原文列表：同构表区分维度，
                     # 补齐后缀判错表数值绑定用
                     "tags": list(table_tags),
+                    # 单元格原文：裸数值单位推断判整格
+                    # 是否纯数值用，枚举格内裸档位不是
+                    # 整格裸数值、不得按所问单位推断
+                    "cell": cell,
                     "value": claim["value"],
                     # 继承单位保留原文大小写，W 与 w 量纲
                     # 判定在比对时归一，展开文本不改写
@@ -1630,13 +1634,287 @@ def _strip_skeleton_lines(
     离，覆盖范围改由部分说明一句交代。占位符 token 本
     身也一并去掉，知识库回答不交付模板占位。
     """
+    # 先清重复退化：同一句反复出现、同一短语连环
+    # 重复是小模型生成退化形态（测评 tech-02 同一
+    # 句重复三遍、短语连环重复九遍成乱码），不清
+    # 理就交付既误导又挤占真正结论；清理只删重复
+    # 副本、保留首现原文，不改写任何结论
+    deduped_text = _strip_repeated_loops(text)
     # 实质行逐行去掉占位符残留后拼回正文
     cleaned_lines = [
         re.sub(_PLACEHOLDER_PATTERN, "", line).strip(" ：:，,")
-        for line in _substantive_lines(text)
+        for line in _substantive_lines(deduped_text)
     ]
     # 去掉清理后变空的行再拼接
     return "\n".join(line for line in cleaned_lines if line)
+
+
+def _strip_repeated_loops(
+    # 待清理回答正文，可含引用编号与列表符号
+    text: str,
+) -> str:
+    """清掉回答中的重复退化片段，保留首现原文。
+
+    入参：text 回答正文。返回值：清理后正文，无重
+    复时原样返回。认两种退化形态：一是同一短语在
+    句内连环重复至少三遍（小模型生成打转，测评
+    tech-02 最大型号短语连环重复成乱码）；二是同
+    一整句在回答中重复出现（去引用编号与标点后
+    相同），只保留首现。合法并列清单各条目互不
+    相同、数值档位逐档不同，不受影响；只认逐字
+    重复形态，不看内容主题，换领域同法适用。
+    """
+    # 清理后文本，先处理句内连环重复再处理整句重复
+    cleaned = text or ""
+    # 句内连环重复：四至三十字短语逐字连重复至少
+    # 三遍时只留一遍；循环处理多处打转，短语长度
+    # 下限防把叠词与正常复述误判为退化
+    for _round in range(8):
+        # 本轮连环重复匹配，无匹配即句内已干净
+        loop_match = re.search(
+            r"(.{4,30}?)\1{2,}", cleaned, flags=re.S,
+        )
+        if not loop_match:
+            break
+        # 只保留短语首现，其余连环副本整段删除
+        cleaned = (
+            cleaned[:loop_match.start()]
+            + loop_match.group(1)
+            + cleaned[loop_match.end():]
+        )
+    # 整句重复：按句末标点与换行切句段，逐段判重
+    # 保留首现；句段太短（标签/连接词）不判重，防
+    # 把正常短句复现误删
+    seen_sentences: set[str] = set()
+    # 保留句段收集，含分隔符原样拼回
+    kept_parts: list[str] = []
+    for part in re.split(r"([。；;\n])", cleaned):
+        # 分隔符本身直接保留，不参与判重
+        if part in ("。", "；", ";", "\n"):
+            kept_parts.append(part)
+            continue
+        # 句段判重键：去引用编号、列表符号与空白标点
+        sentence_key = re.sub(
+            r"\[\d+\]|[\s\-*•·：:，,、]",
+            "",
+            part,
+        )
+        if len(sentence_key) >= 8:
+            # 首现可能藏在无句末标点的长句段尾部
+            # （清单连写后紧跟结论句），只比整段键认
+            # 不出重复；句段键已在已保留文本压紧形态
+            # 中出现即重复，整段删除只留首现
+            kept_compact = re.sub(
+                r"\[\d+\]|[\s\-*•·：:，,、]",
+                "",
+                "".join(kept_parts),
+            )
+            if sentence_key in seen_sentences or (
+                sentence_key in kept_compact
+            ):
+                continue
+            seen_sentences.add(sentence_key)
+        kept_parts.append(part)
+    return "".join(kept_parts)
+
+
+def _enumeration_unit_claims(
+    # 证据行句原文，数值枚举形态判定用
+    sentence: str,
+) -> list[dict]:
+    """抽行句数值声明，裸数值枚举继承末档单位。
+
+    入参：sentence 行句原文。返回值：声明字典列表，
+    每项含 raw 原文（裸数值已拼回继承单位）、start
+    起始位置、end 结束位置、value 数值、unit 单位
+    别名。规格行常把同量纲多档值写成裸数值枚举加
+    末档带单位（如速率五档只在末档写单位、其余档
+    位是裸数字斜杠/逗号连写），旧口径只认末档带单
+    位声明，前几档整组漏补（测评 tech-14 只补回
+    末档速率、最高档漏答）。此处从每个带单位声明
+    向前回溯：紧邻其前、只以斜杠/顿号/逗号/连接
+    词分隔的裸数值逐个继承该单位；裸数值前紧贴
+    字母数字或连字符时是型号内数字不继承，防型
+    号碎片冒充数值。只认枚举分隔形态，领域无关。
+    """
+    # 基础声明：带单位与裸数值都含，位置为原文位置
+    claims = _claim_numbers(sentence)
+    for claim in claims:
+        # 基础声明结束位置：起始加原文长度，空格差异
+        # 由否定判定正则的空白容忍吸收
+        claim["end"] = claim["start"] + len(claim["raw"])
+    # 已带单位声明起始位置集合：裸档位在基础声明
+    # 中本就是裸数值声明，继承登记不能因位置已存
+    # 在被跳过（旧口径裸档位整组不继承单位）；只
+    # 防同一位置重复登记带单位声明
+    known_starts = {
+        claim["start"] for claim in claims if claim.get("unit")
+    }
+    # 继承声明收集，最后与基础声明按位置合并排序
+    inherited: list[dict] = []
+    for claim in claims:
+        if not claim.get("unit"):
+            continue
+        # 单位原文：声明原文去掉数值前缀后的尾部，
+        # 保留证据大小写拼回裸数值原文
+        unit_match = re.match(
+            r"\d+(?:\.\d+)?\s*(.+)$", claim["raw"],
+        )
+        if not unit_match:
+            continue
+        # 单位原文文本，继承声明 raw 拼接用
+        unit_raw = unit_match.group(1)
+        # 回溯游标：当前已确认枚举链的最左位置
+        cursor = claim["start"]
+        while True:
+            # 游标前文本：只看紧邻枚举分隔的裸数值
+            prefix = sentence[:cursor]
+            # 紧邻裸数值匹配：数值后只跟分隔符与连接词
+            bare_match = re.search(
+                r"(\d+(?:\.\d+)?)\s*[/、,，]\s*"
+                r"(?:和|及|与|或)?\s*$",
+                prefix,
+            )
+            if not bare_match:
+                break
+            # 裸数值起始位置与数值本身
+            bare_start = bare_match.start(1)
+            # 裸数值前一字符：紧贴字母数字连字符说明
+            # 是型号内数字（如型号后缀数字），不继承
+            before_char = (
+                sentence[bare_start - 1]
+                if bare_start > 0 else ""
+            )
+            if before_char.isalnum() or before_char in "-_.":
+                break
+            if bare_start not in known_starts:
+                inherited.append({
+                    "raw": bare_match.group(1) + unit_raw,
+                    "start": bare_start,
+                    "end": bare_match.end(1),
+                    "value": float(bare_match.group(1)),
+                    "unit": claim["unit"],
+                })
+                known_starts.add(bare_start)
+            # 游标左移到本裸数值起始，继续回溯前一档
+            cursor = bare_start
+    # 合并后按原文位置排序，调用方排名保序口径不变
+    return sorted(
+        claims + inherited, key=lambda item: item["start"],
+    )
+
+
+def _claim_negated_in_sentence(
+    # 数值所在行句原文
+    sentence: str,
+    # 数值声明字典，含 start/end/raw
+    claim: dict,
+) -> bool:
+    """判数值在行句中是否被明示否定，领域无关。
+
+    入参：sentence 行句、claim 数值声明。返回值：
+    被否定为 True。别表备注行把高档值写成枚举加
+    不存在（如三档速率不存在是分支接线备注、不是
+    规格结论），旧口径把其中带单位末档当确证漏项
+    补进回答、与规格行结论并列矛盾（测评
+    tech-14）。认两种否定形态：数值枚举链之后紧
+    跟不存在/不支持等否定词（链内只许分隔符、连
+    接词与后续档位数值）；数值紧邻前方是否定词。
+    否定词与数值之间隔着逗号转折（如支持甲、不
+    支持乙）时只否定后一数值，不误伤前一数值。
+    """
+    # 数值结束位置，缺失时按起始加原文长度估算
+    claim_end = claim.get(
+        "end", claim["start"] + len(claim["raw"]),
+    )
+    # 数值之后文本：枚举链续档加紧跟否定词才算否定
+    after_text = sentence[claim_end:claim_end + 40]
+    if re.match(
+        r"(?:\s*[/、,，]\s*(?:和|及|与|或)?\s*"
+        r"\d+(?:\.\d+)?\s*(?:"
+        + _CLAIM_UNIT_PATTERN + r")?)*"
+        r"\s*(?:不存在|不支持|不提供|未提供|不具备)",
+        after_text,
+    ):
+        return True
+    # 数值之前紧邻文本：否定词紧贴数值同样是否定
+    before_text = sentence[
+        max(0, claim["start"] - 10):claim["start"]
+    ]
+    return bool(re.search(
+        r"(?:不存在|不支持|不提供|未提供|不具备|没有|无)"
+        r"\s*$",
+        before_text,
+    ))
+
+
+def _strip_contradicted_negations(
+    # 模型回答正文，可能含与证据矛盾的否定枚举句
+    content: str,
+    # 证据原文列表，正向确证数值判定用
+    evidence_texts: list[str],
+) -> str:
+    """删回答中被证据正向确证推翻的否定枚举句。
+
+    入参：content 回答、evidence_texts 证据。返回
+    值：清理后正文。模型串表把别表备注的否定枚举
+    抄进回答（如三档速率不存在），确定性补齐又把
+    同组数值作为支持档位补回，两句并列自相矛盾
+    （测评 tech-14）。此处只删确证矛盾的否定句：
+    否定枚举的每个数值都在证据行句中以非否定形
+    态出现时，整句否定删除；证据中确无正向依据
+    的否定句原样保留，不替模型改结论。只认数值
+    枚举加否定词形态，领域无关。
+    """
+    # 证据正向数值声明池：行句中非否定的带单位数值
+    positive_claims: list[dict] = []
+    for evidence in evidence_texts or []:
+        for _context, sentence in _evidence_row_sentences(
+            evidence
+        ):
+            for claim in _enumeration_unit_claims(sentence):
+                if claim.get("unit") and not (
+                    _claim_negated_in_sentence(sentence, claim)
+                ):
+                    positive_claims.append(claim)
+    if not positive_claims:
+        return content
+
+    def _replace_negation(
+        # 否定枚举句正则匹配对象
+        match: re.Match,
+    ) -> str:
+        """判一处否定枚举是否被证据推翻。入参匹配，出参保留文本。"""
+        # 否定枚举句原文，去掉尾部否定词后抽数值
+        clause = match.group()
+        # 枚举数值声明：裸档位继承末档单位后逐个核对
+        clause_claims = [
+            claim for claim in _enumeration_unit_claims(clause)
+            if claim.get("unit")
+        ]
+        if clause_claims and all(
+            any(
+                _claim_value_equal(claim, positive)
+                for positive in positive_claims
+            )
+            for claim in clause_claims
+        ):
+            # 全部数值被证据正向确证：否定句整句删除
+            return ""
+        # 未被推翻的否定句原样保留
+        return clause
+
+    # 否定枚举句形态：数值枚举链加紧跟否定词，链内
+    # 只许分隔符、连接词与档位数值，不跨句删除
+    return re.sub(
+        r"(?:\d+(?:\.\d+)?\s*[/、,，]\s*"
+        r"(?:和|及|与|或)?\s*)*"
+        r"\d+(?:\.\d+)?\s*(?:"
+        + _CLAIM_UNIT_PATTERN + r")"
+        r"\s*(?:不存在|不支持|不提供|未提供|不具备)",
+        _replace_negation,
+        content or "",
+    )
 
 
 def _normalize_refusal_wording(
@@ -2236,7 +2514,28 @@ def _evidence_enumeration_groups(
     """
     # 清单组收集：(条目列表, 最少已覆盖数, 清单标签)
     groups: list[tuple[list[str], int, str]] = []
-    for text in evidence_texts or []:
+    for raw_text in evidence_texts or []:
+        # 表格形态归一：简历/清单类资料解析产物常是
+        # HTML 表或竖线表（类目格加条目格），旧口径
+        # 只认冒号清单行与逐行条目，整表清单一组都
+        # 认不出、漏项无人补齐且回答称无该类目也无
+        # 人报缺口（测评 hr-09 技能证书在表格中整组
+        # 漏答）。此处把表格行归一成标签冒号条目行
+        # 再走同一清单判定：行内格界作冒号、换行标
+        # 签与行界作换行，其余标签剥掉；数值规格表
+        # 归一后条目是数值不构成清单组，标签锚定与
+        # 覆盖门槛继续防无关清单硬塞，领域无关
+        text = re.sub(
+            r"<br\s*/?>", "\n", raw_text or "", flags=re.I,
+        )
+        text = re.sub(
+            r"</tr\s*>", "\n", text, flags=re.I,
+        )
+        text = re.sub(
+            r"</t[dh]\s*>\s*<t[dh][^>]*>", "：", text,
+            flags=re.I,
+        )
+        text = re.sub(r"<[^>]+>", " ", text)
         # 逐行条目候选：行首英文专名加中文说明
         bullet_items: list[str] = []
         # 逐行清单上方短标题：两项清单整组标签候选，
@@ -2252,6 +2551,25 @@ def _evidence_enumeration_groups(
             if line.strip()
         ]
         for line in (text or "").splitlines():
+            # 竖线表行归一：首格作清单标签、其余格以
+            # 顿号连接作条目区，与冒号清单行同口径；
+            # 分隔行与单格行不归一，防规格表行误成组
+            if "|" in line:
+                # 竖线分格结果，去首尾空串
+                cells = [
+                    cell.strip()
+                    for cell in line.strip().split("|")
+                ]
+                cells = [
+                    cell for cell in cells if cell
+                ]
+                if len(cells) >= 2 and not all(
+                    re.fullmatch(r":?-{1,}:?", cell)
+                    for cell in cells
+                ):
+                    line = cells[0] + "：" + "、".join(
+                        cells[1:]
+                    )
             # 清单标签：冒号前短类目文本，锚定判定用；
             # 无冒号或标签过长按无标签清单处理
             label_match = re.match(
@@ -2897,12 +3215,33 @@ def _missing_salient_numeric_claims(
                 # 裸数值格判定：原文无单位且事实继承到
                 # 确证单位时登记，补齐原文拼回继承单位
                 raw_claims = _claim_numbers(fact["raw"])
-                if fact["unit"] and raw_claims and not \
-                        raw_claims[0].get("unit"):
+                # 候选单位：优先表头/行标签继承单位；表
+                # 格分块切掉表头行时继承单位缺失，行标
+                # 签是中文类目且问题只明问一种单位时，
+                # 裸数值按所问单位登记候选（软元件表无
+                # 表头分块时点数列裸数值旧口径整组漏补，
+                # 测评 tech-02）；行标签是型号串时不推
+                # 断单位，防型号表合计列裸数值串成系统
+                # 值，后续指标/行标签重叠门槛继续把关
+                candidate_unit = fact["unit"]
+                if not candidate_unit and len(asked_units) == 1 \
+                        and re.fullmatch(
+                            r"\d+(?:\.\d+)?",
+                            (fact.get("cell") or "").strip(),
+                        ) and re.search(
+                            r"[\u4e00-\u9fff]",
+                            fact.get("row_label") or "",
+                        ):
+                    candidate_unit = next(iter(asked_units))
+                if candidate_unit and raw_claims and not \
+                        raw_claims[0].get("unit") and \
+                        re.fullmatch(
+                            r"\d+(?:\.\d+)?", fact["raw"],
+                        ):
                     bare_fact_candidates.append((
                         {"value": fact["value"],
-                         "unit": fact["unit"],
-                         "raw": fact["raw"] + fact["unit"]},
+                         "unit": candidate_unit,
+                         "raw": fact["raw"] + candidate_unit},
                         fact["indicator"],
                         fact.get("row_label") or "",
                     ))
@@ -3137,9 +3476,17 @@ def _missing_salient_numeric_claims(
             sentence,
         ):
             continue
-        # 本句全部带单位数值，逐个判分句绑定与排名
-        for claim in _claim_numbers(sentence):
+        # 本句全部带单位数值，逐个判分句绑定与排名；
+        # 裸数值枚举档位继承末档单位一并入选，旧口
+        # 径只认末档带单位声明、前几档整组漏补
+        # （测评 tech-14 速率五档只补回末档）
+        for claim in _enumeration_unit_claims(sentence):
             if not claim.get("unit"):
+                continue
+            # 否定枚举数值不补：别表备注把高档值写成
+            # 不存在不是规格结论，补进回答与规格行并
+            # 列矛盾；规格行正向档位照常补齐
+            if _claim_negated_in_sentence(sentence, claim):
                 continue
             if _covered_by_answer(claim):
                 continue
@@ -3170,10 +3517,16 @@ def _missing_salient_numeric_claims(
                 claim["start"] - 1
             ] == "/":
                 # 紧贴斜杠的前一数值声明，量纲比对用
+                # 前一声明按枚举展开口径取：裸档位已
+                # 继承单位时量纲可比，旧口径只认基础
+                # 声明、裸档位单位为空被误判分母整档
+                # 丢弃（测评 tech-14 斜杠枚举中档）
                 previous_claims = [
-                    item for item in _claim_numbers(sentence)
-                    if item["start"] + len(item["raw"])
-                    == claim["start"] - 1
+                    item for item in
+                    _enumeration_unit_claims(sentence)
+                    if item.get("unit") and item.get(
+                        "end", item["start"] + len(item["raw"]),
+                    ) == claim["start"] - 1
                 ]
                 # 前后同量纲判定：枚举兄弟值同量纲
                 same_dimension = bool(previous_claims) and (
@@ -3231,7 +3584,9 @@ def _missing_salient_numeric_claims(
             # 重叠且问题是枚举问法时，续值继承句首标
             # 签相关性；带否定或自有标签的分句不继承
             # （别表否定行不借此入选），领域无关
-            sentence_claims = _claim_numbers(sentence)
+            # 同句声明含继承单位的裸档位，枚举续值与
+            # 同量纲计数按展开口径判，防裸档位不计数
+            sentence_claims = _enumeration_unit_claims(sentence)
             same_dimension_count = sum(
                 1 for item in sentence_claims
                 if item.get("unit") and _CLAIM_UNIT_BASE.get(
@@ -3293,9 +3648,24 @@ def _missing_salient_numeric_claims(
                 # 逗号枚举续值路线：续值继承句首标签
                 # 相关性，判定口径见上方续值计算注释
                 or enumeration_continuation
+                # 枚举首档路线：枚举问法下同句同量纲至
+                # 少三档、分句标签与问题至少两词重叠时
+                # 放行。首档分句带完整标签、残余中文超
+                # 过续值门槛，旧路线只认同短语高重叠与
+                # 实体命中，散文规格行首档整组漏补
+                # （测评 tech-14 速率枚举首档）；同量纲
+                # 多档形态确证是枚举清单不是沾边数值
+                or (
+                    re.search(
+                        r"哪些|列出|列举|规格|范围",
+                        question_text or "",
+                    )
+                    and same_dimension_count >= 3
+                    and segment_overlap >= 2
+                )
                 # 极值修饰路线：问题问最多/最大且数值
                 # 被最多/最大直接修饰、整行与问题至少
-                # 两词重叠时放行（续行分句只剩极值词，
+                # 一词重叠时放行（续行分句只剩极值词，
                 # 整行标签才确证归属）。指标名与问法同义不同
                 # 形（最多可连接模块数对最多连接多少
                 # 站）且计数单位不同形（个对站）时旧路
@@ -3307,10 +3677,29 @@ def _missing_salient_numeric_claims(
                         r"最多|最大|至多|上限",
                         question_text or "",
                     )
-                    and overlap >= 2
-                    and re.search(
-                        r"(?:最多|最大|至多|上限)\s*$",
-                        sentence[seg_start:claim["start"]],
+                    and overlap >= 1
+                    and (
+                        re.search(
+                            r"(?:最多|最大|至多|上限)\s*$",
+                            sentence[seg_start:claim["start"]],
+                        )
+                        # 极值标签路线：行标签以最大/最多
+                        # 开头、数值单位正是所问单位时放
+                        # 行。标签与数值之间隔着指标名
+                        # （最大连接站数加数值），旧口径
+                        # 只认极值词紧贴数值、所问子项整
+                        # 行漏补（测评 tech-14 站数）；
+                        # 单位与极值标签双确证防沾边入选
+                        or (
+                            re.search(
+                                r"最多|最大|至多|上限",
+                                sentence[
+                                    seg_start:claim["start"]
+                                ],
+                            )
+                            and str(claim["unit"]).lower()
+                            in asked_units
+                        )
                     )
                 )
             ):
@@ -3363,7 +3752,7 @@ def _missing_salient_numeric_claims(
             # 多值是选项清单而非整列歧义（tech14
             # 传输速度），别实体绑定已由上方排除
             segment_claims = [
-                item for item in _claim_numbers(segment)
+                item for item in _enumeration_unit_claims(segment)
                 if item.get("unit")
             ]
             same_dimension_values = {
@@ -4663,6 +5052,15 @@ def _answer_completeness_gaps(
     substantive_lines = _substantive_lines(content)
     substantive_text = "\n".join(substantive_lines)
     answer_compact = _compact_claim_entity(substantive_text)
+    # 重复退化缺口：同一句反复出现或短语连环重复
+    # 是生成打转，结论被乱码挤占（测评 tech-02）；
+    # 报缺口触发带清单重答，交付收口另有确定性清
+    # 理兜底，重答仍退化也不交付乱码
+    if _strip_repeated_loops(content) != (content or ""):
+        _add_gap(
+            "回答含重复句或连环重复片段，须重新组织"
+            "作答、每条结论只写一遍，不得重复罗列"
+        )
     # 待确认占位缺口：占位符不是结论，须填证据数值或
     # 明示暂无对应数值（fin02 四子项全占位交付根源）
     if _placeholder_count(content):
@@ -9923,10 +10321,22 @@ async def _run_generation(
         # 不让占位/部分拒答行把部分回答拖成整答拒答观
         # 感（tech10 第三子项未找到行、fin02 占位行）；
         # 剥后无实质结论则整答统一拒答并清出处
+        # 交付前先清确证矛盾：串表抄入的否定枚举句
+        # 被证据正向档位推翻时整句删除，重复退化片
+        # 段只留首现；两处都只删确证问题文本，不改
+        # 写结论，清理后继续走下方骨架剥离与引用收口
+        if context.get("knowledgeHits"):
+            final_content = _strip_contradicted_negations(
+                final_content, evidence_texts,
+            )
+            final_content = _strip_repeated_loops(
+                final_content
+            )
         if context.get("knowledgeHits") and (
             _placeholder_count(final_content)
             or re.search(
-                r"未找到依据|暂无对应数值|暂无对应条目",
+                r"未找到依据|暂无对应数值|暂无对应条目"
+                r"|没有提及|未提及|没有说明|未说明",
                 final_content,
             )
         ):

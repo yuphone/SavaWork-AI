@@ -34,6 +34,7 @@ from app.modules.knowledge.retrieval import (
     tokenize,
     validate_answer_claims,
     validate_citations,
+    _focus_bearing_hits,
     _neighbor_cap,
     _order_hits_with_neighbors,
 )
@@ -2878,3 +2879,119 @@ class SpecBearingRegressionTest(unittest.TestCase):
             "\n".join(rows), question, 300
         )
         self.assertIn("0.065", excerpt)
+
+    def test_bearing_focus_excerpt_and_single_term_row(self):
+        """承载证据聚焦、摘录行聚焦与单指标纯文本行确证。
+
+        测评 tech-01/09/12/13 形态：diagnostics
+        stage=ok、hitCount 12~15、邻居六条却整题拒答
+        零引用。承载段已合并进门槛命中，但最终证据十
+        余条、每条整表摘录数千字且低分沾边行填满摘录
+        预算、承载行埋在摘录尾部，列名行又只摘首行丢
+        列归属，小模型看不到或不敢引用。修复后：已有
+        承载确证时最终证据收敛八条（承载与同资料补齐
+        优先，枚举与无承载不聚焦）；表格摘录只收行分
+        达到最高行分比例的行并封顶行数、表头取前两行
+        保列名，未超上下文上限的密集整表同样聚焦；纯
+        文本单指标行（指标全称只在章节名）实体归属确
+        证时单指标词与数值共现即承载确证，问法泛词行
+        不冒充。夹具只用通用系列码与表格形态，领域无
+        关，换医学/法律规格表同法适用。
+        """
+        from app.modules.knowledge.retrieval import (
+            _spec_bearing_details,
+        )
+
+        question = "AB1X系列高速计数器单相规格是什么？"
+        # 最终证据聚焦：承载段加同资料邻居在前，十三
+        # 条别家样板证据收敛到八条且承载居首不被挤出
+        hits = [
+            {"elementId": "spec", "documentId": "d1",
+             "title": "AB1X系列硬件手册.pdf",
+             "content": "高速计数器 单相 60kHz",
+             "specConfirmed": True},
+            {"elementId": "nb", "documentId": "d1",
+             "title": "AB1X系列硬件手册.pdf",
+             "content": "项目 AB1X系列 AB1Y系列",
+             "neighbor": True},
+        ] + [
+            {"elementId": f"f{index}",
+             "documentId": f"d{index + 2}",
+             "title": f"资料{index}.pdf",
+             "content": "通用说明注意事项"}
+            for index in range(13)
+        ]
+        focused = _focus_bearing_hits(hits, question)
+        self.assertEqual(len(focused), 8)
+        self.assertEqual(
+            [hit["elementId"] for hit in focused[:2]],
+            ["spec", "nb"],
+        )
+        # 枚举问法不聚焦：清单条目多，聚焦会砍条目
+        self.assertEqual(
+            len(_focus_bearing_hits(
+                hits, "AB1X有哪些技能和证书？"
+            )),
+            len(hits),
+        )
+        # 无承载确证不聚焦：普通问答条数口径不变
+        plain_hits = [
+            dict(hit, specConfirmed=False, content="说明")
+            for hit in hits
+        ]
+        self.assertEqual(
+            len(_focus_bearing_hits(plain_hits, question)),
+            len(hits),
+        )
+        # 摘录行聚焦：标题行加列名行加三十行沾问法泛
+        # 词带数值的低分行、承载行在表尾，整表未超上
+        # 限也聚焦，摘录只剩表头、相邻行与承载行
+        rows = [
+            "<tr><td colspan='3'>性能规格</td></tr>",
+            "<tr><td>项目</td><td>AB1X系列</td>"
+            "<td>AB1Y系列</td></tr>",
+        ]
+        for index in range(30):
+            rows.append(
+                f"<tr><td>其他项目{index} 规格说明文字"
+                f"填充内容</td><td>{index}ms</td>"
+                f"<td>{index + 1}ms</td></tr>"
+            )
+        rows.append(
+            "<tr><td>高速计数器</td><td>单相60kHz</td>"
+            "<td>单相10kHz</td></tr>"
+        )
+        html = "<table>" + "".join(rows) + "</table>"
+        excerpt = evidence_excerpt_text(html, question, 4000)
+        self.assertIn("AB1X系列</td>", excerpt)
+        self.assertIn("单相60kHz", excerpt)
+        self.assertLess(len(excerpt), len(html) // 3)
+        self.assertNotIn("其他项目0 ", excerpt)
+        # 枚举问法整表不聚焦，清单行完整呈现
+        self.assertEqual(
+            evidence_excerpt_text(
+                html, "AB1X有哪些项目？", 4000
+            ),
+            html,
+        )
+        # 单指标纯文本行确证：指标全称只在章节名、数
+        # 据行只写二字指标词与带单位数值，实体在标题
+        # 确证归属时承载确证；只含问法泛词加数值的行
+        # 不冒充承载
+        single = {
+            "elementId": "single", "documentId": "d1",
+            "title": "AB1X系列硬件手册.pdf",
+            "sectionPath": "高速计数器",
+            "content": "单相 60kHz\n双相 30kHz",
+            "text": "AB1X系列硬件手册.pdf 单相 60kHz",
+        }
+        self.assertTrue(
+            _spec_bearing_details(question, single)["confirmed"]
+        )
+        ask_only = dict(
+            single, content="规格 24V 10ms",
+            text="AB1X系列硬件手册.pdf 规格 24V",
+        )
+        self.assertFalse(
+            _spec_bearing_details(question, ask_only)["confirmed"]
+        )

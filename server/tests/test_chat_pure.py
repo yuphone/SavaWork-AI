@@ -988,6 +988,12 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_public_retrieval_diagnostics",
             # 完整性/骨架判定依赖的实质行与模式常量
             "_substantive_lines", "_placeholder_count",
+            # 重复退化清理、裸枚举单位继承与矛盾否定
+            "_strip_repeated_loops",
+            "_enumeration_unit_claims",
+            "_claim_negated_in_sentence",
+            "_strip_contradicted_negations",
+            "_strip_skeleton_lines",
             "_PARTIAL_NOTE_PATTERN", "_PLACEHOLDER_PATTERN",
             "_REFUSAL_LINE_PATTERN", "_META_LINE_PATTERN",
             "_NON_CONCLUSION_PATTERN", "_CANONICAL_REFUSAL",
@@ -1306,7 +1312,7 @@ class KnowledgeClaimTableTest(unittest.TestCase):
         # 兜底、重生成、重生成挽救复核、完整性重答、
         # 常开补齐基线复核、常开补齐复核、抽取补齐复核
         self.assertEqual(
-            self.service_text.count("_knowledge_claim_invalids("),
+            KnowledgeClaimTableTest.service_text.count("_knowledge_claim_invalids("),
             12,
         )
         # 挽救走展开证据且骨架挽救不直接交付
@@ -1314,29 +1320,29 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "salvage_grounded_answer(\n"
             "                            final_content, "
             "expanded_evidence,",
-            self.service_text,
+            KnowledgeClaimTableTest.service_text,
         )
         self.assertIn(
             "not _is_skeleton_answer(",
-            self.service_text,
+            KnowledgeClaimTableTest.service_text,
         )
         # 挽救句复核归属且省略说明单独成行，来源不清空
-        self.assertIn("salvaged_invalid", self.service_text)
+        self.assertIn("salvaged_invalid", KnowledgeClaimTableTest.service_text)
         self.assertIn(
             '"\\n" + _PARTIAL_ANSWER_NOTE',
-            self.service_text,
+            KnowledgeClaimTableTest.service_text,
         )
         # 开头拒答只判首句，完整性缺口触发重生成
         self.assertIn(
             "_is_opening_refusal(\n            final_content",
-            self.service_text,
+            KnowledgeClaimTableTest.service_text,
         )
         self.assertIn(
             "_answer_completeness_gaps(",
-            self.service_text,
+            KnowledgeClaimTableTest.service_text,
         )
         # 骨架化后带证据重生成提示存在
-        self.assertIn("数值结论缺失", self.service_text)
+        self.assertIn("数值结论缺失", KnowledgeClaimTableTest.service_text)
 
 
 class ContractRouteTest(unittest.TestCase):
@@ -1831,7 +1837,7 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
             "",
         )
 
-    def test_two_item_labelled_enumeration_denial(self) -> None:
+    def test_two_item_labelled_enumeration_否认(self) -> None:
         """两项带标签清单漏答与称无该类目报缺口并补齐。
 
         测评 hr09：证书清单只有两项，旧口径三项门槛
@@ -2676,6 +2682,147 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
         )
         self.assertIn("RHCE", cert_suffix)
         self.assertIn("CKA", cert_suffix)
+
+
+    def test_bare_enumeration_table_list_and_loops(self) -> None:
+        """裸枚举、表格清单、无表头裸数值与重复退化回归。
+
+        测评 tech-02/14、hr-09：速率五档裸数值枚举
+        只补末档、别表否定备注串答、技能证书在表格
+        中整组漏答、软元件表无表头裸数值漏补、回答
+        重复句与连环重复乱码交付。型号与条目均为测
+        试假数据，逻辑只认数值/表格/清单/重复形态，
+        不硬编码型号人名数值，换领域同法适用。
+        """
+        # 确定性补齐后缀与清理助手
+        suffix = self.ns["_deterministic_completion_suffix"]
+        strip_loops = self.ns["_strip_repeated_loops"]
+        strip_negations = self.ns[
+            "_strip_contradicted_negations"
+        ]
+        gaps = self.ns["_answer_completeness_gaps"]
+        # 裸数值枚举：斜杠与逗号两种写法前几档继承
+        # 末档单位全补，极值标签行站数一并补齐
+        question = (
+            "AB12-16CCL-M作为主站支持哪些传输速度？"
+            "最多连接多少站？"
+        )
+        answer = (
+            "传输速度 625kbps 156kbps "
+            "10,5,和2.5Mbps不存在"
+        )
+        for evidence in (
+            ["手册\n第3页\n| 项目 | 规格 |\n"
+             "| 传输速度 | 10/5/2.5Mbps、625/156kbps |\n"
+             "| 最大连接站数 | 64站 |"],
+            ["手册\n第3页\n传输速度：10、5、2.5Mbps，"
+             "625、156kbps。最多连接64站。"],
+        ):
+            speed_suffix = suffix(question, answer, evidence)
+            for expected in ("10Mbps", "5Mbps", "64站"):
+                self.assertIn(expected, speed_suffix)
+        # 否定备注单独存在时不把否定档位当支持档位补
+        denied_suffix = suffix(
+            question, "支持625kbps、156kbps。",
+            ["手册\n第3页\n备注：10,5,和2.5Mbps不存在"],
+        )
+        self.assertNotIn("10Mbps", denied_suffix)
+        # 矛盾否定句：证据正向确证时整句删除，无正
+        # 向依据时原样保留，不替模型改结论
+        cleaned = strip_negations(
+            answer,
+            ["手册\n第3页\n| 传输速度 | "
+             "10/5/2.5Mbps、625/156kbps |"],
+        )
+        self.assertNotIn("不存在", cleaned)
+        self.assertIn("625kbps", cleaned)
+        kept = strip_negations(
+            "速度10,5,和2.5Mbps不存在。",
+            ["手册\n第3页\n备注：10,5,和2.5Mbps不存在"],
+        )
+        self.assertIn("不存在", kept)
+        # 表格清单：HTML 表与竖线表的类目格加条目格
+        # 整组识别，回答称无证书时漏项照常补齐
+        list_question = "某人有哪些容器与监控相关技能和证书？"
+        list_answer = (
+            "技能包括GammaTool监控。"
+            "关于证书方面，资料中没有提及任何证书。"
+        )
+        for evidence in (
+            ["简历\n第1页\n<table><tr><td>专业技能</td>"
+             "<td>AlphaTool、BetaTool、GammaTool</td></tr>"
+             "<tr><td>证书</td><td>ABCE、CDA</td></tr>"
+             "</table>"],
+            ["简历\n第1页\n"
+             "| 专业技能 | AlphaTool、BetaTool、GammaTool |\n"
+             "| 证书 | ABCE、CDA |"],
+        ):
+            list_suffix = suffix(
+                list_question, list_answer, evidence,
+            )
+            for expected in (
+                "AlphaTool", "BetaTool", "ABCE", "CDA",
+            ):
+                self.assertIn(expected, list_suffix)
+        # 无表头裸数值：分块切掉表头、行标签中文类
+        # 目加整格裸数值，问题唯一所问单位下补齐；枚
+        # 举格内裸档位不按所问单位误推成站数
+        relay_suffix = suffix(
+            "AB12系列输入、输出继电器各多少点？"
+            "系统最大输入输出合计多少点？",
+            "AB12-48MR输入24点，输出24点。",
+            ["手册\n第2页\n| 项目 | 规格 |\n"
+             "| 输入输出点数 | 最大256（输入输出合计） |",
+             "手册\n第10页\n"
+             "| 输入继电器 | X000～X367 | 248 |\n"
+             "| 输出继电器 | Y000～Y367 | 248 |"],
+        )
+        self.assertIn("248点", relay_suffix)
+        self.assertIn("256点", relay_suffix)
+        self.assertNotIn("10站", suffix(
+            question, answer,
+            ["手册\n第3页\n| 传输速度 | "
+             "10/5/2.5Mbps、625/156kbps |"],
+        ))
+        # 重复退化：连环短语只留一遍、重复整句只留
+        # 首现，合法档位清单与不同结论句不受影响；
+        # 完整性缺口报重复退化触发重答
+        degenerate = (
+            "全部型号均支持继电器输出\n"
+            "全部型号均支持继电器输出\n"
+            "最大组合为系列中的最大型号是"
+            "系列中的最大型号是系列中的最大型号是"
+            "系列中的最大型号是"
+        )
+        cleaned_loops = strip_loops(degenerate)
+        self.assertEqual(
+            cleaned_loops.count("全部型号均支持继电器输出"),
+            1,
+        )
+        self.assertEqual(
+            cleaned_loops.count("系列中的最大型号是"), 1,
+        )
+        legit = "档位10Mbps、5Mbps、2.5Mbps。结论一。结论二。"
+        self.assertEqual(strip_loops(legit), legit)
+        self.assertTrue(any(
+            "重复" in gap for gap in gaps(
+                "AB12系列输入、输出继电器各多少点？",
+                degenerate,
+                ["手册\n第1页\n输入继电器248点。"],
+            )
+        ))
+        # 接线：交付收口清矛盾否定与重复退化，部分
+        # 拒答行剥离口径含没有提及，防补齐后 否认
+        # 句与清单并列矛盾
+        self.assertIn(
+            "_strip_contradicted_negations(",
+            KnowledgeClaimTableTest.service_text,
+        )
+        self.assertIn(
+            "_strip_repeated_loops(\n                final_content",
+            KnowledgeClaimTableTest.service_text,
+        )
+        self.assertIn("没有提及|未提及", KnowledgeClaimTableTest.service_text)
 
 
 if __name__ == "__main__":

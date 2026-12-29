@@ -149,6 +149,51 @@ SPEC_BEARING_LITERAL_FLOOR = 0.55
 # 但近零分说明精排判明显无关，仍不放行；一半弱阈值
 # 区分弱相关规格行与明显无关片段，不架空精排
 SPEC_BEARING_GATE_MIN_RATIO = 0.5
+# 承载问法泛词：规格/参数/范围/编号/系列等只说明在
+# 问数值结论、本身不区分哪一行是答案。承载共现核对
+# 时剔除这类词，防整表每行都含规格二字加带单位数值
+# 即冒充承载确证、把真正写明指标与数值的行淹没；指标
+# 词本身（问题其余内容词）不受影响。只含通用问法词，
+# 不含任何领域主题词，换资料领域同法适用
+_SPEC_ASK_TERMS = {
+    "规格", "参数", "范围", "编号", "系列", "指标",
+    "数值", "数据",
+}
+# 计数单位量纲类：个/种/点等量词数值在通用说明行
+# 随处可见，单指标词加计数数值不足以确证承载（通用
+# 运算周期行会冒充规格行）；单指标纯文本行确证只认
+# 技术/金额/时限等实测量纲数值或编号端点。只含通用
+# 量词，不含领域单位表，换资料领域同法适用
+_COUNT_UNIT_CLASSES = {
+    "个", "种", "点", "项", "台", "人", "份", "步",
+    "次", "级", "站",
+}
+# 表格摘录行分保留比例：摘录只收行分达到最高行分
+# 此比例的行。旧口径预算内有多少沾边行收多少：整表
+# 每行都沾问法泛词并带数值时，数十行低分行填满
+# 4000 字证据摘录、真正承载行按原行序排在摘录尾部，
+# 再叠加十余条证据，小模型看不到或不敢引用整题拒答
+# 零引用（测评 tech-01/09/12/13 stage=ok、hitCount
+# 12~15）。摘录是证据聚焦不是整表复刻，低分行不进
+# 摘录不丢证据：原文仍在校验池，引用仍按元素挂出处
+EXCERPT_ROW_MIN_SCORE_RATIO = 0.45
+# 表格摘录入选行数上限：多子项问题每子项一行、枚举
+# 清单逐行条目都需要保留，故上限不小于十二；枚举问
+# 法清单行多，摘录时放宽到两倍（见 rerank_document_
+# text）。上限与行分比例共同防摘录被沾边行填满
+EXCERPT_MAX_SCORED_ROWS = 12
+# 承载聚焦最终证据上限：已有承载确证命中时最终证据
+# 收敛到至多八条（承载段、同资料支持与邻居优先）。
+# 门槛命中六至九条再加六条邻居共十二至十五条、每条
+# 摘录数千字，承载行被样板证据稀释是整题拒答的共同
+# 形态；聚焦不改变证据门槛与拒答口径，只决定已判
+# ok 后进上下文的条数与优先序。枚举问法需多条目不
+# 聚焦，无承载确证时原口径不变
+BEARING_FOCUS_MAX_HITS = 8
+# 承载聚焦中承载段本身上限：多子项/多实体各子项承
+# 载段都保留，至多六条，剩余名额给同资料支持/邻居
+# 补表头与标签行，不让承载段把上下文补齐名额占满
+BEARING_FOCUS_MAX_BEARING = 6
 # 多实体配额每实体保底条数：并列实体问同一指标时每
 # 实体至少保两条确证候选（表头/型号行与数值行常拆成
 # 两个元素，只保一条仍缺数值行）；实体过多、总配额
@@ -4784,9 +4829,13 @@ def _spec_bearing_details(
         )
     else:
         entities, content_terms = cached
-    # 内容词集合：至少两字，单字词共现无区分度
+    # 内容词集合：至少两字，单字词共现无区分度；问法
+    # 泛词（规格/参数/范围/编号/系列等）剔除，整表
+    # 每行都含这类词加数值时不冒充指标共现（见
+    # _SPEC_ASK_TERMS），指标词本身保留作共现口径
     terms = {
-        term for term in content_terms if len(term) >= 2
+        term for term in content_terms
+        if len(term) >= 2 and term not in _SPEC_ASK_TERMS
     }
     if not terms and not entities:
         return empty
@@ -4866,10 +4915,17 @@ def _spec_bearing_details(
         table_rows = [row for row in html_rows if row]
     if len(table_rows) >= 2:
         # 表头上下文：首行加章节路径，逐数据行拼接核对
+        # 表头上下文取前两行：首行常是合并标题行、次
+        # 行才是列名行（各列所属系列/型号只写在次
+        # 行），只拼首行时深处数据行数值列归属无从判
+        # 定、承载归属与模型引用都缺列义。次行是数据
+        # 行时一并拼入只多一行上下文，元素级确证口径
+        # 不变，兄弟冲突与归属确证继续把关防串答
         header_context = " ".join(
             part for part in (
                 str(item.get("sectionPath") or ""),
                 table_rows[0],
+                table_rows[1] if len(table_rows) > 1 else "",
             ) if part.strip()
         )
         # 首行本身也作表格窗口：表头拆到别的元素时首
@@ -4914,6 +4970,9 @@ def _spec_bearing_details(
         # 案数值，样板段靠序数冒充承载必须排除；点/
         # 个/种/站等计数单位是合法规格数值保留
         unit_numeric = 0
+        # 实测单位数值个数：量纲类非计数单位者，单指
+        # 标纯文本行确证用，防计数数值通用行冒充承载
+        measured_numeric = 0
         bare_numeric = 0
         # 数值 token 表先取一次，裸小数补计要查 token 区间
         window_tokens = _numeric_literal_tokens(window)
@@ -4926,6 +4985,8 @@ def _spec_bearing_details(
                 continue
             if unit_class:
                 unit_numeric += 1
+                if unit_class not in _COUNT_UNIT_CLASSES:
+                    measured_numeric += 1
             else:
                 bare_numeric += 1
         # 裸小数补计：小于 10 的裸数值旧口径按序号页码
@@ -5007,12 +5068,23 @@ def _spec_bearing_details(
         # 身区分度高不要求多词覆盖；表格上下文窗口单
         # 个指标词与数值共现同样确证（指标行逐行只写
         # 一个指标名，表头已给列义与单位，归属另行确
-        # 证防别家同构表借单指标词串答）
+        # 证防别家同构表借单指标词串答）。纯文本行同
+        # 理：解析产物不是表格形态时数据行常只写一个
+        # 二字指标词加带单位数值/编号端点（指标全称
+        # 只在章节名），旧口径非表格窗口单指标词永不
+        # 确证、承载段不进合并表整题拒答；实体已在标
+        # 题/章节/正文确证归属且问法泛词已剔除时，单
+        # 指标词与实测单位数值/编号端点共现即确证，
+        # 计数单位数值通用行不冒充，兄弟冲突另行排除
         confirmed = bool(
             attributed
             and (
                 term_hits >= 2 or long_term_hit
                 or (table_context and term_hits >= 1)
+                or (
+                    entity_hit and term_hits >= 1
+                    and (measured_numeric or range_signal)
+                )
                 or entity_row_bearing
             )
             and (numeric_bearing or enum_bearing)
@@ -6392,11 +6464,15 @@ def rerank_document_text(
     title: str = "",
     # 章节路径：片段在资料内的位置主题
     section_path: str = "",
+    # 表格聚焦标记：证据摘录用，文本未超上限也按行
+    # 聚焦摘录，防整表进上下文稀释承载行；精排默认关
+    focus_table: bool = False,
 ) -> str:
     """组装送重排序模型的候选文本，原文引用不受影响。
 
     入参：text 候选索引文本、max_chars 上限、query 查询、
-    title 文档标题、section_path 章节路径。返回值：不超
+    title 文档标题、section_path 章节路径、focus_table
+    表格聚焦标记。返回值：不超
     过上限的文本，开头带文档标题与章节。模板化资料正文
     高度相似（各部门制度共用套话），只送正文精排分不清
     是哪一份资料，标题与章节是区分相关性的关键信息，必
@@ -6421,7 +6497,14 @@ def rerank_document_text(
     # 正文预算：总上限减前缀长度，至少留一半给正文防标题
     # 过长把正文全挤掉
     body_budget = max(max_chars // 2, max_chars - len(prefix))
-    if not text or len(text) <= body_budget:
+    # 聚焦模式下表格文本即使未超预算也走按行摘录：
+    # 整表数千字进上下文、承载行埋在数十行沾边行之
+    # 后与超长整表同理稀释模型（见 evidence_excerpt_
+    # text）；非表格聚焦无行可摘，原样返回不丢上下文
+    if not text or (
+        len(text) <= body_budget
+        and not (focus_table and len(_table_rows(text)) >= 3)
+    ):
         return (prefix + (text or ""))[:max_chars]
     # 查询关键词：字面词元（中文专名/主题 n 元组、强
     # 实体原文、数值 token 原文与规范数值）优先，长词
@@ -6549,19 +6632,51 @@ def rerank_document_text(
         if scored_rows:
             # 表头预算至多三分之一，剩余给命中行；命中
             # 行按行分降序装入预算、超长行截取关键词
-            # 附近片段，最终按原行序拼接保表格可读性
+            # 附近片段，最终按原行序拼接保表格可读性。
+            # 表头取前两行：首行常是合并标题行、次行才
+            # 是列名行（各列所属系列/型号只写在次行），
+            # 只摘首行时数据行数值列归属无从判定、模型
+            # 不敢引用整题拒答；次行是数据行时一并作表
+            # 头上下文呈现、不重复入选。Markdown 分隔行
+            # 同随表头走
+            header_indexes = {0}
             header = table_rows[0]
-            if len(table_rows) > 1 and _is_table_separator_row(
-                table_rows[1]
-            ):
+            if len(table_rows) > 1:
+                # 次行随表头呈现：列名行或分隔行或首个
+                # 数据行都在摘录开头，列义不丢不重复
                 header = header + "\n" + table_rows[1]
+                header_indexes.add(1)
             header = header[:max(200, body_budget // 3)]
             remaining = body_budget - len(header) - 4
+            # 行分聚焦：只收行分达到最高行分比例的行且
+            # 入选行数封顶，预算有余也不填低分沾边行。
+            # 旧口径整表每行沾问法泛词带数值即入选，数
+            # 十行填满摘录、承载行按原行序埋在尾部被稀
+            # 释（见 EXCERPT_ROW_MIN_SCORE_RATIO）。枚举
+            # 问法清单行多，行数上限放宽两倍保条目完整
+            top_row_score = max(
+                score for score, _index, _row in scored_rows
+            )
+            row_score_floor = (
+                top_row_score * EXCERPT_ROW_MIN_SCORE_RATIO
+            )
+            max_scored_rows = EXCERPT_MAX_SCORED_ROWS * (
+                2 if re.search(
+                    r"有哪些|哪些|列出|列举|包括什么|有什么",
+                    query or "",
+                ) else 1
+            )
             chosen: list[tuple[int, str]] = []
-            for _score, row_index, row in sorted(
+            for row_score, row_index, row in sorted(
                 scored_rows, key=lambda item: -item[0]
             ):
                 if remaining <= 80:
+                    break
+                if row_index in header_indexes:
+                    continue
+                if row_score < row_score_floor:
+                    continue
+                if len(chosen) >= max_scored_rows:
                     break
                 if len(row) <= remaining:
                     chosen.append((row_index, row))
@@ -6589,8 +6704,14 @@ def rerank_document_text(
             # 指标标签行、下一行是同组规格行，只摘命中
             # 行精排与模型都判不清数值归属。预算有余时
             # 按距离补前后各一行，超预算不补防膨胀
-            chosen_indexes = {index for index, _row in chosen}
-            for row_index in sorted(list(chosen_indexes)):
+            # 已呈现行集合含表头行，相邻补齐不重复摘录
+            chosen_indexes = (
+                {index for index, _row in chosen}
+                | header_indexes
+            )
+            for row_index in sorted(
+                index for index, _row in chosen
+            ):
                 for neighbor_index in (
                     row_index - 1, row_index + 1,
                 ):
@@ -6613,6 +6734,10 @@ def rerank_document_text(
                 row for _index, row in sorted(chosen)
             )
             return (prefix + excerpt[:body_budget])[:max_chars]
+    # 聚焦模式无命中行且原文未超上限：原样返回整表，
+    # 不用窗口摘录截断本可完整呈现的证据
+    if focus_table and len(text) <= max_chars:
+        return (prefix + text)[:max_chars]
     # 收集全部关键词命中点，按窗口密度选摘录：旧口径
     # 按关键词顺序取前四个窗口，长表前部通用词窗口占
     # 满预算、深处数值规格行被截掉精排判不相关。窗口
@@ -6735,13 +6860,38 @@ def evidence_excerpt_text(
     格取命中窗口，预算放大到上下文口径；短证据原样
     返回。摘录是原文子集，数值校验仍按全文证据池，
     不引入新数字。只认表格/关键词形态，领域无关。
+    数值/编号型问题下超过精排摘录预算的整表即使未
+    超上下文上限也聚焦摘行：整表数千字、承载行埋在
+    数十行沾边行之后，再叠加十余条证据，小模型看不
+    到数值整题拒答（测评 tech-01/09/12/13）；枚举问
+    法清单条目多不聚焦，短表与非表格原样返回。
     """
-    # 短证据原样进上下文，不摘录不丢行
-    if not text or len(text) <= max_chars:
-        return text or ""
-    # 超长证据按问题摘录，标题章节由调用方另行拼接
+    # 空证据原样返回
+    if not text:
+        return ""
+    # 表格聚焦判定：承载型问法、非枚举、整表超过精
+    # 排摘录预算且确为表格形态时聚焦摘行，预算仍用
+    # 上下文上限，高分行与相邻行不被预算截断
+    focus_table = bool(
+        len(text) > RERANK_DOCUMENT_MAX_CHARS
+        and len(_table_rows(text)) >= 3
+        and re.search(
+            r"多少|几|多大|多长|多高|多重|多快|多久|何时"
+            r"|上限|下限|范围|编号|分别|规格|参数|是什么",
+            query or "",
+        )
+        and not re.search(
+            r"有哪些|哪些|列出|列举|包括什么|有什么",
+            query or "",
+        )
+    )
+    # 短证据且不聚焦原样进上下文，不摘录不丢行
+    if len(text) <= max_chars and not focus_table:
+        return text
+    # 超长或聚焦证据按问题摘录，标题章节由调用方拼接
     return rerank_document_text(
-        text, max_chars=max_chars, query=query
+        text, max_chars=max_chars, query=query,
+        focus_table=focus_table,
     )
 
 
@@ -7038,6 +7188,84 @@ def _order_hits_with_neighbors(
         ))
     ordered.extend(unattached)
     return ordered
+
+
+def _focus_bearing_hits(
+    # 门槛命中加邻居扩展后的最终证据列表，承载段在前
+    hits: list[dict],
+    # 用户问题原文，承载确证与枚举问法判定用
+    query: str,
+) -> list[dict]:
+    """已有承载确证时聚焦最终证据，防样板证据稀释。
+
+    入参：hits 最终证据、query 问题。返回值：聚焦后
+    证据列表，保持原相对顺序（引用编号与呈现一致）。
+    机制：问题非枚举问法且命中中存在规格承载确证段
+    （内容词与带单位数值/编号端点共现且归属确证，见
+    _spec_bearing_details）时，最终证据收敛到
+    BEARING_FOCUS_MAX_HITS 条：承载段优先保留（至多
+    BEARING_FOCUS_MAX_BEARING 条，多子项/多实体各子
+    项承载段都留），其次同资料支持片段与邻居（补表
+    头/标签行），最后其他资料命中补位。旧口径门槛命
+    中六至九条再加六条邻居共十二至十五条进上下文、
+    每条摘录数千字，承载行即使居首也被十余条样板证
+    据稀释，小模型两次拒答整题零引用（测评
+    tech-01/09/12/13 diagnostics stage=ok、hitCount
+    12~15）。聚焦只决定已判 ok 后进上下文的条数与优
+    先序，不改变证据门槛、拒答与数字校验口径；枚举
+    问法需多条目不聚焦，无承载确证或条数已在上限内
+    原样返回。只认承载形态与资料标识，领域无关。
+    """
+    # 枚举问法清单条目多，聚焦会砍条目，原样返回
+    if re.search(
+        r"有哪些|哪些|列出|列举|包括什么|有什么", query or ""
+    ):
+        return list(hits)
+    # 条数已在聚焦上限内不裁剪，原口径不变
+    if len(hits) <= BEARING_FOCUS_MAX_HITS:
+        return list(hits)
+    # 承载确证命中下标：随候选下传标记优先，缺失时
+    # 按问题现算，兄弟系列冲突在确证判定内排除
+    bearing_indexes = [
+        index for index, hit in enumerate(hits)
+        if hit.get("specConfirmed")
+        or _candidate_spec_confirmed(query, hit)
+    ]
+    # 无承载确证不聚焦：普通问答证据条数口径不变
+    if not bearing_indexes:
+        return list(hits)
+    # 保留的承载段：原序在前者优先（门槛已按锚定与
+    # 承载分排序），至多上限条数防占满补齐名额
+    kept_bearing = set(
+        bearing_indexes[:BEARING_FOCUS_MAX_BEARING]
+    )
+    # 承载段所属资料集合：同资料支持与邻居次优先，
+    # 表头/标签行与承载行同资料补齐列义与归属
+    bearing_documents = {
+        str(hits[index].get("documentId") or "")
+        for index in kept_bearing
+        if hits[index].get("documentId")
+    }
+
+    def _tier(
+        # 命中下标，优先档判定用
+        index: int,
+    ) -> int:
+        """算命中聚焦优先档：承载零、同资料一、其他二。"""
+        if index in kept_bearing:
+            return 0
+        if str(
+            hits[index].get("documentId") or ""
+        ) in bearing_documents:
+            return 1
+        return 2
+
+    # 按优先档与原序选入上限条数，再按原相对顺序
+    # 返回，引用编号与模型看到的证据顺序一致
+    selected = sorted(
+        range(len(hits)), key=lambda index: (_tier(index), index)
+    )[:BEARING_FOCUS_MAX_HITS]
+    return [hits[index] for index in sorted(selected)]
 
 
 async def _expand_neighbor_hits(
@@ -7411,7 +7639,12 @@ async def search_knowledge(
     hits = await _expand_neighbor_hits(
         session, visible_ids, hits, query=query
     )
-    # 邻居补齐后更新诊断命中数，摘要含邻居标记
+    # 承载聚焦：已有承载确证段时最终证据收敛到上限
+    # 条数，承载段与同资料补齐优先，样板证据不稀释
+    # 数值行（见 _focus_bearing_hits）；枚举与无承载
+    # 确证问题原样返回，门槛与拒答口径不变
+    hits = _focus_bearing_hits(hits, query)
+    # 邻居补齐与聚焦后更新诊断命中数，摘要含邻居标记
     diagnostics["hitCount"] = len(hits)
     diagnostics["neighborCount"] = sum(
         1 for hit in hits if hit.get("neighbor")

@@ -638,7 +638,14 @@ def route_intent(
     # 其余情况一律默认先检索企业资料：问题主题是什么不预判，
     # 证据强弱由检索分数裁决。唯一例外是用户明确否定查资料，
     # 此时不探测、按通用知识回答并标明不是公司规定。
-    knowledge_probe = "knowledge" not in suppressed_routes
+    # 附件+工具动作（如调用技能处理附件）不做知识探测：
+    # 任务对象就是附件本身，探测只会串入无关企业资料出处
+    # （2026-12-29 Excel 技能实测串入三菱手册）。明确指向
+    # 内部来源时仍探测，附件与知识库证据汇合。
+    knowledge_probe = (
+        "knowledge" not in suppressed_routes
+        and not (tool and has_attachment and not internal_reference)
+    )
     if knowledge_probe:
         reasons.append("knowledge_probe_default")
     # 主路线：明确指向内部来源以知识库为主，带附件以附件为
@@ -685,10 +692,12 @@ def route_intent(
         action="model", unavailable_routes=unavailable,
         reason_codes=reasons,
         status_label="正在查企业资料" if internal_reference else (
+            "正在执行任务" if tool and tool_available else (
             "正在分析附件" if has_attachment else (
                 "正在联网搜索" if web else (
                     "正在执行任务" if immediate_tool and tool else "正在回答"
                 )
+            )
             )
             ),
         notice="".join(notice_parts),

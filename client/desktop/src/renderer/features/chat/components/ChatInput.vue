@@ -458,15 +458,18 @@ async function addFiles(files: File[]): Promise<void> {
       uploading: true,
     }
     attachments.value.push(item)
+    // 取数组中的响应式条目更新进度：写原始对象不触发
+    // 视图刷新，上传成功也一直显示上传中 0%（2026-12-29 实测）
+    const reactiveItem = attachments.value[attachments.value.length - 1]
     try {
-      item.attachment = await uploadChatAttachment(file, (progress) => {
-        item.percent = progress.percent
+      reactiveItem.attachment = await uploadChatAttachment(file, (progress) => {
+        reactiveItem.percent = progress.percent
       })
-      item.percent = null
+      reactiveItem.percent = null
     } catch (err) {
-      item.error = t('chat.attachmentUploadFailed', { message: apiErrorMessage(err, t) })
+      reactiveItem.error = t('chat.attachmentUploadFailed', { message: apiErrorMessage(err, t) })
     } finally {
-      item.uploading = false
+      reactiveItem.uploading = false
     }
   }
   if (attachments.value.some((a) => a.attachment)) {

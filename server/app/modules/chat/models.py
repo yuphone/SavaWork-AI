@@ -92,8 +92,9 @@ class Message(Base):
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     # 消息正文 Markdown 文本，渲染时转义显示不执行其中代码
     content: Mapped[str | None] = mapped_column(LongText, nullable=True)
-    # 状态：generating/completed/stopped/failed，用户消息为 completed
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="completed")
+    # 状态：generating/completed/stopped/failed/waiting_confirmation，
+    # 用户消息为 completed；最长值 20 字符，字段须 32 宽（020）
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="completed")
     # 父消息 ID：回答指向提问，重新生成指向原回答，修改提问指向原提问
     parent_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # 用户评分 0 到 10，NULL 未评分，0 表示真实评 0 分

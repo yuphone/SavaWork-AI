@@ -5,6 +5,8 @@
 python3 -m unittest discover -s tests -v
 """
 
+# ast：从业务层源码提取纯逻辑函数做回归测试
+import ast
 # re：从路由源码提取接口清单
 import re
 # unittest：标准库测试框架
@@ -836,6 +838,163 @@ class AttachmentTest(unittest.TestCase):
         )
         self.assertTrue(long_text.truncated)
         self.assertEqual(len(long_text.extracted_text), 100)
+
+
+class KnowledgeClaimTableTest(unittest.TestCase):
+    """知识库表格数值校验回归：骨架剥离与错值漏检。
+
+    测评 tech03/07/12 回答只剩骨架行、数字全被剥离，
+    tech02/11 用错片段数值未被拦截。纯逻辑助手在
+    chat/service.py 内只依赖 re，此处按源码提取执行，
+    不拉数据库与外部服务；型号与指标均为测试假数据，
+    逻辑本身领域无关、无型号主题硬编码。
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """提取 service.py 纯逻辑助手到独立命名空间。"""
+        # 聊天业务层源码文本
+        service_text = (
+            Path(__file__).resolve().parents[1]
+            / "app/modules/chat/service.py"
+        ).read_text(encoding="utf-8")
+        cls.service_text = service_text
+        # 待提取的常量与纯函数名
+        wanted = {
+            "_CLAIM_UNIT_PATTERN", "_CLAIM_MODEL_PATTERN",
+            "_CLAIM_UNIT_BASE", "_compact_claim_entity",
+            "_claim_model_tokens", "_claim_numbers",
+            "_claim_value_equal", "_parse_evidence_tables",
+            "_table_cell_facts", "_stitched_table_sources",
+            "_expand_table_evidence_texts",
+            "_misattributed_numeric_claims",
+            "_is_skeleton_answer",
+        }
+        # 源码语法树顶层节点筛选
+        nodes = []
+        for node in ast.parse(service_text).body:
+            if isinstance(node, ast.FunctionDef) \
+                    and node.name in wanted:
+                nodes.append(node)
+            elif isinstance(node, ast.Assign) and getattr(
+                node.targets[0], "id", ""
+            ) in wanted:
+                nodes.append(node)
+            elif isinstance(node, ast.AnnAssign) and getattr(
+                node.target, "id", ""
+            ) in wanted:
+                nodes.append(node)
+        # 提取完整性：缺任一助手即接线被改坏
+        if len(nodes) != len(wanted):
+            raise AssertionError(
+                f"纯逻辑助手提取不全：{len(nodes)}/{len(wanted)}"
+            )
+        # 独立命名空间只注入 re，与助手依赖一致
+        cls.ns = {"re": re}
+        exec(
+            compile(
+                ast.Module(body=nodes, type_ignores=[]),
+                "chat-service-helpers", "exec",
+            ),
+            cls.ns,
+        )
+        # 测试证据：型号只在表题、单位只在表头、
+        # 数值在数据行，且无 Markdown 分隔行
+        cls.evidence = [
+            "手册\n第3页\n规格\nAB12规格表\n"
+            "| 项目 | 宽度(mm) | 重量(kg) |\n"
+            "| 外形 | 90 | 2 |\n| 包装 | 120 | 3 |",
+            "手册\n第4页\n\n| 型号 | 功率(W) |\n"
+            "| AB12 | 30 |\n| CD34 | 45 |",
+        ]
+
+    def test_caption_model_header_unit_expanded(self) -> None:
+        """表题型号与表头单位带回数值行，不整行剥离。"""
+        # 展开证据文本
+        expanded = self.ns["_expand_table_evidence_texts"](
+            self.evidence
+        )
+        # 逐格事实片段：型号、指标、数值单位同片段
+        self.assertIn("AB12 外形 宽度(mm) 90mm", expanded)
+        self.assertIn("AB12 外形 重量(kg) 2kg", expanded)
+        self.assertIn("CD34 功率(W) 45W", expanded)
+
+    def test_split_header_row_fragments_stitched(self) -> None:
+        """表头与数值行拆成不同片段时拼回整表展开。"""
+        # 拆散证据：表头一片段、数值行一片段
+        split_evidence = [
+            "手册\n第3页\n规格\nAB12规格表\n"
+            "| 项目 | 宽度(mm) |",
+            "手册\n第3页\n\n| 外形 | 90 |",
+        ]
+        expanded = self.ns["_expand_table_evidence_texts"](
+            split_evidence
+        )
+        self.assertIn("AB12 外形 宽度(mm) 90mm", expanded)
+
+    def test_wrong_model_and_wrong_row_values_blocked(self) -> None:
+        """用错型号行/错指标行数值被拦截，正确值放行。"""
+        # 错配判定函数
+        check = self.ns["_misattributed_numeric_claims"]
+        # CD34 功率写成 AB12 行的 30W：错型号行
+        self.assertEqual(
+            check("CD34的功率为30W。", self.evidence, "CD34功率"),
+            ["CD34+30W"],
+        )
+        # AB12 外形宽度写成包装行 120mm：错指标行
+        self.assertEqual(
+            check(
+                "AB12外形宽度为120mm。", self.evidence,
+                "AB12宽度",
+            ),
+            ["AB12+120mm"],
+        )
+        # 正确归属数值不误拦
+        self.assertEqual(
+            check(
+                "AB12外形宽度为90mm，功率为30W；"
+                "CD34功率为45W。",
+                self.evidence, "",
+            ),
+            [],
+        )
+
+    def test_skeleton_answer_detected(self) -> None:
+        """只剩标签行判骨架，短数值结论不判骨架。"""
+        # 骨架判定函数
+        is_skeleton = self.ns["_is_skeleton_answer"]
+        # 数字全被剥离只剩型号标签与省略说明
+        self.assertTrue(is_skeleton(
+            "AB12规格：\n宽度：\n"
+            "（部分内容因企业资料中无足够依据已省略。）",
+            "AB12宽度90mm重量2kg功率30W",
+        ))
+        # 短而有数值结论不是骨架
+        self.assertFalse(is_skeleton(
+            "AB12宽度为90mm[1]。", "AB12宽度为90mm"
+        ))
+
+    def test_generation_wiring_uses_expanded_and_regen(self) -> None:
+        """生成流程接线：展开校验、错配合并、骨架重生成。"""
+        # 合并校验三处调用加定义共四次出现
+        self.assertEqual(
+            self.service_text.count("_knowledge_claim_invalids("),
+            4,
+        )
+        # 挽救走展开证据且骨架挽救不直接交付
+        self.assertIn(
+            "salvage_grounded_answer(\n"
+            "                        final_content, "
+            "expanded_evidence,",
+            self.service_text,
+        )
+        self.assertIn(
+            "_is_skeleton_answer(\n"
+            "                        salvaged, final_content",
+            self.service_text,
+        )
+        # 骨架化后带证据重生成提示存在
+        self.assertIn("数值结论缺失", self.service_text)
 
 
 class ContractRouteTest(unittest.TestCase):

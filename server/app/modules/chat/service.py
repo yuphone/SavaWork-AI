@@ -171,6 +171,843 @@ settings = get_settings()
 _generation_tasks: dict[str, asyncio.Task] = {}
 
 
+# 数值单位通用别名正则：只认量纲单位词形，不含任何
+# 领域主题词；表格表头标单位、单元格写裸数值时靠它
+# 把单位带回数值行，换工业/医学/法律资料同法适用
+_CLAIM_UNIT_PATTERN = (
+    r"(?:千字节|兆字节|吉字节|太字节|K\s*字节|M\s*字节|G\s*字节|字节"
+    r"|毫米|厘米|千米|公里|毫克|千克|公斤|毫秒|分钟|小时"
+    r"|千瓦|千欧|欧姆|赫兹|微秒|毫安|瓦|伏|安|米|克|吨|秒|%"
+    r"|KiB|MiB|GiB|TiB|Kbytes|Kbyte|Mbytes|Mbyte|Gbytes|Gbyte"
+    r"|KB|MB|GB|TB|bytes|byte|mm|cm|km|kHz|MHz|Hz|kVA|VA|kW"
+    r"|mV|kV|mA|kΩ|MΩ|Ω|μs|us|ns|mg|kg|ms|min|sec|hr"
+    r"|[KMG]|[BbtshgmWVA])(?![A-Za-z])"
+)
+# 型号串通用正则：字母或数字开头、字母数字混合，
+# 数值加单位词形（90mm）由 _claim_model_tokens 排除
+_CLAIM_MODEL_PATTERN = (
+    r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+    r"|\d+[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+)
+# 单位归一表：别名小写 -> (量纲, 换算到基准单位倍率)，
+# 只供错值比对判同量纲等值，容量按 1024 口径，
+# 与检索层单位等价表同为通用量纲口径、无领域词
+_CLAIM_UNIT_BASE: dict[str, tuple[str, float]] = {
+    # 容量，基准字节
+    "b": ("capacity", 1), "byte": ("capacity", 1),
+    "bytes": ("capacity", 1), "字节": ("capacity", 1),
+    "kb": ("capacity", 1024), "kib": ("capacity", 1024),
+    "kbyte": ("capacity", 1024), "kbytes": ("capacity", 1024),
+    "千字节": ("capacity", 1024), "k字节": ("capacity", 1024),
+    "mb": ("capacity", 1024 ** 2), "mib": ("capacity", 1024 ** 2),
+    "mbyte": ("capacity", 1024 ** 2),
+    "mbytes": ("capacity", 1024 ** 2),
+    "兆字节": ("capacity", 1024 ** 2),
+    "m字节": ("capacity", 1024 ** 2),
+    "gb": ("capacity", 1024 ** 3), "gib": ("capacity", 1024 ** 3),
+    "gbyte": ("capacity", 1024 ** 3),
+    "gbytes": ("capacity", 1024 ** 3),
+    "吉字节": ("capacity", 1024 ** 3),
+    "g字节": ("capacity", 1024 ** 3),
+    "tb": ("capacity", 1024 ** 4), "tib": ("capacity", 1024 ** 4),
+    # 长度，基准米
+    "mm": ("length", 0.001), "毫米": ("length", 0.001),
+    "cm": ("length", 0.01), "厘米": ("length", 0.01),
+    "m": ("length", 1), "米": ("length", 1),
+    "km": ("length", 1000), "千米": ("length", 1000),
+    "公里": ("length", 1000),
+    # 质量，基准克
+    "mg": ("mass", 0.001), "毫克": ("mass", 0.001),
+    "g": ("mass", 1), "克": ("mass", 1),
+    "kg": ("mass", 1000), "千克": ("mass", 1000),
+    "公斤": ("mass", 1000), "t": ("mass", 1000000),
+    "吨": ("mass", 1000000),
+    # 时间，基准秒
+    "ms": ("time", 0.001), "毫秒": ("time", 0.001),
+    "us": ("time", 0.000001), "μs": ("time", 0.000001),
+    "微秒": ("time", 0.000001), "ns": ("time", 1e-9),
+    "s": ("time", 1), "sec": ("time", 1), "秒": ("time", 1),
+    "min": ("time", 60), "分钟": ("time", 60),
+    "h": ("time", 3600), "hr": ("time", 3600),
+    "小时": ("time", 3600),
+    # 百分比、功率、电压、电流、频率、电阻
+    "%": ("percent", 1),
+    "w": ("power", 1), "kw": ("power", 1000),
+    "瓦": ("power", 1), "千瓦": ("power", 1000),
+    "va": ("apparent_power", 1), "kva": ("apparent_power", 1000),
+    "v": ("voltage", 1), "mv": ("voltage", 0.001),
+    "kv": ("voltage", 1000), "伏": ("voltage", 1),
+    "a": ("current", 1), "ma": ("current", 0.001),
+    "安": ("current", 1), "毫安": ("current", 0.001),
+    "hz": ("frequency", 1), "khz": ("frequency", 1000),
+    "mhz": ("frequency", 1000000), "赫兹": ("frequency", 1),
+    "ω": ("resistance", 1), "欧姆": ("resistance", 1),
+    "kω": ("resistance", 1000), "千欧": ("resistance", 1000),
+    "mω": ("resistance", 1000000),
+}
+
+
+def _compact_claim_entity(
+    # 型号串原文，如 AB-12、S7-1200
+    token: str,
+) -> str:
+    """型号串压紧形态：小写去分隔符供判同。
+
+    入参：token 型号原文。返回值：压紧串，写法差异
+    （AB-12 与 AB12）判为同一实体；领域无关。
+    """
+    # 去空格连字符斜杠下划线逗号后转小写
+    return re.sub(r"[\s\-/_ ,，]", "", token.lower())
+
+
+def _claim_model_tokens(
+    # 待抽取文本
+    text: str,
+) -> list[tuple[int, int, str]]:
+    """抽取具体型号串位置表，排除数值加单位词形。
+
+    入参：text 文本。返回值：(起始, 结束, 原文) 列表，
+    只留含字母与数字、长度至少 3 的串；90mm、50KB
+    是数值声明不是型号，纯英文词与纯数字也不是型号。
+    """
+    # 型号位置表收集
+    tokens: list[tuple[int, int, str]] = []
+    for match in re.finditer(_CLAIM_MODEL_PATTERN, text or ""):
+        # 当前词形原文
+        token = match.group()
+        if len(token) < 3:
+            continue
+        if not any(char.isdigit() for char in token):
+            continue
+        if not any(char.isalpha() for char in token):
+            continue
+        # 数值加单位词形排除：数字开头且尾部是单位别名
+        numeric_unit = re.fullmatch(r"\d+(?:\.\d+)?(.+)", token)
+        if numeric_unit and numeric_unit.group(1).replace(
+            " ", ""
+        ).lower() in _CLAIM_UNIT_BASE:
+            continue
+        tokens.append((match.start(), match.end(), token))
+    return tokens
+
+
+def _claim_numbers(
+    # 待抽取文本，型号串在内部等长遮蔽
+    text: str,
+) -> list[dict]:
+    """抽取数值声明：数值、单位与位置。
+
+    入参：text 文本。返回值：声明字典列表，每项含
+    raw 原文、start 起始位置、value 数值、unit 单位
+    别名小写（无单位为 None）。引用编号与第N页定位
+    先等长遮蔽不算声明，型号内数字不冒充数值。
+    """
+    # 引用编号与页码定位等长遮蔽，位置保持不变
+    masked = re.sub(
+        r"\[\d+\]|第\s*\d+\s*页",
+        lambda item: " " * len(item.group()),
+        text or "",
+    )
+    # 型号串等长遮蔽，型号内数字不单独成声明
+    for start, end, _token in _claim_model_tokens(masked):
+        masked = masked[:start] + " " * (end - start) + masked[end:]
+    # 数值声明收集，按出现顺序
+    claims: list[dict] = []
+    for match in re.finditer(
+        r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+        r"\s*(" + _CLAIM_UNIT_PATTERN + r")?",
+        masked,
+    ):
+        # 单位别名归一小写去空格，无单位为 None；
+        # 单字母 K/M/G 容量缩写小写后不在归一表内，
+        # 保留原样大写判等，避免与米/克混量纲
+        unit_raw = (match.group(2) or "").replace(" ", "")
+        unit = unit_raw if unit_raw in ("K", "M", "G") else (
+            unit_raw.lower() or None
+        )
+        claims.append({
+            "raw": match.group().replace(" ", ""),
+            "start": match.start(),
+            "value": float(match.group(1).replace(",", "")),
+            "unit": unit,
+        })
+    return claims
+
+
+def _claim_value_equal(
+    # 回答数值声明字典，含 value 与 unit
+    claim: dict,
+    # 证据表格事实字典，含 value 与 unit
+    fact: dict,
+) -> bool:
+    """判回答数值与表格事实数值是否同量纲等值。
+
+    入参：claim 回答声明、fact 表格事实。返回值：等值
+    为 True。两边都有单位时须同量纲且换算到基准单位
+    相等（90mm 认 9cm、不认 90cm）；一边无单位时只比
+    裸数值（表头标单位、单元格裸数值的常见形态，
+    单位已由展开事实带回，此处宽松不放行量级错误，
+    量级由带单位一侧与检索层校验共同把关）。
+    """
+    # 两边单位归一表项，单字母容量缩写单独映射
+    def _entry(unit: str | None) -> tuple[str, float] | None:
+        """查单位归一表。入参 unit 别名，出参表项或 None。"""
+        if not unit:
+            return None
+        if unit in ("K", "M", "G"):
+            # 容量单字母缩写倍率
+            factor = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}
+            return ("capacity", factor[unit])
+        return _CLAIM_UNIT_BASE.get(unit.lower())
+
+    # 回答与事实的单位表项
+    claim_entry = _entry(claim.get("unit"))
+    fact_entry = _entry(fact.get("unit"))
+    if claim_entry and fact_entry:
+        if claim_entry[0] != fact_entry[0]:
+            return False
+        # 换算到基准单位后比对，相对容差吸收浮点误差
+        left = claim["value"] * claim_entry[1]
+        right = fact["value"] * fact_entry[1]
+        return abs(left - right) <= 1e-6 * max(
+            1.0, abs(left), abs(right)
+        )
+    # 一边无单位：裸数值相等才算等值
+    return abs(claim["value"] - fact["value"]) <= 1e-9 * max(
+        1.0, abs(claim["value"])
+    )
+
+
+def _parse_evidence_tables(
+    # 证据片段原文，可能含 Markdown/HTML/纯文本表格
+    fragment: str,
+) -> list[dict]:
+    """解析证据片段中的表格结构，领域无关。
+
+    入参：fragment 证据片段。返回值：表格字典列表，
+    每项含 caption 表题行（表格上方最近非空行拼接，
+    型号常只写在表题）、header 表头格列表、rows 数据
+    行格列表。认三种表形：Markdown 竖线表（分隔行
+    可有可无，解析产物常缺分隔行）、HTML 表、制表符
+    或多空格分列的纯文本表。列数不一致的行丢弃，
+    结构不确定不硬凑，宁可不展开不可串行。
+    """
+    # 表格收集
+    tables: list[dict] = []
+    # HTML 表：逐行逐格取文本，表题取表前最近文本行
+    if "<tr" in (fragment or "").lower():
+        for table_match in re.finditer(
+            r"<table\b[^>]*>(.*?)</table>", fragment, re.I | re.S
+        ):
+            # 表内全部行：每行单元格文本列表
+            html_rows: list[list[str]] = []
+            for row_match in re.finditer(
+                r"<tr\b[^>]*>(.*?)</tr>",
+                table_match.group(1), re.I | re.S,
+            ):
+                # 当前行单元格：去标签后压空白
+                cells = [
+                    re.sub(r"\s+", " ", re.sub(
+                        r"<[^>]+>", " ", cell.group(1)
+                    )).strip()
+                    for cell in re.finditer(
+                        r"<t[dh]\b[^>]*>(.*?)</t[dh]>",
+                        row_match.group(1), re.I | re.S,
+                    )
+                ]
+                if cells:
+                    html_rows.append(cells)
+            if len(html_rows) >= 2:
+                # 表题：表前文本去标签后取最后两行非空行
+                before = re.sub(
+                    r"<[^>]+>", "\n", fragment[:table_match.start()]
+                )
+                caption_lines = [
+                    line.strip() for line in before.splitlines()
+                    if line.strip()
+                ][-2:]
+                tables.append({
+                    "caption": " ".join(caption_lines),
+                    "header": html_rows[0],
+                    "rows": [
+                        row for row in html_rows[1:]
+                        if len(row) == len(html_rows[0])
+                    ],
+                })
+        return tables
+    # 文本行表：逐行判分列形态，连续同列数行成表
+    lines = (fragment or "").splitlines()
+
+    def _split_row(
+        # 待分列行原文
+        line: str,
+    ) -> list[str] | None:
+        """一行分列：竖线/制表符/多空格三形。入参行，出参格表或 None。"""
+        if "|" in line:
+            # 竖线表：去首尾空串后逐格去空白
+            cells = [cell.strip() for cell in line.strip().split("|")]
+            if cells and not cells[0]:
+                cells = cells[1:]
+            if cells and not cells[-1]:
+                cells = cells[:-1]
+            return cells if len(cells) >= 2 else None
+        if "\t" in line or re.search(r"\S {2,}\S", line):
+            # 纯文本表：制表符或两个以上空格分列
+            cells = [
+                cell.strip()
+                for cell in re.split(r"\t+| {2,}", line.strip())
+                if cell.strip()
+            ]
+            return cells if len(cells) >= 2 else None
+        return None
+
+    def _is_separator_row(
+        # 待判格列表
+        cells: list[str],
+    ) -> bool:
+        """判 Markdown 分隔行。入参格表，出参布尔。"""
+        return bool(cells) and all(
+            re.fullmatch(r":?-{1,}:?", cell) for cell in cells
+        )
+
+    # 行序号游标，逐段扫描连续表格行
+    index = 0
+    while index < len(lines):
+        # 当前行分列结果
+        cells = _split_row(lines[index])
+        if cells is None or _is_separator_row(cells):
+            index += 1
+            continue
+        # 表格块：自当前行向下连续同列数行
+        block: list[list[str]] = [cells]
+        cursor = index + 1
+        while cursor < len(lines):
+            # 下一行分列结果
+            next_cells = _split_row(lines[cursor])
+            if next_cells is None:
+                break
+            if _is_separator_row(next_cells):
+                # 分隔行跳过不入数据，表头仍为块首行
+                cursor += 1
+                continue
+            if len(next_cells) != len(cells):
+                break
+            block.append(next_cells)
+            cursor += 1
+        if len(block) >= 2:
+            # 表题：表上方最近两行非空非表行，型号常
+            # 只写在表题或章节标题里，数值行本身没有
+            caption_lines: list[str] = []
+            back = index - 1
+            while back >= 0 and len(caption_lines) < 2:
+                # 上方行原文去空白
+                above = lines[back].strip()
+                if above and _split_row(lines[back]) is None:
+                    caption_lines.append(above)
+                elif above:
+                    break
+                back -= 1
+            tables.append({
+                "caption": " ".join(reversed(caption_lines)),
+                "header": block[0],
+                "rows": block[1:],
+            })
+            index = cursor
+        else:
+            index += 1
+    return tables
+
+
+def _table_cell_facts(
+    # 单张表格字典，含 caption/header/rows
+    table: dict,
+) -> list[dict]:
+    """把表格展开成逐格事实：型号、指标、数值、单位。
+
+    入参：table 表格字典。返回值：事实字典列表，每项
+    含 models 归属型号压紧集合、model_text 型号原文
+    拼接、indicator 指标文本（行标签加表头格去型号
+    部分）、value 数值、unit 单位别名、raw 数值原文。
+    归属只认确证位置：行首格唯一型号、表头同列唯一
+    型号、表题唯一型号；多型号同格/同表题不归属，
+    防把数值串到别型号。单位只认表头同列格或行标签
+    格中括号内/独立单位词，两处量纲冲突不继承。
+    """
+    # 表题型号：恰好一个才作全表归属
+    caption_models = {
+        _compact_claim_entity(token)
+        for _s, _e, token in _claim_model_tokens(table["caption"])
+    }
+    # 表题型号原文表，唯一时才用
+    caption_model_text = ""
+    if len(caption_models) == 1:
+        caption_model_text = _claim_model_tokens(
+            table["caption"]
+        )[0][2]
+    # 事实收集
+    facts: list[dict] = []
+    for row in table["rows"]:
+        # 行首格型号：恰好一个才作行归属
+        first_models = {
+            _compact_claim_entity(token)
+            for _s, _e, token in _claim_model_tokens(row[0])
+        } if row else set()
+        for column, cell in enumerate(row):
+            # 表头同列格原文，列越界时为空
+            header_cell = (
+                table["header"][column]
+                if column < len(table["header"]) else ""
+            )
+            # 表头同列型号：恰好一个才作列归属
+            header_models = {
+                _compact_claim_entity(token)
+                for _s, _e, token in _claim_model_tokens(header_cell)
+            }
+            # 本格归属型号集合：行/列/表题三路确证合并
+            models: set[str] = set()
+            # 型号原文收集，供展开证据文本共现
+            model_texts: list[str] = []
+            if len(first_models) == 1 and column > 0:
+                models |= first_models
+                model_texts.append(
+                    _claim_model_tokens(row[0])[0][2]
+                )
+            if len(header_models) == 1:
+                models |= header_models
+                model_texts.append(
+                    _claim_model_tokens(header_cell)[0][2]
+                )
+            if len(caption_models) == 1:
+                models |= caption_models
+                model_texts.append(caption_model_text)
+            # 指标文本：行标签与表头格去掉型号串后拼接，
+            # 回答句谈同一指标时靠它命中，不靠主题词表
+            indicator_parts: list[str] = []
+            for part in (row[0] if row else "", header_cell):
+                # 去型号串后的指标片段
+                cleaned_part = part
+                for start, end, _t in reversed(
+                    _claim_model_tokens(part)
+                ):
+                    cleaned_part = (
+                        cleaned_part[:start] + " "
+                        + cleaned_part[end:]
+                    )
+                if cleaned_part.strip():
+                    indicator_parts.append(cleaned_part.strip())
+            # 继承单位候选：表头格与行标签格括号内优先
+            unit_candidates: list[str] = []
+            for source in (header_cell, row[0] if row else ""):
+                # 括号内单位最确证，如宽度(mm)
+                bracketed = re.findall(
+                    r"[（(]\s*(" + _CLAIM_UNIT_PATTERN + r")\s*[）)]",
+                    source,
+                )
+                found = bracketed or re.findall(
+                    r"(?<![A-Za-z0-9])(" + _CLAIM_UNIT_PATTERN
+                    + r")(?![A-Za-z])",
+                    source,
+                )
+                unit_candidates.extend(
+                    item.replace(" ", "") for item in found
+                )
+            # 量纲冲突不继承，宁可裸数值走重答不猜单位
+            dimensions = {
+                entry[0] for entry in (
+                    _CLAIM_UNIT_BASE.get(item.lower())
+                    for item in unit_candidates
+                ) if entry
+            }
+            # 继承单位原文，确证唯一量纲时才取
+            inherited_unit = (
+                unit_candidates[0]
+                if unit_candidates and len(dimensions) == 1
+                else None
+            )
+            # 本格数值声明：逐个成事实，型号格本身跳过
+            for claim in _claim_numbers(cell):
+                facts.append({
+                    "models": models,
+                    "model_text": " ".join(
+                        dict.fromkeys(model_texts)
+                    ),
+                    "indicator": " ".join(indicator_parts),
+                    "value": claim["value"],
+                    # 继承单位保留原文大小写，W 与 w 量纲
+                    # 判定在比对时归一，展开文本不改写
+                    "unit": claim["unit"] or inherited_unit,
+                    "raw": claim["raw"],
+                })
+    return facts
+
+
+
+def _stitched_table_sources(
+    # 同资料证据片段列表
+    group: list[str],
+) -> list[str]:
+    """拼合同资料被拆散的表格行，供整表解析。
+
+    入参：group 同资料片段。返回值：拼接文本列表。
+    表头与数值行常被解析拆成不同元素、中间夹标题
+    页码行，逐片段解析看不到整表；把同资料全部竖线
+    行按序拼接、表前非表行作表题，拼回整表再解析。
+    列数不同的行在解析时自然断块，不跨表硬凑。
+    """
+    # 表题候选行：首个竖线行之前的非空行
+    caption_lines: list[str] = []
+    # 全部竖线行，按片段顺序
+    pipe_lines: list[str] = []
+    for text in group:
+        for line in (text or "").splitlines():
+            if "|" in line:
+                pipe_lines.append(line)
+            elif not pipe_lines and line.strip():
+                caption_lines.append(line.strip())
+    if len(pipe_lines) < 2:
+        return []
+    # 拼接文本：表题行在前、竖线行连续成表
+    return ["\n".join(caption_lines[-2:] + pipe_lines)]
+
+
+def _expand_table_evidence_texts(
+    # 证据原文列表，与模型实际看到的出处同口径
+    evidence_texts: list[str],
+) -> list[str]:
+    """展开表格证据：表题型号与表头单位带回数值行。
+
+    入参：evidence_texts 证据列表。返回值：原证据加
+    展开片段的列表。测评实测（tech 多题）：型号只在
+    表题、单位只在表头、数值在数据行时，逐片段校验
+    看不到三者共现，合法数字整行被剥只剩骨架。故按
+    表格结构逐格生成事实片段「型号 指标 数值单位」，
+    使校验在同一片段内看到确证共现；同资料相邻片段
+    先合并再解析，表头与数值行被解析拆成不同元素时
+    也能拼回整表。展开只用证据原文已有的型号/指标/
+    数值/单位，不引入任何新数字，不放行编造；归属
+    不确证的格只带指标与数值，不带型号。
+    """
+    # 展开结果：原证据原样保留在前
+    expanded: list[str] = list(evidence_texts or [])
+    # 同资料分组：证据文本以标题加第N页开头，按标题
+    # 前缀分组，相邻片段合并解析整表，跨资料不合并
+    groups: dict[str, list[str]] = {}
+    for text in evidence_texts or []:
+        # 资料标题键：页码标记前部分
+        doc_key = re.split(r"第[^页]{0,6}页", text, maxsplit=1)[0]
+        groups.setdefault(doc_key, []).append(text)
+    # 待解析文本：各片段本身加同资料合并文本
+    parse_sources: list[str] = list(evidence_texts or [])
+    for group in groups.values():
+        if len(group) > 1:
+            parse_sources.append("\n".join(group))
+            parse_sources.extend(_stitched_table_sources(group))
+            parse_sources.extend(_stitched_table_sources(group))
+    # 已生成事实片段集合，防重复展开撑大校验池
+    seen_facts: set[str] = set()
+    for source in parse_sources:
+        for table in _parse_evidence_tables(source):
+            for fact in _table_cell_facts(table):
+                # 数值原文补继承单位：裸数值带回表头单位
+                value_text = fact["raw"]
+                if fact["unit"] and not re.search(
+                    r"[A-Za-z%Ω]|字节|毫米|厘米|千克|公斤|瓦|伏|安|米|克|吨|秒|赫兹|欧姆",
+                    value_text,
+                ):
+                    value_text = value_text + fact["unit"]
+                # 事实片段：型号、指标、数值同片段共现
+                fact_text = " ".join(
+                    part for part in (
+                        fact["model_text"], fact["indicator"],
+                        value_text,
+                    ) if part
+                ).strip()
+                if fact_text and fact_text not in seen_facts:
+                    seen_facts.add(fact_text)
+                    expanded.append(fact_text)
+    return expanded
+
+
+def _misattributed_numeric_claims(
+    # 模型回答正文
+    content: str,
+    # 证据原文列表，未展开的原始出处文本
+    evidence_texts: list[str],
+    # 用户问题原文，问题点名型号作隐含归属
+    question_text: str = "",
+) -> list[str]:
+    """拦截用错行/错片段数值的回答，领域无关。
+
+    入参：content 回答、evidence_texts 证据、question_text
+    问题。返回值：错配声明列表（型号+数值），空表示
+    未发现确证错配。检索层校验只判数值在证据池中
+    是否出现，模型把同表另一型号行、或同型号另一
+    指标行的数值安到本型号本指标上时，数值本身真实
+    却归属错误，旧校验放行（测评 tech02/11）。此处
+    只在表格给出确证映射时拦截：回答句型号与指标
+    命中表格事实、所写数值不在该型号该指标的事实
+    值集合内、且该数值确出现在别的型号或别的指标
+    事实中，才判错配；表格无确证映射时不拦，交检
+    索层校验与重答兜底，不猜主题不硬编码型号。
+    """
+    # 全部表格事实：各片段加同资料合并文本解析
+    groups: dict[str, list[str]] = {}
+    for text in evidence_texts or []:
+        doc_key = re.split(r"第[^页]{0,6}页", text, maxsplit=1)[0]
+        groups.setdefault(doc_key, []).append(text)
+    parse_sources = list(evidence_texts or [])
+    for group in groups.values():
+        if len(group) > 1:
+            parse_sources.append("\n".join(group))
+            parse_sources.extend(_stitched_table_sources(group))
+            parse_sources.extend(_stitched_table_sources(group))
+    # 事实收集并去重：型号集合、指标、数值、单位同键
+    facts: list[dict] = []
+    seen_fact_keys: set[tuple] = set()
+    for source in parse_sources:
+        for table in _parse_evidence_tables(source):
+            for fact in _table_cell_facts(table):
+                # 事实去重键
+                fact_key = (
+                    tuple(sorted(fact["models"])),
+                    fact["indicator"], fact["value"],
+                    fact["unit"],
+                )
+                if fact_key not in seen_fact_keys:
+                    seen_fact_keys.add(fact_key)
+                    facts.append(fact)
+    if not facts:
+        return []
+    # 问题点名型号：恰好一个时作无型号句的隐含归属
+    question_models = {
+        _compact_claim_entity(token)
+        for _s, _e, token in _claim_model_tokens(question_text)
+    }
+    # 错配声明收集，保序去重
+    invalid: list[str] = []
+    for sentence in re.split(r"[。；;\n]", content or ""):
+        # 本句型号位置表与数值声明表
+        model_spans = _claim_model_tokens(sentence)
+        claims = _claim_numbers(sentence)
+        if not claims:
+            continue
+        for claim in claims:
+            # 配对型号：最近前置型号优先，无则最近后置，
+            # 再无则问题唯一点名型号作隐含归属
+            preceding = [
+                item for item in model_spans
+                if item[0] < claim["start"]
+            ]
+            if preceding:
+                # 配对型号原文与压紧形态
+                paired_text = preceding[-1][2]
+                paired_model = _compact_claim_entity(paired_text)
+            elif model_spans:
+                paired_text = model_spans[0][2]
+                paired_model = _compact_claim_entity(paired_text)
+            elif len(question_models) == 1:
+                paired_model = next(iter(question_models))
+                paired_text = paired_model
+            else:
+                continue
+            # 数值所在分句：逗号分句内谈的指标才与本
+            # 数值配对，多指标同句（宽度90mm，功率30W）
+            # 按整句算命中会把功率数值误判错行；分句无
+            # 指标词时回落整句（指标在前一分句的写法）
+            seg_start = max(
+                sentence.rfind(mark, 0, claim["start"])
+                for mark in "，、；;"
+            ) + 1
+            seg_ends = [
+                pos for pos in (
+                    sentence.find(mark, claim["start"])
+                    for mark in "，、；;"
+                ) if pos >= 0
+            ]
+            # 分句文本，含数值与其指标表述
+            segment = sentence[
+                seg_start:min(seg_ends) if seg_ends else len(sentence)
+            ]
+            # 指标命中分：指标关键词（中文二元组或英文
+            # 词，至少两字）在回答句中命中的个数；句中
+            # 同时谈行标签与列指标时命中分更高，只认最
+            # 贴合一层事实，防同表另一行同列数值借泛词
+            # 混入本指标值集合（外形宽度误认包装宽度）
+            def _indicator_score(
+                # 表格事实字典
+                fact: dict,
+                # 命中比对文本，默认数值所在分句
+                scope_text: str = segment,
+            ) -> int:
+                """算事实指标与回答句的关键词命中数。入参事实，出参分。"""
+                # 指标关键词集合
+                keywords: set[str] = set()
+                for run in re.findall(
+                    r"[\u4e00-\u9fff]+", fact["indicator"]
+                ):
+                    for pos in range(len(run) - 1):
+                        keywords.add(run[pos:pos + 2])
+                for word in re.findall(
+                    r"[A-Za-z]{2,}", fact["indicator"]
+                ):
+                    if word.lower() not in _CLAIM_UNIT_BASE:
+                        keywords.add(word.lower())
+                # 比对文本中命中的指标词个数
+                lowered = scope_text.lower()
+                return sum(
+                    1 for word in keywords if word in lowered
+                )
+
+            # 本型号事实的最高指标命中分，无命中不确证；
+            # 分句无指标命中时回落整句再算一遍
+            own_scored = [
+                (fact, _indicator_score(fact)) for fact in facts
+                if paired_model in fact["models"]
+            ]
+            if own_scored and max(
+                score for _fact, score in own_scored
+            ) == 0:
+                own_scored = [
+                    (fact, _indicator_score(fact, sentence))
+                    for fact in facts
+                    if paired_model in fact["models"]
+                ]
+                # 回落整句后借用判定同口径：分句改为整句
+                segment = sentence
+            # 最高命中分，零分表示句中未谈表格指标
+            best_score = max(
+                (score for _fact, score in own_scored), default=0
+            )
+            if best_score == 0:
+                continue
+            # 本型号本指标确证事实：只取最高命中分一层
+            own_facts = [
+                fact for fact, score in own_scored
+                if score == best_score
+            ]
+            # 所写数值命中本型号本指标事实即正确放行
+            if any(
+                _claim_value_equal(claim, fact)
+                for fact in own_facts
+            ):
+                continue
+            # 数值确出现在别处事实才判用错行/错片段：
+            # 别型号同等贴合指标，或本型号较低命中层
+            # （别行/别指标）；凭空编造交检索层校验
+            borrowed = any(
+                _claim_value_equal(claim, fact)
+                for fact in facts
+                if fact not in own_facts
+                and (
+                    (
+                        fact["models"]
+                        and paired_model not in fact["models"]
+                        and _indicator_score(fact, segment) >= best_score
+                    )
+                    or (
+                        paired_model in fact["models"]
+                        and _indicator_score(fact, segment) < best_score
+                    )
+                )
+            )
+            if borrowed:
+                # 错配声明标签：型号加数值原文
+                label = paired_text + "+" + claim["raw"]
+                if label not in invalid:
+                    invalid.append(label)
+    return invalid
+
+
+def _is_skeleton_answer(
+    # 待判回答或挽救后正文
+    text: str,
+    # 原回答正文，判数字被剥比例时用，可为空
+    original: str = "",
+) -> bool:
+    """判正文是否只剩骨架、几乎无结论。
+
+    入参：text 待判正文、original 原回答。返回值：
+    骨架为 True。骨架形态：空正文；全是标题行或标签
+    加冒号行；实质字符过少且无数值；原回答有多个
+    数值而挽救后一个不剩；实质内容不足原回答两成。
+    骨架回答直接交付比明示不知道更误导，调用方应
+    带证据重生成而非交付。短而有数值结论的回答
+    （如「25KB（AB12）」）不是骨架。
+    """
+    # 去省略说明与引用编号后的正文
+    cleaned = re.sub(
+        r"（部分内容因企业资料中无足够依据已省略。）", "",
+        text or "",
+    )
+    cleaned = re.sub(r"\[\d+\]", "", cleaned).strip()
+    if not cleaned:
+        return True
+    # 实质行：非标题、非标签冒号结尾的行
+    substantive_lines: list[str] = []
+    for line in cleaned.splitlines():
+        # 当前行去列表符号与空白
+        stripped = line.strip().strip("#-*• ").strip()
+        if not stripped:
+            continue
+        if line.strip().startswith("#"):
+            continue
+        if stripped.endswith((":", "：")):
+            continue
+        substantive_lines.append(stripped)
+    if not substantive_lines:
+        return True
+    # 实质字符数与数值个数
+    substantive_chars = sum(len(line) for line in substantive_lines)
+    number_count = len(_claim_numbers(cleaned))
+    # 原回答数值个数，判整行数字被剥
+    original_numbers = len(_claim_numbers(original)) if original else 0
+    if original_numbers >= 2 and number_count == 0:
+        return True
+    if number_count == 0 and substantive_chars < 15:
+        return True
+    # 原回答较长而实质内容不足两成：挽救只剩零星残句
+    original_chars = len(re.sub(r"\s", "", original or ""))
+    if original_chars >= 80 and substantive_chars < original_chars * 0.2:
+        return True
+    return False
+
+
+
+
+
+def _knowledge_claim_invalids(
+    # 模型回答正文
+    content: str,
+    # 展开后证据列表，含表格逐格事实片段
+    expanded_evidence: list[str],
+    # 原始证据列表，错配判定按原表格结构解析
+    evidence_texts: list[str],
+    # 用户问题原文
+    question_text: str,
+) -> list[str]:
+    """合并数值校验：无依据声明加错行错型号错配。
+
+    入参：content 回答、expanded_evidence 展开证据、
+    evidence_texts 原始证据、question_text 问题。
+    返回值：无依据或错配声明列表，空表示全部有据且
+    归属正确。检索层校验判数值是否在证据中出现，
+    本层错配判定补判数值是否属于句中型号与指标，
+    两者任一命中即走重答/挽救，不直接交付。
+    """
+    # 检索层无依据声明，用展开证据使表题型号与表头
+    # 单位已带回数值行，合法表格数值不被整行剥离
+    invalid = validate_answer_claims(
+        content, expanded_evidence, question_text
+    )
+    # 错行/错片段数值错配声明，保序合并去重
+    for label in _misattributed_numeric_claims(
+        content, evidence_texts, question_text
+    ):
+        if label not in invalid:
+            invalid.append(label)
+    return invalid
+
+
 def _now() -> datetime:
     """取当前 UTC 时间并去掉时区信息落库。
 
@@ -4101,24 +4938,51 @@ async def _run_generation(
                 final_content, len(context.get("knowledgeHits") or [])
             )
             # 证据原文列表：标题、页码、章节与正文，和模型
-            # 实际看到的出处口径一致，校验与挽救共用一份
+            # 实际看到的出处口径一致，校验与挽救共用一份；
+            # 各段换行分隔，旧口径无分隔拼接会把表题与
+            # 表格首行粘成一行，表格结构解析与型号共现
+            # 判定随之失效，合法数字整行被剥只剩骨架
             evidence_texts = [
-                (hit.get("title") or "")
-                + f"第{hit.get('page') or '-'}页"
-                + (hit.get("sectionPath") or "")
-                + (hit.get("content") or hit.get("summary") or "")
+                "\n".join(
+                    part for part in (
+                        hit.get("title") or "",
+                        f"第{hit.get('page') or '-'}页",
+                        hit.get("sectionPath") or "",
+                        hit.get("content")
+                        or hit.get("summary") or "",
+                    ) if part
+                )
                 for hit in context.get("knowledgeHits") or []
             ]
+            # 展开证据：表题型号、表头单位带回数值行，
+            # 同资料拆散的表头与数值行拼回整表；校验、
+            # 补型号与挽救共用展开口径，原始证据留作
+            # 错行错型号错配判定按原表格结构解析
+            expanded_evidence = _expand_table_evidence_texts(
+                evidence_texts
+            )
             # 数值未写型号先确定性补限定：证据表格中数值
             # 所属型号补回句中（如 25KB 补 1212C），不靠
             # 重答；补完仍过下方校验，串型号会被拦下
             final_content = qualify_numeric_claims(
-                final_content, evidence_texts, context["content"],
+                final_content, expanded_evidence,
+                context["content"],
             )
-            # 防编造校验：数字与型号须在证据原文或问题中出现
-            invalid_claims = validate_answer_claims(
-                final_content, evidence_texts, context["content"],
+            # 防编造校验：数字与型号须在证据中出现且归属
+            # 正确，用错行/错片段数值同样拦截走重答
+            invalid_claims = _knowledge_claim_invalids(
+                final_content, expanded_evidence,
+                evidence_texts, context["content"],
             )
+            # 骨架回答不直接交付：只有标题/标签行、无
+            # 数值结论时校验虽无声明可拦，交付仍误导；
+            # 证据确有数值而回答骨架化，触发带证据重答
+            if not invalid_claims and _is_skeleton_answer(
+                final_content
+            ) and any(
+                _claim_numbers(text) for text in evidence_texts
+            ):
+                invalid_claims = ["骨架回答无数值结论"]
             if invalid_claims:
                 # 记无依据声明本身便于排查误拦：声明只是
                 # 回答中的数字/型号串，不记回答正文与资料
@@ -4141,7 +5005,11 @@ async def _run_generation(
                                 + "。请重新回答：只能使用证据原文中出现的"
                                 "数字与型号；证据中相关型号、版本、"
                                 "类别逐行列全，不得只取一行代表全部；"
-                                "每个数值须写明对应型号；"
+                                "每个数值须写明对应型号，数值必须"
+                                "取自该型号同行或同列的表格行，"
+                                "不得用其他型号行、其他指标行或"
+                                "其他片段的数值；单位只写在表头"
+                                "时回答中也要写出单位；"
                                 "每一句每一行末尾标注引用编号如[1]；"
                                 "只回答证据能支撑的部分，证据没有"
                                 "写明的直接说明"
@@ -4163,13 +5031,19 @@ async def _run_generation(
                     )
                     # 重答同样补型号限定后再校验，口径一致
                     retry_text = qualify_numeric_claims(
-                        retry_text, evidence_texts, context["content"],
+                        retry_text, expanded_evidence,
+                        context["content"],
                     )
-                    # 重答仍含无依据声明则不用重答正文，
-                    # 同样记声明本身便于排查误拦
-                    retry_invalid = validate_answer_claims(
-                        retry_text, evidence_texts, context["content"],
+                    # 重答仍含无依据或错配声明、或仍是骨架
+                    # 则不用重答正文，同样记声明便于排查
+                    retry_invalid = _knowledge_claim_invalids(
+                        retry_text, expanded_evidence,
+                        evidence_texts, context["content"],
                     )
+                    if not retry_invalid and _is_skeleton_answer(
+                        retry_text
+                    ):
+                        retry_invalid = ["骨架回答无数值结论"]
                     if retry_invalid:
                         logger.warning(
                             "knowledge answer retry claims "
@@ -4188,16 +5062,124 @@ async def _run_generation(
                     # 的问题答成不知道；挽救成功明示省略，
                     # 出处只挂保留部分
                     salvaged = salvage_grounded_answer(
-                        final_content, evidence_texts,
+                        final_content, expanded_evidence,
                         context["content"],
                     )
-                    if salvaged:
+                    # 挽救后只剩骨架不交付：数字全被剥离、
+                    # 正文几乎为空时走下方带证据重生成，
+                    # 不把型号标签加省略说明当结论交付
+                    if salvaged and not _is_skeleton_answer(
+                        salvaged, final_content
+                    ):
                         final_content = (
                             salvaged
                             + "（部分内容因企业资料中无足够依据"
                             "已省略。）"
                         )
                         invalid_claims = []
+                if invalid_claims:
+                    # 挽救骨架化或无可挽救句：带证据再重生成
+                    # 一次，要求逐行照抄证据表格数值，仍
+                    # 不合格才明示不知道，不交付骨架正文
+                    try:
+                        regen_text, regen_usage = \
+                            await collect_model_text(
+                                model, validated_url, api_key,
+                                model_messages + [
+                                    {
+                                        "role": "assistant",
+                                        "content": final_content,
+                                    },
+                                    {"role": "user", "content": (
+                                        "上一回答经校验后只剩标题或"
+                                        "标签、数值结论缺失，或数值"
+                                        "归属有误。请只依据企业资料"
+                                        "证据重新回答：逐行写明型号、"
+                                        "指标、数值与单位，数值照抄"
+                                        "该型号同行或同列表格行，单位"
+                                        "在表头时也要写出；每一行末尾"
+                                        "标注引用编号如[1]；证据没有"
+                                        "的指标直接说明未找到依据，"
+                                        "不要推测，不要只写标题或"
+                                        "标签行。"
+                                    )},
+                                ],
+                            )
+                        # 重生成用量并入本次用量估算口径
+                        if regen_usage:
+                            usage = {
+                                "prompt_tokens": int(
+                                    (usage or {}).get(
+                                        "prompt_tokens"
+                                    ) or 0
+                                ) + int(
+                                    regen_usage.get(
+                                        "prompt_tokens"
+                                    ) or 0
+                                ),
+                                "completion_tokens": int(
+                                    (usage or {}).get(
+                                        "completion_tokens"
+                                    ) or 0
+                                ) + int(
+                                    regen_usage.get(
+                                        "completion_tokens"
+                                    ) or 0
+                                ),
+                            }
+                        regen_text, _regen_citation_invalid = \
+                            validate_citations(
+                                regen_text,
+                                len(
+                                    context.get("knowledgeHits")
+                                    or []
+                                ),
+                            )
+                        # 重生成同样补型号限定后合并校验
+                        regen_text = qualify_numeric_claims(
+                            regen_text, expanded_evidence,
+                            context["content"],
+                        )
+                        # 重生成无依据/错配声明与骨架判定
+                        regen_invalid = _knowledge_claim_invalids(
+                            regen_text, expanded_evidence,
+                            evidence_texts, context["content"],
+                        )
+                        if not regen_invalid and \
+                                not _is_skeleton_answer(regen_text):
+                            final_content = regen_text
+                            invalid_claims = []
+                        else:
+                            # 重生成仍不合格：逐句挽救其有
+                            # 依据部分，非骨架才交付并明示
+                            regen_salvaged = \
+                                salvage_grounded_answer(
+                                    regen_text, expanded_evidence,
+                                    context["content"],
+                                )
+                            if regen_salvaged and \
+                                    not _is_skeleton_answer(
+                                        regen_salvaged, regen_text
+                                    ):
+                                final_content = (
+                                    regen_salvaged
+                                    + "（部分内容因企业资料中"
+                                    "无足够依据已省略。）"
+                                )
+                                invalid_claims = []
+                            else:
+                                logger.warning(
+                                    "knowledge answer regen "
+                                    "claims unsupported "
+                                    "count=%s claims=%s",
+                                    len(regen_invalid),
+                                    regen_invalid,
+                                )
+                    except Exception:
+                        # 重生成失败不放行骨架，走下方明示
+                        logger.warning(
+                            "knowledge answer regen failed"
+                        )
                 if invalid_claims:
                     # 挽救后仍无依据：确定性明示不知道，不给结论，
                     # 出处不落库，避免无依据回答挂企业资料出处

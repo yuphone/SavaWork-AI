@@ -847,15 +847,23 @@ class RetrievalPureTest(unittest.TestCase):
         ]
         scores = literal_match_scores(question, probe)
         self.assertEqual(scores["full"], 1.0)
-        self.assertEqual(scores["series"], 0.5)
+        # 系列段部分命中 0.5 加主题词宽度覆盖补分
+        # (1-0.5)*0.3*1.0，合计 0.65，仍低于完整确证
+        self.assertAlmostEqual(scores["series"], 0.65)
         self.assertEqual(scores["none"], 0.0)
-        # 无实体问题全零，不冒充语义相关性
+        # 纯虚词问题无字面信号全零，不冒充语义相关性；
+        # 中文主题问题靠专名/主题词元命中（测评修复口
+        # 径：旧实现不抽中文词、人名主题问题恒零分误拒）
         self.assertTrue(all(
             value == 0.0
             for value in literal_match_scores(
-                "报销流程是什么？", probe
+                "这是什么？", probe
             ).values()
         ))
+        self.assertGreater(
+            literal_match_scores("报销流程是什么？", probe)["none"],
+            0.5,
+        )
         # 配额前排序：20 条模板资料融合分更高排在前，
         # 目标型号行在末尾；字面排序后目标行居首，
         # 配额截 8 条时目标行保留、模板资料补其余
@@ -913,6 +921,249 @@ class RetrievalPureTest(unittest.TestCase):
             [item["elementId"] for item in bonused].index("hit"),
             [item["elementId"] for item in bonused].index("miss"),
         )
+
+    def test_literal_chinese_name_not_cross_person(self):
+        """中文人名专名参与字面命中，串人片段明显低分。
+
+        测评 hr 类失败：实体抽取只认字母数字型号，人名
+        问题字面分为零，人名行被预过滤挡/精排弱分误拒，
+        同名尾字他人片段串答。修复后人名 n 元组加候选集
+        IDF 计分：本人片段满分、只沾尾字与岗位词的他人
+        片段低分；预过滤放行本人行，精排加成拉开差距。
+        人名只出现在测试夹具，代码不硬编码任何人名。
+        """
+        question = "王小明的岗位是什么？"
+        # 候选：本人、尾字相同他人、无关他人、别家资料
+        candidates = [
+            {"elementId": "right", "documentId": "hr",
+             "title": "人事档案.md",
+             "text": "王小明 岗位：工程师 入职日期 2020年",
+             "vectorScore": 0.10, "bm25Norm": 0.0, "score": 0.18},
+            {"elementId": "wrong1", "documentId": "hr",
+             "title": "人事档案.md",
+             "text": "李小明 岗位：产品经理 入职日期 2021年",
+             "vectorScore": 0.10, "bm25Norm": 0.0, "score": 0.18},
+            {"elementId": "wrong2", "documentId": "hr",
+             "title": "人事档案.md",
+             "text": "张伟 岗位：设计师 入职日期 2019年",
+             "vectorScore": 0.10, "bm25Norm": 0.0, "score": 0.18},
+            {"elementId": "other", "documentId": "fin",
+             "title": "财务办法.md", "text": "报销流程与审批权限",
+             "vectorScore": 0.10, "bm25Norm": 0.0, "score": 0.18},
+        ]
+        scores = literal_match_scores(question, candidates)
+        # 本人片段专名加岗位全覆盖满分，他人只沾尾字与
+        # 岗位词明显低分，无关资料零分
+        self.assertEqual(scores["right"], 1.0)
+        self.assertLess(scores["wrong1"], 0.45)
+        self.assertLess(scores["wrong2"], scores["wrong1"])
+        self.assertEqual(scores["other"], 0.0)
+        # 预过滤：向量双低也放行本人行送精排
+        kept_ids = [
+            item["elementId"]
+            for item in prefilter_candidates(
+                candidates, 0.45, question
+            )
+        ]
+        self.assertIn("right", kept_ids)
+        self.assertNotIn("other", kept_ids)
+        # 精排加成：同弱分下本人行加满反超他人行，
+        # 0.18 加 0.15 补到 0.33 过使用阈值量级
+        bonused = apply_literal_rerank_bonus(candidates, question)
+        self.assertEqual(bonused[0]["elementId"], "right")
+        self.assertAlmostEqual(bonused[0]["score"], 0.33)
+        wrong = next(
+            item for item in bonused
+            if item["elementId"] == "wrong1"
+        )
+        self.assertLess(wrong["score"], bonused[0]["score"] - 0.05)
+
+    def test_literal_template_title_numeric_not_cross_doc(self):
+        """模板同构资料靠标题主题与数值区间区分不串档。
+
+        测评 fin/admin 类失败：金额区间审批串到行政模板
+        文档、电子印章八步串到财务八步，正文结构与数值
+        相同、标题主题词权重不足。修复后标题重叠双重加
+        权、模板共有数值与套话经 IDF 降权，目标资料字
+        面分明显高于同构模板资料，配额排序目标居首。
+        主题词只出现在测试夹具，代码不硬编码主题词表。
+        """
+        # 金额区间：两份资料正文同构同区间，主题词与
+        # 标题区分财务/行政
+        fin_candidates = [
+            {"elementId": "admin", "documentId": "admin",
+             "title": "行政部_办公用品管理办法.md",
+             "text": "采购金额 5000元至10000元 由部门经理审批",
+             "score": 0.03},
+            {"elementId": "fin", "documentId": "fin",
+             "title": "财务部_费用报销管理办法.md",
+             "text": "报销金额 5000元至10000元 由部门经理审批",
+             "score": 0.001},
+            {"elementId": "hr", "documentId": "hr",
+             "title": "人事部_考勤管理办法.md",
+             "text": "请假 3天以内由部门经理审批",
+             "score": 0.02},
+        ]
+        fin_question = "报销金额5000元到10000元由谁审批？"
+        fin_scores = literal_match_scores(
+            fin_question, fin_candidates
+        )
+        self.assertGreater(fin_scores["fin"], 0.65)
+        self.assertLess(
+            fin_scores["admin"], fin_scores["fin"] - 0.3
+        )
+        # 配额前排序：融合名次靠后的目标资料凭字面分
+        # 档优先居首，不被同构模板挤出候选池
+        ranked = sort_candidates_for_quota(
+            fin_candidates, fin_question
+        )
+        self.assertEqual(ranked[0]["elementId"], "fin")
+        # 电子印章八步：三份资料正文同为申请八步，
+        # 标题主题词区分目标资料
+        seal_candidates = [
+            {"elementId": "fin8", "documentId": "fin",
+             "title": "财务部_费用报销管理办法.md",
+             "text": "申请共八步：第一步提交申请，第二步部门审核"},
+            {"elementId": "seal", "documentId": "admin",
+             "title": "行政部_电子印章管理办法.md",
+             "text": "申请共八步：第一步提交申请，第二步部门审核"},
+            {"elementId": "hr8", "documentId": "hr",
+             "title": "人事部_入职管理办法.md",
+             "text": "办理共八步：第一步提交材料，第二步部门审核"},
+        ]
+        seal_scores = literal_match_scores(
+            "电子印章申请需要哪八步？", seal_candidates
+        )
+        self.assertGreater(seal_scores["seal"], 0.45)
+        self.assertLess(
+            seal_scores["fin8"], seal_scores["seal"] - 0.3
+        )
+        self.assertLess(seal_scores["hr8"], seal_scores["fin8"])
+
+    def test_literal_numeric_equivalence_and_threshold(self):
+        """数值等价写法命中，套话小额字面分不放行预过滤。
+
+        测评 fin05 类失败：发票 30 天问题误拒，数值与
+        时限字面信号未参与加成。修复后阿拉伯/中文数字
+        与单位等价归一（30天=三十日、0.5万元=5000元），
+        主题词加数值确证高分；只沾通用词的片段字面分
+        低于预过滤门槛，向量双低时不凭套话放行。
+        """
+        # 发票时限：问题阿拉伯数字、证据中文数字
+        inv_candidates = [
+            {"elementId": "inv", "documentId": "fin",
+             "title": "财务部_发票管理办法.md",
+             "text": "发票开具后三十日内提交报销",
+             "vectorScore": 0.10, "bm25Norm": 0.0},
+            {"elementId": "inv15", "documentId": "fin2",
+             "title": "财务部_差旅管理办法.md",
+             "text": "差旅结束后十五日内提交报销",
+             "vectorScore": 0.10, "bm25Norm": 0.0},
+        ]
+        inv_question = "发票开具后30天内要做什么？"
+        inv_scores = literal_match_scores(
+            inv_question, inv_candidates
+        )
+        self.assertGreater(inv_scores["inv"], 0.55)
+        self.assertEqual(inv_scores["inv15"], 0.0)
+        kept_ids = [
+            item["elementId"]
+            for item in prefilter_candidates(
+                inv_candidates, 0.45, inv_question
+            )
+        ]
+        self.assertEqual(kept_ids, ["inv"])
+        # 金额等价：问题万元写法、证据元写法同分命中
+        amount_candidates = [
+            {"elementId": "fin", "documentId": "fin",
+             "title": "财务部_费用报销管理办法.md",
+             "text": "报销金额 5000元至10000元 由部门经理审批"},
+            {"elementId": "admin", "documentId": "admin",
+             "title": "行政部_办公用品管理办法.md",
+             "text": "采购金额 5000元至10000元 由部门经理审批"},
+        ]
+        wan_scores = literal_match_scores(
+            "报销金额0.5万元到1万元由谁审批？", amount_candidates
+        )
+        yuan_scores = literal_match_scores(
+            "报销金额5000元到10000元由谁审批？", amount_candidates
+        )
+        self.assertAlmostEqual(
+            wan_scores["fin"], yuan_scores["fin"]
+        )
+        # 套话沾边：长问题只沾一个通用词的片段字面分
+        # 低于预过滤门槛，向量双低不放行送精排
+        weak = [
+            {"elementId": "weak", "documentId": "other",
+             "title": "通用制度.md", "text": "本流程适用于全体员工",
+             "vectorScore": 0.10, "bm25Norm": 0.0},
+            {"elementId": "right", "documentId": "fin",
+             "title": "财务部_发票管理办法.md",
+             "text": "发票开具后三十日内提交报销",
+             "vectorScore": 0.10, "bm25Norm": 0.0},
+        ]
+        kept_ids = [
+            item["elementId"]
+            for item in prefilter_candidates(
+                weak, 0.45, inv_question
+            )
+        ]
+        self.assertEqual(kept_ids, ["right"])
+
+    def test_literal_quota_bucket_keeps_fusion_order(self):
+        """字面微差同档不打乱融合序，档差才优先。
+
+        中文词元加入后字面分普遍非零，标题多沾一个词
+        的微小字面差不应压过向量/BM25 融合序；每 0.05
+        分档，档内按融合分排序。
+        """
+        question = "王小明的岗位和入职日期是什么？"
+        candidates = [
+            {"elementId": "a", "documentId": "d1",
+             "title": "人事档案.md",
+             "text": "王小明 岗位 工程师 入职日期 2020年",
+             "score": 0.03},
+            {"elementId": "b", "documentId": "d2",
+             "title": "岗位档案.md",
+             "text": "王小明 岗位 工程师 入职日期 2020年",
+             "score": 0.001},
+        ]
+        ranked = sort_candidates_for_quota(candidates, question)
+        # b 字面分略高（标题沾岗位）但与 a 同档，
+        # 融合序靠前的 a 仍居首
+        self.assertGreater(
+            ranked[1]["literalScore"], ranked[0]["literalScore"]
+        )
+        self.assertEqual(
+            [item["elementId"] for item in ranked], ["a", "b"]
+        )
+
+    def test_rerank_window_numeric_and_name_keywords(self):
+        """精排窗口摘录认数值与专名词元，深处行不被截掉。
+
+        长表/长文档深处数值行与人名行靠字面词元窗口
+        定位送精排，防只取前段精排判不相关误拒。
+        """
+        # 深处金额区间行：窗口摘录须包含数值行
+        long_text = (
+            "甲" * 3000
+            + "报销金额 5000元至10000元 由经理审批"
+            + "乙" * 3000
+        )
+        excerpt = rerank_document_text(
+            long_text,
+            query="报销金额5000元到10000元由谁审批？",
+            title="财务部_费用报销管理办法.md",
+        )
+        self.assertIn("5000", excerpt)
+        self.assertLessEqual(len(excerpt), 1200)
+        # 深处人名行：窗口摘录须包含人名行
+        long_hr = "甲" * 3000 + "王小明 岗位：工程师" + "乙" * 3000
+        excerpt = rerank_document_text(
+            long_hr, query="王小明的岗位是什么？",
+            title="人事档案.md",
+        )
+        self.assertIn("王小明", excerpt)
 
     def test_knowledge_prompt_lists_all_and_cites(self):
         """提示词要求分型号列全、逐行标注引用。"""

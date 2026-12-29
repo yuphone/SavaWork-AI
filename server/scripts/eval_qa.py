@@ -27,6 +27,11 @@
 
 判定口径（自动判定只作筛查，最终以人工看报告为准）：
 - 要点命中率 = 命中的期望要点数 / 期望要点总数（无要点记为不判定）。
+- 要点与引用子串匹配前先归一化：全角转半角、去全部空白
+  （含数值与单位间空格，如“32 W”与“32W”等价）、去数字
+  千分位分隔符（如“16,000步”与“16000步”等价）、英文转
+  小写；只消除写法差异，不改数值本身，“3.3kΩ”不会命中
+  期望“3.9kΩ”。
 - 引用判定：标题命中或片段命中任一成立即算来源命中。标题命中指
   期望引用逐个在引用标题里找到子串；片段命中指某一条引用片段
   同时含全部期望要点。财务/行政等模板化文档多份含相同条款、
@@ -56,6 +61,8 @@ import re
 import sys
 # 标准库：time 计时每题耗时
 import time
+# 标准库：unicodedata 全角字符转半角（NFKC 归一化）
+import unicodedata
 # 标准库：uuid 生成发送幂等键
 import uuid
 # 标准库：datetime 生成报告时间戳文件名
@@ -124,16 +131,31 @@ WAITING_ATTACHMENT_PHRASES = [
 
 
 def _normalize_for_match(text: str) -> str:
-    """归一化待匹配文本：去全部空白并转小写。
+    """归一化待匹配文本：全角转半角、去空白与千分位、转小写。
 
-    入参：text 原始文本（期望要点或引用片段）。
-    返回值：归一化后的文本。
-    说明：引用片段常带换行、全角空格与表格排版，要点也可能
-    带空格，只消除空白与大小写差异，不动标点与数字，避免
-    把不同数值/单位误判为相同。
+    入参：text 原始文本（期望要点、回答、引用标题或片段）。
+    返回值：归一化后的文本，供子串匹配。
+    说明：只消除写法差异，不改数值本身：
+    - NFKC 把全角数字/字母/标点转半角，如“３２Ｗ”转“32W”、
+      全角逗号“，”转“,”、全角空格转半角空格；
+    - 去全部空白，数值与单位间空格不再影响命中，如回答
+      “32 W”可命中期望“32W”（2026-12-29 测评 tech-10
+      三个功率要点全因数值与单位间空格被误判未命中）；
+    - 去数字间千分位分隔符，如“16,000步”与“16000步”等价；
+    - 英文转小写，单位大小写写法差异不影响命中。
+    不同数值归一化后仍不同：“3.3kΩ”不含“3.9kΩ”、
+    “8A”不含“2A”，不会把答错的数值误判为命中。
     """
-    # normalized：去掉半角/全角空白等全部空白字符后的小写文本
-    normalized = re.sub(r"\s+", "", text or "").casefold()
+    # normalized：NFKC 全角转半角后的文本，空值按空串处理
+    normalized = unicodedata.normalize("NFKC", text or "")
+    # 去数字间千分位分隔符：逗号前后紧挨数字才删，如
+    # 16,000 转 16000；必须在去空白之前做，否则枚举写法
+    # “32, 37”去空白后逗号也会夹在数字间，被误当千分位
+    # 删掉拼成 3237；先删千分位时该逗号后是空格，不误删
+    normalized = re.sub(r"(?<=\d),(?=\d)", "", normalized)
+    # 去全部空白（含数值与单位间空格、全角空格转出的半角
+    # 空格、换行与表格排版空白）并转小写
+    normalized = re.sub(r"\s+", "", normalized).casefold()
     return normalized
 
 
@@ -456,16 +478,30 @@ def judge(question: dict, result: dict) -> dict:
 
     入参：question 题集一行、result ask 的原始采集结果。
     返回值：判定字典，含要点命中、引用、拒答、路线与是否通过。
-    说明：只做子串与措辞筛查，不用模型打分；报告里保留回答原文，
-    人工复核以原文为准。
+    说明：只做归一化后子串与措辞筛查（全半角、数值与单位间
+    空格、千分位等写法差异不误判，见 _normalize_for_match），
+    不用模型打分；报告里保留回答原文，人工复核以原文为准。
     """
     # answer：回答正文
     answer = result.get("answer", "")
     # points：期望要点列表
     points = question.get("expectedPoints") or []
-    # hit_points/missed_points：命中与未命中的期望要点
-    hit_points = [p for p in points if p in answer]
-    missed_points = [p for p in points if p not in answer]
+    # normalized_answer：归一化后的回答，要点子串匹配用；
+    # 全角转半角、去空白（含数值与单位间空格）与千分位后，
+    # 回答“32 W”可命中期望“32W”，不同数值仍不命中
+    normalized_answer = _normalize_for_match(answer)
+    # hit_points/missed_points：命中与未命中的期望要点，
+    # 保留题集原文写法供报告定位
+    hit_points: list[str] = []
+    missed_points: list[str] = []
+    for point in points:
+        # normalized_point：归一化后的单个期望要点；空要点
+        # 归一化后为空串，不算命中，避免空串子串恒真误判
+        normalized_point = _normalize_for_match(point)
+        if normalized_point and normalized_point in normalized_answer:
+            hit_points.append(point)
+        else:
+            missed_points.append(point)
     # expected_sources：期望引用文件名/标题片段
     expected_sources = question.get("expectedSources") or []
     # source_titles：实际引用标题列表
@@ -479,11 +515,23 @@ def judge(question: dict, result: dict) -> dict:
     # hit_sources/missed_sources：期望引用按标题的命中与未命中，
     # 只记标题口径；片段命中不改写这两项，报告另用
     # sourceSnippetHit/sourceHitMode 标明，避免冒充标题命中
-    hit_sources = [
-        e for e in expected_sources
-        if any(e in title for title in source_titles)
+    # normalized_titles：归一化后的引用标题；期望引用同样
+    # 归一化后子串匹配，全半角冒号/空格等写法差异不误判
+    normalized_titles = [
+        _normalize_for_match(title) for title in source_titles
     ]
-    missed_sources = [e for e in expected_sources if e not in hit_sources]
+    hit_sources: list[str] = []
+    missed_sources: list[str] = []
+    for expected_source in expected_sources:
+        # normalized_expected：归一化后的单个期望引用；空值
+        # 不算命中，避免空串子串恒真误判
+        normalized_expected = _normalize_for_match(expected_source)
+        if normalized_expected and any(
+            normalized_expected in title for title in normalized_titles
+        ):
+            hit_sources.append(expected_source)
+        else:
+            missed_sources.append(expected_source)
     # title_source_hit：期望引用标题是否全部命中
     title_source_hit = bool(expected_sources) and not missed_sources
     # snippet_source_hit：是否存在一条引用片段含全部期望要点。

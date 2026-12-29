@@ -17,6 +17,8 @@ import asyncio
 import json
 # logging：检索与索引日志只记标识与计数，不记资料正文与密钥
 import logging
+# math：字面命中文档级 IDF 对数权重
+import math
 # unicodedata：实体名称归一全半角
 import unicodedata
 # re：引用编号校验与分词兜底
@@ -80,13 +82,35 @@ INDEX_TEXT_VERSION = "v3"
 # 问题点名资料名/系列名时标题命中应明显强于正文偶然
 # 出现同词；只加权 BM25 词频，不改向量文本与引用原文
 BM25_TITLE_TOKEN_WEIGHT = 3
-# 实体字面命中精排加成上限：问题实体（型号串/引号内
-# 名称）在候选原文中字面确证命中时，精排分最多加 0.15
-# （按 literal_match_scores 命中比例折算、总分封顶 1.0）。
-# 小模型精排对型号行常给弱分，字面确证是确定性信号应
-# 补一档；加成有限不替代精排，沾边片段靠单个实体命中
-# 也过不了使用阈值太多，证据门槛与数字校验继续兜底
+# 字面命中精排加成上限：问题强实体（型号串/引号内
+# 名称）、中文专名/主题词、数值 token（金额区间/时限）
+# 与文档标题主题重叠在候选原文中字面确证命中时，精排
+# 分最多加 0.15（按 literal_match_scores 命中分折算、
+# 总分封顶 1.0）。小模型精排对型号行、人名行与模板化
+# 制度片段常给弱分或串档，字面确证是确定性信号应补
+# 一档；加成有限不替代精排，沾边片段靠模板套话命中
+# 的字面分经文档级 IDF 降权后加不满，证据门槛与数字
+# 校验继续兜底，门槛不被字面命中架空
 LITERAL_RERANK_BONUS = 0.15
+# 字面分合成权重（无强实体时）：正文覆盖为主、文档
+# 标题主题重叠强化。标题词已在正文覆盖的索引文本里
+# 计过一次，标题分再计一次即双重加权，模板正文高度
+# 相似时靠标题区分是哪一份资料；标题权重不过半，防
+# 只沾标题词的无关片段压过正文确证片段
+LITERAL_CONTENT_WEIGHT = 0.75
+LITERAL_TITLE_WEIGHT = 0.25
+# 有强实体时内容信号补分比例：强实体（型号/点名）为
+# 主，中文主题词与数值命中只补 (1-强实体分) 的三成
+# 作档内 tie-break，防通用主题词把无型号片段抬到型
+# 号确证同档串答
+LITERAL_STRONG_EXTRA_WEIGHT = 0.30
+# 字面命中预过滤放行门槛：字面分达到此值才凭字面确
+# 证送精排。中文词元加入后任意二元组沾边都会有小额
+# 字面分，无门槛放行等于预过滤失效；0.30 要求专名/
+# 主题/数值有实质覆盖（人名确证约 0.75、主题加标题
+# 确证约 0.5 以上），只沾模板套话的片段在此被挡，
+# 是否作证据仍由精排加成后分数与证据门槛裁决
+LITERAL_PREFILTER_MIN_SCORE = 0.30
 
 
 def _now() -> datetime:
@@ -1694,44 +1718,400 @@ def _title_matches_query(
     return len(core) >= 6 and core in normalized_query
 
 
-def literal_match_scores(
-    # 用户问题原文，实体从问题自动抽取不靠领域词表
-    query: str,
-    # 候选命中字典列表，含 elementId 与 title/text/content
-    candidates: list[dict],
-) -> dict[str, float]:
-    """算候选对问题实体的字面命中分（确定性确证信号）。
+# 字面命中通用虚词（多字）：只含疑问、指代与通用动词等
+# 语言功能词，与资料领域无关；人名、部门、主题词一律
+# 不进本表，靠连续汉字片段自动抽取加候选集 IDF 区分
+# 专名与模板套话，换工业/医学/法律资料不改代码
+_LITERAL_FUNCTION_WORDS = (
+    "什么时候", "为什么", "怎么样", "有没有", "是不是",
+    "能不能", "会不会", "什么", "怎么", "如何", "多少",
+    "哪些", "哪个", "是否", "请问", "一下", "这个",
+    "那个", "可以", "需要", "应该", "应当", "告诉",
+    "介绍", "查询", "查看", "了解", "知道", "帮忙",
+    "我们", "你们", "他们", "她们", "它们", "没有",
+    "已经", "正在", "如果", "那么", "这样", "那样",
+    "其他", "其它", "所有", "全部", "每个", "任何",
+    "通过", "按照", "根据", "以及", "或者", "还是",
+    "就是", "还有", "另外", "其中", "关于", "对于",
+    "之后", "以后", "之前", "以前", "以内", "以上",
+    "以下", "之间", "之内", "之外",
+)
+# 字面命中通用虚词（单字）：助词、介词、疑问与指代字，
+# 作连续汉字片段的切分点；会议/重要/可靠等主题词内
+# 含的会/要/可不切分，防把主题词切碎召不回
+_LITERAL_FUNCTION_CHARS = set(
+    "的了是在有和与及或吗呢么谁哪几为对从到把被让给"
+    "向于之其这那我你他她它个由并而但若则就都也还又"
+    "再很更最将已曾们"
+)
+# 字面命中通用泛词：分词片段里单独出现也不区分资料的
+# 文档套话词，只按整词剔除不作切分点；管理/办法/制度
+# 等标题套话不硬编码剔除，靠候选集文档级 IDF 自动降权
+_LITERAL_GENERIC_TERMS = {
+    "相关", "情况", "内容", "问题", "方面", "进行",
+    "规定", "要求", "必须", "一定", "一般", "具体",
+}
+# 数值字面单位等价表：别名 -> (量纲类, 换算倍率)。只含
+# 通用计量与量词（金额、时限、步数、条款号等），不含
+# 任何领域主题词；容量/长度等技术单位复用既有
+# _UNIT_EQUIVALENTS 量纲表，不另维护第二套口径。天/日、
+# 周/星期、元/块、个/项等同义单位归一，1万元与
+# 10000元、三十天与 30 日按同一数值 token 命中
+_LITERAL_UNIT_CLASSES: dict[str, tuple[str, float]] = {
+    # 金额，基准元：万元/千元/亿元先换算再比数值
+    "元": ("yuan", 1.0), "块": ("yuan", 1.0),
+    "千元": ("yuan", 1000.0), "万元": ("yuan", 10000.0),
+    "亿元": ("yuan", 100000000.0),
+    # 时限，基准天：周/星期换算为天，小时/分钟基准分钟
+    "天": ("day", 1.0), "日": ("day", 1.0),
+    "周": ("day", 7.0), "星期": ("day", 7.0),
+    "小时": ("minute", 60.0), "分钟": ("minute", 1.0),
+    "月": ("month", 1.0), "年": ("year", 1.0),
+    # 百分比与倍数，基准为百分点/倍数本身
+    "%": ("percent", 1.0), "倍": ("multiple", 1.0),
+}
+# 数值字面单位别名正则：长别名优先防万元被元截走；
+# 后段复用既有技术单位正则（KB/mm/kg 等），量纲与
+# 倍率查 _unit_entry；级/步/次/章等量词以别名本身
+# 作量纲类，只认同量词数值相等不跨量词冒充
+_LITERAL_UNIT_PATTERN = (
+    r"(?:亿元|万元|千元|星期|小时|分钟|元|块|天|日|周"
+    r"|月|年|倍|级|步|次|人|个|项|条|页|份|台|章|节|款"
+    r"|" + _UNIT_PATTERN + r")"
+)
+# 通用数量短语：一次/一个等日常量词短语不区分资料，
+# 不作数值 token；第一步/一级等带序数义的保留
+_LITERAL_GENERIC_QUANTITIES = {
+    "一次", "一个", "一项", "一条", "一份", "一台",
+    "一人", "一页",
+}
+# 中文内容词元权重：词元越长越专（人名三字、主题四字
+# 比二元组更能定位资料），权重随长度递增；二元组保
+# 底覆盖分词未知的专名子串，三/四元组拉开串人串档差
+_LITERAL_NGRAM_WEIGHTS = {2: 1.0, 3: 1.6, 4: 2.2}
+# 数值 token 权重：带单位数值（金额/时限/步数）是确定
+# 性字面信号，权重高于单个二元组；裸数值（区间端点
+# 省略单位）稍低，防页码序号等裸数字抢权重
+_LITERAL_NUMERIC_UNIT_WEIGHT = 2.0
+_LITERAL_NUMERIC_BARE_WEIGHT = 1.2
+# 内容词元数量上限：长问题粘贴大段文本时只留权重最高
+# 的前若干词元，防字面分被无关片段稀释、计算失控
+_LITERAL_TERM_LIMIT = 60
+# 数值 token 数量上限：区间两端加时限等足够定位，
+# 超出部分多为粘贴文本里的无关数字
+_LITERAL_NUMERIC_LIMIT = 8
 
-    入参：query 问题、candidates 候选。返回值：元素标识
-    到命中分的字典，每条候选都有键（无 elementId 时用
-    下标字符串兜底），分值 0.0 到 1.0。实体只从问题自
-    动抽取两类确定性形态：具体型号串（字母数字组合，
-    如 FX3G-14M、1211C，复用 _specific_model_tokens 口
-    径排除 50KB 这类数值加单位）与引号/书名号内名称
-    （用户显式点名的资料名或专名）；不抽普通中文词、不
-    猜主题，语义相关性仍由向量/BM25/精排裁决，本分只
-    作字面确证的排序、预过滤放行与精排加成信号。每实
-    体计分：压紧形态（小写去分隔符，S7-1200 与 S71200
-    视为同串）在候选标题/章节/索引文本/原文中完整出现
-    得 1 分；只出现含字母与数字的系列段（如问 FX3G-14M、
-    候选只写 FX3G 系列）得 0.5 分；未出现 0 分。总分取
-    各实体均值，问题无实体时全为 0.0 不改变原有口径。
-    权限已在召回层前置，本判定不放行无权资料；换工业/
-    医学/法律资料实体形态同法适用，不改代码。
+
+def _numeric_literal_tokens(
+    # 待抽取文本，问题或候选原文
+    text: str,
+) -> list[dict]:
+    """抽取数值字面 token（金额/区间/时限/步数等）。
+
+    入参：text 文本。返回值：token 字典列表，每项含
+    value 换算后数值、unit_class 量纲类（裸数值为空串）、
+    raw 原文、start/end 位置、weight 权重。阿拉伯数字与
+    中文数字都抽，单位等价归一（1万元=10000元、三十天
+    =30日、八步=8步、百分之三十=30%）；型号串内数字
+    先遮蔽不冒充数值，ISO 日期与时刻整体遮蔽防拆成
+    裸数字误命中；裸数值只认不小于 10 者（区间端点），
+    个位裸数字多为序号页码不作信号。只认通用计量形态，
+    不含领域词表，换资料领域不改代码。
     """
-    # 问题实体表：(压紧全串, 系列段压紧串或空)，保序去重。
-    # 系列段取分隔符切分后含字母与数字且长度至少 3 的
-    # 最长段，纯数字段（如 1200）太泛不作部分命中依据
-    entities: list[tuple[str, str]] = []
-    seen_entities: set[str] = set()
+    # 全角数字与小数点、百分号转半角，统一抽取口径；
+    # translate 逐字等长替换，位置与原文对齐
+    normalized = (text or "").translate(str.maketrans(
+        "０１２３４５６７８９．％", "0123456789.%"
+    ))
+    # 遮蔽型号串与 ISO 日期/时刻：等长空格保位置，
+    # 型号内数字（1211C 的 1211）与日期拆分数字
+    # （2024-01-30 的 01/30）不作数值 token
+    masked = list(normalized)
+    for start, end, _token in _specific_model_tokens(normalized):
+        for index in range(start, end):
+            masked[index] = " "
+    for match in re.finditer(
+        r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}:\d{2}",
+        normalized,
+    ):
+        for index in range(match.start(), match.end()):
+            masked[index] = " "
+    masked_text = "".join(masked)
+    # token 收集表：键为 (数值, 量纲类)，同值同类去重；
+    # 裸数值与带单位同值并存时只留带单位者（更确定）
+    tokens: dict[tuple[float, str], dict] = {}
 
-    def _add_entity(raw: str) -> None:
-        """登记一个问题实体：压紧全串与系列段，重复跳过。"""
+    def _add_token(
+        # token 原文
+        raw: str,
+        # 原文起始位置
+        start: int,
+        # 原文结束位置
+        end: int,
+        # 换算后数值
+        value: float,
+        # 量纲类，裸数值为空串
+        unit_class: str,
+    ) -> None:
+        """登记一个数值 token，去重与裸/带单位合并。"""
+        # 裸数值下限：个位裸数字多为序号，不作信号
+        if not unit_class and abs(value) < 10:
+            return
+        # 同值已有带单位 token 时裸数值不再登记
+        if not unit_class and any(
+            known_value == value and known_class
+            for known_value, known_class in tokens
+        ):
+            return
+        # 带单位 token 登记时清掉同值裸数值，避免重复计权
+        if unit_class:
+            tokens.pop((value, ""), None)
+        key = (value, unit_class)
+        if key in tokens:
+            return
+        tokens[key] = {
+            "value": value,
+            "unit_class": unit_class,
+            "raw": raw,
+            "start": start,
+            "end": end,
+            "weight": (
+                _LITERAL_NUMERIC_UNIT_WEIGHT if unit_class
+                else _LITERAL_NUMERIC_BARE_WEIGHT
+            ),
+        }
+
+    def _resolve_unit(
+        # 单位别名原文，可为空
+        alias: str | None,
+        # 单位前原始数值
+        value: float,
+    ) -> tuple[float, str]:
+        """单位别名归一为 (换算后数值, 量纲类)。"""
+        if not alias:
+            return value, ""
+        compact = alias.replace(" ", "")
+        # 通用计量表优先：金额/时限/百分比等
+        if compact in _LITERAL_UNIT_CLASSES:
+            unit_class, factor = _LITERAL_UNIT_CLASSES[compact]
+            return value * factor, unit_class
+        # 技术单位复用既有量纲表：KB/mm/kg 等换算到基准
+        entry = _unit_entry(compact)
+        if entry is not None:
+            return value * entry[1], entry[0]
+        # 量词以别名本身作量纲类：步/级/章等只认同量词
+        return value, compact
+
+    # 百分之写法：百分之三十/百分之30 归一为 30%
+    for match in re.finditer(
+        r"百分之\s*(\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万亿]+)",
+        masked_text,
+    ):
+        raw_number = match.group(1)
+        value = (
+            float(raw_number) if raw_number[0].isdigit()
+            else _chinese_number_value(raw_number)
+        )
+        if value is not None:
+            _add_token(
+                match.group(), match.start(), match.end(),
+                float(value), "percent",
+            )
+    # 阿拉伯数字加可选单位：5000元、1万元、30天、8步、
+    # 5000（区间端点裸数值）；千分位写法整体匹配
+    for match in re.finditer(
+        r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+        r"\s*(" + _LITERAL_UNIT_PATTERN + r")?",
+        masked_text,
+    ):
+        # 百分之已登记的阿拉伯数字不重复登记裸数值
+        if any(
+            token["start"] <= match.start() < token["end"]
+            for token in tokens.values()
+        ):
+            continue
+        value, unit_class = _resolve_unit(
+            match.group(2),
+            float(match.group(1).replace(",", "")),
+        )
+        _add_token(
+            match.group(), match.start(), match.end(),
+            value, unit_class,
+        )
+    # 中文数字加单位：三十天、八步、五千元、一万元；
+    # 无单位中文数字不抽（一下/一般等日常用语不误判），
+    # 通用数量短语（一次/一个）不作信号
+    for match in re.finditer(
+        r"([零〇一二两三四五六七八九十百千万亿]+)"
+        r"\s*(" + _LITERAL_UNIT_PATTERN + r")",
+        masked_text,
+    ):
+        if match.group() in _LITERAL_GENERIC_QUANTITIES:
+            continue
+        # 百分之已登记区间内的中文数字不重复登记
+        if any(
+            token["start"] <= match.start() < token["end"]
+            for token in tokens.values()
+        ):
+            continue
+        chinese_value = _chinese_number_value(match.group(1))
+        if chinese_value is None:
+            continue
+        value, unit_class = _resolve_unit(
+            match.group(2), float(chinese_value)
+        )
+        _add_token(
+            match.group(), match.start(), match.end(),
+            value, unit_class,
+        )
+    # 按出现顺序返回并限量，问题侧超限截断、候选侧
+    # 调用方只作匹配集合不受此限影响定位（候选数值
+    # 通常远少于上限，超限时靠前数值优先）
+    ordered = sorted(tokens.values(), key=lambda item: item["start"])
+    return ordered
+
+
+def _numeric_token_match(
+    # 问题数值 token
+    query_token: dict,
+    # 候选数值 token 列表
+    candidate_tokens: list[dict],
+) -> float:
+    """算问题数值 token 在候选中的命中系数 0/0.7/1。
+
+    入参：query_token 问题 token、candidate_tokens 候选
+    token。返回值：数值相等且量纲类相同得 1.0；数值
+    相等但一方裸数值（表格列头标单位、单元格写裸数）
+    得 0.7；量纲类不同（30天对 30元）或数值不等得 0，
+    防裸数字跨量纲冒充。浮点换算用相对容差比对。
+    """
+    # 命中系数：先找同量纲全命中，再找裸数值部分命中
+    best = 0.0
+    for candidate in candidate_tokens:
+        left = float(query_token["value"])
+        right = float(candidate["value"])
+        if abs(left - right) > 1e-6 * max(1.0, abs(left), abs(right)):
+            continue
+        query_class = str(query_token["unit_class"] or "")
+        candidate_class = str(candidate["unit_class"] or "")
+        if query_class == candidate_class:
+            return 1.0
+        if not query_class or not candidate_class:
+            best = max(best, 0.7)
+    return best
+
+
+def _literal_content_terms(
+    # 已遮蔽型号/引号/数值片段的问题文本
+    masked_query: str,
+) -> dict[str, float]:
+    """抽取问题中文专名/主题候选词元与基础权重。
+
+    入参：masked_query 遮蔽后问题。返回值：词元到基础
+    权重字典（保序）。连续汉字先按通用虚词切分，剩余
+    内容片段生成二/三/四元组：人名、部门名、主题词不
+    靠词表识别，靠片段子串本身参与字面命中，再由调用
+    方按候选集文档级 IDF 区分专名（只出现在目标资料）
+    与模板套话（多份资料都有）。英文词（缩略语/专名）
+    长度至少 3 或全大写缩略保留，通用英文虚词剔除。
+    不含任何领域词表，换资料领域不改代码。
+    """
+    # 词元表：词元 -> (基础权重, 首次出现序号)
+    terms: dict[str, tuple[float, int]] = {}
+    # 出现序号计数，限量截断后恢复原序
+    order = 0
+
+    def _add_term(
+        # 候选词元原文
+        term: str,
+        # 基础权重
+        weight: float,
+    ) -> None:
+        """登记词元：泛词剔除，重复保留较高权重。"""
+        nonlocal order
+        if term in _LITERAL_GENERIC_TERMS:
+            return
+        if term not in terms or weight > terms[term][0]:
+            terms[term] = (weight, order)
+        order += 1
+
+    # 英文专名/缩略语：PROFINET、CPU 等整词保留，
+    # 单位别名与通用虚词不作内容词元
+    for word in re.findall(r"[A-Za-z][A-Za-z0-9]*", masked_query):
+        lowered = word.lower()
+        if lowered in _QUERY_STOPWORDS or _unit_entry(word):
+            continue
+        if len(word) >= 3 or word.isupper():
+            _add_term(lowered, 1.6 if len(word) >= 4 else 1.0)
+    # 虚词切分正则：多字虚词长者优先，单字虚词作切分点
+    splitter = re.compile(
+        "|".join(
+            re.escape(word)
+            for word in sorted(
+                _LITERAL_FUNCTION_WORDS, key=len, reverse=True
+            )
+        )
+        + "|[" + "".join(
+            re.escape(char) for char in _LITERAL_FUNCTION_CHARS
+        ) + "]"
+    )
+    # 连续汉字片段逐段切分后生成 n 元组
+    for run in re.findall(r"[\u4e00-\u9fff]+", masked_query):
+        for segment in splitter.split(run):
+            if len(segment) < 2:
+                continue
+            # 四字片段四元组即整词保留；更长片段多为
+            # 复合词拼接，四元组多跨词边界是垃圾权重，
+            # 只生成二/三元组保核心主题词覆盖
+            max_n = len(segment) if len(segment) <= 4 else 3
+            for size in range(2, max_n + 1):
+                if size > len(segment):
+                    break
+                for index in range(len(segment) - size + 1):
+                    _add_term(
+                        segment[index:index + size],
+                        _LITERAL_NGRAM_WEIGHTS[size],
+                    )
+    # 限量：权重高者优先保留，再按出现顺序排列
+    ranked = sorted(
+        terms.items(),
+        key=lambda item: (-item[1][0], item[1][1]),
+    )[:_LITERAL_TERM_LIMIT]
+    ranked.sort(key=lambda item: item[1][1])
+    return {term: weight for term, (weight, _seq) in ranked}
+
+
+def _literal_query_parts(
+    # 用户问题原文
+    query: str,
+) -> tuple[list[tuple[str, str, str]], dict[str, float], list[dict]]:
+    """拆问题为强实体、中文内容词元、数值 token 三路。
+
+    入参：query 问题。返回值：(强实体列表, 内容词元表,
+    数值 token 列表)。强实体为 (压紧全串, 系列段压紧串,
+    原文)：具体型号串与引号/书名号内显式点名，口径与
+    既有实现一致；内容词元与数值 token 从遮蔽强实体
+    片段后的问题抽取，防型号数字与点名名称重复计权。
+    三路均只从问题形态自动抽取，不靠领域词表。
+    """
+    text = query or ""
+    # 强实体表与已登记压紧串，保序去重
+    entities: list[tuple[str, str, str]] = []
+    seen_entities: set[str] = set()
+    # 待遮蔽片段位置表：型号与引号名称
+    mask_spans: list[tuple[int, int]] = []
+
+    def _add_entity(
+        # 实体原文
+        raw: str,
+    ) -> None:
+        """登记一个强实体：压紧全串与系列段，重复跳过。"""
         compact = _compact_entity(raw)
         if len(compact) < 3 or compact in seen_entities:
             return
         seen_entities.add(compact)
-        # 系列段候选：分隔段中字母数字混合的最长一段
+        # 系列段候选：分隔段中字母数字混合的最长一段，
+        # 纯数字段太泛不作部分命中依据
         segments = [
             _compact_entity(part)
             for part in re.split(r"[-/\s]", raw)
@@ -1746,51 +2126,256 @@ def literal_match_scores(
             ),
             key=len, default="",
         )
-        entities.append((compact, series))
+        entities.append((compact, series, raw))
 
     # 型号串实体：问题点名的具体型号/编号
-    for _start, _end, token in _specific_model_tokens(query or ""):
+    for start, end, token in _specific_model_tokens(text):
         _add_entity(token)
+        mask_spans.append((start, end))
     # 引号/书名号内名称：用户显式点名的资料名或专名，
-    # 长度至少 2 字（压紧后至少 3 字符由 _add_entity 把关，
-    # 两字中文名压紧仍 2 字符会被滤掉，故此处先放宽登记）
-    for quoted in re.findall(
+    # 两字中文名压紧仍 2 字符，单独放宽登记下限
+    for match in re.finditer(
         r"《([^》]{2,60})》|“([^”]{2,60})”|「([^」]{2,60})」",
-        query or "",
+        text,
     ):
-        name = next(part for part in quoted if part)
+        name = next(part for part in match.groups() if part)
         compact_name = re.sub(
             r"[\s\-/_ ,，、:：]", "", name.lower()
         )
         if len(compact_name) >= 2 \
                 and compact_name not in seen_entities:
             seen_entities.add(compact_name)
-            entities.append((compact_name, ""))
-    # 无实体：全候选 0 分，调用方排序/放行/加成均无变化
+            entities.append((compact_name, "", name))
+        mask_spans.append((match.start(), match.end()))
+    # 遮蔽强实体片段后抽数值，防型号数字冒充数值 token
+    masked = list(text)
+    for start, end in mask_spans:
+        for index in range(start, min(end, len(masked))):
+            masked[index] = " "
+    numeric_tokens = _numeric_literal_tokens(
+        "".join(masked)
+    )[:_LITERAL_NUMERIC_LIMIT]
+    # 再遮蔽数值片段及其后紧跟的内/后/前/中，防单位字
+    # 与方位字拼出垃圾词元（如 30天内必须 的内必）
+    for token in numeric_tokens:
+        end = int(token["end"])
+        if end < len(masked) and masked[end] in "内后前中":
+            end += 1
+        for index in range(int(token["start"]), min(end, len(masked))):
+            masked[index] = " "
+    content_terms = _literal_content_terms("".join(masked))
+    return entities, content_terms, numeric_tokens
+
+
+def literal_match_scores(
+    # 用户问题原文，实体与词元从问题自动抽取不靠领域词表
+    query: str,
+    # 候选命中字典列表，含 elementId 与 title/text/content
+    candidates: list[dict],
+) -> dict[str, float]:
+    """算候选对问题的字面命中分（确定性确证信号）。
+
+    入参：query 问题、candidates 候选。返回值：元素标识
+    到命中分的字典，每条候选都有键（无 elementId 时用
+    下标字符串兜底），分值 0.0 到 1.0。三路信号合成：
+    强实体（型号串/引号点名，完整命中 1、系列段 0.5，
+    口径不变）；中文内容词元与数值 token 的加权覆盖
+    （专名/主题词/金额区间/时限字面命中，词元权重乘
+    候选集 IDF：正文覆盖按片段计数、标题重叠按资料
+    计数，只出现在目标片段/资料的专名权重高，模板共
+    有套话与相同数值区间在多片段重复出现权重自动降
+    低，防同构模板串档、串人）；文档标题主题重叠计分
+    并与正文覆盖双重加权（标题词在正文覆盖里已计一
+    次，标题分再计一次），模板正文相同时靠标题区分
+    是哪一份资料。无强实体时总分 = 正文覆盖与标题
+    重叠按 LITERAL_CONTENT_WEIGHT/TITLE_WEIGHT 合成
+    （全部候选标题均未命中时标题分不稀释总分，退化
+    为纯正文覆盖）；有强实体时强实体为主、内容补分
+    补 (1-强实体分) 的三成，防通用主题词把无型号片段
+    抬到型号确证同档。问题无任何字面信号时全为 0.0
+    不改变原有口径。权限已在召回层前置，本判定不放行
+    无权资料；不硬编码人名/部门/主题词，换工业/医学/
+    法律资料同法适用，不改代码。
+    """
+    # 问题三路信号：强实体、内容词元、数值 token
+    entities, content_terms, numeric_tokens = _literal_query_parts(
+        query
+    )
+    # 无任何字面信号：全候选 0 分，调用方口径不变
     scores: dict[str, float] = {}
+    if not entities and not content_terms and not numeric_tokens:
+        for index, item in enumerate(candidates):
+            scores[str(item.get("elementId") or index)] = 0.0
+        return scores
+    # 候选可核对文本：标题、章节、索引文本、原文与摘要
+    # 合并压紧供词元/实体子串核对；原文拼接保留单位
+    # 相邻关系供数值 token 抽取；标题单独压紧供标题分
+    haystacks: list[str] = []
+    title_haystacks: list[str] = []
+    candidate_numerics: list[list[dict]] = []
+    # 候选所属资料键：文档级 IDF 按资料计数，同一资料
+    # 多个片段不把目标专名误判为高频套话；无资料标识
+    # 时用标题兜底，再无用元素标识各自独立
+    document_keys: list[str] = []
     for index, item in enumerate(candidates):
-        element_id = str(item.get("elementId") or index)
-        if not entities:
-            scores[element_id] = 0.0
-            continue
-        # 候选可核对文本：标题、章节、索引文本、原文与
-        # 摘要合并压紧，实体在任一处字面出现即确证；
-        # 索引文本 v3 已含标题，标题字段再并一次防旧候选
-        haystack = _compact_entity(" ".join(
+        raw_text = " ".join(
             str(item.get(field) or "")
             for field in (
                 "title", "sectionPath", "text", "content",
                 "summary",
             )
+        )
+        haystacks.append(_compact_entity(raw_text))
+        title_haystacks.append(
+            _compact_entity(str(item.get("title") or ""))
+        )
+        candidate_numerics.append(_numeric_literal_tokens(raw_text))
+        document_keys.append(str(
+            item.get("documentId") or item.get("title")
+            or item.get("elementId") or index
         ))
-        # 逐实体计分：完整命中 1、系列段命中 0.5、未中 0
-        total = 0.0
-        for compact, series in entities:
-            if compact in haystack:
-                total += 1.0
-            elif series and series in haystack:
-                total += 0.5
-        scores[element_id] = total / len(entities)
+    # 资料总数与候选片段总数：两套 IDF 分母口径，
+    # 至少 1 防除零。正文覆盖按片段计数：模板套话与
+    # 相同数值区间在多片段重复出现自动降权，专名只
+    # 出现在目标片段权重最高，防串人串档；标题重叠
+    # 按资料计数：同资料多片段共享同一标题，不把目
+    # 标资料标题主题词误判为高频套话降权
+    document_count = max(1, len(set(document_keys)))
+    candidate_count = max(1, len(candidates))
+
+    def _idf_weight(
+        # 词元或数值 token 的基础权重
+        base_weight: float,
+        # 命中该信号的计数单位数（片段数或资料数）
+        hit_count: int,
+        # 计数单位总数（候选片段数或资料数）
+        total_count: int,
+    ) -> float:
+        """基础权重乘 IDF：越专有权重越高。
+
+        入参：base_weight 基础权重、hit_count 命中数、
+        total_count 总数。返回值：加权权重。全部命中
+        的模板套话 IDF 为 1 只保留基础权重；只命中一
+        处的专名/主题词权重放大数倍；无人命中的词元
+        按最高 IDF 计入分母，缺失核心词的候选被重罚。
+        """
+        return base_weight * (
+            1.0 + math.log(
+                (total_count + 1) / (hit_count + 1)
+            )
+        )
+
+    # 内容词元正文权重表：逐词元统计命中片段数
+    term_weights: dict[str, float] = {}
+    # 内容词元标题权重表：逐词元统计命中资料集合，
+    # 同资料多片段标题相同只计一次
+    title_term_weights: dict[str, float] = {}
+    for term, base_weight in content_terms.items():
+        hit_fragments = sum(
+            1 for haystack in haystacks if term in haystack
+        )
+        term_weights[term] = _idf_weight(
+            base_weight, hit_fragments, candidate_count
+        )
+        hit_documents = {
+            document_keys[index]
+            for index, haystack in enumerate(haystacks)
+            if term in haystack
+        }
+        title_term_weights[term] = _idf_weight(
+            base_weight, len(hit_documents), document_count
+        )
+    # 数值 token 加权权重表：与问题 token 同序对齐，
+    # 按命中片段数计 IDF，模板相同区间多片段降权
+    numeric_weights: list[float] = []
+    for token in numeric_tokens:
+        hit_fragments = sum(
+            1 for tokens in candidate_numerics
+            if _numeric_token_match(token, tokens) > 0
+        )
+        numeric_weights.append(_idf_weight(
+            float(token["weight"]), hit_fragments,
+            candidate_count,
+        ))
+    # 覆盖分母：内容词元与数值 token 权重总和；标题
+    # 分母只含内容词元标题权重，数值不在标题里不
+    # 稀释标题分
+    content_total = sum(term_weights.values()) + sum(numeric_weights)
+    title_total = sum(title_term_weights.values())
+    # 逐候选先算三路分量，标题是否激活需看全部候选
+    # 标题命中情况，合成在第二遍统一做
+    components: list[tuple[float, float, float]] = []
+    for index, item in enumerate(candidates):
+        element_id = str(item.get("elementId") or index)
+        haystack = haystacks[index]
+        # 强实体分：完整命中 1、系列段命中 0.5、未中 0，
+        # 取各实体均值，与既有口径一致
+        strong_score = 0.0
+        if entities:
+            strong_total = 0.0
+            for compact, series, _raw in entities:
+                if compact in haystack:
+                    strong_total += 1.0
+                elif series and series in haystack:
+                    strong_total += 0.5
+            strong_score = strong_total / len(entities)
+        # 正文覆盖分：内容词元命中权重加数值 token 命中
+        # 系数折算权重，占总权重比例
+        content_score = 0.0
+        if content_total > 0:
+            matched = sum(
+                weight for term, weight in term_weights.items()
+                if term in haystack
+            )
+            matched += sum(
+                weight * _numeric_token_match(
+                    token, candidate_numerics[index]
+                )
+                for token, weight in zip(
+                    numeric_tokens, numeric_weights
+                )
+            )
+            content_score = matched / content_total
+        # 标题重叠分：问题内容词元在文档标题中的加权
+        # 覆盖（资料级 IDF 权重），模板正文相同时靠
+        # 标题主题词区分资料
+        title_score = 0.0
+        if title_total > 0:
+            title_score = sum(
+                weight
+                for term, weight in title_term_weights.items()
+                if term in title_haystacks[index]
+            ) / title_total
+        components.append((strong_score, content_score, title_score))
+    # 标题信号是否激活：任一候选标题命中主题词才参与
+    # 合成；全部未命中（如人名问题标题只是档案名）时
+    # 标题分恒 0 只会等比稀释所有候选、压低确证片段
+    # 加成，退化为纯正文覆盖不打折
+    title_active = title_total > 0 and any(
+        title_score > 0
+        for _strong, _content, title_score in components
+    )
+    # 第二遍合成总分并回填
+    for index, item in enumerate(candidates):
+        element_id = str(item.get("elementId") or index)
+        strong_score, content_score, title_score = components[index]
+        # 内容合成：正文覆盖为主、标题重叠强化双重计权
+        if title_active:
+            combined = (
+                LITERAL_CONTENT_WEIGHT * content_score
+                + LITERAL_TITLE_WEIGHT * title_score
+            )
+        else:
+            combined = content_score
+        # 总分合成：有强实体时内容只作档内补分，无强
+        # 实体时内容合成即总分；封顶 1.0 与阈值同量纲
+        if entities:
+            score = strong_score + (
+                1.0 - strong_score
+            ) * LITERAL_STRONG_EXTRA_WEIGHT * combined
+        else:
+            score = combined
+        scores[element_id] = min(1.0, max(0.0, score))
     return scores
 
 
@@ -1800,16 +2385,19 @@ def sort_candidates_for_quota(
     # 用户问题原文，实体字面命中参与配额前排序
     query: str,
 ) -> list[dict]:
-    """配额前排序：实体字面命中优先，其余保持融合序。
+    """配额前排序：字面命中分档优先，档内保持融合序。
 
     入参：candidates 融合序候选、query 问题。返回值：新
-    列表，每条带 literalScore 字面命中分，按命中分降序、
-    融合分降序排列。单文档配额按列表顺序截取，目标资
-    料的型号行若融合名次靠后，会在配额截取时被模板相
-    似资料的片段挤出候选池、根本进不了精排；字面命中
-    是确定性确证，命中片段先于未命中片段过配额，未命
-    中片段之间仍按融合序不打乱原召回质量。无实体问题
-    命中分全 0，排序退化为原融合序，口径不变。
+    列表，每条带 literalScore 字面命中分，按字面分档
+    （每 0.05 一档）降序、融合分降序排列。单文档配额
+    按列表顺序截取，目标资料的型号行/人名行若融合名
+    次靠后，会在配额截取时被模板相似资料的片段挤出候
+    选池、根本进不了精排；字面命中是确定性确证，命中
+    片段先于未命中片段过配额。分档而非按字面分精确排
+    序：中文词元加入后字面分普遍非零，微小字面差（如
+    标题多沾一个套话词）不应打乱向量/BM25 融合序的
+    召回质量，档内仍按融合序。无字面信号问题命中分
+    全 0，排序退化为原融合序，口径不变。
     """
     # 逐条算字面命中分并回填候选，预过滤与精排加成复用
     literal_scores = literal_match_scores(query, candidates)
@@ -1820,10 +2408,11 @@ def sort_candidates_for_quota(
             str(item.get("elementId") or index), 0.0
         )
         ranked.append(copied)
-    # 字面命中降序优先，同分按融合分降序（稳定排序保原序）
+    # 字面分分档降序优先（每 0.05 一档），档内按融合
+    # 分降序（稳定排序保原序），微小字面差不打乱召回序
     ranked.sort(
         key=lambda item: (
-            float(item.get("literalScore") or 0.0),
+            int(float(item.get("literalScore") or 0.0) * 20),
             float(item.get("score") or 0.0),
         ),
         reverse=True,
@@ -1837,17 +2426,19 @@ def apply_literal_rerank_bonus(
     # 用户问题原文，实体字面命中折算加成
     query: str,
 ) -> list[dict]:
-    """精排分加实体字面命中加成后重排，封顶 1.0。
+    """精排分加字面命中加成后重排，封顶 1.0。
 
     入参：candidates 精排候选、query 问题。返回值：新列
     表，score 为原精排分加 LITERAL_RERANK_BONUS 乘字面
     命中分（封顶 1.0），rerankScore 保留加成前原分供
     日志与阈值校准，literalScore 回填命中分；按加成后
-    分数降序。小精排模型对型号数值行常给弱分，实体在
-    原文中字面确证出现不应被弱分判弱证据拒答；加成上
-    限 0.15 只补一档，精排判明显无关（近 0 分）的沾边
-    片段加满仍过不了使用阈值，门槛不被字面命中架空。
-    无实体问题命中分全 0，分数与顺序不变。
+    分数降序。小精排模型对型号数值行、人名行与模板化
+    制度片段常给弱分或串档，强实体/专名/主题词/数值/
+    标题重叠在原文中字面确证出现不应被弱分判弱证据拒
+    答；加成上限 0.15 只补一档，精排判明显无关（近 0
+    分）的沾边片段靠模板套话经 IDF 降权后加不满、仍过
+    不了使用阈值，门槛不被字面命中架空。无字面信号问
+    题命中分全 0，分数与顺序不变。
     """
     # 字面命中分：优先用候选已带值，缺失时现算补齐
     literal_scores = literal_match_scores(query, candidates)
@@ -1893,12 +2484,15 @@ def prefilter_candidates(
     向量不低于 0.35）也保留，照顾型号、条款号等字面精
     确查询；BM25 原始分极强（专名加指标词精确命中）即
     使未进向量召回也保留送精排裁决，防规格表行被预过
-    滤挡在门外；问题实体在候选原文中字面命中（literal_
-    match_scores 大于 0，含系列段部分命中）同样放行送
-    精排，型号行向量分常偏低、字面确证不应被向量下限
-    挡住，是否作证据仍由精排加成后分数与门槛裁决，放
-    行不等于放证据。默认检索探测下普通问题大多在此被
-    滤掉，不产生精排调用成本。
+    滤挡在门外；问题字面信号在候选原文中实质命中
+    （literal_match_scores 达到 LITERAL_PREFILTER_MIN_
+    SCORE，含型号系列段部分命中、人名/主题词/数值/
+    标题重叠确证）同样放行送精排，型号行与人名行向量
+    分常偏低、字面确证不应被向量下限挡住；只沾模板套
+    话的小额字面分不放行，防预过滤被任意二元组架空。
+    是否作证据仍由精排加成后分数与门槛裁决，放行不
+    等于放证据。默认检索探测下普通问题大多在此被滤
+    掉，不产生精排调用成本。
     """
     # 字面命中分：候选已带 literalScore 时直接用，缺失
     # （纯逻辑调用/旧候选）按问题现算，口径一致
@@ -1920,15 +2514,16 @@ def prefilter_candidates(
         # 问题精确点名资料标题：字面确证送精排，不被
         # 向量下限挡在门外判弱证据
         or _title_matches_query(item, query)
-        # 问题实体字面命中候选原文：确定性确证送精排，
-        # 向量/BM25 双低也不挡型号数值行
+        # 问题字面信号实质命中候选原文：确定性确证送
+        # 精排，向量/BM25 双低也不挡型号/人名/数值行；
+        # 小额套话字面分低于门槛不放行
         or float(
             item.get("literalScore")
             if item.get("literalScore") is not None
             else literal_scores.get(
                 str(item.get("elementId") or index), 0.0
             )
-        ) > 0.0
+        ) >= LITERAL_PREFILTER_MIN_SCORE
     ]
 
 
@@ -2954,11 +3549,41 @@ def rerank_document_text(
     body_budget = max(max_chars // 2, max_chars - len(prefix))
     if not text or len(text) <= body_budget:
         return (prefix + (text or ""))[:max_chars]
-    # 查询关键词（去停用词、长度至少 2），小写匹配
-    keywords = [
+    # 查询关键词：字面词元（中文专名/主题 n 元组、强
+    # 实体原文、数值 token 原文与规范数值）优先，长词
+    # 在前先摘最专的窗口；分词关键词兜底补充。数值行
+    # 深埋长表时靠 5000/30 等数值原文定位窗口，专名行
+    # 靠人名/主题词定位，防只取前段精排判不相关
+    entities, content_terms, numeric_tokens = _literal_query_parts(
+        query
+    )
+    literal_keywords = (
+        [raw for _compact, _series, raw in entities]
+        + sorted(
+            content_terms,
+            key=lambda term: (len(term), content_terms[term]),
+            reverse=True,
+        )[:10]
+        + [
+            keyword
+            for token in numeric_tokens
+            for keyword in (
+                str(token["raw"]),
+                str(int(token["value"]))
+                if float(token["value"]).is_integer()
+                else str(token["value"]),
+            )
+        ]
+    )
+    # 关键词保序去重：字面词在前，分词词随后补充
+    keywords: list[str] = []
+    for keyword in literal_keywords + [
         token for token in tokenize(query)
         if token not in _QUERY_STOPWORDS and len(token) >= 2
-    ]
+    ]:
+        lowered_keyword = keyword.strip().lower()
+        if lowered_keyword and lowered_keyword not in keywords:
+            keywords.append(lowered_keyword)
     lowered = text.lower()
     # 收集关键词命中窗口：命中点前后各 200 字
     windows: list[str] = []
@@ -3121,8 +3746,8 @@ async def _rerank(
             len(candidates),
         )
         return candidates, False
-    # 跨批相关性分同口径，合并后统一降序；再加实体
-    # 字面命中加成（上限 0.15、封顶 1.0，原分留
+    # 跨批相关性分同口径，合并后统一降序；再加字面
+    # 命中加成（上限 0.15、封顶 1.0，原分留
     # rerankScore），型号行弱精排分不被判弱证据，
     # 加成后重排供证据门槛逐条过滤
     ranked.sort(key=lambda item: item["score"], reverse=True)
@@ -3348,9 +3973,10 @@ async def search_knowledge(
             "graphScore": graph_scores.get(element_id, 0.0),
             "summaryComplete": document.summary_status == "done",
         })
-    # 配额前排序：问题实体字面命中片段优先过配额，防
-    # 型号行融合名次靠后被模板相似资料挤出候选池；
-    # 无实体时退化为原融合序，literalScore 随候选下传
+    # 配额前排序：字面命中（强实体/专名/主题/数值/
+    # 标题重叠）分档优先过配额，防型号行/人名行融合
+    # 名次靠后被模板相似资料挤出候选池；无字面信号时
+    # 退化为原融合序，literalScore 随候选下传复用
     candidates = sort_candidates_for_quota(candidates, query)
     # 单文档候选配额：同一资料最多 8 条进预过滤/精排，
     # 总数收回候选上限，保证多份资料都有机会被精排裁决

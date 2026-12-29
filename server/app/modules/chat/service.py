@@ -3981,7 +3981,7 @@ async def _run_generation(
         # 回答开头明示未找到/无依据：剥掉引用编号并清出处，
         # 不挂无关资料冒充依据（报销问题曾挂 10 份 PLC 手册）
         if context.get("knowledgeHits") and re.search(
-            r"未找到|没有找到|未查到|无足够依据|没有.{0,10}相关内容",
+            r"未找到|没有找到|未查到|无足够依据|无法回答|没有.{0,10}相关内容|与.{0,10}无关",
             final_content[:200],
         ):
             final_content = re.sub(r"\[\d+\]", "", final_content)

@@ -213,6 +213,27 @@ class IntentRouteTest(unittest.TestCase):
         self.assertEqual(web.action, "model")
         self.assertNotIn("web", web.routes)
 
+    def test_excel_skill_with_attachment_not_suppressed(self) -> None:
+        """Excel 技能真机分数：弱否定不抑制工具路线。
+
+        2026-12-29 真机：immediate_tool=0.515、tool_action=0.347、
+        negated_tool=0.410，逐对比较误抑制，技能没执行只回公式讲解。
+        """
+        # decision：带附件调用 Excel 技能的路由决定
+        decision = route_intent(
+            "调用 Excel 图表技能生成柱状图", True, True, False, "task",
+            semantic_scores=semantic_scores(
+                automation_create=0.535, immediate_tool=0.515,
+                attachment_reference=0.488, negated_tool=0.410,
+                negated_automation=0.394, negated_knowledge=0.384,
+                internal_reference=0.383, web_realtime=0.368,
+                negated_web=0.364, general=0.363, tool_action=0.347,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertIn("tool", decision.routes)
+        self.assertEqual(decision.status_label, "正在执行任务")
+
     def test_previous_tool_continuation_supplement(self) -> None:
         """上一轮工具追问后补充陈述继续工具路线，否定则不延续。
 

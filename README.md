@@ -71,8 +71,12 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [插件/MCP/Skills 实现说明](docs/serve/plugins-plan.md) | MCP 连接器与 Skills 技能 tab 选项卡、公司管理员上架下架与个人插件开关管控、高风险工具确认、聊天工具调用链路与九项拍板结果 |
 | [插件部署与验证](docs/serve/run-plugins.md) | 013 增量执行、依赖锁版与腾讯云镜像（清华源备选）、OAuth 回调基址、真实 MCP 上架连通、周报与 Excel 技能验证、沙箱检查与故障对照 |
 | [GPU 机服务 systemd 守护](docs/serve/run-gpu-systemd.md) | 三模型与 MinerU 本体/适配层改 systemd 守护：开机自启、崩溃自动拉起、SSH 断开不再被杀，安装脚本与健康检查、运维命令、故障对照 |
+| [GPU 机迁移与备份计划](docs/serve/gpu-migration-plan.md) | muliao 2027-01-25 停服：时间线、GPU 机数据清单与处理方式、新机硬性条件（真虚拟机/systemd/WireGuard/Docker）、迁移步骤与盘点命令 |
+| [GPU 机备份下载到本地](docs/serve/gpu-backup-download.md) | 停服前先备份关键配置与锁定文件到 Mac：GPU 机盘点打包、Mac scp 下载校验、Milvus 大体量数据可选整包，含密钥不进 Git |
 | [执行周报技能防编造增量 SQL](docs/serve/run-weekly-skill-sql.md) | 015 升级内置周报技能正文到 1.0.1：无具体事项时先追问或给待确认模板，禁止示例进展冒充真实周报，备份执行验证与桌面两条验证；016 升级到 1.0.2 已提供事项直接成文不重复追问 |
 | [自动化立即运行修复执行说明](docs/serve/run-automation-fix.md) | 017 任务状态字段加宽 varchar(32)、自动化执行路由不进等附件待确认，备份执行重启与立即运行验证，含 macOS 通知图标说明 |
+| [全部服务启动说明](docs/serve/run-start-all.md) | 两台机器重启后按顺序启动全部服务：GPU 机 WireGuard+六个 systemd 服务+Milvus/Neo4j 容器，腾讯云 WireGuard+MySQL+Redis+主服务，含健康检查与桌面验证 |
+| [Excel 图表技能修复执行说明](docs/serve/run-excel-skill-fix.md) | 弱否定误抑制工具路线修复、SUMIF 公式求值与 018 技能包升级、输入框拖拽添加文件，部署与桌面验证 |
 
 ## 目录结构
 

@@ -401,6 +401,36 @@ async function onFiles(e: Event): Promise<void> {
   /** files：本次选中文件列表。 */
   const files = [...(inp.files ?? [])]
   inp.value = ''
+  await addFiles(files)
+}
+/** dragActive：文件拖到输入框上方时高亮边框，提示可松手添加。 */
+const dragActive = ref(false)
+/**
+ * 拖拽进入/悬停：阻止浏览器默认打开文件行为并高亮输入框。
+ * @param e 拖拽事件。
+ */
+function onDragOver(e: DragEvent): void {
+  e.preventDefault()
+  dragActive.value = true
+}
+/** 拖拽离开输入框：取消高亮。 */
+function onDragLeave(): void {
+  dragActive.value = false
+}
+/**
+ * 文件拖放回调：取拖入文件走与点选相同的预检与上传。
+ * @param e 拖放事件。
+ */
+async function onDrop(e: DragEvent): Promise<void> {
+  e.preventDefault()
+  dragActive.value = false
+  await addFiles([...(e.dataTransfer?.files ?? [])])
+}
+/**
+ * 添加附件文件：数量与大小前端预检后逐个真实上传，点选与拖放共用。
+ * @param files 本次添加文件列表。
+ */
+async function addFiles(files: File[]): Promise<void> {
   if (!files.length) return
   if (attachments.value.length + files.length > 5) {
     demo.toast(t('chat.attachmentTooMany'))
@@ -674,7 +704,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="composer">
+  <div class="composer" :class="{ dragActive }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
     <!-- 公司指定模型常驻提示：当前模型未被企业指定时显示，在线标识与提示同现 -->
     <div v-if="modelsStore.selected && !companyDesignated" class="designatedHint" role="note">
       <span class="onlineBadge">{{ t('chat.onlineModel') }}</span>
@@ -898,6 +928,10 @@ onBeforeUnmount(() => {
   border-radius: 24px;
   padding: 18px 18px 12px;
   box-shadow: 0 12px 36px #1f293714;
+  &.dragActive {
+    border-color: #e8590c;
+    box-shadow: 0 0 0 3px #e8590c33;
+  }
   textarea {
     width: 100%;
     border: 0;

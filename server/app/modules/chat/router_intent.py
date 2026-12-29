@@ -312,6 +312,15 @@ def route_intent(
     ):
         negated_score = semantic_scores.get(negated_label, 0.0)
         positive_score = semantic_scores.get(positive_label, 0.0)
+        # 工具路线有两个正向标签（tool_action 与 immediate_tool），
+        # 否定须与两者最高分比：真机样本 immediate=0.515、
+        # tool_action=0.347、negated=0.410，逐对比较时弱否定
+        # 压过低分标签误抑制整条工具路线，Excel 技能没执行
+        if route == "tool":
+            positive_score = max(
+                semantic_scores.get("tool_action", 0.0),
+                semantic_scores.get("immediate_tool", 0.0),
+            )
         # 自动化执行指令是用户预先设定的：弱否定（低于工具
         # 正向最高分）是语义噪声，不抑制工具执行。真机样本
         # negated_tool=0.534、immediate_tool=0.592 曾误抑制
@@ -681,7 +690,7 @@ def route_intent(
                     "正在执行任务" if immediate_tool and tool else "正在回答"
                 )
             )
-        ),
+            ),
         notice="".join(notice_parts),
         # 否定查资料时回答必须标明通用信息而非公司规定
         general_disclaimer="knowledge" in suppressed_routes,

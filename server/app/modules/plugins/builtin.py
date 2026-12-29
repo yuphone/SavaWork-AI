@@ -87,8 +87,10 @@ else:
     if not candidates:
         raise SystemExit("inputs 目录没有 xlsx 文件，请先上传 Excel 附件")
     source = candidates[0]
-# 打开工作簿
+# 打开工作簿（公式原样保留供批量变换与保存）
 workbook = load_workbook(source)
+# 缓存值工作簿：公式单元格的已计算值，无缓存时为 None
+values_book = load_workbook(source, data_only=True)
 # 定位工作表
 sheet_name = params.get("sheet")
 sheet = workbook[sheet_name] if sheet_name else workbook.active
@@ -122,16 +124,66 @@ categories = []
 values = []
 category_column = headers.get(str(params.get("categoryColumn") or ""))
 value_column = headers.get(str(params.get("valueColumn") or ""))
+# 公式求值：汇总表常用 SUMIF 且文件可能没有缓存值，
+# 直接读会读到公式字符串出空图；支持 =SUMIF(条件区,条件,求和区)
+import re as _re
+from openpyxl.utils import column_index_from_string as _col_idx
+
+def _cell_number(cell, values_sheet):
+    # 数值直接返回
+    if isinstance(cell.value, (int, float)):
+        return float(cell.value)
+    # 公式先取缓存值
+    cached = values_sheet.cell(row=cell.row, column=cell.column).value
+    if isinstance(cached, (int, float)):
+        return float(cached)
+    # 无缓存时求值 SUMIF：条件区与求和区同表或跨表
+    if isinstance(cell.value, str) and cell.value.upper().startswith("=SUMIF("):
+        match = _re.match(
+            r"=SUMIF\((?:([^!]+)!)?\$?([A-Z]+)\$?(\d+):\$?([A-Z]+)\$?(\d+),"
+            r"\$?([A-Z]+)\$?(\d+),"
+            r"(?:([^!]+)!)?\$?([A-Z]+)\$?(\d+):\$?([A-Z]+)\$?(\d+)\)",
+            cell.value, _re.IGNORECASE,
+        )
+        if match:
+            crit_sheet = workbook[match.group(1)] if match.group(1) else sheet
+            sum_sheet = workbook[match.group(8)] if match.group(8) else sheet
+            crit_col = _col_idx(match.group(2).upper())
+            crit_value = sheet.cell(
+                row=int(match.group(7)),
+                column=_col_idx(match.group(6).upper()),
+            ).value
+            sum_col = _col_idx(match.group(9).upper())
+            total = 0.0
+            for r in range(int(match.group(3)), int(match.group(5)) + 1):
+                if crit_sheet.cell(row=r, column=crit_col).value == crit_value:
+                    v = sum_sheet.cell(row=r, column=sum_col).value
+                    if isinstance(v, (int, float)):
+                        total += float(v)
+            return total
+    return None
+
 if category_column and value_column:
+    values_sheet = values_book[sheet.title]
     for row in range(2, sheet.max_row + 1):
         category = sheet.cell(row=row, column=category_column).value
-        value = sheet.cell(row=row, column=value_column).value
-        if category is not None and isinstance(value, (int, float)):
+        value = _cell_number(
+            sheet.cell(row=row, column=value_column), values_sheet
+        )
+        # 合计行不进图表，避免与分项重复
+        if category is not None and str(category).strip() not in ("合计", "总计") and value is not None:
             categories.append(str(category))
-            values.append(float(value))
+            values.append(value)
+# 按数值降序：用户常要求从高到低，饼图顺序不影响占比
+if categories and str(params.get("chartType") or "bar") != "pie":
+    paired = sorted(zip(categories, values), key=lambda x: -x[1])
+    categories = [x[0] for x in paired]
+    values = [x[1] for x in paired]
 chart_path = None
 if categories and values:
     chart_type = str(params.get("chartType") or "bar")
+    plt.rcParams["font.family"] = ["Noto Sans CJK SC", "WenQuanYi Micro Hei", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
     plt.figure(figsize=(10, 6))
     if chart_type == "line":
         plt.plot(categories, values, marker="o")
@@ -209,7 +261,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.0.0",
+        "skillVersion": "1.0.1",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

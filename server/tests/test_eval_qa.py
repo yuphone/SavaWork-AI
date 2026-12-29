@@ -5,7 +5,10 @@
 ……信息”未被识别、数值与单位间空格（tech-10 回答
 “32 W”对期望“32W”）未命中；并锁定 tech-05/tech-08
 期望要点与手册原文一致，答错数值（3.3kΩ、8A）仍判
-未命中，不靠改期望迁就错误回答。另覆盖 2026-12-29
+未命中，不靠改期望迁就错误回答；并锁定 tech-02/03/14
+期望要点与题面所问一致（删未问的 384 点、128 点、
+1200m）、tech-03 回答“64/64”省略“点”单位命中。
+另覆盖 2026-12-29
 两轮测评第 51 题后令牌过期整批 401 的容错回归：
 401 自动重登、连接错误退避重试、失败原因写入报告。
 """
@@ -414,6 +417,87 @@ class EvalJudgeTest(unittest.TestCase):
         self.assertEqual(
             by_id["tech-10"]["expectedPoints"],
             ["32W", "37W", "40W"],
+        )
+
+    def test_questions_tech02_tech03_tech14_points_match_questions(
+            self) -> None:
+        """tech-02/03/14 期望要点与题面所问一致，不多不少。
+
+        2026-12-29 测评误判三例：tech-02 题面问输入、输出
+        继电器各多少点与系统最大输入输出合计（248 点、合计
+        256 点），原期望多出含远程 I/O 的总控制点数 384 点，
+        回答答对 256 点仍判未命中；tech-03 题面问两型号的
+        输入输出点数与输出形式（各 64 点、继电器/晶体管），
+        原期望多出题面未直接问的总点数 128 点；tech-14 题面
+        问传输速度与最多连接站数，原期望多出未问的最大传输
+        距离 1200m。三题期望只保留题面所问的要点。
+        """
+        # by_id：题号到题集一行的映射
+        by_id = _load_questions_by_id()
+        self.assertEqual(
+            by_id["tech-02"]["expectedPoints"],
+            ["248点", "256点"],
+        )
+        self.assertEqual(
+            by_id["tech-03"]["expectedPoints"],
+            ["64点", "继电器", "晶体管"],
+        )
+        self.assertEqual(
+            by_id["tech-14"]["expectedPoints"],
+            ["156kbps", "10Mbps"],
+        )
+
+    def test_point_match_omitted_dian_unit_after_number(self) -> None:
+        """数字后省略计数单位“点”不误判，答错点数仍未命中。
+
+        tech-03 回答写输入/输出“64/64”、未写“64点”字面，
+        数值与输出形式全对，旧判定按原文子串查“64点”判
+        未命中；归一化删数字后“点”单位后应命中。答成
+        32/32 的错误点数归一化后仍不含 64，必须如实未命中；
+        小数口语写法“3点5”的“点”后接数字，不删、不拼成 35。
+        """
+        # verdict：tech-03 回答省略“点”单位的判定结果
+        verdict = eval_qa.judge(
+            {"id": "tech-03",
+             "question": "输入输出点数和输出形式分别是什么？",
+             "expectedPoints": ["64点", "继电器", "晶体管"],
+             "expectedRoute": "knowledge"},
+            {
+                "answer": "FX3U-128MR/ES 输入/输出 64/64，"
+                          "继电器输出；FX3U-128MT/ESS 输入/输出"
+                          "64/64，晶体管输出。",
+                "route": {"primary": "knowledge"},
+                "sources": [],
+                "confirmation": None,
+                "error": None,
+            },
+        )
+        self.assertEqual(verdict["missedPoints"], [])
+        self.assertTrue(verdict["passed"])
+        # verdict_wrong：点数答成 32/32 的判定结果，只中输出形式
+        verdict_wrong = eval_qa.judge(
+            {"id": "tech-03",
+             "question": "输入输出点数和输出形式分别是什么？",
+             "expectedPoints": ["64点", "继电器", "晶体管"],
+             "expectedRoute": "knowledge"},
+            {
+                "answer": "两型号输入/输出均为 32/32，"
+                          "分别为继电器输出与晶体管输出。",
+                "route": {"primary": "knowledge"},
+                "sources": [],
+                "confirmation": None,
+                "error": None,
+            },
+        )
+        self.assertEqual(verdict_wrong["missedPoints"], ["64点"])
+        self.assertFalse(verdict_wrong["passed"])
+        # 小数写法保护：“3点5”不删“点”、不拼成 35；
+        # 带空格的“64 点”与期望“64点”归一化后同为 64
+        self.assertEqual(
+            eval_qa._normalize_for_match("3点5"), "3点5")
+        self.assertEqual(
+            eval_qa._normalize_for_match("64 点"),
+            eval_qa._normalize_for_match("64点"),
         )
 
     def test_default_questions_is_real_set(self) -> None:

@@ -1748,3 +1748,124 @@ class TechEvalRegressionTest(unittest.TestCase):
         self.assertLessEqual(len(excerpt), 4000)
         self.assertIn("AB1X-128MT/ESS", excerpt)
         self.assertIn("输出形式", excerpt)
+
+    def test_omitted_model_with_suffix_segment_expanded(self):
+        """省略型号带后缀段展开，规格表不误拒。
+
+        测评 tech-10：并列型号只写全第一个、后续省略
+        系列前缀保留后缀段（40M-CM 形态），旧口径残缺
+        实体嵌在完整型号串中部永不命中、字面分被稀释。
+        修复后借完整型号前缀展开，聚焦路含展开串，锚定
+        资料弱精排分凭字面确证准入。型号只在夹具中。
+        """
+        question = "AB9X-24M-CM、40M-CM、60M-CM的电量消耗分别是多少？"
+        # 聚焦路含展开完整型号串，逐实体召回不稀释
+        variants = query_variants(question)
+        self.assertTrue(any("ab9x40mcm" in v for v in variants))
+        self.assertTrue(any("ab9x60mcm" in v for v in variants))
+        candidates = [
+            {"elementId": "spec", "documentId": "dx",
+             "title": "AB9X系列硬件手册.pdf",
+             "content": (
+                 "| 项目 | AB9X-24M□-CM | AB9X-40M□-CM |"
+                 " AB9X-60M□-CM |\n| 消耗功率 | 32W | 37W | 40W |"
+             ), "score": 0.08},
+            {"elementId": "wrong", "documentId": "dy",
+             "title": "AB9Y系列硬件手册.pdf",
+             "content": "AB9Y-16M 消耗功率 30W", "score": 0.22},
+        ] + [
+            {"elementId": f"n{i}", "documentId": f"dn{i}",
+             "title": f"资料{i}.pdf", "content": "无关说明",
+             "score": 0.05}
+            for i in range(8)
+        ]
+        ranked = sort_candidates_for_quota(candidates, question)
+        status, hits, level, _top = evidence_gate(
+            ranked, True, 0.30, 0.10, 0.60, 12,
+            query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(hits[0]["elementId"], "spec")
+
+    def test_series_in_two_titles_still_anchors(self):
+        """系列名在两份标题中仍锚定，弱分规格行不误拒。
+
+        测评 tech-07/13：同一系列硬件册与编程册标题
+        同含系列名，候选资料少时锚定上限算出一份、整
+        组不锚定，字面确证规格行只剩精排弱分判弱证据。
+        修复后上限下限两份，证据限定在锚定资料内。
+        """
+        question = "AB3-14M、40M、60M的宽度和重量分别是多少？"
+        candidates = [
+            {"elementId": "spec", "documentId": "hw",
+             "title": "AB3系列硬件手册.pdf",
+             "content": (
+                 "| 项目 | AB3-14M□ | 40M□ | 60M□ |\n"
+                 "| 宽度 | 90mm | 130mm | 175mm |\n"
+                 "| 重量 | 0.35kg | 0.50kg | 0.85kg |"
+             ), "score": 0.18},
+            {"elementId": "prog", "documentId": "pg",
+             "title": "AB2:AB3:AB4系列编程手册.pdf",
+             "content": "AB3 指令说明", "score": 0.25},
+            {"elementId": "wrong", "documentId": "dy",
+             "title": "AB9系列硬件手册.pdf",
+             "content": "AB9-16M 宽度 90mm 重量 0.40kg",
+             "score": 0.22},
+        ]
+        ranked = sort_candidates_for_quota(candidates, question)
+        status, hits, level, _top = evidence_gate(
+            ranked, True, 0.30, 0.10, 0.60, 12,
+            query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(hits[0]["elementId"], "spec")
+        # 证据只取锚定资料，别家强分片段不串答
+        self.assertNotIn(
+            "wrong", [hit["elementId"] for hit in hits]
+        )
+
+    def test_literal_confirmed_weak_rerank_admitted(self):
+        """无锚定时字面确证加弱精排准入，近零分仍拒。
+
+        测评 tech-13：系列名出现在三份以上标题中锚定
+        失效，规格行字面确证但精排弱分旧口径整答误拒。
+        修复后字面分达确证线且精排不低于弱阈值按强证
+        据用；精排近零分仍判无足够依据，不架空精排。
+        """
+        question = "AB5高速计数器单相和双相响应频率规格是什么？"
+        candidates = [
+            {"elementId": "spec", "documentId": "pg",
+             "title": "AB5:AB6:AB7系列编程手册.pdf",
+             "content": "高速计数器 C235 单相 60kHz 双相 30kHz 响应频率",
+             "score": 0.18},
+            {"elementId": "hw", "documentId": "hw",
+             "title": "AB5系列硬件手册.pdf",
+             "content": "AB5 外形尺寸 安装", "score": 0.12},
+            {"elementId": "cm", "documentId": "cm",
+             "title": "AB5系列通信手册.pdf",
+             "content": "AB5 通信设定", "score": 0.15},
+            {"elementId": "wrong", "documentId": "dy",
+             "title": "AB9系列硬件手册.pdf",
+             "content": "高速计数器 单相 100kHz", "score": 0.22},
+        ]
+        ranked = sort_candidates_for_quota(candidates, question)
+        status, hits, level, _top = evidence_gate(
+            ranked, True, 0.30, 0.10, 0.60, 12,
+            query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(hits[0]["elementId"], "spec")
+        # 精排近零分：字面确证也不放行，仍判弱证据
+        near_zero = [
+            dict(item, score=0.03)
+            if item["elementId"] == "spec" else dict(item)
+            for item in ranked
+        ]
+        status, hits, level, _top = evidence_gate(
+            near_zero, True, 0.30, 0.10, 0.60, 12,
+            query=question,
+        )
+        self.assertEqual(
+            (status, level), ("no_evidence", "weak")
+        )
+        self.assertEqual(hits, [])

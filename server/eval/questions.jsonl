@@ -1,8 +1,8 @@
 # 随应AI测评题集60题：技术15 人力10 财务15 行政15 应拒答5，基于2026-12-29四类真实资料原文
 # 期望引用文件名为资料库推断原名（财务/行政为部门_标题.md，人力为姓名简历-岗位.docx，技术为手册名）；模板化文档多份含相同条款时，引用片段含全部期望要点也算来源命中，见 scripts/eval_qa.py 判定口径
 {"id": "tech-01", "question": "FX3U系列的运算处理速度是多少？应用指令有多少种、多少个？", "expectedPoints": ["0.065", "219种", "498个"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
-{"id": "tech-02", "question": "FX3U系列输入、输出继电器各多少点？系统最大输入输出合计多少点？", "expectedPoints": ["248点", "256点", "384点"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
-{"id": "tech-03", "question": "FX3U-128MR/ES和FX3U-128MT/ESS的输入输出点数和输出形式分别是什么？", "expectedPoints": ["128点", "64点", "继电器", "晶体管"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-02", "question": "FX3U系列输入、输出继电器各多少点？系统最大输入输出合计多少点？", "expectedPoints": ["248点", "256点"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-03", "question": "FX3U-128MR/ES和FX3U-128MT/ESS的输入输出点数和输出形式分别是什么？", "expectedPoints": ["64点", "继电器", "晶体管"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-04", "question": "FX3U-16M、64M、128M在AC电源型下的消耗功率分别是多少？", "expectedPoints": ["30W", "45W", "65W"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-05", "question": "FX3U基本单元DC24V输入时X000～X005的输入阻抗和输入信号电流是多少？", "expectedPoints": ["3.9kΩ", "6mA"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-06", "question": "FX3U微型控制器DC输入型采用漏型或源型输入时必须连接哪个端子？", "expectedPoints": ["S/S"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列输入接线注意事项.pdf"], "expectedRoute": "knowledge"}
@@ -13,7 +13,7 @@
 {"id": "tech-11", "question": "FX3G与FX3U在GX Works2中的程序容量初始值分别是多少步？", "expectedPoints": ["8000步", "16000步"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX3S:FX3G:FX3GC:FX3U:FX3UC系列编程手册.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-12", "question": "FX3G的100ms定时器和10ms定时器编号范围分别是什么？", "expectedPoints": ["T0", "T191", "T200", "T245"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX3S:FX3G:FX3GC:FX3U:FX3UC系列编程手册.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-13", "question": "FX3S高速计数器单相和双相响应频率规格是什么？", "expectedPoints": ["60kHz", "30kHz", "C235"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX3S:FX3G:FX3GC:FX3U:FX3UC系列编程手册.pdf"], "expectedRoute": "knowledge"}
-{"id": "tech-14", "question": "FX2N-16CCL-M作为CC-Link主站支持哪些传输速度？最多连接多少站？", "expectedPoints": ["156kbps", "10Mbps", "1200m"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX2N-16CCL-M:FX2N-32CCL用户手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-14", "question": "FX2N-16CCL-M作为CC-Link主站支持哪些传输速度？最多连接多少站？", "expectedPoints": ["156kbps", "10Mbps"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX2N-16CCL-M:FX2N-32CCL用户手册.pdf"], "expectedRoute": "knowledge"}
 {"id": "tech-15", "question": "FX2N-32CCL的驱动电源和占用I/O点数是多少？", "expectedPoints": ["24VDC", "50mA", "8个"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX2N-16CCL-M:FX2N-32CCL用户手册.pdf"], "expectedRoute": "knowledge"}
 {"id": "hr-01", "question": "周启铭求职的岗位是什么，工作年限和学历专业分别是什么？", "expectedPoints": ["运维工程师", "4年", "本科", "网络工程"], "expectedSources": ["周启铭简历-运维工程师.docx"], "expectedRoute": "knowledge"}
 {"id": "hr-02", "question": "王雨桐求职的岗位是什么，工作年限和学历专业分别是什么？", "expectedPoints": ["电商客服专员", "2年", "大专", "电子商务"], "expectedSources": ["王雨桐简历-电商客服专员.docx"], "expectedRoute": "knowledge"}

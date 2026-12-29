@@ -2224,6 +2224,7 @@ _LITERAL_FUNCTION_WORDS = (
     "哪些", "哪个", "是否", "请问", "一下", "这个",
     "那个", "可以", "需要", "应该", "应当", "告诉",
     "介绍", "查询", "查看", "了解", "知道", "帮忙",
+    "分别",
     "我们", "你们", "他们", "她们", "它们", "没有",
     "已经", "正在", "如果", "那么", "这样", "那样",
     "其他", "其它", "所有", "全部", "每个", "任何",
@@ -2670,6 +2671,78 @@ def _literal_query_parts(
             continue
         _add_entity(token)
         mask_spans.append((start, end))
+    # 省略型号带后缀段展开：并列型号只写全第一个、后续
+    # 省略系列前缀但保留后缀段（如「ABC9X-24M-CM、
+    # 40M-CM、60M-CM」）时，后续串本身也是型号词形、
+    # 已被登记为数字开头的残缺实体（40mcm），规格表
+    # 完整型号行里它嵌在完整串中部、左边界不成立永不
+    # 命中，强实体分被残缺实体稀释、字面确证不过准入
+    # 线误拒（测评 tech-10）。展开口径：残缺实体以数字
+    # 开头、按分隔符分段后段数少于某在先完整实体，
+    # 末段与完整实体对应段相同、首段同为数字加相同
+    # 字母尾缀时，借完整实体前缀段拼回完整型号并原地
+    # 替换残缺实体（不新增实体防重复计权）；系列段沿
+    # 用完整实体的系列段。只认标识符分段形态，不认具
+    # 体型号，换资料领域同法适用
+    for entity_index, (compact, _series, raw) in enumerate(
+        list(entities)
+    ):
+        # 只处理数字开头的残缺实体，完整型号不展开
+        if not raw[:1].isdigit():
+            continue
+        # 残缺实体分段：首段数字加字母尾缀、其余后缀段
+        omitted_parts = [
+            part.lower()
+            for part in re.split(r"[-/]", raw) if part
+        ]
+        if len(omitted_parts) < 2:
+            continue
+        # 首段形态：数字加字母尾缀，尾缀须与完整实体
+        # 对应段尾缀相同才认定同系列省略
+        omitted_head = re.fullmatch(
+            r"\d+([a-z]*)", omitted_parts[0]
+        )
+        if not omitted_head:
+            continue
+        for full_compact, full_series, full_raw in entities:
+            # 完整实体须字母开头且分段多于残缺实体，
+            # 多出的前段即被省略的系列前缀
+            if not full_raw[:1].isalpha():
+                continue
+            full_parts = [
+                part.lower()
+                for part in re.split(r"[-/]", full_raw) if part
+            ]
+            if len(full_parts) <= len(omitted_parts):
+                continue
+            # 对应段对齐：完整实体尾部与残缺实体同段数
+            aligned = full_parts[-len(omitted_parts):]
+            # 后缀段须逐段相同，首段尾缀须相同
+            aligned_head = re.fullmatch(
+                r"\d+([a-z]*)", aligned[0]
+            )
+            if (
+                aligned[1:] != omitted_parts[1:]
+                or not aligned_head
+                or aligned_head.group(1)
+                != omitted_head.group(1)
+            ):
+                continue
+            # 展开压紧串：完整实体前缀段加残缺实体全段
+            expanded = "".join(
+                full_parts[:-len(omitted_parts)]
+                + omitted_parts
+            )
+            if expanded in seen_entities:
+                break
+            # 原地替换残缺实体并更新已登记集合，原文保留
+            # 省略写法供日志与聚焦路判展开（见 query_variants）
+            seen_entities.discard(compact)
+            seen_entities.add(expanded)
+            entities[entity_index] = (
+                expanded, full_series, raw
+            )
+            break
     # 省略型号展开：同系列并列提问常只写全第一个型号
     # （如「ABC-14M、40M、60M」），后续数字加字母尾缀
     # 是同前缀型号的省略写法，不展开会被当容量数值
@@ -2800,9 +2873,16 @@ def _title_anchor_document_ids(
     entities, content_terms, _numeric = _literal_query_parts(
         query
     )
-    # 确证资料数上限：至少一份，比例随候选规模放大
+    # 确证资料数上限：比例随候选规模放大，下限两份。
+    # 同一系列的硬件册与编程册等两份资料标题同含系列
+    # 名是常态，预过滤后候选资料数少时比例上限算出
+    # 一份、系列名在两份标题中出现即整组不锚定，字面
+    # 确证的规格行只剩精排弱分被判弱证据误拒（测评
+    # tech-07/13）；下限两份仍挡住在三份以上标题中
+    # 出现的套话词，锚定集合为两份时证据限定在两份内
+    # 再靠字面分与精排区分，不串到集合外资料
     max_anchor_docs = max(
-        1, math.ceil(document_count * TITLE_ANCHOR_MAX_DOC_RATIO)
+        2, math.ceil(document_count * TITLE_ANCHOR_MAX_DOC_RATIO)
     )
 
     def _anchored_by(
@@ -3958,6 +4038,72 @@ def evidence_gate(
             _candidate_document_key(item, index) in anchor_ids
         )
 
+    def _literal_confirmed(
+        # 候选命中字典
+        item: dict,
+        # 候选下标，字面分字典兜底键
+        index: int,
+        # 字面分字典，候选未带 literalScore 时查
+        literal_scores: dict,
+    ) -> bool:
+        """判候选是否字面确证（实体确证加正文内容词）。
+
+        入参：item 候选、index 下标、literal_scores 字
+        面分字典。返回值：字面分达到 0.5、问题强实体
+        （完整或系列段）在标题/章节/正文任一处确证、
+        且正文（章节/原文/摘要）含至少一个问题内容词
+        时 True；问题无强实体时只查内容词、无内容词
+        时只查实体。规格行常不重复系列名、实体只在资
+        料标题中确证，故实体不强制进正文；但只靠系列
+        名沾边、内容词全缺的同系列无关段（外形尺寸/
+        通信设定一类）字面分也能过 0.5，正文内容词
+        确证挡住这类碎片误放串答。只认实体与词元形
+        态，领域无关。
+        """
+        # 字面分：候选已带优先，缺失查现算字典
+        literal_score = float(
+            item.get("literalScore")
+            if item.get("literalScore") is not None
+            else literal_scores.get(
+                str(item.get("elementId") or index), 0.0
+            )
+        )
+        if literal_score < 0.5:
+            return False
+        # 问题三路信号：强实体与内容词元作正文确证口径
+        entities, content_terms, _numeric = (
+            _literal_query_parts(query)
+        )
+        # 正文压紧串：章节、原文与摘要，不含标题
+        body_compact = _compact_entity(
+            " ".join(
+                str(item.get(field) or "")
+                for field in ("sectionPath", "content", "summary")
+            ).strip() or str(item.get("text") or "")
+        )
+        # 全文压紧串：标题加正文，实体确证口径与字面分
+        # 一致（规格行实体常只在标题中出现）
+        haystack_compact = _compact_entity(
+            str(item.get("title") or "")
+        ) + body_compact
+        # 实体确证：完整串或系列段任一在标题/正文出现
+        if entities and not any(
+            _entity_in_text(compact, haystack_compact)
+            or (
+                series
+                and _entity_in_text(series, haystack_compact)
+            )
+            for compact, series, _raw in entities
+        ):
+            return False
+        # 内容词正文确证：至少一个问题内容词在正文出现，
+        # 防同系列无关段只靠系列名沾边过确证线
+        if content_terms and not any(
+            term in body_compact for term in content_terms
+        ):
+            return False
+        return True
+
     # 锚定资料单文档配额：证据限定在锚定资料内时多字
     # 段/多规格行需要更多片段，配额放宽到至多 6 条，
     # 总条数仍受 final_top_k 约束不挤占上下文
@@ -4102,6 +4248,49 @@ def evidence_gate(
                 query=query,
             )
             return "ok", hits, "strong", top_score
+        # 字面确证准入：无标题锚定、无精排强片段时，
+        # 字面分达到 0.5（与锚定准入同一确证线）且精
+        # 排分不低于弱阈值的片段按强证据用。型号/专名
+        # 在正文中字面确证、精排只给弱分是规格表常态，
+        # 旧口径只有标题锚定资料能凭字面确证准入，锚定
+        # 因系列名出现在多份标题中失效时整答误拒（测评
+        # tech-07/13）；精排近零分（低于弱阈值）仍不用，
+        # 字面命中不架空精排的明显无关判定。支持片段只
+        # 取确证片段同资料弱片段补规格行，别家弱片段不
+        # 进上下文，数字型号校验继续兜底防编造
+        literal_scores = literal_match_scores(query, candidates)
+        confirmed = sorted(
+            (
+                item for index, item in enumerate(candidates)
+                if float(item.get("score") or 0.0)
+                >= weak_threshold
+                and _literal_confirmed(
+                    item, index, literal_scores
+                )
+            ),
+            key=lambda item: (
+                float(item.get("literalScore") or 0.0),
+                float(item.get("score") or 0.0),
+            ),
+            reverse=True,
+        )
+        if confirmed:
+            # 支持下限与强证据分支同口径：使用阈值减
+            # 0.15 且不低于弱阈值，只补同资料规格行
+            support_floor = max(
+                weak_threshold, relevance_threshold - 0.15
+            )
+            support = [
+                item for item in candidates
+                if support_floor
+                <= float(item.get("score") or 0.0)
+                < relevance_threshold
+            ]
+            hits = _select_hits_with_quota(
+                confirmed, support, final_top_k,
+                per_document_limit, query=query,
+            )
+            return "ok", hits, "strong", top_score
         # 弱相关：有点关系但不足以作答依据，明示不用
         if top_score >= weak_threshold:
             return "no_evidence", [], "weak", top_score
@@ -4210,6 +4399,31 @@ def evidence_gate(
     if titled:
         hits = _select_hits_with_quota(
             titled, [], final_top_k, per_document_limit,
+            query=query,
+        )
+        return "ok", hits, "strong", top_score
+    # 精排降级同样认字面确证准入：字面分达到 0.5 且
+    # 向量分在弱区间（下限减 0.15）以上按强证据用，
+    # 口径与精排分支一致，向量近零仍不用
+    literal_scores = literal_match_scores(query, candidates)
+    confirmed = sorted(
+        (
+            item for index, item in enumerate(candidates)
+            if float(item.get("vectorScore") or 0.0)
+            >= degraded_vector_min_score - 0.15
+            and _literal_confirmed(
+                item, index, literal_scores
+            )
+        ),
+        key=lambda item: (
+            float(item.get("literalScore") or 0.0),
+            float(item.get("vectorScore") or 0.0),
+        ),
+        reverse=True,
+    )
+    if confirmed:
+        hits = _select_hits_with_quota(
+            confirmed, [], final_top_k, per_document_limit,
             query=query,
         )
         return "ok", hits, "strong", top_score

@@ -566,22 +566,53 @@ def _table_cell_facts(
     含 models 归属型号压紧集合、model_text 型号原文
     拼接、indicator 指标文本（行标签加表头格去型号
     部分）、value 数值、unit 单位别名、raw 数值原文。
-    归属只认确证位置：行首格唯一型号、表头同列唯一
-    型号、表题唯一型号；多型号同格/同表题不归属，
-    防把数值串到别型号。单位只认表头同列格或行标签
+    归属只认确证位置：行首格、表头同列、表题所列
+    型号（斜杠连写多系列逐个拆，整表/整行/整列适用
+    于所列各系列）；未列出的型号不归属，防串别型号。单位只认表头同列格或行标签
     格中括号内/独立单位词，两处量纲冲突不继承。
     """
-    # 表题型号：恰好一个才作全表归属
-    caption_models = {
-        _compact_claim_entity(token)
-        for _s, _e, token in _claim_model_tokens(table["caption"])
-    }
-    # 表题型号原文表，唯一时才用
-    caption_model_text = ""
-    if len(caption_models) == 1:
-        caption_model_text = _claim_model_tokens(
+    # 型号集合抽取：斜杠连写多系列（AB1X/AB1Y 手册
+    # 表题常见）逐个拆开。旧口径整串当一个型号，事实
+    # 归属成拼接串、与问题点名型号永不相等，同构类别
+    # 表错值判定整池跳过（测评 tech08 串表根源之一）。
+    # 拆开后表题多型号表示整表适用于各系列，归属集合
+    # 含全部系列；单型号表题口径不变
+    def _model_set(
+        # 待抽型号的格/表题原文
+        cell_text: str,
+    ) -> set[str]:
+        """抽文本中全部型号压紧集合，斜杠连写逐个拆。
+
+        入参：cell_text 原文。返回值：型号压紧集合，
+        斜杠各段须含字母与数字才算系列码，单位每计数
+        等非型号段不入集合。
+        """
+        # 型号集合收集
+        models: set[str] = set()
+        for _s, _e, token in _claim_model_tokens(cell_text):
+            # 斜杠分段：各段独立判型号形态
+            parts = [
+                part for part in token.split("/")
+                if len(part) >= 3
+                and any(char.isdigit() for char in part)
+                and any(char.isalpha() for char in part)
+            ]
+            if len(parts) >= 2:
+                models.update(
+                    _compact_claim_entity(part) for part in parts
+                )
+            else:
+                models.add(_compact_claim_entity(token))
+        return models
+
+    # 表题型号集合：整表适用于表题所列各系列
+    caption_models = _model_set(table["caption"])
+    # 表题型号原文：单型号时用原文，多型号拼接展示
+    caption_model_text = " ".join(
+        token for _s, _e, token in _claim_model_tokens(
             table["caption"]
-        )[0][2]
+        )
+    ) if caption_models else ""
     # 表格类别标签：无数值、短文本的类别行（如输出
     # 形式=继电器/晶闸管、站的类型=远程设备站）是整
     # 表的区分维度，同型号多张同构表只靠它区分；旧
@@ -607,37 +638,37 @@ def _table_cell_facts(
     # 事实收集
     facts: list[dict] = []
     for row in table["rows"]:
-        # 行首格型号：恰好一个才作行归属
-        first_models = {
-            _compact_claim_entity(token)
-            for _s, _e, token in _claim_model_tokens(row[0])
-        } if row else set()
+        # 行首格型号集合：斜杠连写多系列逐个拆，
+        # 行适用于所列各系列时归属含全部
+        first_models = _model_set(row[0]) if row else set()
         for column, cell in enumerate(row):
             # 表头同列格原文，列越界时为空
             header_cell = (
                 table["header"][column]
                 if column < len(table["header"]) else ""
             )
-            # 表头同列型号：恰好一个才作列归属
-            header_models = {
-                _compact_claim_entity(token)
-                for _s, _e, token in _claim_model_tokens(header_cell)
-            }
+            # 表头同列型号集合：斜杠连写逐个拆，
+            # 列适用于所列各系列时归属含全部
+            header_models = _model_set(header_cell)
             # 本格归属型号集合：行/列/表题三路确证合并
             models: set[str] = set()
             # 型号原文收集，供展开证据文本共现
             model_texts: list[str] = []
-            if len(first_models) == 1 and column > 0:
+            # 三路归属合并：任一路所列系列都适用于
+            # 本格，集合并入；原文拼接供展开共现
+            if first_models and column > 0:
                 models |= first_models
-                model_texts.append(
-                    _claim_model_tokens(row[0])[0][2]
+                model_texts.extend(
+                    token for _s, _e, token in
+                    _claim_model_tokens(row[0])
                 )
-            if len(header_models) == 1:
+            if header_models:
                 models |= header_models
-                model_texts.append(
-                    _claim_model_tokens(header_cell)[0][2]
+                model_texts.extend(
+                    token for _s, _e, token in
+                    _claim_model_tokens(header_cell)
                 )
-            if len(caption_models) == 1:
+            if caption_models:
                 models |= caption_models
                 model_texts.append(caption_model_text)
             # 指标文本：行标签、表头格与表格类别标签拼
@@ -854,7 +885,10 @@ def _misattributed_numeric_claims(
     }
     # 错配声明收集，保序去重
     invalid: list[str] = []
-    for sentence in re.split(r"[。；;\n]", content or ""):
+    # 回答句表带序号：标签独占一行、数值在下一行时
+    # 须继承上一行标签判指标（驱动电源：\n5VDC 一类）
+    sentences = re.split(r"[。；;\n]", content or "")
+    for sentence_index, sentence in enumerate(sentences):
         # 本句型号位置表与数值声明表
         model_spans = _claim_model_tokens(sentence)
         claims = _claim_numbers(sentence)
@@ -897,6 +931,36 @@ def _misattributed_numeric_claims(
             segment = sentence[
                 seg_start:min(seg_ends) if seg_ends else len(sentence)
             ]
+            # 分句只有数值、无中文指标词时继承指标上下文：
+            # 同句前文（驱动电源：5VDC、130mA 的后一分句）
+            # 或上一行短标签（驱动电源：独占一行、数值在
+            # 下一行）。旧口径分句命中为零直接放行，标签
+            # 与数值分行/分句的错行数值（测评 tech15 把
+            # 内部电源行数值安到驱动电源）无人拦截。只在
+            # 分句无中文二元组时继承，不覆盖分句自带指标，
+            # 多指标同句仍按各分句指标判，不串指标
+            if not any(
+                re.search(r"[\u4e00-\u9fff]", word)
+                for word in _sentence_keywords(segment)
+            ):
+                # 同句前文末段：最近的指标表述通常紧贴数值
+                preceding_text = sentence[:seg_start][-40:]
+                if any(
+                    re.search(r"[\u4e00-\u9fff]", word)
+                    for word in _sentence_keywords(preceding_text)
+                ):
+                    segment = preceding_text + segment
+                elif sentence_index > 0:
+                    # 上一行标签：短、无数值才算标签行，
+                    # 上一句结论行不作本行指标继承
+                    label_line = sentences[
+                        sentence_index - 1
+                    ].strip()
+                    if (
+                        0 < len(label_line) <= 24
+                        and not _claim_numbers(label_line)
+                    ):
+                        segment = label_line + segment
             # 指标命中分：指标关键词（中文二元组或英文
             # 词，至少两字）在回答句中命中的个数；句中
             # 同时谈行标签与列指标时命中分更高，只认最
@@ -958,18 +1022,35 @@ def _misattributed_numeric_claims(
                     _indicator_score(fact, question_text or ""),
                 )
 
-            own_scored = [
+            # 候选事实池：本型号事实优先；表题含多型号、
+            # 行列无型号时事实归属为空（同构类别表常见，
+            # 测评 tech08 两张输出规格表表题同列多系列），
+            # 旧口径只认本型号事实、空归属整池被跳过，
+            # 另一类别行数值串答无人拦截。空归属事实只
+            # 在本型号事实分句命中为零时入池，且仍靠
+            # 分句指标加问题类别分选层：类别不判别时
+            # 两类事实同层、数值在层内即放行不误拦
+            paired_scored = [
                 (fact, _scoped_score(fact, segment))
                 for fact in facts
                 if paired_model in fact["models"]
             ]
+            if paired_scored and max(
+                score[0] for _fact, score in paired_scored
+            ) > 0:
+                own_scored = paired_scored
+            else:
+                own_scored = [
+                    (fact, _scoped_score(fact, segment))
+                    for fact in facts
+                    if not fact["models"]
+                ] or paired_scored
             if own_scored and max(
                 score for _fact, score in own_scored
             ) == (0, 0):
                 own_scored = [
                     (fact, _scoped_score(fact, sentence))
-                    for fact in facts
-                    if paired_model in fact["models"]
+                    for fact, _score in own_scored
                 ]
                 # 回落整句后借用判定同口径：分句改为整句
                 segment = sentence
@@ -1010,7 +1091,10 @@ def _misattributed_numeric_claims(
                         >= best_score
                     )
                     or (
-                        paired_model in fact["models"]
+                        (
+                            paired_model in fact["models"]
+                            or not fact["models"]
+                        )
                         and _scoped_score(fact, segment)
                         < best_score
                     )
@@ -1659,6 +1743,359 @@ def _split_subquestions(
     return parts or [(question_text or "").strip()]
 
 
+def _evidence_enumeration_groups(
+    # 证据原文列表，未展开的原始出处文本
+    evidence_texts: list[str],
+) -> list[tuple[list[str], int]]:
+    """抽证据中的枚举清单组，领域无关。
+
+    入参：evidence_texts 证据。返回值：(条目列表,
+    最少已覆盖数) 列表。认两种清单形态：一行顿号/
+    逗号/斜杠分隔三项以上（技能：甲、乙、丙）；逐行
+    条目清单（每行以英文专名开头加中文说明，连续三
+    行以上，如简历技能逐行列 Docker/Kubernetes/
+    Prometheus）。旧口径只认一行清单，逐行清单漏项
+    无人报缺口（测评 hr09 漏 Prometheus）。逐行组
+    要求回答至少覆盖两项才判漏，防无关专名行误报；
+    一行清单覆盖一项即可判（同行条目确证同组）。
+    条目只认英文词组或短中文短语，长句不算条目。
+    """
+    # 清单组收集：(条目列表, 最少已覆盖数)
+    groups: list[tuple[list[str], int]] = []
+    for text in evidence_texts or []:
+        # 逐行条目候选：行首英文专名加中文说明
+        bullet_items: list[str] = []
+        for line in (text or "").splitlines():
+            # 清单行条目：去冒号前标签后逐项清洗
+            body = re.split(r"[：:]", line, maxsplit=1)[-1]
+            items: list[str] = []
+            for raw_item in re.split(r"[、，,；;/／|]", body):
+                # 条目去列表符号与空白
+                item = raw_item.strip().strip("-*•· ").strip()
+                # 英文条目带中文后缀（如 Milvus 向量库）
+                # 只取英文部分作条目名，漏答判定不丢项
+                english_prefix = re.match(
+                    r"([A-Za-z][A-Za-z0-9 .+#-]*?)"
+                    r"\s*[\u4e00-\u9fff]", item,
+                )
+                if english_prefix:
+                    item = english_prefix.group(1).strip()
+                # 只认英文词组或短中文短语条目，长句
+                # 与含动词表述不算清单条目防误报
+                if re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9 .+#-]{1,30}", item
+                ) or (
+                    re.fullmatch(r"[\u4e00-\u9fff]{2,8}", item)
+                    and not re.search(
+                        r"负责|包括|相关|技能|证书", item
+                    )
+                ):
+                    items.append(item)
+            if len(items) >= 3:
+                groups.append((items, 1))
+            # 逐行条目：行首专名后跟冒号或中文说明，
+            # 专名至少三字母且首字母大写或全大写缩写，
+            # 普通英文句首词不算清单条目
+            bullet = re.match(
+                r"\s*[-*•·]?\s*"
+                r"([A-Z][A-Za-z0-9+#.-]{2,}|[A-Z]{2,})"
+                r"\s*(?:[：:]|\s+[\u4e00-\u9fff])",
+                line,
+            )
+            if bullet and bullet.group(1) not in bullet_items:
+                bullet_items.append(bullet.group(1))
+        # 逐行组至少三项才成清单，覆盖门槛两项
+        if len(bullet_items) >= 3:
+            groups.append((bullet_items, 2))
+    return groups
+
+
+def _missing_enumeration_items(
+    # 用户问题原文，枚举类问题才判漏项
+    question_text: str,
+    # 模型回答正文，覆盖判定只看实质行
+    content: str,
+    # 证据原文列表
+    evidence_texts: list[str],
+    # 确定性补齐时要求的最少已覆盖数，缺口判定用组门槛
+    min_covered: int = 0,
+) -> list[str]:
+    """找枚举类问题漏答的证据清单条目，领域无关。
+
+    入参：question_text 问题、content 回答、
+    evidence_texts 证据、min_covered 覆盖门槛下限。
+    返回值：漏项条目列表，保序去重。只在问题问有
+    哪些/哪些/列出等枚举形态时判；清单组回答已覆
+    盖达到门槛、仍漏其他项才报，整组与问题无关时
+    覆盖不足不误报。缺口判定与确定性补齐共用本
+    函数，补齐门槛更高（至少覆盖两项）防硬塞。
+    """
+    # 非枚举问题不判清单漏项
+    if not re.search(
+        r"有哪些|哪些|包括什么|有什么|列出|列举",
+        question_text or "",
+    ):
+        return []
+    # 回答实质行压紧形态，标题复述不算已覆盖
+    answer_compact = _compact_claim_entity(
+        "\n".join(_substantive_lines(content))
+    )
+    # 漏项收集，保序去重
+    missing: list[str] = []
+    for items, group_min in _evidence_enumeration_groups(
+        evidence_texts
+    ):
+        # 已覆盖条目数，达到门槛才认同组漏项
+        covered = [
+            item for item in items
+            if _compact_claim_entity(item) in answer_compact
+        ]
+        if len(covered) < max(group_min, min_covered):
+            continue
+        for item in items:
+            if _compact_claim_entity(item) not in answer_compact \
+                    and item not in missing:
+                missing.append(item)
+    return missing[:12]
+
+
+def _missing_identifier_ranges(
+    # 用户问题原文，问编号才判编号范围
+    question_text: str,
+    # 模型回答正文，端点覆盖判定只看实质行
+    content: str,
+    # 证据原文列表
+    evidence_texts: list[str],
+) -> list[str]:
+    """找问编号范围却未答的证据编号区间，领域无关。
+
+    入参：question_text 问题、content 回答、
+    evidence_texts 证据。返回值：漏答编号区间列表
+    （如 T0～T191），保序去重。只在问题含编号时判：
+    证据句与问题中文关键词重叠至少两个、或含问题
+    数值实体（100ms 一类）时，其同前缀编号区间
+    （字母加数字～字母加数字）为子问题答案候选；
+    回答缺任一端点即漏答。模型常答设定值范围替代
+    编号范围（测评 tech12），显著声明缺口只列散
+    端点、重答仍可能答错范围，此处按区间成对报
+    缺口并供确定性补齐。只认编号区间形态，不看
+    编号体系含义，换领域同法适用。
+    """
+    # 问题未问编号不判编号区间
+    if "编号" not in (question_text or ""):
+        return []
+    # 问题中文关键词与数值实体，证据句相关性判定用
+    question_keywords = {
+        word for word in _sentence_keywords(question_text)
+        if re.search(r"[\u4e00-\u9fff]", word)
+    }
+    # 问题数值实体压紧形态，如 100ms、10ms
+    question_entities = {
+        _compact_claim_entity(token)
+        for _s, _e, token in _claim_model_tokens(question_text)
+    }
+    # 回答实质行压紧形态，端点覆盖判定用
+    answer_compact = _compact_claim_entity(
+        "\n".join(_substantive_lines(content))
+    )
+    # 漏答区间收集，保序去重
+    missing: list[str] = []
+    for text in evidence_texts or []:
+        # HTML 表按行拆句去标签，区间与行标签同句判读
+        row_text = re.sub(
+            r"</tr\s*>", "\n", text or "", flags=re.I
+        )
+        row_text = re.sub(r"<[^>]+>", " ", row_text)
+        for sentence in re.split(r"[。；;\n]", row_text):
+            # 编号区间候选：同字母前缀两端点
+            ranges = [
+                (match.group(1), match.group(2))
+                for match in re.finditer(
+                    r"([A-Za-z]{1,4}\d{1,5})\s*"
+                    r"(?:~|～|-|—|至)\s*"
+                    r"([A-Za-z]{1,4}\d{1,5})",
+                    sentence,
+                )
+                if re.match(r"[A-Za-z]+", match.group(1))
+                .group().lower()
+                == re.match(r"[A-Za-z]+", match.group(2))
+                .group().lower()
+            ]
+            if not ranges:
+                continue
+            # 相关性：中文关键词重叠至少两个，或句中
+            # 含问题数值实体，防别系列区间误报
+            overlap = len(
+                question_keywords
+                & _sentence_keywords(sentence)
+            )
+            sentence_compact = _compact_claim_entity(sentence)
+            if overlap < 2 and not any(
+                entity in sentence_compact
+                for entity in question_entities
+            ):
+                continue
+            for low, high in ranges:
+                # 任一端点未进回答即区间未答全
+                if (
+                    _compact_claim_entity(low)
+                    not in answer_compact
+                    or _compact_claim_entity(high)
+                    not in answer_compact
+                ):
+                    label = f"{low}～{high}"
+                    if label not in missing:
+                        missing.append(label)
+    return missing[:6]
+
+
+def _missing_salient_numeric_claims(
+    # 用户问题原文，短语与关键词相关性判定用
+    question_text: str,
+    # 模型回答正文，数值覆盖判定只看实质行
+    content: str,
+    # 证据原文列表
+    evidence_texts: list[str],
+) -> list[str]:
+    """找与问题同短语证据句中漏答的带单位数值。
+
+    入参：question_text 问题、content 回答、
+    evidence_texts 证据。返回值：漏答数值原文列表，
+    至多四项。只认证据句含问题四字以上中文短语、
+    且中文关键词重叠至少三个的句子，其带单位数值
+    未进回答疑似子项漏答（测评 tech08 漏 2A/80VA、
+    tech15 漏 24VDC/50mA）。问题已给数值不补，
+    裸数值与年份不补，防把规格表无关数值硬塞进
+    回答；确定性补齐只在已有完整性缺口时调用。
+    """
+    # 问题四字短语集合：中文连续串的四字子串
+    question_phrases = {
+        run[pos:pos + 4]
+        for run in re.findall(
+            r"[\u4e00-\u9fff]{4,}", question_text or ""
+        )
+        for pos in range(len(run) - 3)
+    }
+    # 问题中文关键词，证据句重叠判定用
+    question_keywords = {
+        word for word in _sentence_keywords(question_text)
+        if re.search(r"[\u4e00-\u9fff]", word)
+    }
+    if not question_phrases or not question_keywords:
+        return []
+    # 回答与问题数值声明，覆盖与已给判定用
+    answer_claims = _claim_numbers(
+        "\n".join(_substantive_lines(content))
+    )
+    question_claims = _claim_numbers(question_text or "")
+    # 漏答数值收集：(重叠数, 数值原文)，按重叠降序限量
+    missing: list[tuple[int, str]] = []
+    for text in evidence_texts or []:
+        # HTML 表按行拆句去标签，数值与行标签同句
+        row_text = re.sub(
+            r"</tr\s*>", "\n", text or "", flags=re.I
+        )
+        row_text = re.sub(r"<[^>]+>", " ", row_text)
+        for sentence in re.split(r"[。；;\n]", row_text):
+            # 同短语加高重叠双门槛，防沾边句数值硬塞
+            if not any(
+                phrase in sentence
+                for phrase in question_phrases
+            ):
+                continue
+            overlap = len(
+                question_keywords
+                & _sentence_keywords(sentence)
+            )
+            if overlap < 3:
+                continue
+            # 问编号时同句设定值数值不补：编号区间已
+            # 单独补齐，同句设定范围数值不是所问子项，
+            # 补入只会把答对编号的回答拖进无关数值
+            if "编号" in (question_text or "") and re.search(
+                r"[A-Za-z]{1,4}\d{1,5}\s*(?:~|～|-|—|至)"
+                r"\s*[A-Za-z]{1,4}\d{1,5}",
+                sentence,
+            ):
+                continue
+            for claim in _claim_numbers(sentence):
+                # 只补带单位数值，年份与裸数值不补
+                if not claim["unit"]:
+                    continue
+                if any(
+                    _claim_value_equal(claim, answered)
+                    for answered in answer_claims
+                ):
+                    continue
+                if any(
+                    _claim_value_equal(claim, given)
+                    for given in question_claims
+                ):
+                    continue
+                if claim["raw"] not in {
+                    raw for _overlap, raw in missing
+                }:
+                    missing.append((overlap, claim["raw"]))
+    # 按重叠降序取前四项，问题所问行数值优先
+    return [
+        raw for _overlap, raw in sorted(
+            missing, key=lambda item: -item[0]
+        )[:4]
+    ]
+
+
+def _deterministic_completion_suffix(
+    # 用户问题原文
+    question_text: str,
+    # 当前回答正文，完整性重答后的候选交付文本
+    content: str,
+    # 证据原文列表
+    evidence_texts: list[str],
+) -> str:
+    """生成确定性补齐后缀，补重答仍漏的证据条目。
+
+    入参：question_text 问题、content 回答、
+    evidence_texts 证据。返回值：补齐后缀文本，
+    无漏项返回空串。完整性重答靠模型自觉补齐，
+    漏项仍在时原回答交付、要点继续缺失（测评
+    hr09/hr10/tech12 多轮如此）。此处只补确证漏项：
+    枚举清单条目（回答已覆盖同组至少两项）、编号
+    区间端点、与问题同短语证据句的带单位数值，
+    全部照抄证据原文、不引入新结论；调用方只在
+    已有完整性缺口时追加，完整回答不加后缀。
+    """
+    # 后缀分句收集，逐类补齐互不混排
+    parts: list[str] = []
+    # 枚举漏项：覆盖门槛两项，防无关清单硬塞
+    enumeration_missing = _missing_enumeration_items(
+        question_text, content, evidence_texts,
+        min_covered=2,
+    )
+    if enumeration_missing:
+        parts.append(
+            "证据清单还包括：" + "、".join(enumeration_missing)
+            + "。"
+        )
+    # 编号区间漏答：成对补端点，不用数值范围替代
+    range_missing = _missing_identifier_ranges(
+        question_text, content, evidence_texts
+    )
+    if range_missing:
+        parts.append(
+            "编号范围还包括：" + "、".join(range_missing) + "。"
+        )
+    # 同短语证据句漏答数值：子项数值确定性补齐
+    numeric_missing = _missing_salient_numeric_claims(
+        question_text, content, evidence_texts
+    )
+    if numeric_missing:
+        parts.append(
+            "证据中与问题对应的数值还包括："
+            + "、".join(numeric_missing) + "。"
+        )
+    return ("\n" + "".join(parts)) if parts else ""
+
+
 def _answer_completeness_gaps(
     # 用户问题原文
     question_text: str,
@@ -1754,65 +2191,32 @@ def _answer_completeness_gaps(
             "回答称某子项未明确，但证据中存在数值声明，"
             "须逐子问题复核全部证据片段"
         )
-    # 枚举类问题：证据清单条目部分覆盖判定。清单行
-    # 以顿号/逗号/斜杠分隔三项以上，条目为英文词组
-    # 或短中文短语；回答已覆盖其中至少一项、仍漏
-    # 其他项时报缺口，整行与问题无关时回答通常一
-    # 项都不覆盖，不误触发
-    if re.search(r"有哪些|哪些|包括什么|有什么|列出|列举",
-                 question_text or ""):
-        for text in evidence_texts or []:
-            for line in (text or "").splitlines():
-                # 清单行条目：去冒号前标签后逐项清洗
-                body = re.split(r"[：:]", line, maxsplit=1)[-1]
-                items: list[str] = []
-                for raw_item in re.split(r"[、，,；;/／|]", body):
-                    # 条目去列表符号与空白
-                    item = raw_item.strip().strip("-*•· ").strip()
-                    # 英文条目带中文后缀（如 Milvus 向量库）
-                    # 只取英文部分作条目名，漏答判定不丢项
-                    english_prefix = re.match(
-                        r"([A-Za-z][A-Za-z0-9 .+#-]*?)"
-                        r"\s*[\u4e00-\u9fff]", item,
-                    )
-                    if english_prefix:
-                        item = english_prefix.group(1).strip()
-                    # 只认英文词组或短中文短语条目，长句
-                    # 与含动词表述不算清单条目防误报
-                    if re.fullmatch(
-                        r"[A-Za-z][A-Za-z0-9 .+#-]{1,30}", item
-                    ) or (
-                        re.fullmatch(r"[\u4e00-\u9fff]{2,8}", item)
-                        and not re.search(
-                            r"负责|包括|相关|技能|证书", item
-                        )
-                    ):
-                        items.append(item)
-                if len(items) < 3:
-                    continue
-                # 已覆盖与未覆盖条目，按压紧形态判定
-                covered = [
-                    item for item in items
-                    if _compact_claim_entity(item) in answer_compact
-                ]
-                missing = [
-                    item for item in items
-                    if _compact_claim_entity(item)
-                    not in answer_compact
-                ]
-                if covered and missing:
-                    # 缺口逐项拆分：旧口径全部漏项挤一条
-                    # 缺口，重答补入大半只剩一项时缺口条数
-                    # 不变、被判未改善而弃用，漏项原样交付
-                    # （hr10 漏 Milvus）；逐项成缺口后补入
-                    # 多少缺口就少多少，接受判定可量化
-                    for missing_item in missing[:12]:
-                        _add_gap(
-                            "证据清单条目未列全，待核对补入："
-                            + missing_item
-                            + "（专名原样列出，不得用类别"
-                            "泛称替代）"
-                        )
+    # 枚举类问题：证据清单条目部分覆盖判定，含一行
+    # 清单与逐行条目清单两种形态（hr09 逐行清单漏
+    # Prometheus 旧口径无人报缺口）。漏项逐项成缺口：
+    # 旧口径全部漏项挤一条，重答补入大半只剩一项时
+    # 缺口条数不变、被判未改善而弃用（hr10）；逐项
+    # 成缺口后补入多少缺口就少多少，接受判定可量化
+    for missing_item in _missing_enumeration_items(
+        question_text, content, evidence_texts
+    ):
+        _add_gap(
+            "证据清单条目未列全，待核对补入："
+            + missing_item
+            + "（专名原样列出，不得用类别泛称替代）"
+        )
+    # 编号范围缺口：问编号范围却答设定值/数值范围
+    # 时，证据编号区间成对报缺口（tech12），重答与
+    # 确定性补齐都按区间端点核对，不列散端点
+    for missing_range in _missing_identifier_ranges(
+        question_text, content, evidence_texts
+    ):
+        _add_gap(
+            "编号范围未答全，待核对补入："
+            + missing_range
+            + "（问编号范围须答编号端点，不得用设定值"
+            "或数值范围替代）"
+        )
     # 表格同行列对齐缺口：问题问的字段与表头列名对应
     # 时，目标行该列单元格必须进回答。模型读表常列错
     # 位（把经办列值安到审核列，admin10 漏审核列值）或
@@ -2132,6 +2536,11 @@ def _completeness_instruction(
         "证据是表格时先按问题条件定位目标行、再按表头"
         "逐列对齐取值，审核/批准/时限等字段各取本列"
         "单元格，不得把相邻列的值错位安到本字段；"
+        "同型号多张同构表按问题类别（输出形式、站的"
+        "类型等类别行）选表，数值须取问题类别行同行"
+        "同列单元格，不得用另一类别行的数值替代；"
+        "问编号范围时须答编号区间端点，不得用设定值"
+        "范围或其他数值范围替代编号范围；"
         "问题给出数值区间时优先采用两端点同句的条款"
         "结论，不得用相邻相似行或其他区间的结论替代；"
         "严禁使用【待确认】等占位符充当结论；"
@@ -6541,6 +6950,21 @@ async def _run_generation(
                     # 完整性重答失败保留原回答，不降级
                     logger.warning(
                         "knowledge completeness regen failed"
+                    )
+                # 确定性补齐：重答未被接受或接受后仍
+                # 漏确证条目时，照抄证据补枚举漏项、
+                # 编号区间与同短语行数值，不再靠模型
+                # 自觉补齐（hr09/hr10/tech12 漏项
+                # 多轮重答仍交付根源）；只在已有缺口
+                # 时追加，完整回答不加后缀
+                completion_suffix = \
+                    _deterministic_completion_suffix(
+                        context["content"], final_content,
+                        evidence_texts,
+                    )
+                if completion_suffix:
+                    final_content = (
+                        final_content + completion_suffix
                     )
         # 出处只挂实际引用片段：进上下文的命中可能多条，
         # 回答只引用其中几条（或明示未找到依据一条未引）

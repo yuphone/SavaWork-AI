@@ -962,6 +962,12 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_split_subquestions",
             "_answer_completeness_gaps",
             "_completeness_instruction",
+            # 枚举/编号/显著数值漏项与确定性补齐助手
+            "_evidence_enumeration_groups",
+            "_missing_enumeration_items",
+            "_missing_identifier_ranges",
+            "_missing_salient_numeric_claims",
+            "_deterministic_completion_suffix",
             # 完整性/骨架判定依赖的实质行与模式常量
             "_substantive_lines", "_placeholder_count",
             "_PARTIAL_NOTE_PATTERN", "_PLACEHOLDER_PATTERN",
@@ -1439,6 +1445,205 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
         self.assertTrue(any(
             "24VDC" in gap and "50mA" in gap for gap in gaps
         ))
+
+    def test_slash_caption_category_misattribution(self) -> None:
+        """表题斜杠连写多系列时另一类别行数值判错配。
+
+        测评 tech08：两张输出规格表表题同列多系列，
+        旧口径斜杠整串当一个型号、事实归属与问题型号
+        永不相等，晶闸管行 0.3A 串到继电器输出放行。
+        """
+        # 表题斜杠连写两系列、类别行区分两张同构表
+        evidence = [
+            "AB1X/AB1Y手册\n第3页\n"
+            "<table><tr><td>项目</td><td>规格</td></tr>"
+            "<tr><td>输出形式</td><td>继电器</td></tr>"
+            "<tr><td>最大负载</td><td>电阻负载</td>"
+            "<td>2A/1点，80VA</td></tr>"
+            "<tr><td>响应时间</td><td>约10ms</td></tr></table>",
+            "AB1X/AB1Y手册\n第4页\n"
+            "<table><tr><td>项目</td><td>规格</td></tr>"
+            "<tr><td>输出形式</td><td>晶闸管</td></tr>"
+            "<tr><td>最大负载</td><td>电阻负载</td>"
+            "<td>0.3A/1点</td></tr>"
+            "<tr><td>响应时间</td><td>1ms以下</td></tr></table>",
+        ]
+        # 另一类别行数值判错配
+        invalid = self.ns["_misattributed_numeric_claims"](
+            "电阻负载：0.3A/1点，响应时间1ms以下。",
+            evidence,
+            "AB1X继电器输出的最大负载和响应时间规格是什么？",
+        )
+        self.assertTrue(any("0.3A" in item for item in invalid))
+        # 本类别数值不误拦
+        self.assertEqual(
+            self.ns["_misattributed_numeric_claims"](
+                "电阻负载：2A/1点，感应负载80VA，"
+                "响应时间约10ms。",
+                evidence,
+                "AB1X继电器输出的最大负载和响应时间规格是什么？",
+            ),
+            [],
+        )
+
+    def test_label_line_value_misattribution(self) -> None:
+        """标签独占一行、数值下一行时错行数值判错配。
+
+        测评 tech15：驱动电源标签与数值分行，旧口径
+        数值分句无指标词直接放行，内部电源行数值
+        5VDC/130mA 串到驱动电源无人拦截。
+        """
+        # 同表驱动电源行与内部电源行数值不同
+        evidence = [
+            "AB12手册\n第5页\n"
+            "<table><tr><td>项目</td><td>规格</td></tr>"
+            "<tr><td>驱动电源</td><td>24VDC，50mA</td></tr>"
+            "<tr><td>内部电源</td><td>5VDC，130mA</td></tr>"
+            "<tr><td>占用点数</td><td>8个</td></tr></table>"
+        ]
+        # 标签行继承后内部电源行数值判错配
+        invalid = self.ns["_misattributed_numeric_claims"](
+            "驱动电源：\n5VDC，130mA。\n占用点数：8个。",
+            evidence,
+            "AB12的驱动电源和占用点数是多少？",
+        )
+        self.assertTrue(invalid)
+        # 本行数值不误拦
+        self.assertEqual(
+            self.ns["_misattributed_numeric_claims"](
+                "驱动电源：\n24VDC，50mA。\n占用点数：8个。",
+                evidence,
+                "AB12的驱动电源和占用点数是多少？",
+            ),
+            [],
+        )
+
+    def test_identifier_range_gap_and_completion(self) -> None:
+        """问编号范围答设定范围时报区间缺口并补齐。
+
+        测评 tech12：回答给出设定值范围、未答编号
+        区间，缺口按区间成对点名，确定性补齐照抄
+        证据端点；答全编号时不补无关设定数值。
+        """
+        # 问题与证据：两类定时器编号区间加设定范围
+        question = (
+            "AB12的100ms定时器和10ms定时器编号范围"
+            "分别是什么？"
+        )
+        evidence = [
+            "100ms定时器编号T0～T191，设定范围0.1～3276.7秒。",
+            "10ms定时器编号T200～T245，设定范围0.01～327.67秒。",
+        ]
+        # 答设定范围：两区间逐项成缺口
+        answer = (
+            "AB12的100ms定时器设定范围0.1至3276.7秒，"
+            "10ms定时器设定范围0.01至327.67秒。"
+        )
+        gaps = self.ns["_answer_completeness_gaps"](
+            question, answer, evidence
+        )
+        self.assertTrue(any("T0～T191" in gap for gap in gaps))
+        self.assertTrue(any("T200～T245" in gap for gap in gaps))
+        # 确定性补齐照抄两区间端点
+        suffix = self.ns["_deterministic_completion_suffix"](
+            question, answer, evidence
+        )
+        self.assertIn("T0～T191", suffix)
+        self.assertIn("T200～T245", suffix)
+        # 答全编号区间不补设定数值
+        self.assertEqual(
+            self.ns["_deterministic_completion_suffix"](
+                question,
+                "100ms定时器编号T0～T191，"
+                "10ms定时器编号T200～T245。",
+                evidence,
+            ),
+            "",
+        )
+
+    def test_bullet_enumeration_gap_and_completion(self) -> None:
+        """逐行条目清单漏项报缺口并确定性补齐。
+
+        测评 hr09/hr10：技能逐行列出时旧口径只认
+        一行清单，漏 Prometheus/Milvus/FastAPI 无人
+        报缺口、重答未补仍交付。
+        """
+        # 逐行清单：每行专名加中文说明
+        evidence = [
+            "容器与监控技能：\n"
+            "- Docker：容器运行\n"
+            "- Kubernetes：容器编排\n"
+            "- Prometheus：监控告警\n"
+            "- Grafana：监控看板\n"
+            "证书：RHCE、CKA"
+        ]
+        question = "某人有哪些容器与监控相关技能和证书？"
+        answer = "技能包括Docker、Kubernetes，证书RHCE、CKA。"
+        # 漏项逐项成缺口
+        gaps = self.ns["_answer_completeness_gaps"](
+            question, answer, evidence
+        )
+        self.assertTrue(any("Prometheus" in gap for gap in gaps))
+        # 确定性补齐照抄漏项专名
+        suffix = self.ns["_deterministic_completion_suffix"](
+            question, answer, evidence
+        )
+        self.assertIn("Prometheus", suffix)
+        # 一行清单漏项同样补齐（hr10 形态）
+        suffix = self.ns["_deterministic_completion_suffix"](
+            "某人有哪些Agent与RAG相关技能？",
+            "熟悉LangChain、RAG检索。",
+            ["Python、LangChain / LlamaIndex、RAG 检索增强、"
+             "Chroma / Milvus 向量库、FastAPI、MySQL / Redis"],
+        )
+        self.assertIn("Milvus", suffix)
+        self.assertIn("FastAPI", suffix)
+
+    def test_salient_numeric_completion_and_wiring(self) -> None:
+        """同短语证据行漏答数值确定性补齐且接线存在。
+
+        测评 tech08 漏 2A/80VA、tech15 漏
+        24VDC/50mA：只答一半时补齐后缀照抄同短语
+        证据行带单位数值；生成流程完整性重答后
+        追加后缀，完整回答不加。
+        """
+        # 只答响应时间，最大负载数值补齐
+        suffix = self.ns["_deterministic_completion_suffix"](
+            "AB1X继电器输出的最大负载和响应时间规格是什么？",
+            "响应时间约10ms。",
+            ["继电器输出最大负载：电阻负载每点2A，"
+             "感应负载80VA。响应时间约10ms。"],
+        )
+        self.assertIn("2A", suffix)
+        self.assertIn("80VA", suffix)
+        # 只答占用点数，驱动电源数值补齐
+        suffix = self.ns["_deterministic_completion_suffix"](
+            "AB12的驱动电源和占用点数是多少？",
+            "占用点数8个。",
+            ["驱动电源为24VDC，电流50mA。", "占用点数为8个。"],
+        )
+        self.assertIn("24VDC", suffix)
+        self.assertIn("50mA", suffix)
+        # 接线：定义加生成流程调用共两次出现
+        service_text = (
+            Path(__file__).resolve().parents[1]
+            / "app/modules/chat/service.py"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(
+            service_text.count(
+                "_deterministic_completion_suffix("
+            ),
+            2,
+        )
+        # 完整回答无补齐后缀
+        self.assertEqual(
+            self.ns["_deterministic_completion_suffix"](
+                "AB12宽度是多少？",
+                "AB12宽度为90mm，说明完整。",
+                ["AB12宽度90mm。"],
+            ),
+            "",
+        )
 
 
 if __name__ == "__main__":

@@ -3231,7 +3231,7 @@ async def _graph_search(
                     "collect(DISTINCT [r IN rels | r.elementId]) "
                     "AS relElementIds, "
                     "max(size(rels)) AS maxHops",
-                    visible=visible_ids, query=query,
+                    {"visible": visible_ids, "query": query},
                 )
                 # 汇总元素与衰减分：关系溯源元素优先
                 scores: dict[str, float] = {}
@@ -3254,8 +3254,8 @@ async def _graph_search(
                     "AND ($query CONTAINS seed.name OR any(a IN "
                     "coalesce(seed.aliases, []) WHERE $query CONTAINS a)) "
                     "RETURN DISTINCT el.id AS elementId LIMIT $limit",
-                    visible=visible_ids, query=query,
-                    limit=settings.graph_recall_top_k,
+                    {"visible": visible_ids, "query": query,
+                     "limit": settings.graph_recall_top_k},
                 )
                 for record in seed_records:
                     scores[record["elementId"]] = max(

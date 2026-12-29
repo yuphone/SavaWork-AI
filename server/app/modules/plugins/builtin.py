@@ -142,6 +142,19 @@ category_column = headers.get(str(params.get("categoryColumn") or ""))
 if "月" in str(params.get("title") or "") and "月份" in headers:
     category_column = headers["月份"]
 value_column = headers.get(str(params.get("valueColumn") or ""))
+# 列名模糊匹配：成交金额 对 成交金额（元）
+if value_column is None:
+    _want = str(params.get("valueColumn") or "")
+    for _h, _c in headers.items():
+        if _want and (_want in _h or _h in _want):
+            value_column = _c
+            break
+if category_column is None:
+    _want = str(params.get("categoryColumn") or "")
+    for _h, _c in headers.items():
+        if _want and (_want in _h or _h in _want):
+            category_column = _c
+            break
 # 公式求值：汇总表常用 SUMIF 且文件可能没有缓存值，
 # 直接读会读到公式字符串出空图；支持 =SUMIF(条件区,条件,求和区)
 import re as _re
@@ -309,7 +322,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.0.9",
+        "skillVersion": "1.1.0",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -330,7 +343,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.0.9",
+        "skillVersion": "1.1.0",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

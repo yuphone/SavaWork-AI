@@ -3315,3 +3315,123 @@ class SpecBearingRegressionTest(unittest.TestCase):
         self.assertIn("60kHz", plain_excerpt)
         self.assertIn("30kHz", plain_excerpt)
         self.assertLessEqual(len(plain_excerpt), 2000)
+
+    def test_asked_unit_count_segment_not_buried_by_generic_table(self):
+        """所问单位计数段不被泛称 HTML 表挤出最终证据。
+
+        测评 tech-01 形态：diagnostics stage=ok、recall
+        136、quota 60、prefilter 59、rerank 59、hitCount
+        8、neighborCount 2 却整题拒答零引用。根因三处：
+        无换行 HTML 整表被当一个子句窗口，指标词与远
+        处数值粘连共现，泛称表承载分反超计数段；种不
+        在数值单位表，种数只剩裸数值与编号同档；聚焦
+        覆盖按全文子串计，泛称段冒充覆盖全部子项，计
+        数段无新增覆盖被邻居与样板填满八条裁掉。修复
+        后 HTML 逐行窗口、种作计数单位、所问单位（多
+        少种/多少个）命中加分且覆盖须数值局部共现，
+        速度段与计数段都进最终八条、摘录保留计数行。
+        夹具只用通用系列码与表格形态，领域无关。
+        """
+        from app.modules.knowledge.retrieval import (
+            _asked_unit_classes,
+            _spec_bearing_details,
+        )
+
+        # 双子项问题：速度子项加种数个数计数子项
+        question = (
+            "AB1X系列的运算处理速度是多少？"
+            "应用指令有多少种、多少个？"
+        )
+        # 所问单位抽取：多少种/多少个两类量纲
+        self.assertEqual(
+            _asked_unit_classes(question),
+            frozenset({"种", "个"}),
+        )
+        # 泛称 HTML 表：指标词与数值分处远行、无计数
+        # 数值，旧口径整表粘连承载分反超计数段
+        generic_html = "<table>" + "".join([
+            "<tr><td>项目</td><td>规格</td></tr>",
+            "<tr><td>应用指令</td><td>说明</td></tr>",
+            "<tr><td>传送指令</td><td>编号 12</td></tr>",
+            "<tr><td>比较指令</td><td>编号 24</td></tr>",
+            "<tr><td>运算处理</td><td>注意事项</td></tr>",
+            "<tr><td>速度设定</td><td>10ms</td></tr>",
+        ]) + "</table>"
+        generic = {
+            "elementId": "generic", "documentId": "d2",
+            "title": "AB1X系列编程手册.pdf",
+            "content": generic_html,
+        }
+        count = {
+            "elementId": "count", "documentId": "d2",
+            "title": "AB1X系列编程手册.pdf",
+            "content": "应用指令 219种 498个",
+        }
+        speed = {
+            "elementId": "speed", "documentId": "d1",
+            "title": "AB1X系列硬件手册.pdf",
+            "content": "运算处理速度 0.065μs",
+        }
+        # 计数段承载分高于泛称表且所问单位两类全中，
+        # 泛称表所问单位零命中不与计数段同档
+        count_bearing = _spec_bearing_details(question, count)
+        generic_bearing = _spec_bearing_details(
+            question, generic
+        )
+        self.assertTrue(count_bearing["confirmed"])
+        self.assertEqual(count_bearing["askedUnitHits"], 2)
+        self.assertEqual(generic_bearing["askedUnitHits"], 0)
+        self.assertGreater(
+            count_bearing["score"], generic_bearing["score"]
+        )
+        # 聚焦最终八条：六条泛称承载段加速度段加两条
+        # 邻居在前、计数段排最后，旧口径计数段被裁掉
+        # 只剩八条含两邻居；修复后速度与计数段都保留
+        hits = [
+            dict(
+                generic, elementId=f"g{index}",
+                specConfirmed=True,
+                bearingScore=generic_bearing["score"],
+            )
+            for index in range(6)
+        ] + [
+            dict(
+                speed, specConfirmed=True,
+                bearingScore=_spec_bearing_details(
+                    question, speed
+                )["score"],
+            ),
+            {"elementId": "nb1", "documentId": "d1",
+             "title": speed["title"],
+             "content": "项目说明", "neighbor": True},
+            {"elementId": "nb2", "documentId": "d1",
+             "title": speed["title"],
+             "content": "项目说明", "neighbor": True},
+            dict(
+                count, specConfirmed=True,
+                bearingScore=count_bearing["score"],
+            ),
+        ]
+        focused_ids = [
+            hit["elementId"]
+            for hit in _focus_bearing_hits(hits, question)
+        ]
+        self.assertEqual(len(focused_ids), 8)
+        self.assertIn("speed", focused_ids)
+        self.assertIn("count", focused_ids)
+        # 摘录计数行保留：泛称行复述全部指标词在前、
+        # 计数行在表尾，摘录预算收紧时计数行仍入选
+        rows = [
+            "| 项目 | 规格 |", "| --- | --- |",
+            "| 运算处理速度 | 0.065μs |",
+        ] + [
+            "| 应用指令 说明 | 传送比较运算处理速度"
+            f"注意事项通用说明文字填充编号{index}点 |"
+            for index in range(14)
+        ] + ["| 应用指令 | 219种 498个 |"]
+        excerpt = evidence_excerpt_text(
+            "\n".join(rows), question, 4000
+        )
+        self.assertIn("0.065μs", excerpt)
+        self.assertIn("219种", excerpt)
+        self.assertIn("498个", excerpt)

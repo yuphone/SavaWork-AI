@@ -980,6 +980,9 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_longest_common_substring_len",
             "_extractive_evidence_answer",
             "_filter_extractive_lines",
+            "_validated_extractive_answer",
+            "_normalize_refusal_wording",
+            "_knowledge_claim_invalids",
             "_should_skip_optional_regeneration",
             # 生成总时限预算与超时降级说明
             "_generation_call_budget",
@@ -1028,8 +1031,15 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             raise AssertionError(
                 f"纯逻辑助手提取不全：{len(nodes)}/{len(wanted)}"
             )
-        # 独立命名空间只注入 re，与助手依赖一致
-        cls.ns = {"re": re}
+        # 独立命名空间注入 re 与检索层池校验桩：池
+        # 校验在检索层不在纯逻辑范围，桩返回无拦截，
+        # 本层错配/错片段归属判定仍真实执行
+        cls.ns = {
+            "re": re,
+            "validate_answer_claims": (
+                lambda content, evidence, question: []
+            ),
+        }
         exec(
             compile(
                 ast.Module(body=nodes, type_ignores=[]),
@@ -1317,13 +1327,14 @@ class KnowledgeClaimTableTest(unittest.TestCase):
 
     def test_generation_wiring_uses_expanded_and_regen(self) -> None:
         """生成流程接线：展开校验、错配合并、骨架重生成。"""
-        # 合并校验十二处调用加定义共十三次出现：首答、
-        # 重答、挽救复核、强证据抽取兜底、挽救后抽取
-        # 兜底、重生成、重生成挽救复核、完整性重答、
-        # 常开补齐基线复核、常开补齐复核、抽取补齐复核
+        # 合并校验九处调用加定义共十次出现：统一校
+        # 验抽取助手默认回调一处（六处抽取救援共用，
+        # 不再各写过滤循环），加首答、重答、挽救复
+        # 核、重生成、重生成挽救复核、完整性重答、
+        # 常开补齐基线复核、常开补齐复核
         self.assertEqual(
             KnowledgeClaimTableTest.service_text.count("_knowledge_claim_invalids("),
-            13,
+            10,
         )
         # 挽救走展开证据且骨架挽救不直接交付
         self.assertIn(
@@ -2092,8 +2103,11 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
         )
         self.assertIn("24VDC", filtered)
         self.assertNotIn("5VDC", filtered)
-        # 接线：定义加三处调用共四次出现，强证据仍
-        # 拒答、挽救失败、完整性补齐各一处
+        # 接线：抽取原函数只在统一校验助手内调用
+        # 一次（定义加调用共两次）；统一助手六处调
+        # 用（仍拒答、挽救失败、校验失败最后兜底、
+        # 完整性补齐、交付前拒答救援、工具路线拒
+        # 答救援）加定义共七次，任一处被删即失败
         service_text = (
             Path(__file__).resolve().parents[1]
             / "app/modules/chat/service.py"
@@ -2102,7 +2116,158 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
             service_text.count(
                 "_extractive_evidence_answer("
             ),
-            4,
+            2,
+        )
+        self.assertEqual(
+            service_text.count(
+                "_validated_extractive_answer("
+            ),
+            7,
+        )
+        self.assertIn("交付前拒答抽取救援", service_text)
+        self.assertIn("工具路线拒答抽取救援", service_text)
+
+    def test_validated_extractive_rescue_regressions(
+        self,
+    ) -> None:
+        """tech-01 整题拒答回归：抽取救援不再整段弃用。
+
+        报告形态：命中八条、期望速度与指令种数个数
+        均在证据中，整题拒答零引用。根因链逐项回归：
+        标签与数值分行时祖父标签丢失确切行进不了候
+        选；整行超长直接跳过；过滤按原文子串匹配，
+        带空格/单位别名写法过滤不掉拦截行；过滤后
+        不复核，合规正文被旧拦截标签整段弃用；候选
+        只取前六行，沾边行占满后确切行无机会；三列
+        表格中间列标签不入事实指标且空首格不继承，
+        续行确切数值被误判借用别行剥离；拒答带实质
+        前言绕过骨架判定。型号指标为测试假数据，逻
+        辑只认行结构与数值形态，领域无关。
+        """
+        # 抽取、统一校验助手与拒答规范化函数
+        extract = self.ns["_extractive_evidence_answer"]
+        validated = self.ns["_validated_extractive_answer"]
+        question = (
+            "AB12的运算处理速度是多少？"
+            "应用指令有多少种、多少个？"
+        )
+        # 标签数值分行：速度行带回标签链与数值同行
+        flat_answer = extract(
+            question,
+            ["AB12手册\n第2页\n运算处理速度\n基本指令\n"
+             "0.065μs/指令\n应用指令\n219种498个"],
+        )
+        self.assertIn("运算处理速度", flat_answer)
+        self.assertIn("0.065", flat_answer)
+        self.assertIn("219种498个", flat_answer)
+        # 整行超长分段：确切子段仍作候选抽取
+        long_unit = (
+            "运算处理速度 基本指令0.065μs/指令，"
+            "应用指令0.642μs/指令；指令种类基本指令"
+            "27种、步进指令2种、应用指令219种498个；"
+            + "程序容量8000步；输入输出点数256点；"
+            "辅助继电器3072点；定时器256点；"
+            "计数器256点；数据寄存器8000点；"
+            "文件寄存器7000点；扩展寄存器32768点；" * 2
+        )
+        self.assertGreater(len(long_unit), 220)
+        long_answer = extract(
+            question, ["AB12手册\n第2页\n" + long_unit],
+        )
+        self.assertIn("0.065", long_answer)
+        self.assertIn("219种498个", long_answer)
+        # 过滤归一匹配：空格写法与单位别名都过滤掉
+        filtered = self.ns["_filter_extractive_lines"](
+            "- 指令种类 应用指令 219 种 498 个[1]\n"
+            "- 运算处理速度 0.065 μs/指令[1]\n"
+            "- 输入继电器248点[1]",
+            ["219种", "0.065微秒"],
+        )
+        self.assertEqual(filtered, "- 输入继电器248点[1]")
+        # 过滤后复核：拦截行去掉后合规正文交付，
+        # 不被上一轮旧拦截标签整段弃用
+        evidence = [
+            "AB12手册\n第2页\n"
+            "运算处理速度为0.065微秒，"
+            "应用指令219种498个。\n"
+            "应用指令999种999个，运算处理速度9微秒。",
+        ]
+        rescued = validated(
+            question, evidence, evidence,
+            invalid_checker=lambda text: (
+                ["999种"] if "999种" in text else []
+            ),
+        )
+        self.assertIn("0.065", rescued)
+        self.assertIn("219种", rescued)
+        self.assertNotIn("999种", rescued)
+        # 候选池扩容：沾边行占满前六行被过滤后，
+        # 排在其后的确切行仍能进入候选交付
+        noisy_lines = [
+            f"运算处理速度应用指令{index}99种"
+            f"{index}99个。"
+            for index in range(1, 8)
+        ]
+        pool_evidence = [
+            "AB12手册\n第2页\n"
+            + "\n".join(noisy_lines)
+            + "\n运算处理速度0.065微秒。"
+            "\n应用指令219种498个。",
+        ]
+        pool_rescued = validated(
+            question, pool_evidence, pool_evidence,
+            invalid_checker=lambda text: [
+                f"{index}99种"
+                for index in range(1, 8)
+                if f"{index}99种" in text
+            ],
+        )
+        self.assertIn("0.065", pool_rescued)
+        self.assertIn("219种498个", pool_rescued)
+        # 三列表格中间列标签与空首格继承：续行确
+        # 切数值过真实归属校验交付，不误判借用
+        table_evidence = [
+            "AB12手册\n第2页\n"
+            "| 项目 | 内容 | 规格 |\n"
+            "| 运算处理速度 | 基本指令 | "
+            "0.065μs/指令 |\n"
+            "|  | 应用指令 | 0.642μs/指令 |\n"
+            "| 指令种类 | 基本指令 | 27种 |\n"
+            "|  | 应用指令 | 219种498个 |",
+        ]
+        expanded = self.ns["_expand_table_evidence_texts"](
+            table_evidence
+        )
+        self.assertIn(
+            "AB12 指令种类 规格 应用指令 219种",
+            expanded,
+        )
+        table_rescued = validated(
+            question, table_evidence, expanded,
+        )
+        self.assertIn("0.065", table_rescued)
+        self.assertIn("219种498个", table_rescued)
+        # 拒答带实质前言：规范化仍判整答拒答，交
+        # 付前救援据此触发抽取，不绕过救援收口
+        preamble_refusal = (
+            "根据提供的资料，AB12是可编程控制器。"
+            "资料中未提及运算处理速度和应用指令"
+            "数量，无法确定。"
+        )
+        self.assertEqual(
+            self.ns["_normalize_refusal_wording"](
+                preamble_refusal
+            ),
+            self.ns["_CANONICAL_REFUSAL"],
+        )
+        # 无高相关片段不硬凑：统一助手返回空串，
+        # 整答拒答口径不变
+        self.assertEqual(
+            validated(
+                "我们公司产品售价是多少？",
+                evidence, evidence,
+            ),
+            "",
         )
 
     def test_denied_long_sentence_enumeration(self) -> None:

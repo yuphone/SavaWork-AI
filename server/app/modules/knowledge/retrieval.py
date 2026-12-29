@@ -2627,7 +2627,10 @@ _LITERAL_UNIT_CLASSES: dict[str, tuple[str, float]] = {
 # 作量纲类，只认同量词数值相等不跨量词冒充
 _LITERAL_UNIT_PATTERN = (
     r"(?:亿元|万元|千元|星期|小时|分钟|元|块|天|日|周"
-    r"|月|年|倍|级|步|次|人|个|项|条|页|份|台|章|节|款|点|站"
+    # 种是计数单位（指令种数一类）：旧表漏种时 219种
+    # 只剩裸数值、与编号裸数同档，承载与摘录都分不清
+    # 计数行与泛称行（见 _asked_unit_classes）
+    r"|月|年|倍|级|步|次|人|个|种|项|条|页|份|台|章|节|款|点|站"
     r"|" + _UNIT_PATTERN + r")"
 )
 # 通用数量短语：一次/一个等日常量词短语不区分资料，
@@ -2852,6 +2855,45 @@ def _numeric_literal_tokens(
     # 通常远少于上限，超限时靠前数值优先）
     ordered = sorted(tokens.values(), key=lambda item: item["start"])
     return ordered
+
+
+def _asked_unit_classes(
+    # 用户问题原文，所问单位从问法形态抽取
+    query: str,
+) -> frozenset:
+    """抽问题明示所问的单位量纲类集合，领域无关。
+
+    入参：query 问题原文。返回值：量纲类集合，如问
+    「有多少种、多少个」得 {"种", "个"}，问「多少
+    天」得 {"day"}。机制：只认多少/几紧跟通用单位
+    别名的问法形态，别名按与数值 token 相同的口径
+    归一量纲类（金额/时限查 _LITERAL_UNIT_CLASSES、
+    技术单位查 _unit_entry、量词以别名本身为类），
+    与候选数值 token 的 unit_class 直接可比。所问单
+    位是确定性问法信号：写明该单位数值的行才是该
+    子项的答案行，只复述指标词或带其它单位数值的
+    泛称行不得与之同档竞争承载分、摘录行分与聚焦
+    覆盖（测评 tech-01：应用指令泛称表与写明种数
+    个数的计数段同分，计数段被挤出最终八条整题拒
+    答）。不硬编码指标/型号/数值，换医学/法律计数
+    问题同法适用；问题未明示单位时返回空集，原口
+    径不变。
+    """
+    # 所问量纲类集合，保序无关只作集合比对
+    classes: set[str] = set()
+    for match in re.finditer(
+        r"(?:多少|几)\s*(" + _LITERAL_UNIT_PATTERN + r")",
+        query or "",
+    ):
+        # 单位别名原文，去空白与数值 token 口径一致
+        alias = match.group(1).replace(" ", "")
+        if alias in _LITERAL_UNIT_CLASSES:
+            classes.add(_LITERAL_UNIT_CLASSES[alias][0])
+        else:
+            # 技术单位归一量纲，量词以别名本身为类
+            entry = _unit_entry(alias)
+            classes.add(entry[0] if entry else alias)
+    return frozenset(classes)
 
 
 def _numeric_token_match(
@@ -5073,6 +5115,9 @@ def _spec_bearing_details(
         "score": 0.0, "confirmed": False, "termHits": 0,
         "unitNumeric": 0, "rangeCount": 0,
         "englishNames": 0, "entityHit": False,
+        # 所问单位命中数：窗口内写明问题所问单位
+        # （多少种/多少个一类）数值的不同量纲类数
+        "askedUnitHits": 0,
     }
     # 承载型问法：数值、编号范围、枚举三类通用问法形
     # 态。规格/参数/是什么一类问法同样在问数值结论，
@@ -5097,11 +5142,12 @@ def _spec_bearing_details(
         )
         if len(_SPEC_BEARING_QUERY_CACHE) >= 32:
             _SPEC_BEARING_QUERY_CACHE.clear()
+        asked_units = _asked_unit_classes(query)
         _SPEC_BEARING_QUERY_CACHE[query or ""] = (
-            entities, content_terms,
+            entities, content_terms, asked_units,
         )
     else:
-        entities, content_terms = cached
+        entities, content_terms, asked_units = cached
     # 内容词集合：至少两字，单字词共现无区分度；问法
     # 泛词（规格/参数/范围/编号/系列等）剔除，整表
     # 每行都含这类词加数值时不冒充指标共现（见
@@ -5116,7 +5162,9 @@ def _spec_bearing_details(
     # 章节路径作归属上下文，枚举问法下另作清单上下文
     # 与条目相邻窗口核对（见下方子句组装），单独章节
     # 名无条目不确证
-    body = " ".join(
+    # 原文与摘要以换行拼接：摘要句不与原文末行粘成
+    # 同一窗口，窗口共现口径与原文行结构一致
+    body = "\n".join(
         str(item.get(field) or "")
         for field in ("content", "summary")
     ).strip() or str(item.get("text") or "")
@@ -5153,9 +5201,21 @@ def _spec_bearing_details(
     # 行、标签与数值常被解析拆成相邻行，只看同句会漏
     # 掉跨行共现；窗口至多三行防整表沾边冒充承载。
     # 窗口表元素为 (窗口文本, 是否表格上下文窗口)
+    # HTML 表格行界先转行界再剥标签：MinerU 整表常
+    # 是无换行的单行 HTML，旧口径整表成一个子句窗
+    # 口，指标词在首行、数值在末行也算共现，泛称表
+    # 承载分反超真正写明数值的计数段、把计数段挤出
+    # 最终证据整题拒答（测评 tech-01 hitCount 8、
+    # neighborCount 2 仍零引用）。剥标签后逐行窗口
+    # 与 Markdown 表同口径，表头上下文另由下方表格
+    # 窗口补列义，不靠整表粘连冒充共现
+    clause_body = re.sub(
+        r"</tr\s*>", "\n", body, flags=re.I
+    )
+    clause_body = re.sub(r"<[^>]+>", " ", clause_body)
     clauses = [
         clause.strip()
-        for clause in re.split(r"[。；;\n]", body)
+        for clause in re.split(r"[。；;\n]", clause_body)
         if clause.strip()
     ]
     # 枚举清单章节上下文：类目词常只写在章节名、条目
@@ -5349,9 +5409,22 @@ def _spec_bearing_details(
         )
         if not term_hits and not entity_row_bearing:
             continue
+        # 所问单位命中：窗口内数值量纲类与问题明示所
+        # 问单位（多少种/多少个）相符的不同类数。计数
+        # 段写明种数个数、泛称表只有指标词与其它单位
+        # 数值时，旧口径两段承载分同档甚至泛称表靠词
+        # 元覆盖反超，计数段在配额与聚焦中被挤出最终
+        # 八条（测评 tech-01）；每命中一类所问单位加
+        # 两分拉开差距，只认问法单位与数值量纲形态，
+        # 不硬编码指标与数值，领域无关
+        asked_unit_hits = len({
+            str(token.get("unit_class") or "")
+            for token in window_tokens
+        } & set(asked_units))
         # 承载分：内容词覆盖为主（封顶防 n 元组刷分）、
-        # 数值/端点/专名个数为辅、归属确证加一档
-        score = min(4, term_hits) + min(
+        # 数值/端点/专名个数为辅、归属确证加一档、所
+        # 问单位命中每类加两分
+        score = min(4, term_hits) + 2.0 * asked_unit_hits + min(
             4,
             unit_numeric + bare_numeric + 2 * range_signal
             + (min(4, english_names) if enum_bearing else 0),
@@ -5404,6 +5477,7 @@ def _spec_bearing_details(
                 "rangeCount": range_signal,
                 "englishNames": english_names,
                 "entityHit": bool(entity_hit or title_term_hit),
+                "askedUnitHits": asked_unit_hits,
             }
     return best
 
@@ -6814,6 +6888,10 @@ def rerank_document_text(
     entities, content_terms, numeric_tokens = _literal_query_parts(
         query
     )
+    # 所问单位类集：摘录行/窗口写明所问单位数值者
+    # 优先，泛称行复述指标词不占摘录预算把计数行
+    # 挤出（见 _asked_unit_classes）
+    asked_units = _asked_unit_classes(query)
     literal_keywords = (
         [raw for _compact, _series, raw in entities]
         # 实体分段词：表格通配写法（60M□-CM）与范围
@@ -6925,13 +7003,31 @@ def rerank_document_text(
                 and (unit_numeric_hits or range_signal)
                 else 0.0
             )
+            # 所问单位行加分与覆盖标记：行内数值量纲类
+            # 与问题明示所问单位相符的不同类数，每类加
+            # 两分并登记 unit:类 覆盖标记。旧口径计数行
+            # 与泛称行只比关键词个数：泛称行复述全部指
+            # 标词行分更高先占摘录行数与预算，写明种数
+            # 个数的计数行排在摘录尾部甚至被行数上限截
+            # 掉，模型只看到一半结论整题拒答（测评
+            # tech-01）；覆盖标记让计数行作为新增子项
+            # 覆盖先入选，行分下限豁免口径不变
+            asked_unit_hits = {
+                str(token.get("unit_class") or "")
+                for token in row_tokens
+            } & set(asked_units)
             scored_rows.append((
                 min(keyword_hits, 4) + 2.0 * entity_hits
                 + 0.5 * numeric_hits
                 + 2.0 * range_signal
                 + 0.5 * min(6, english_hits)
-                + bearing_bonus,
-                row_index, row, hit_keywords,
+                + bearing_bonus
+                + 2.0 * len(asked_unit_hits),
+                row_index, row,
+                hit_keywords | {
+                    f"unit:{unit_class}"
+                    for unit_class in asked_unit_hits
+                },
             ))
         if scored_rows:
             # 表头预算至多三分之一，剩余给命中行；命中
@@ -7133,10 +7229,17 @@ def rerank_document_text(
         )
         keyword_hits = len(hit_keywords)
         # 数值密度：带单位数值越多越像规格/金额行，
-        # 封顶六个防纯数字表挤掉专名窗口
-        numeric_hits = min(
-            6, len(_numeric_literal_tokens(window_text))
-        )
+        # 封顶六个防纯数字表挤掉专名窗口；token 表
+        # 同时供所问单位命中判定
+        window_tokens = _numeric_literal_tokens(window_text)
+        numeric_hits = min(6, len(window_tokens))
+        # 所问单位窗口命中：量纲类与问题明示所问单位
+        # 相符的不同类数，计数窗口优先于泛称窗口，
+        # 口径与表格行所问单位加分一致
+        asked_unit_hits = {
+            str(token.get("unit_class") or "")
+            for token in window_tokens
+        } & set(asked_units)
         # 编号端点与英文专名密度：编号范围/清单窗口
         # 与规格窗口同理优先，防深处端点/清单段被通
         # 用词窗口挤出摘录
@@ -7156,6 +7259,7 @@ def rerank_document_text(
             min(keyword_hits, 4) + 0.5 * numeric_hits
             + 2.0 * (range_count + endpoint_groups)
             + 0.5 * min(6, english_hits)
+            + 2.0 * len(asked_unit_hits)
             + (
                 2.0
                 if keyword_hits >= 2
@@ -7163,7 +7267,11 @@ def rerank_document_text(
                      or endpoint_groups)
                 else 0.0
             ),
-            point, hit_keywords,
+            point,
+            hit_keywords | {
+                f"unit:{unit_class}"
+                for unit_class in asked_unit_hits
+            },
         ))
     if not window_candidates:
         # 无命中窗口退回前段，标题章节前缀保主题信息
@@ -7598,6 +7706,118 @@ def _order_hits_with_neighbors(
     return ordered
 
 
+def _covered_bearing_terms(
+    # 命中字典，含 title/sectionPath/content/summary
+    hit: dict,
+    # 覆盖词集：问题内容词与强实体原文小写形态
+    coverage_terms: set[str],
+    # 问题明示所问单位量纲类集合，见 _asked_unit_classes
+    asked_units: frozenset,
+) -> set[str]:
+    """算命中真正承载覆盖的问题词集，领域无关。
+
+    入参：hit 命中、coverage_terms 覆盖词集、
+    asked_units 所问单位类集。返回值：已覆盖词集，
+    所问单位以 unit:量纲类 标记计入。机制：内容词
+    只有与数值（带单位/裸数值/编号端点）在同一局
+    部窗口（单行/单句及相邻两三行，或表头加数据
+    行）共现才算覆盖该子项；只在标题或整表远处行
+    复述指标词不算覆盖。旧口径按标题加全文子串计
+    覆盖：泛称表全文含全部指标词即被判覆盖全部子
+    项，贪心首选泛称段后真正写明种数个数的计数段
+    因无新增覆盖落入剩余档、被同资料样板与邻居填
+    满八条裁掉，模型只看到一半结论整题拒答（测评
+    tech-01 hitCount 8、neighborCount 2 零引用）。
+    强实体原文仍按标题/正文确证计覆盖（归属信号，
+    不要求与数值同行）；所问单位只有正文数值量纲
+    类相符才算覆盖，泛称段带其它单位数值不冒充计
+    数子项。只认共现与量纲形态，不硬编码型号/指
+    标/数值，换领域同法适用。
+    """
+    # 已覆盖词集：实体归属与局部共现覆盖合并
+    covered: set[str] = set()
+    # 全文小写：强实体原文覆盖判定用，标题确证即可
+    haystack = " ".join(
+        str(hit.get(field) or "")
+        for field in (
+            "title", "sectionPath", "content", "summary",
+        )
+    ).lower()
+    # 实体词（字母数字形态）与中文内容词分开：实体
+    # 只证归属、中文指标词须与数值局部共现才算覆盖
+    entity_terms = {
+        term for term in coverage_terms if term.isascii()
+    }
+    content_terms = coverage_terms - entity_terms
+    covered.update(
+        term for term in entity_terms if term in haystack
+    )
+    # 正文局部窗口：章节作首子句（指标全称常只在章
+    # 节名），HTML 行界转行界并剥标签与 Markdown
+    # 行同口径，逐句逐行加相邻两三行拼接
+    body = "\n".join(
+        str(hit.get(field) or "")
+        for field in ("sectionPath", "content", "summary")
+    )
+    clause_body = re.sub(r"</tr\s*>", "\n", body, flags=re.I)
+    clause_body = re.sub(r"<[^>]+>", " ", clause_body)
+    clauses = [
+        clause.strip()
+        for clause in re.split(r"[。；;\n]", clause_body)
+        if clause.strip()
+    ]
+    windows: list[str] = []
+    for index in range(len(clauses)):
+        for size in (1, 2, 3):
+            if index + size <= len(clauses):
+                windows.append(
+                    " ".join(clauses[index:index + size])
+                )
+    # 表格表头窗口：指标词与单位只写在表头、深处数
+    # 据行只有裸数值时，表头加逐数据行拼窗口核对，
+    # 与 _spec_bearing_details 表格窗口同一口径
+    table_rows = _table_rows(body)
+    if len(table_rows) >= 2:
+        # 表头上下文取前两行剥标签形态，列义不丢
+        header_context = re.sub(
+            r"<[^>]+>", " ",
+            " ".join(table_rows[:2]),
+        )
+        for row in table_rows[1:]:
+            windows.append(
+                header_context + " "
+                + re.sub(r"<[^>]+>", " ", row)
+            )
+    # 逐窗口核对：窗口含数值形态时其中内容词算覆盖，
+    # 所问单位量纲类相符时单位标记算覆盖
+    for window in windows:
+        # 窗口数值 token 与编号端点信号：无数值窗口
+        # 只是复述指标词，不覆盖任何子项
+        window_tokens = _numeric_literal_tokens(window)
+        range_count, endpoint_groups = (
+            _identifier_endpoint_signal(window)
+        )
+        # 裸小数（单位在表头/行标签）同样是数值形态，
+        # 与承载判定裸小数补计同一口径
+        has_numeric = bool(
+            window_tokens or range_count or endpoint_groups
+            or re.search(r"(?<![\d.])\d+\.\d+(?![\d])", window)
+        )
+        if not has_numeric:
+            continue
+        lowered = window.lower()
+        covered.update(
+            term for term in content_terms if term in lowered
+        )
+        # 所问单位覆盖：正文数值量纲类相符才标记，标
+        # 题中的单位字样不算写明数值
+        for token in window_tokens:
+            unit_class = str(token.get("unit_class") or "")
+            if unit_class in asked_units:
+                covered.add(f"unit:{unit_class}")
+    return covered
+
+
 def _focus_bearing_hits(
     # 门槛命中加邻居扩展后的最终证据列表，承载段在前
     hits: list[dict],
@@ -7653,31 +7873,34 @@ def _focus_bearing_hits(
     entities, content_terms, _numeric = _literal_query_parts(
         query
     )
+    # 所问单位类集：计数子项靠单位标记区分覆盖，泛
+    # 称段复述指标词不冒充写明种数个数（见
+    # _covered_bearing_terms）
+    asked_units = _asked_unit_classes(query)
     coverage_terms = {
         term for term in content_terms
         if len(term) >= 2 and term not in _SPEC_ASK_TERMS
     } | {
         raw.lower() for _compact, _series, raw in entities
         if raw
+    } | {
+        f"unit:{unit_class}" for unit_class in asked_units
     }
 
     def _covered_terms(
         # 命中下标，覆盖词判定用
         index: int,
     ) -> set[str]:
-        """算命中覆盖的问题词集。入参下标，出参词集。"""
-        # 命中全文小写：标题、章节、正文与摘要合并，
-        # 承载段指标词常只在章节或标题中出现
-        hit = hits[index]
-        haystack = " ".join(
-            str(hit.get(field) or "")
-            for field in (
-                "title", "sectionPath", "content", "summary",
-            )
-        ).lower()
-        return {
-            term for term in coverage_terms if term in haystack
-        }
+        """算命中承载覆盖的问题词集。入参下标，出参词集。
+
+        内容词须与数值局部共现、所问单位须量纲相符才
+        算覆盖，口径见 _covered_bearing_terms；旧口
+        径全文子串覆盖让泛称表冒充全部子项、计数段
+        被挤出最终八条（测评 tech-01）。
+        """
+        return _covered_bearing_terms(
+            hits[index], coverage_terms, asked_units
+        )
 
     # 承载段覆盖词预计算，贪心选段逐轮复用不重算
     bearing_coverage = {

@@ -1019,5 +1019,52 @@ class EvalClientRetryTest(unittest.TestCase):
         self.assertIn("自动重登 0 次", markdown)
 
 
+
+class EvalDiagnosticsTest(unittest.TestCase):
+    """测评诊断保存：出处分数与服务端诊断进报告。"""
+
+    def test_judge_keeps_diagnostics(self) -> None:
+        """judge 透传 diagnostics 并保存出处分数摘要。"""
+        verdict = eval_qa.judge(
+            {"id": "tech-x", "question": "规格是多少？",
+             "expectedPoints": ["2A"],
+             "expectedRoute": "knowledge"},
+            {
+                "answer": "最大负载2A。",
+                "route": {"primary": "knowledge"},
+                "sources": [{
+                    "title": "手册.pdf", "page": 3,
+                    "snippet": "最大负载2A",
+                    "score": 0.07, "literalScore": 0.8,
+                    "bearingScore": 8.0, "specConfirmed": True,
+                }],
+                "confirmation": None,
+                "error": None,
+                "diagnostics": {
+                    "stage": "ok", "recallCount": 40,
+                    "quotaCount": 12, "prefilterCount": 5,
+                },
+            },
+        )
+        # 服务端诊断原样透传，阶段计数可定位断点
+        self.assertEqual(
+            verdict["diagnostics"]["stage"], "ok"
+        )
+        self.assertEqual(verdict["sourceCount"], 1)
+        # 出处分数摘要保存承载确证标记与分数
+        source_diag = verdict["sourceDiagnostics"][0]
+        self.assertTrue(source_diag["specConfirmed"])
+        self.assertEqual(source_diag["bearingScore"], 8.0)
+        # 无诊断字段的旧结果兼容为空，不报错
+        verdict_old = eval_qa.judge(
+            {"id": "tech-y", "question": "规格是多少？"},
+            {"answer": "不知道", "route": None,
+             "sources": [], "confirmation": None,
+             "error": None},
+        )
+        self.assertIsNone(verdict_old["diagnostics"])
+        self.assertEqual(verdict_old["sourceDiagnostics"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

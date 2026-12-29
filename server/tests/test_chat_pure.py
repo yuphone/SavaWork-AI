@@ -964,6 +964,9 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_completeness_instruction",
             # 枚举/编号/显著数值漏项与确定性补齐助手
             "_evidence_enumeration_groups",
+            "_evidence_english_proper_names",
+            "_missing_english_enumeration_items",
+            "_same_value_binding_gaps",
             "_missing_enumeration_items",
             "_missing_identifier_ranges",
             "_missing_salient_numeric_claims",
@@ -1644,6 +1647,81 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
             ),
             "",
         )
+
+
+    def test_same_value_binding_gap_and_true_same(self) -> None:
+        """多实体同值绑定未确证报缺口，真同值不误伤。
+
+        测评 tech-11：两系列同答一值、证据另一列另有
+        候选值时报缺口重生成；证据确证两实体同值时不
+        报，防误伤合法同值回答。型号为测试假数据。
+        """
+        question = "AB1X与AB1Y的程序容量分别是多少步？"
+        answer = "AB1X程序容量16000步，AB1Y程序容量16000步。"
+        evidence = [
+            "手册\n第1页\n| 项目 | AB1X | AB1Y |\n"
+            "| 程序容量初始值 | 8000步 | 16000步 |"
+        ]
+        gaps = self.ns["_same_value_binding_gaps"](
+            question, answer, evidence
+        )
+        self.assertTrue(gaps)
+        self.assertIn("8000", gaps[0])
+        # 完整性缺口合并同值绑定缺口，触发重生成
+        all_gaps = self.ns["_answer_completeness_gaps"](
+            question, answer, evidence
+        )
+        self.assertTrue(any(
+            "同值绑定未确证" in gap for gap in all_gaps
+        ))
+        # 真同值：证据确证两实体同为一值，不报缺口
+        evidence_same = [
+            "手册\n第1页\n| 项目 | AB1X | AB1Y |\n"
+            "| 程序容量初始值 | 16000步 | 16000步 |"
+        ]
+        self.assertEqual(
+            self.ns["_same_value_binding_gaps"](
+                question, answer, evidence_same
+            ),
+            [],
+        )
+
+    def test_english_paragraph_enumeration_gap(self) -> None:
+        """散文段落英文专名清单漏项报缺口并补齐。
+
+        测评 hr-10：专名散在技能段落句子中、回答只列
+        部分专名时，旧口径一行/逐行清单都认不出漏项；
+        锚定段落核对后漏项逐项报缺口，确定性补齐照抄
+        专名，泛称替代不算覆盖。人名为测试假数据。
+        """
+        question = "张三有哪些向量检索相关技能？"
+        answer = "技能包括FastAPI、Docker与LangChain。"
+        evidence = [
+            "张三简历\n第1页\n技能：熟悉 Milvus 向量检索、"
+            "FastAPI 服务、Docker 部署与 LangChain 应用。"
+        ]
+        missing = self.ns["_missing_enumeration_items"](
+            question, answer, evidence
+        )
+        self.assertIn("Milvus", missing)
+        gaps = self.ns["_answer_completeness_gaps"](
+            question, answer, evidence
+        )
+        self.assertTrue(any("Milvus" in gap for gap in gaps))
+        suffix = self.ns["_deterministic_completion_suffix"](
+            question, answer, evidence
+        )
+        self.assertIn("Milvus", suffix)
+        # 答全专名不补齐，完整回答无后缀
+        self.assertEqual(
+            self.ns["_deterministic_completion_suffix"](
+                question,
+                "技能包括Milvus、FastAPI、Docker与LangChain。",
+                evidence,
+            ),
+            "",
+        )
+
 
 
 if __name__ == "__main__":

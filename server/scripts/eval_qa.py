@@ -1325,6 +1325,16 @@ class ApiClient:
                             result["sources"] = event["sources"]
                         if event.get("confirmation"):
                             result["confirmation"] = event["confirmation"]
+                        # diagnostics：服务端检索诊断（阶段
+                        # 计数与候选分数），下发时原样保存
+                        # 进报告，整题拒答定位断点用；未下
+                        # 发时保持空，服务端日志同口径可查
+                        if event.get("diagnostics"):
+                            result["diagnostics"] = event["diagnostics"]
+                        if event.get("knowledgeDiagnostics"):
+                            result["diagnostics"] = (
+                                event["knowledgeDiagnostics"]
+                            )
                         if event.get("type") == "delta" and event.get("text"):
                             result["answer"] += event["text"]
                         if event.get("snapshotText"):
@@ -1342,6 +1352,15 @@ class ApiClient:
                                 result["sources"] = message["sources"]
                             if message.get("confirmation"):
                                 result["confirmation"] = message["confirmation"]
+                            # 最终消息诊断字段同事件口径保存
+                            if message.get("diagnostics"):
+                                result["diagnostics"] = (
+                                    message["diagnostics"]
+                                )
+                            if message.get("knowledgeDiagnostics"):
+                                result["diagnostics"] = (
+                                    message["knowledgeDiagnostics"]
+                                )
                         if event.get("type") in ("completed", "error"):
                             if event.get("type") == "error":
                                 result["error"] = (
@@ -1469,6 +1488,8 @@ class ApiClient:
             "retryCount": 0,
             "reauthCount": 0,
             "eventCount": 0,
+            # diagnostics：服务端检索诊断，未下发为空
+            "diagnostics": None,
         }
         try:
             self._stream_answer(message_id, timeout, result)
@@ -1739,9 +1760,32 @@ def judge(question: dict, result: dict) -> dict:
     passed = not result.get("error") and all(
         value for value in checks.values() if value is not None
     )
+    # source_diagnostics：出处分数摘要，出处带分数
+    # 字段时保存（score/literalScore/bearingScore 等），
+    # 整题拒答时区分证据未进出处与出处片段不含答案；
+    # 出处无分数时只记标题页码，不编造分数
+    source_diagnostics = [
+        {
+            # title/page：出处定位
+            "title": source.get("title", ""),
+            "page": source.get("page"),
+            # 分数字段：服务端下发才有，缺失记 None
+            "score": source.get("score"),
+            "literalScore": source.get("literalScore"),
+            "bearingScore": source.get("bearingScore"),
+            "specConfirmed": source.get("specConfirmed"),
+            "vectorScore": source.get("vectorScore"),
+            "rerankScore": source.get("rerankScore"),
+        }
+        for source in result.get("sources", [])
+    ]
     return {
         "passed": passed,
         "checks": checks,
+        # 检索诊断透传与出处分数摘要进 JSON 报告
+        "diagnostics": result.get("diagnostics"),
+        "sourceDiagnostics": source_diagnostics,
+        "sourceCount": len(result.get("sources", [])),
         "pointHitRate": (
             round(len(hit_points) / len(points), 3) if points else None
         ),

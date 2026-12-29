@@ -25,6 +25,7 @@ from app.modules.knowledge.retrieval import (
     qualify_numeric_claims,
     query_variants,
     rerank_batches,
+    retrieval_diagnostics,
     rerank_document_text,
     salvage_grounded_answer,
     sort_candidates_for_quota,
@@ -1869,3 +1870,212 @@ class TechEvalRegressionTest(unittest.TestCase):
             (status, level), ("no_evidence", "weak")
         )
         self.assertEqual(hits, [])
+
+
+class SpecBearingRegressionTest(unittest.TestCase):
+    """规格承载确证回归：测评 52/60 剩余整题拒答。
+
+    假数据用通用系列码与专名形态，逻辑只认问法、共
+    现与标识符形态，换资料领域同法适用，不硬编码型
+    号/人名/数值/主题。
+    """
+
+    def test_spec_bearing_confirmed_forms(self):
+        """数值/编号端点/英文清单承载确证，别家不确证。"""
+        from app.modules.knowledge.retrieval import (
+            _candidate_spec_confirmed,
+            _spec_bearing_details,
+        )
+
+        # 无多少问法、实体只在标题、指标数值同行确证
+        question = "AB1X继电器输出的最大负载和响应时间规格是什么？"
+        item = {
+            "elementId": "a", "documentId": "dx",
+            "title": "AB1X系列手册.pdf",
+            "content": "继电器输出 最大负载 每点2A "
+                       "感应负载80VA 响应时间10ms",
+        }
+        self.assertTrue(
+            _spec_bearing_details(question, item)["confirmed"]
+        )
+        # 编号端点分列两格、无区间分隔符同样确证
+        range_item = {
+            "elementId": "b", "documentId": "dx",
+            "title": "AB1X系列编程手册.pdf",
+            "content": "| 定时器 | 编号 |\n"
+                       "| 100ms | T0 | T191 |\n"
+                       "| 10ms | T200 | T245 |",
+        }
+        self.assertTrue(_spec_bearing_details(
+            "AB1X的100ms和10ms定时器编号范围是什么？",
+            range_item,
+        )["confirmed"])
+        # 英文专名清单段锚定标题专名确证
+        enum_item = {
+            "elementId": "c", "documentId": "dp",
+            "title": "张三简历.pdf",
+            "content": "技能：熟悉 Milvus 向量检索、FastAPI "
+                       "服务、Docker 部署与 LangChain 应用",
+        }
+        self.assertTrue(_spec_bearing_details(
+            "张三有哪些向量检索相关技能？", enum_item,
+        )["confirmed"])
+        # 兄弟系列同构规格行不借承载通道确证串答
+        wrong = {
+            "elementId": "w", "documentId": "dy",
+            "title": "AB1Y系列手册.pdf",
+            "content": "继电器输出 最大负载 每点3A 响应时间20ms",
+        }
+        self.assertFalse(
+            _candidate_spec_confirmed(question, wrong)
+        )
+
+    def test_bearing_floor_prefilter_and_gate(self):
+        """承载确证字面保底、预过滤放行、弱精排准入。"""
+        question = "AB1X继电器输出的最大负载和响应时间规格是什么？"
+        candidates = [
+            {"elementId": "a", "documentId": "dx",
+             "title": "AB1X系列手册.pdf",
+             "content": "继电器输出 最大负载 每点2A "
+                        "感应负载80VA 响应时间10ms",
+             "score": 0.07, "vectorScore": 0.2,
+             "bm25Norm": 0.1},
+            {"elementId": "o", "documentId": "do",
+             "title": "其他.pdf", "content": "无关说明",
+             "score": 0.08, "vectorScore": 0.2},
+        ]
+        ranked = sort_candidates_for_quota(candidates, question)
+        # 承载段排前、字面分保底过确证线、标记下传
+        self.assertEqual(ranked[0]["elementId"], "a")
+        self.assertGreaterEqual(ranked[0]["literalScore"], 0.55)
+        self.assertTrue(ranked[0]["specConfirmed"])
+        # 向量与 BM25 双低仍凭承载确证送精排
+        kept = prefilter_candidates(ranked, 0.45, question)
+        self.assertIn("a", [item["elementId"] for item in kept])
+        # 精排弱分（弱阈值以下）承载确证准入强证据
+        status, hits, level, _top = evidence_gate(
+            ranked, True, 0.30, 0.10, 0.60, 8, query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(hits[0]["elementId"], "a")
+        # 无锚定承载确证精排近零分仍拒，不架空精排
+        many = [dict(ranked[0], score=0.03)] + [
+            {"elementId": f"m{i}", "documentId": f"dm{i}",
+             "title": f"AB1X系列资料{i}.pdf",
+             "content": "无关说明", "score": 0.03,
+             "literalScore": 0.0}
+            for i in range(6)
+        ]
+        status, hits, level, _top = evidence_gate(
+            many, True, 0.30, 0.10, 0.60, 8, query=question,
+        )
+        self.assertEqual(status, "no_evidence")
+        self.assertEqual(hits, [])
+        # 同构造精排弱分一半以上承载准入
+        many[0] = dict(many[0], score=0.07)
+        status, hits, level, _top = evidence_gate(
+            many, True, 0.30, 0.10, 0.60, 8, query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(hits[0]["elementId"], "a")
+
+    def test_entity_quota_keeps_two_per_entity(self):
+        """多实体配额每实体保两条，数值行不被挤出。"""
+        question = "AB1X与AB1Y的程序容量分别是多少步？"
+        items = []
+        for prefix, doc, base in (
+            ("x", "dx", 8000), ("y", "dy", 16000),
+        ):
+            for index in range(6):
+                items.append({
+                    "elementId": f"{prefix}{index}",
+                    "documentId": doc,
+                    "title": f"AB1{prefix.upper()}手册.pdf",
+                    "content": (
+                        f"AB1{prefix.upper()} 程序容量 "
+                        f"{base + index}步"
+                        if index < 2
+                        else f"AB1{prefix.upper()} 说明"
+                    ),
+                    "literalScore": 0.9 - index * 0.01,
+                    "bearingScore": 5 if index < 2 else 0,
+                    "specConfirmed": index < 2,
+                })
+        kept = apply_document_quota(items, 6, 4, query=question)
+        kept_ids = {item["elementId"] for item in kept}
+        self.assertTrue({"x0", "x1", "y0", "y1"} <= kept_ids)
+
+    def test_neighbor_prioritize_radius_two(self):
+        """邻居半径二：表格邻居补、散文邻居不放大。"""
+        from app.modules.knowledge.retrieval import (
+            _prioritize_neighbor_candidates,
+        )
+
+        hits = [{
+            "elementId": "h", "documentId": "d", "sortOrder": 10,
+            "title": "AB1X手册.pdf", "content": "程序容量",
+        }]
+        neighbors = [
+            {"elementId": "n8", "documentId": "d", "sortOrder": 8,
+             "title": "AB1X手册.pdf", "elementType": "table",
+             "content": "| AB1X | 程序容量 | 8000步 |"},
+            {"elementId": "n9", "documentId": "d", "sortOrder": 9,
+             "title": "AB1X手册.pdf", "elementType": "text",
+             "content": "说明文字"},
+            {"elementId": "n12", "documentId": "d",
+             "sortOrder": 12, "title": "AB1X手册.pdf",
+             "elementType": "text", "content": "无关散文段落"},
+            {"elementId": "n11", "documentId": "d",
+             "sortOrder": 11, "title": "AB1X手册.pdf",
+             "elementType": "text",
+             "content": "AB1X 程序容量 8000步"},
+        ]
+        selected = _prioritize_neighbor_candidates(
+            neighbors, hits,
+            "AB1X与AB1Y的程序容量分别是多少步？", 6,
+        )
+        selected_ids = [item["elementId"] for item in selected]
+        # 距离二表格邻居入选，距离二散文邻居不入选
+        self.assertIn("n8", selected_ids)
+        self.assertNotIn("n12", selected_ids)
+        # 封顶条数生效，防上下文膨胀
+        capped = _prioritize_neighbor_candidates(
+            neighbors, hits,
+            "AB1X与AB1Y的程序容量分别是多少步？", 1,
+        )
+        self.assertEqual(len(capped), 1)
+
+    def test_retrieval_diagnostics_scores(self):
+        """诊断含阶段计数与候选分数摘要，不含正文。"""
+        diagnostics = retrieval_diagnostics(
+            {"stage": "gate", "recallCount": 40,
+             "quotaCount": 12, "prefilterCount": 5},
+            [{
+                "title": "AB1X手册.pdf", "elementId": "a",
+                "score": 0.07, "rerankScore": 0.02,
+                "literalScore": 0.8, "bearingScore": 8.0,
+                "specConfirmed": True, "vectorScore": 0.2,
+                "bm25Norm": 0.1, "graphScore": 0.0,
+                "content": "正文不进诊断",
+            }],
+        )
+        self.assertEqual(diagnostics["stage"], "gate")
+        self.assertEqual(diagnostics["recallCount"], 40)
+        top = diagnostics["topItems"][0]
+        self.assertTrue(top["specConfirmed"])
+        self.assertEqual(top["bearingScore"], 8.0)
+        self.assertNotIn("content", top)
+
+    def test_rerank_excerpt_adjacent_and_endpoint_rows(self):
+        """精排摘录保留端点行与命中行相邻标签行。"""
+        rows = ["| 项目 | 编号 | 说明 |"]
+        for index in range(60):
+            rows.append(f"| 填充{index} | X{index} | 无关说明文字填充 |")
+        rows.append("| 定时器标签行 |  |  |")
+        rows.append("| 100ms定时器 | T0～T191 | 设定说明 |")
+        excerpt = rerank_document_text(
+            "\n".join(rows), max_chars=600,
+            query="AB1X的100ms定时器编号范围是什么？",
+            title="AB1X编程手册.pdf",
+        )
+        self.assertIn("T0～T191", excerpt)

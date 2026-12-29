@@ -34,9 +34,14 @@ from app.modules.auth.service import revoke_user_sessions
 from app.modules.permissions.models import (
     AccessGrant,
     AccessRequest,
-    Notification,
     Role,
     RoleMember,
+)
+# 通知域业务层：全站写通知唯一入口，审批提醒经此落库同事务提交，
+# 在线端经通知域 SSE 推送、离线端查列表与未读角标
+from app.modules.notifications.service import (
+    create_notification,
+    notify_admins,
 )
 # 知识库域数据层资料模型：批准申请时校验资料未删除，只读模型不调其业务层防循环
 from app.modules.knowledge.models import Document
@@ -194,28 +199,17 @@ def _notify(
     # 来源端标记
     platform: str,
 ) -> None:
-    """写一条通知记录，只 add 不提交，推送与角标等通知域做记录先攒着。
+    """写一条通知记录，只 add 不提交，与业务同一事务提交。
 
     入参：session 会话、user_id 接收人、type_ 类型、title/content 文案、
     related_type/related_id 关联对象、platform 来源端。
-    出参：无。
+    出参：无。实际组装与类型校验走通知域 create_notification，
+    提交后在线端经 SSE 约 2 秒内收到，角标与列表同步更新。
     """
-    # 当前时间，通知各时间字段共用
-    now = _now()
-    # 组装通知记录并加入会话
-    session.add(
-        Notification(
-            id=_new_id("not"),
-            user_id=user_id,
-            type=type_,
-            title=title,
-            content=content,
-            related_type=related_type,
-            related_id=related_id,
-            created_at=now,
-            updated_at=now,
-            created_platform=platform,
-        )
+    # 委托通知域写通知，本域不直查不直写通知表
+    create_notification(
+        session, user_id, type_, title, content,
+        related_type, related_id, platform,
     )
 
 
@@ -1338,21 +1332,13 @@ async def create_access_request(
     )
     # 加入会话
     session.add(request)
-    # 给全部在职管理员各写一条通知记录
-    admin_result = await session.execute(
-        select(User.id).where(
-            User.role == "admin",
-            User.status == "active",
-            User.deleted_at.is_(None),
-        )
+    # 给全部在职管理员各写一条新申请通知，通知域统一口径
+    # （role=admin、status=active、未注销），同事务提交后 SSE 推送
+    await notify_admins(
+        session, "access_request", "新的权限申请",
+        f"{applicant.display_name or ''} 申请查看「{target_name}」：{reason}",
+        "access_request", request.id, platform,
     )
-    # 逐个管理员写通知
-    for (admin_id,) in admin_result.all():
-        _notify(
-            session, admin_id, "access_request", "新的权限申请",
-            f"{applicant.display_name or ''} 申请查看「{target_name}」：{reason}",
-            "access_request", request.id, platform,
-        )
     # 记审计
     await _audit(
         session, applicant.id, "permissions.request_create", platform,

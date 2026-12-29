@@ -1,0 +1,20 @@
+# 随应AI向量模型服务单元：Qwen3-Embedding-0.6B，端口 8310。
+# 注释必须独立成行：systemd 不支持行尾注释。
+[Unit]
+Description=SavaWork Embedding vLLM service
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/data/vllm
+EnvironmentFile=/etc/savawork/models.env
+# 启动参数与 docs/serve/run-model-deploy.md 第四节窗口二逐项一致。
+ExecStart=/data/vllm/.venv/bin/vllm serve /data/models/Qwen3-Embedding-0.6B --host 10.66.0.2 --port 8310 --served-model-name savawork-embedding --runner pooling --max-model-len 8192 --gpu-memory-utilization 0.12 --api-key ${VLLM_API_KEY}
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

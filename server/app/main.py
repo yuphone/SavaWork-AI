@@ -29,8 +29,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 # 全局配置
 from app.core.config import get_settings
-# MySQL 连通性检查
-from app.core.database import check_mysql
+# MySQL 连通性检查与会话工厂（健康检查查 asr 登记用）
+from app.core.database import async_session_factory, check_mysql
 # 统一错误：业务异常、错误体构造、请求编号生成
 from app.core.errors import ApiError, build_error_body, new_request_id
 # 日志初始化
@@ -44,15 +44,23 @@ from app.core.security import validate_encryption_key
 from app.modules.admin.router import router as admin_router
 from app.modules.auth.router import router as auth_router
 from app.modules.automation.router import router as automation_router
+# 自动化业务层：定时任务调度巡检后台 worker
+from app.modules.automation import service as automation_service
 from app.modules.chat.router import router as chat_router
+# 聊天域语音健康探活：asr 项状态
+from app.modules.chat import voice as chat_voice
 from app.modules.knowledge.router import router as knowledge_router
 # 知识库业务层：回收站自动清理后台 worker
 from app.modules.knowledge import service as knowledge_service
 # MinerU 解析内部接口路由与后台 worker
 from app.modules.knowledge import parse_service
+# 知识库检索：向量化 worker 与 Milvus 健康
+from app.modules.knowledge import retrieval
 from app.modules.knowledge.parse_router import router as parse_internal_router
 from app.modules.models.router import router as models_router
 from app.modules.notifications.router import router as notifications_router
+# 通知域业务层：授权到期巡检后台 worker，补发 grant_expired 提醒
+from app.modules.notifications import service as notifications_service
 from app.modules.permissions.router import router as permissions_router
 from app.modules.plugins.router import router as plugins_router
 
@@ -97,6 +105,7 @@ async def lifespan(
     后台任务、yield 后取消。PARSE_WORKER_ENABLED 关闭时
     不启动解析巡检与摘要 worker，DOCUMENT_RECYCLE_WORKER_
     ENABLED 关闭时不启动回收站自动清理（多实例只开一台）；
+    授权到期巡检常开，补发到期通知幂等不重发；
     worker 异常不阻断主服务，存量 queued 任务由巡检启动
     恢复派发，到期回收站资料由清理 worker 物理删除。
     """
@@ -108,6 +117,12 @@ async def lifespan(
         # 摘要循环后台补图片表格摘要
         tasks.append(asyncio.create_task(parse_service.run_summary_loop()))
         logger.info("解析巡检与摘要 worker 已启动")
+        # 向量化 worker：存量 ready 资料自动补索引
+        tasks.append(asyncio.create_task(retrieval.run_index_loop()))
+        logger.info("向量化索引 worker 已启动")
+        # 图抽取 worker：存量全量后台串行抽取
+        tasks.append(asyncio.create_task(retrieval.run_graph_loop()))
+        logger.info("图谱抽取 worker 已启动")
     if settings.document_recycle_worker_enabled:
         # 回收站清理循环：启动先跑一轮，之后按间隔巡检到期资料
         tasks.append(
@@ -116,6 +131,26 @@ async def lifespan(
             )
         )
         logger.info("回收站自动清理 worker 已启动")
+    # 授权到期巡检：启动先扫一轮补齐停机期间到期授权，之后每小时一轮，
+    # 给被授权人补发 grant_expired 通知，幂等不重发；多实例部署时
+    # 各实例都会巡检靠已有通知去重，正式多实例应只在一台开启
+    tasks.append(
+        asyncio.create_task(notifications_service.run_grant_expiry_loop())
+    )
+    logger.info("授权到期巡检 worker 已启动")
+    if settings.automation_worker_enabled:
+        # 自动化巡检：启动先恢复存量到期与中断记录，之后按
+        # 配置间隔捞到期执行；多实例只开一台，立即运行不受影响
+        tasks.append(
+            asyncio.create_task(automation_service.run_patrol_loop())
+        )
+        logger.info(
+            "自动化调度巡检 worker 已启动 interval=%ss",
+            settings.automation_patrol_interval_seconds,
+        )
+    else:
+        # 开关关闭明示日志，定时任务到期不执行、立即运行可用
+        logger.info("自动化调度巡检 worker 未启用（AUTOMATION_WORKER_ENABLED=false）")
     try:
         # 应用运行期间挂起
         yield
@@ -279,7 +314,9 @@ async def health_check() -> dict[str, Any]:
     """健康检查接口，查 MySQL 与 Redis 连通性。
 
     入参：无。
-    返回值：status 总状态（ok/degraded）、mysql 与 redis 各自状态字符串。
+    返回值：status 总状态（ok/degraded）及 mysql、redis、
+    parseService、milvus、neo4j、asr 各自状态字符串；
+    asr 未登记公司指定语音模型时为 not_configured。
     依赖连不上时返回 degraded 并如实标注，不抛错不崩进程。
     """
     # 分别探活两个基础依赖
@@ -287,6 +324,14 @@ async def health_check() -> dict[str, Any]:
     redis_ok = await check_redis()
     # 解析服务健康：连不上只标注不拖垮主服务健康口径
     parse_health = await parse_service.fetch_parse_service_health()
+    # Milvus 健康，检索不可用时明示不拖垮主服务
+    milvus_ok = await retrieval.milvus_health()
+    # Neo4j 健康，图路降级明示不拖垮主服务
+    neo4j_ok = await retrieval.neo4j_health()
+    # 语音 asr 健康：未登记 not_configured、不可达 unavailable，
+    # 不拖垮主服务健康口径；探活内部已兜底不抛错
+    async with async_session_factory() as session:
+        asr_status = await chat_voice.asr_health(session)
     # 两者都通才算 ok，否则 degraded
     overall = "ok" if (mysql_ok and redis_ok) else "degraded"
     # 组装健康状态响应，字段小驼峰与契约风格一致
@@ -295,6 +340,9 @@ async def health_check() -> dict[str, Any]:
         "mysql": "ok" if mysql_ok else "unavailable",
         "redis": "ok" if redis_ok else "unavailable",
         "parseService": "ok" if parse_health.get("ok") else "unavailable",
+        "milvus": "ok" if milvus_ok else "unavailable",
+        "neo4j": "ok" if neo4j_ok else "unavailable",
+        "asr": asr_status,
         "appName": settings.app_name,
         "env": settings.app_env,
     }

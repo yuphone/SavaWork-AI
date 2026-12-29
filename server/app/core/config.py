@@ -93,6 +93,12 @@ class Settings(BaseSettings):
     chat_attachment_expire_hours: int = 24
     # 单个聊天附件提取文本最多保存字符数，超过标记截断
     chat_attachment_extracted_text_max_chars: int = 500000
+    # Office/PDF 附件经 MinerU 同步解析超时秒数，发送时等待上限
+    chat_attachment_parse_timeout_seconds: int = 600
+    # 图片附件视觉分析单图大小上限 MB，超过明确提示不送模型
+    chat_attachment_image_max_mb: int = 10
+    # 长附件会话内临时检索选块字符预算，超预算按问题选块
+    chat_attachment_retrieval_budget_chars: int = 24000
     # 聊天单次输入上下文默认预算 token 数，模型窗口更小时按比例收紧
     chat_context_budget_tokens: int = 32000
     # 上下文达到预算的触发压缩百分比，第一版默认 70
@@ -160,16 +166,183 @@ class Settings(BaseSettings):
     # 是否启用回收站自动清理 worker；多实例部署只开一台，防多台同时清理
     document_recycle_worker_enabled: bool = True
 
-    # Milvus 向量库主机，后续检索阶段启用
+    # 是否启用知识库检索：向量化 worker、三路召回与问答
+    retrieval_enabled: bool = True
+    # Milvus 向量库主机，单独服务放 GPU 机时填 WireGuard 内网地址
     milvus_host: str = "127.0.0.1"
     # Milvus 端口
     milvus_port: int = 19530
-    # Neo4j 图数据库连接地址，后续检索阶段启用
+    # Milvus 鉴权账号，未启用鉴权为空，正式生产启用
+    milvus_user: str = ""
+    # Milvus 鉴权密码，只放服务器 .env
+    milvus_password: str = ""
+    # Milvus 集合名前缀，实际集合名带向量维度后缀
+    retrieval_collection_prefix: str = "savawork_elements"
+    # 向量化 worker 轮询间隔秒数与单批元素数
+    retrieval_index_interval_seconds: int = 5
+    # 向量化单批元素数
+    retrieval_index_batch_size: int = 32
+    # 超长元素子块最大字符与重叠字符
+    retrieval_chunk_max_chars: int = 800
+    # 子块重叠字符
+    retrieval_chunk_overlap_chars: int = 100
+    # 双路各召回条数、合并候选上限、精排进上下文条数
+    retrieval_recall_top_k: int = 40
+    # 合并候选上限：查询改写多路融合后取 60 送预过滤，
+    # 防规格表行被单路候选挤出；预过滤后才送精排
+    retrieval_candidate_top_k: int = 60
+    # 精排取前条数进上下文
+    retrieval_final_top_k: int = 12
+    # 精排相关性使用阈值：逐条过滤，达到才进上下文带引用回答；
+    # 默认检索探测下此值决定证据强弱，须用测评集校准后调整
+    retrieval_relevance_threshold: float = 0.30
+    # 弱证据阈值：精排最高分在此值与使用阈值之间判弱相关，
+    # 不用证据回答并明示未找到足够相关依据
+    retrieval_weak_threshold: float = 0.10
+    # 向量余弦预过滤下限：低于此值且 BM25 不强时不送精排，
+    # 避免每个普通问题都把无关候选送重排序模型
+    retrieval_vector_min_score: float = 0.45
+    # 精排降级时的向量余弦使用下限：无精排分数时门槛更高，
+    # 达不到判无足够依据，不拿融合序冒充相关性
+    retrieval_degraded_vector_min_score: float = 0.60
+    # 向量重排序模型调用超时秒数
+    retrieval_model_timeout_seconds: float = 60.0
+    # Milvus 调用超时秒数
+    retrieval_milvus_timeout_seconds: float = 30.0
+    # Neo4j 图数据库连接地址，GPU 机只绑 WireGuard 内网
     neo4j_uri: str = "bolt://127.0.0.1:7687"
     # Neo4j 账号
     neo4j_user: str = "neo4j"
     # Neo4j 密码，只从环境变量读
     neo4j_password: str = ""
+    # 是否启用图关系召回与抽取 worker（拍板全 A）
+    graph_enabled: bool = True
+    # 图抽取 worker 空闲轮询间隔秒数；有积压时连续处理不等间隔，
+    # 只有无待抽取或服务不可达才按此间隔等待防日志刷屏
+    graph_extract_interval_seconds: int = 10
+    # 图抽取单轮取元素数：相邻元素合并成块后一次调用抽多元素，
+    # 单轮取够多元素凑满并发波次，存量全量补齐不再逐元素串行
+    graph_extract_batch_size: int = 256
+    # 单元素抽取文本上限字符，超长拆片分块抽取不截断丢内容
+    graph_extract_max_chars: int = 6000
+    # 合并块文本上限字符：同资料相邻元素拼到此长度一次抽取，
+    # 太大输出 JSON 易截断、太小调用次数降不下来，测评后校准
+    graph_extract_chunk_max_chars: int = 6000
+    # 合并块最多元素数，防大量短元素拼成一块归属与输出失控
+    graph_extract_chunk_max_elements: int = 20
+    # 图抽取并发调用数：与 LLM 服务 max-num-seqs 对齐初值 4，
+    # 聊天明显变慢时调小给聊天留算力，调大先确认模型服务序列上限
+    graph_extract_concurrency: int = 4
+    # 无实体短元素跳过下限：有意义字符少于此值且无型号类词形
+    # 直接标记完成不调模型；标题元素不跳过，合并后成本可忽略
+    graph_extract_min_chars: int = 12
+    # 单次抽取输出 token 上限，防模型长篇输出拖慢整批
+    graph_extract_max_output_tokens: int = 2048
+    # 单元素抽取最大尝试次数：失败按分类退避重试，达到上限
+    # 停在 failed 不再无限重试打爆模型，管理员修复后可重置重抽
+    graph_extract_max_attempts: int = 3
+    # 失败重试退避基数秒数：实际等待为基数乘 2 的已尝试次数减一次方
+    graph_extract_retry_backoff_seconds: int = 300
+    # 抽取置信度下限，低于丢弃
+    graph_confidence_threshold: float = 0.6
+    # 图遍历跳数初值 2，可配置
+    graph_traversal_hops: int = 2
+    # 每实体最多展开边数防爆炸
+    graph_max_edges_per_entity: int = 20
+    # 图路 RRF 权重初值 0.8，向量与 BM25 为 1.0
+    graph_rrf_weight: float = 0.8
+    # 图路召回元素上限
+    graph_recall_top_k: int = 40
+    # Neo4j 查询超时秒数
+    graph_query_timeout_seconds: float = 2.0
+
+    # Serper 联网搜索 API Key：智能搜索选中时真联网，
+    # 只填服务器 .env 的 SERPER_API_KEY，不入库不下发；
+    # 为空表示未配置，选中智能搜索明确提示不假装联网
+    serper_api_key: str = ""
+    # Serper 搜索接口地址，官方 Google Search 端点
+    serper_search_url: str = "https://google.serper.dev/search"
+    # 联网搜索返回条数，默认 8 条进上下文带来源作答
+    serper_result_count: int = 8
+    # 联网搜索地区代码，默认中国
+    serper_gl: str = "cn"
+    # 联网搜索界面语言，默认简体中文
+    serper_hl: str = "zh-cn"
+    # 联网搜索调用超时秒数
+    serper_timeout_seconds: float = 20.0
+
+    # 语音录入总开关：false 时语音入口明示未开通，文字聊天不受影响；
+    # 地址与 Key 走模型域登记的 asr 模型，不在此重复存 Key
+    voice_enabled: bool = True
+    # 单次录音时长上限秒数，拍板 120；前端到限自动结束，
+    # 服务端以转写服务返回时长复核，超限明示不截断
+    voice_max_seconds: int = 120
+    # 单次录音文件大小上限 MB，默认 10，防异常大文件打满内存
+    voice_max_mb: int = 10
+    # 主服务等转写结果超时秒数，超时明示失败不冒充识别结果
+    voice_timeout_seconds: float = 60.0
+    # 单用户同时转写数，防滥用占 GPU；超出明示稍后再试
+    voice_user_concurrency: int = 1
+
+    # 分享链接基址：创建分享时拼完整链接用，如 https://chat.example.com；
+    # 为空时创建响应 url 只给相对路径，正式部署必须填对外可达地址
+    share_base_url: str = ""
+    # 是否允许创建公开分享链接：false 时创建 public 返回 403，
+    # 企业内部分享 internal 不受影响；默认关闭，管理员确认后再开，
+    # 已创建的公开链接不受开关影响、仍可查看与撤销
+    share_public_enabled: bool = False
+
+    # 是否启用自动化调度巡检 worker：到期捞取、重试与中断
+    # 恢复；多实例部署只开一台，立即运行不受此开关影响
+    automation_worker_enabled: bool = True
+    # 自动化巡检间隔秒数，默认 30 秒，到期最迟约半分钟触发
+    automation_patrol_interval_seconds: int = 30
+    # 单轮巡检最多领取到期任务数，防积压一轮打满
+    automation_patrol_batch_size: int = 20
+    # 同时执行定时任务数上限，防多任务同时打满模型服务
+    automation_max_concurrency: int = 2
+    # 单次执行超时与租约秒数：等回答终态上限，租约过期
+    # 判定进程已死可恢复重试，默认 30 分钟
+    automation_run_timeout_seconds: int = 1800
+    # 执行失败自动重试一次前的延迟秒数，默认 60 秒
+    automation_retry_delay_seconds: int = 60
+
+    # 插件 MCP 连接超时秒数：远程 HTTP/SSE 握手与单次请求连接阶段上限
+    plugin_mcp_connect_timeout_seconds: float = 5.0
+    # 插件 MCP 单次调用总超时秒数：含握手、拉工具与工具执行等待
+    plugin_mcp_total_timeout_seconds: float = 30.0
+    # 插件 MCP 单次响应大小上限字节：超限明确失败，防外部服务打满内存
+    plugin_mcp_max_response_bytes: int = 1048576
+    # 单个 MCP 服务最多缓存工具数：超限只取前 N 个并在连通结果明示截断
+    plugin_mcp_max_tools: int = 100
+    # 聊天单轮最多工具调用轮次：模型选工具、执行、回填为一轮，防死循环
+    plugin_tool_max_rounds: int = 5
+    # 高风险工具待确认有效分钟数：过期未确认自动作废，须重新发起
+    plugin_confirmation_expire_minutes: int = 10
+    # OAuth 授权 state 有效分钟数：回调超时或重复使用一律拒绝
+    plugin_oauth_state_expire_minutes: int = 10
+    # OAuth 回调对外基址：如 https://chat.example.com，回调地址以此拼装；
+    # 为空时回落 SHARE_BASE_URL，两者都空时 OAuth 启动明确报错不猜地址
+    plugin_public_base_url: str = ""
+    # Skills 技能包大小上限 KB：说明、脚本与模板文本合计，防超大包入库
+    plugin_skill_max_package_kb: int = 512
+    # Skills 语义触发余弦相似度阈值：问题与技能说明向量达到才自动注入
+    plugin_skill_semantic_threshold: float = 0.45
+    # Skills 沙箱脚本总超时秒数：超时杀整个进程组并明示失败
+    plugin_sandbox_timeout_seconds: int = 30
+    # Skills 沙箱脚本内存上限 MB：RLIMIT_AS 限制，超限脚本失败不拖垮主服务
+    plugin_sandbox_memory_mb: int = 512
+    # Skills 沙箱脚本 CPU 时间上限秒数：RLIMIT_CPU 限制
+    plugin_sandbox_cpu_seconds: int = 20
+    # Skills 沙箱标准输出与错误输出各保留上限 KB：超限截断并标记
+    plugin_sandbox_max_output_kb: int = 256
+    # Skills 沙箱单个产物大小上限 MB：超限产物不落库并明示
+    plugin_sandbox_max_artifact_mb: int = 20
+    # Skills 沙箱单次最多产物个数：超限只收前 N 个并明示
+    plugin_sandbox_max_artifacts: int = 10
+    # Skills 沙箱是否强制网络命名空间隔离：true 时 unshare 不可用即拒绝执行；
+    # false 时仍尝试 unshare 并叠加 socket 封堵，隔离强度在运行结果中明示
+    plugin_sandbox_require_netns: bool = False
 
     # SMTP 服务器地址，验证码邮件发送；为空表示未配置邮件，发送走占位日志
     smtp_host: str = ""

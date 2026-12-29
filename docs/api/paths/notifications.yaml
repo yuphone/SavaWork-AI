@@ -115,9 +115,11 @@ paths:
       tags: [通知流式]
       summary: 订阅通知流（SSE）
       description: |
-        登录后保持一条长连接，新通知实时推送，事件类型 notification，data 为 Notification 的 JSON；
-        另有 heartbeat 心跳事件保活。断线重连带 Last-Event-ID，服务端补推错过的通知。
+        登录后保持一条长连接，新通知实时推送，事件类型 notification，data 为 Notification 的 JSON，
+        SSE id 为通知 id；另有 heartbeat 心跳事件保活。断线重连带 Last-Event-ID（最后收到的通知 id），
+        服务端补推其后错过的通知；无 Last-Event-ID 时只推连接建立后的新通知，历史走列表接口。
         多端同时在线时每端一条连接，各自收到推送，已读状态全端同步。
+        SSE 断开期间客户端可轮询 unread-count 校正角标，重连后补推不丢通知。
       operationId: streamNotifications
       parameters:
         - name: Last-Event-ID
@@ -190,10 +192,12 @@ components:
         # 通知类型：access_request 新权限申请（给管理员）、access_approved 申请已批准、
         # access_rejected 申请已驳回、grant_expired 授权到期、grant_revoked 授权被撤销、
         # automation_done 定时任务完成、automation_failed 定时任务失败、
-        # task_done 任务完成、plugin_disabled 插件被管理员停用、system 系统通知。
+        # task_done 任务会话完成、task_failed 任务会话失败、
+        # low_score_review 低分回答待复盘（给管理员，评分低于企业低分阈值时）、
+        # plugin_disabled 插件被管理员停用、system 系统通知。
         type:
           type: string
-          enum: [access_request, access_approved, access_rejected, grant_expired, grant_revoked, automation_done, automation_failed, task_done, plugin_disabled, system]
+          enum: [access_request, access_approved, access_rejected, grant_expired, grant_revoked, automation_done, automation_failed, task_done, task_failed, low_score_review, plugin_disabled, system]
           example: automation_done
         # 通知标题，一句话说清发生了什么。
         title:
@@ -202,7 +206,8 @@ components:
         # 通知正文补充说明，可选。
         body:
           type: string
-        # 跳转目标类型，如 conversation 会话、access_request 申请、automation 定时任务。
+        # 跳转目标类型，如 conversation 会话（任务完成/失败）、message 回答（低分复盘）、
+        # access_request 申请、access_grant 授权、automation 定时任务。
         targetType:
           type: string
         # 跳转目标标识，点开通知时定位到对应页面。

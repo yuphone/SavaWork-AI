@@ -8,7 +8,7 @@ chat_attachments 聊天附件、conversation_context_summaries
 ModelConfig、PersonalMemory 复用模型域业务层接口，不重复映射。
 全表逻辑删除（deleted_at 标记）、来源端标记、时间 UTC 存储
 （naive datetime，库表 datetime(3)），ID 字符串不透明。
-第一版不发送出处，但出处表先建模供后续知识库与联网复用。
+分享快照存 conversation_shares 表（009 增量），令牌只存哈希。
 """
 
 # datetime：时间字段类型，UTC 存储
@@ -47,8 +47,8 @@ class Conversation(Base):
     owner_user_id: Mapped[str] = mapped_column(String(36), nullable=False)
     # 类型：chat 聊天 / task 任务
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="chat")
-    # 任务状态：pending/running/waiting_confirmation/completed/failed，聊天为 NULL
-    task_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 任务状态：pending/running/waiting_confirmation/completed/failed，聊天为 NULL；最长值 20 字符，字段须 32 宽
+    task_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # 会话标题，接口限制最长 100 字，首条提问后可自动生成
     title: Mapped[str | None] = mapped_column(String(500), nullable=True)
     # 最近一次发送选用模型 ID，关联 models.id
@@ -57,7 +57,8 @@ class Conversation(Base):
     generating_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # 最近消息时间 UTC，列表排序优先依据
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # 自动化来源 ID，关联 automations.id，第一版不写
+    # 自动化来源 ID，关联 automations.id，定时执行会话写入；
+    # 非空时抑制 task 通知只发 automation 通知防重复
     automation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # 创建时间，UTC 存储
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
@@ -91,8 +92,9 @@ class Message(Base):
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     # 消息正文 Markdown 文本，渲染时转义显示不执行其中代码
     content: Mapped[str | None] = mapped_column(LongText, nullable=True)
-    # 状态：generating/completed/stopped/failed，用户消息为 completed
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="completed")
+    # 状态：generating/completed/stopped/failed/waiting_confirmation，
+    # 用户消息为 completed；最长值 20 字符，字段须 32 宽（020）
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="completed")
     # 父消息 ID：回答指向提问，重新生成指向原回答，修改提问指向原提问
     parent_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # 用户评分 0 到 10，NULL 未评分，0 表示真实评 0 分
@@ -204,8 +206,8 @@ class ChatAttachment(Base):
     """聊天附件表模型，对应 chat_attachments 表：先上传后绑定。
 
     上传时 conversation_id 与 message_id 为空，发送时在同一事务
-    绑定。文本、代码和脚本提取文本；图片、Office、PDF 第一版
-    暂未解析；可执行文件隔离且只静态文本解读，绝不执行。
+    绑定。文本、代码和脚本提取文本；图片视觉分析；Office、PDF
+    发送时 MinerU 解析回填不自动入库；可执行隔离绝不执行。
     提取文本只供服务端组装上下文，不通过附件接口下发。
     """
 
@@ -225,7 +227,7 @@ class ChatAttachment(Base):
     category: Mapped[str] = mapped_column(String(32), nullable=False, default="other")
     # 解析状态：ready/pending_parse/not_parsed/failed
     parse_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending_parse")
-    # 分析方式：text 文本提取/static_text 静态文本解读/none 不分析
+    # 分析方式：text/static_text/vision 图片视觉/mineru 解析/none
     analysis_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="none")
     # 附件提取文本，只供服务端组装上下文，不下发客户端
     extracted_text: Mapped[str | None] = mapped_column(LongText, nullable=True)
@@ -394,6 +396,57 @@ class LowScoreReview(Base):
     # 更新时间，UTC 存储
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     # 逻辑删除时间，NULL 未删除
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 创建来源端：desktop/web/mobile
+    created_platform: Mapped[str] = mapped_column(String(16), nullable=False, default="desktop")
+    # 最后更新来源端：desktop/web/mobile
+    updated_platform: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
+
+class ConversationShare(Base):
+    """会话分享表模型，对应 conversation_shares 表（009 增量建表）。
+
+    分享创建时刻冻结对话快照（标题与当前分支消息含出处）存
+    snapshot JSON，之后的新消息与分支变化不影响已分享内容。
+    visibility 分 internal 企业内部（查看须登录）与 public
+    公开链接（无需登录）两档。令牌明文只在创建响应出现一次，
+    库里只存 token_hash sha256 哈希，列表拼不出链接。
+    状态不存冗余列：revoked_at 非空已撤销、expires_at 到期
+    已过期、其余有效；撤销同时打 deleted_at 逻辑删除，
+    行保留供列表展示已撤销状态与审计追溯。
+    """
+
+    # 数据库表名
+    __tablename__ = "conversation_shares"
+    # 主键，不透明字符串 ID，shr_ 加随机串
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    # 被分享会话 ID，关联 conversations.id
+    conversation_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    # 分享创建者 ID，关联 users.id，列表与撤销判权依据
+    owner_user_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    # 可见范围：internal 企业内部须登录 / public 公开链接无需登录
+    visibility: Mapped[str] = mapped_column(String(16), nullable=False)
+    # 分享令牌 sha256 哈希，64 位十六进制，唯一；明文不落库
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 分享时刻会话标题快照，会话改名不影响分享页标题
+    title_snapshot: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # 对话快照 JSON：{title, messages[{role,content,createdAt,sources}]}
+    snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # 快照消息条数，列表与审计快速展示不解析 JSON
+    message_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 累计查看次数，成功打开一次加一
+    view_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    # 最近一次成功查看时间 UTC，从未查看为 NULL
+    last_viewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 过期时间 UTC，NULL 长期有效；到期查看统一 404
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 撤销时间 UTC，NULL 未撤销；非空链接立即失效
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 创建时间，UTC 存储
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    # 更新时间，UTC 存储
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    # 逻辑删除时间，撤销时填写，行保留供列表与审计
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # 创建来源端：desktop/web/mobile
     created_platform: Mapped[str] = mapped_column(String(16), nullable=False, default="desktop")

@@ -13,6 +13,9 @@ import { computed, ref } from 'vue'
 import { ApiError } from '@/lib/api/client'
 import {
   createConversation,
+  isToolConfirmation,
+  resolveToolConfirmation,
+  toolConfirmationOf,
   deleteConversation,
   editMessage,
   getContextSummary,
@@ -30,8 +33,10 @@ import {
   type Conversation,
   type ConversationKind,
   type PermissionMode,
+  type Confirmation,
   type RouteResult,
   type StreamEvent,
+  type ToolConfirmation,
 } from '@/lib/api/chat'
 import { useAuthStore } from '@/features/auth/store'
 import { useModelsStore } from './modelStore'
@@ -146,6 +151,10 @@ export const useChatStore = defineStore('chat', () => {
   const currentRoute = ref<RouteResult | null>(null)
   /** 最近一次流订阅错误原始消息；不把回答误标失败。 */
   const streamError = ref('')
+  /** 已提交结果的工具确认标识集合：提交后弹窗立即关闭，不等服务端事件校正。 */
+  const resolvedToolConfirmations = ref<Set<string>>(new Set())
+  /** 工具确认提交进行中标记：期间禁用弹窗按钮防重复提交。 */
+  const toolConfirming = ref(false)
   /** 打开会话序号：快速切换只认最后一次结果。 */
   let openSeq = 0
   /** 当前 SSE 订阅取消控制器。 */
@@ -172,6 +181,31 @@ export const useChatStore = defineStore('chat', () => {
   )
   /** 当前会话是否有回答生成中。 */
   const generating = computed(() => Boolean(generatingMessageId.value))
+  /**
+   * 当前待处理的高风险工具确认：消息流中最新一条带工具确认
+   * 且尚未提交结果的回答。逐次确认——每次工具调用单独弹窗，
+   * 不记住上次选择；普通澄清确认不进这里、仍消息内点选。
+   */
+  const pendingToolConfirmation = computed<{
+    /** 带待确认内容的回答消息。 */
+    message: ChatMessage
+    /** 待确认内容原文。 */
+    confirmation: Confirmation
+    /** 工具确认明细（插件/工具/参数摘要/影响）。 */
+    detail: ToolConfirmation
+  } | null>(() => {
+    // 从最新消息往前找第一条未处理的工具确认
+    for (let i = messages.value.length - 1; i >= 0; i -= 1) {
+      // message：当前检查的回答消息
+      const message = messages.value[i]
+      if (!message?.confirmation || !isToolConfirmation(message.confirmation)) continue
+      // detail：工具确认明细
+      const detail = toolConfirmationOf(message.confirmation)
+      if (!detail || resolvedToolConfirmations.value.has(detail.confirmationId)) continue
+      return { message, confirmation: message.confirmation, detail }
+    }
+    return null
+  })
   /** 是否显示欢迎区：无当前会话，或当前会话尚无消息且不在加载。 */
   const showWelcome = computed(
     () => !messagesLoading.value && (!currentConversation.value || messages.value.length === 0),
@@ -640,15 +674,49 @@ export const useChatStore = defineStore('chat', () => {
       const next: ChatMessage = { ...current }
       if (event.snapshotText !== undefined) next.content = event.snapshotText
       else if (event.type === 'delta' && event.text) next.content += event.text
+      // 思考增量本地累积：仅服务端真实下发才有，普通模型不冒充
+      if (event.reasoningText) {
+        next.reasoningContent = (next.reasoningContent ?? '') + event.reasoningText
+      }
       if (event.route) next.route = event.route
       if (event.sources) next.sources = event.sources
       if (event.confirmation) next.confirmation = event.confirmation
+      // 工具确认明细单独下发时并入 confirmation，弹窗判定口径统一
+      if (event.toolConfirmation) {
+        next.confirmation = {
+          prompt: next.confirmation?.prompt ?? '',
+          options: next.confirmation?.options ?? [],
+          kind: 'tool',
+          toolConfirmation: event.toolConfirmation,
+        }
+      }
+      // 工具调用过程累积展示：同工具同状态不重复追加
+      if (event.toolCall) {
+        const exists = (next.toolCalls ?? []).some(
+          (call) =>
+            call.toolName === event.toolCall?.toolName &&
+            call.status === event.toolCall?.status &&
+            call.summary === event.toolCall?.summary,
+        )
+        if (!exists) next.toolCalls = [...(next.toolCalls ?? []), event.toolCall]
+      }
       if (event.type === 'error') {
         next.status = 'failed'
         next.errorCode = event.code ?? next.errorCode
         next.errorMessage = event.errorMessage ?? next.errorMessage
       }
-      messages.value.splice(index, 1, event.message ?? next)
+      // 终态完整消息不带思考内容，保留本地累积供完成折叠展开
+      messages.value.splice(
+        index,
+        1,
+        event.message
+          ? {
+              ...event.message,
+              // 思考内容为空时不带该字段（exactOptionalPropertyTypes 下不传 undefined）
+              ...(next.reasoningContent ? { reasoningContent: next.reasoningContent } : {}),
+            }
+          : next,
+      )
     } else if (event.message) {
       upsertMessage(event.message)
     }
@@ -761,6 +829,44 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  /**
+   * 提交高风险工具确认结果：允许才执行、拒绝不执行，逐次确认。
+   * 先调扩展接口；服务端返回更新后消息时校正本地消息，
+   * 回答仍在生成时恢复 SSE 订阅承接后续工具结果与正文。
+   * 接口未实现（404/405）时抛错由页面回落旧确认选项承接，
+   * 本函数不擅自改走发送，避免重复执行。
+   * @param approved true 允许执行、false 拒绝。
+   * @throws ApiError：确认不存在/已过期/接口未实现等，页面准确提示。
+   */
+  async function submitToolConfirmation(approved: boolean): Promise<void> {
+    // pending：当前待处理工具确认，无则直接返回
+    const pending = pendingToolConfirmation.value
+    if (!pending || toolConfirming.value) return
+    toolConfirming.value = true
+    try {
+      // updated：服务端返回的更新后回答，可能无响应体
+      const updated = await resolveToolConfirmation(
+        pending.message.id,
+        pending.detail.confirmationId,
+        approved,
+      )
+      // 标记已处理：弹窗立即关闭，不等事件校正
+      resolvedToolConfirmations.value = new Set([
+        ...resolvedToolConfirmations.value,
+        pending.detail.confirmationId,
+      ])
+      if (updated) upsertMessage(updated)
+      // 刷新会话列表：任务状态已终态，不再显示待确认
+      await loadConversations()
+      // 回答仍生成中：恢复订阅承接工具执行结果与后续正文
+      if (currentId.value) {
+        void subscribeLoop(pending.message.id, currentId.value)
+      }
+    } finally {
+      toolConfirming.value = false
+    }
+  }
+
   return {
     convs,
     currentConversation,
@@ -782,6 +888,8 @@ export const useChatStore = defineStore('chat', () => {
     streamError,
     generating,
     generatingMessageId,
+    pendingToolConfirmation,
+    toolConfirming,
     showWelcome,
     initialize,
     loadConversations,
@@ -796,6 +904,7 @@ export const useChatStore = defineStore('chat', () => {
     stopGen,
     rate,
     loadContextSummary,
+    submitToolConfirmation,
     disconnectStream,
   }
 })

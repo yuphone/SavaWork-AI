@@ -1,0 +1,20 @@
+# 随应AI MinerU 适配层服务单元：绑 WireGuard 内网 10.66.0.2:8200。
+# 注释必须独立成行：systemd 不支持行尾注释。
+[Unit]
+Description=SavaWork MinerU adapter service
+# 等 WireGuard 与 MinerU 本体先起，适配层健康检查才不报本体不可用。
+After=network-online.target wg-quick@wg0.service savawork-mineru.service
+Wants=network-online.target savawork-mineru.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/data/savawork/mineru-service
+# 配置读工作目录 .env（适配层 config.py 自动加载），共享密钥只放服务器 .env。
+ExecStart=/data/savawork/mineru-service/.venv/bin/uvicorn app.main:app --host 10.66.0.2 --port 8200
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

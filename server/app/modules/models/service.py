@@ -25,8 +25,9 @@ get_usable_model 与 decrypt_model_key 取可用模型与解密 Key，
 管理员可标记在线或私有化企业模型，个人模型恒 false；
 contextWindowTokens 存 params JSON 供聊天压缩预算收紧。
 modelType 与 embeddingDimensions 存 params JSON，默认模型按
-chat/embedding 分开隔离，员工列表只下发 chat，语义路由只取
-默认启用的企业 embedding；管理员配置并设为默认即表示企业选用该服务，开发期可用在线模型、正式期可换私有部署。
+chat/embedding/reranker/asr 分开隔离，员工列表只下发 chat，
+语义路由只取默认启用的企业 embedding，语音输入只取默认启用
+且公司指定的企业 asr；管理员配置并设为默认即表示企业选用该服务，开发期可用在线模型、正式期可换私有部署。
 """
 
 # asyncio：DNS 解析放线程池执行，不阻塞事件循环
@@ -65,12 +66,14 @@ from app.modules.auth.models import AuditLog, EnterpriseSettings, User
 from app.modules.models.models import ModelConfig, PersonalMemory, UserSettings
 # 模型类型、默认隔离与连通测试纯逻辑
 from app.modules.models.model_capabilities import (
+    audio_transcriptions_url as _audio_transcriptions_url_pure,
     chat_completions_url as _chat_completions_url_pure,
     embedding_dimensions_from_params,
     embeddings_url as _embeddings_url_pure,
     model_test_request as _model_test_request_pure,
     model_test_response_ok as _model_test_response_ok_pure,
     model_type_from_params,
+    models_list_url as _models_list_url_pure,
     same_type_models as _same_type_models_pure,
 )
 # 本域出入参模型
@@ -289,7 +292,7 @@ def model_type(
 ) -> str:
     """读模型类型，历史模型缺省 chat。
 
-    入参：model 模型配置行。返回值：chat 或 embedding。
+    入参：model 模型配置行。返回值：chat/embedding/reranker/asr。
     """
     # 复用纯逻辑统一口径
     return model_type_from_params(model.params)
@@ -310,7 +313,7 @@ def embedding_dimensions(
 def _same_type_models(
     # 企业模型行列表
     models: list[ModelConfig],
-    # 目标类型 chat/embedding
+    # 目标类型 chat/embedding/reranker/asr
     target_type: str,
 ) -> list[ModelConfig]:
     """从模型列表筛同类型，默认隔离统一口径。
@@ -790,6 +793,19 @@ def model_embeddings_url(
     return _embeddings_url(base_url)
 
 
+def model_audio_transcriptions_url(
+    # 已保存的模型服务地址
+    base_url: str,
+) -> str:
+    """内部接口：拼语音转写地址，供聊天域语音转发调用。
+
+    入参：base_url 模型服务地址，如 http://10.66.0.2:8330/v1。
+    返回值：完整转写接口地址。
+    """
+    # 与连通测试共用拼接规则
+    return _audio_transcriptions_url_pure(base_url)
+
+
 def _model_test_request(
     # 连通测试入参，含 modelType 与 embeddingDimensions
     body: ModelRequestIn,
@@ -863,7 +879,7 @@ async def test_model_connection(
     服务商原始响应不透传，可能含敏感信息。
     异常：地址校验不通过 400，测试太频繁 429。
     """
-    # 个人模型只许 chat，embedding 只能由管理员配置企业模型
+    # 个人模型只许 chat，embedding/reranker/asr 只能由管理员配置企业模型
     if personal and body.modelType != "chat":
         raise ApiError(
             400, "invalid_argument", "个人模型只支持对话模型",
@@ -891,10 +907,18 @@ async def test_model_connection(
         async with httpx.AsyncClient(
             timeout=timeout, follow_redirects=False, trust_env=False
         ) as client:
-            # 发最小对话请求，响应体只在本函数内分类不外传
-            response = await client.post(
-                test_url, json=payload, headers=headers
-            )
+            if body.modelType == "asr":
+                # 语音模型连通测试查模型列表核对模型名：不触发权重
+                # 懒加载（首次转写加载可能超测试超时），真实转写
+                # 质量靠部署后真实录音验收，不拿静音冒充识别通过
+                response = await client.get(
+                    _models_list_url_pure(base_url), headers=headers
+                )
+            else:
+                # 发最小请求，响应体只在本函数内分类不外传
+                response = await client.post(
+                    test_url, json=payload, headers=headers
+                )
     except httpx.TimeoutException:
         # 连接或读取超时，归类提示查地址与网络
         return ModelTestResultOut(
@@ -919,6 +943,22 @@ async def test_model_connection(
             data = response.json()
         except ValueError:
             data = None
+        # 语音模型：模型列表里须有登记的模型名才算真通
+        if body.modelType == "asr":
+            # 列表条目 id 集合，形态不对按空集合处理
+            items = data.get("data") if isinstance(data, dict) else None
+            model_ids = {
+                item.get("id") for item in items
+                if isinstance(item, dict)
+            } if isinstance(items, list) else set()
+            if body.modelName in model_ids:
+                return ModelTestResultOut(
+                    ok=True, latencyMs=latency_ms, message="连接成功"
+                )
+            return ModelTestResultOut(
+                ok=False,
+                message="服务可达但模型名不在模型列表中，请检查模型名",
+            )
         # 按模型类型校验 OpenAI 兼容响应形态
         if _model_test_response_ok(
             data, body.modelType, body.embeddingDimensions
@@ -1617,7 +1657,7 @@ async def create_personal_model(
     """
     # 归一化来源端
     platform_value = _normalize_platform(platform)
-    # 个人模型只许 chat，embedding 由管理员统一配置
+    # 个人模型只许 chat，embedding/reranker/asr 由管理员统一配置
     if body.modelType != "chat":
         raise ApiError(
             400, "invalid_argument", "个人模型只支持对话模型",
@@ -2103,6 +2143,7 @@ def _to_admin_settings_out(
             allowPersonalPlugins=True,
             allowPersonalModels=True,
             lowScoreThreshold=6,
+            automationLimitPerUser=20,
         )
     # 有记录按列值转布尔与整数
     return AdminSettingsOut(
@@ -2112,6 +2153,13 @@ def _to_admin_settings_out(
         allowPersonalPlugins=bool(row.allow_personal_plugin),
         allowPersonalModels=bool(row.allow_personal_model),
         lowScoreThreshold=row.low_score_threshold,
+        # 上限脏数据回落默认 20，与自动化域同一口径
+        automationLimitPerUser=(
+            row.automation_limit_per_user
+            if isinstance(row.automation_limit_per_user, int)
+            and 1 <= row.automation_limit_per_user <= 1000
+            else 20
+        ),
     )
 
 
@@ -2194,6 +2242,7 @@ async def update_admin_settings(
             allow_personal_plugin=1,
             allow_personal_model=1,
             low_score_threshold=6,
+            automation_limit_per_user=20,
             extra=None,
             created_at=now,
             updated_at=now,
@@ -2215,6 +2264,9 @@ async def update_admin_settings(
         row.allow_personal_model = 1 if body.allowPersonalModels else 0
     if "lowScoreThreshold" in fields and body.lowScoreThreshold is not None:
         row.low_score_threshold = body.lowScoreThreshold
+    if "automationLimitPerUser" in fields and body.automationLimitPerUser is not None:
+        # 每人定时任务上限立即生效：调低存量保留只拦新建
+        row.automation_limit_per_user = body.automationLimitPerUser
     # 修改后出参，与修改前逐字段比对出真实变更
     after = _to_admin_settings_out(row)
     # 变更明细：字段名到新旧值，开关阈值企业名称均非敏感
@@ -2222,6 +2274,7 @@ async def update_admin_settings(
     for field_name in (
         "companyName", "allowSelfRegister", "allowPublicShare",
         "allowPersonalPlugins", "allowPersonalModels", "lowScoreThreshold",
+        "automationLimitPerUser",
     ):
         # 旧值与新值
         old_value = getattr(before, field_name)
@@ -2229,6 +2282,19 @@ async def update_admin_settings(
         # 有变化才记入审计明细
         if old_value != new_value:
             changes[field_name] = {"old": old_value, "new": new_value}
+    # 个人插件由开变关：已有个人插件立即停用由插件域
+    # 可用性判定生效，此处同事务通知全部所有者
+    if before.allowPersonalPlugins and not after.allowPersonalPlugins:
+        from app.modules.plugins.service import (
+            on_personal_plugins_disabled,
+        )
+
+        notified = await on_personal_plugins_disabled(
+            session, admin, platform_value
+        )
+        changes.setdefault("allowPersonalPlugins", {})[
+            "notifiedOwners"
+        ] = notified
     # 有真实变更才刷新更新标记并记审计，无变化不刷审计噪音
     if changes:
         row.updated_at = now
@@ -2350,26 +2416,61 @@ async def get_default_embedding_model(
 ) -> ModelConfig | None:
     """内部接口：取语义路由可用的默认企业 embedding 模型。
 
-    入参：session 会话。返回值：默认、启用、未删除的
-    embedding 行；未配置返回 None。管理员把模型设为默认
-    embedding 即表示企业选用该服务处理语义路由，开发期可
-    使用在线模型测试假数据，正式期可换私有部署。
-    说明：返回行含 Key 密文，只供业务层内部调用，绝不直接出参。
+    入参：session 会话。返回值：默认、启用、未删除且标记
+    公司指定的 embedding 行；未配置或未标记返回 None。
+    语义路由要把用户问题原文发给该模型，问题可能涉及内部
+    资料，所以与检索共用同一口径：只用企业明确授权可处理
+    内部资料的模型，在线或私有化由企业自主决定，系统不按
+    厂商或地址写死。说明：返回行含 Key 密文，只供业务层
+    内部调用，绝不直接出参。
     """
-    # 查默认启用企业模型，类型在业务层统一判定
+    # 查默认启用且公司指定企业模型，类型在业务层统一判定
     result = await session.execute(
         select(ModelConfig)
         .where(
             ModelConfig.scope == "company",
+            ModelConfig.company_designated == 1,
             ModelConfig.is_default == 1,
             ModelConfig.enabled == 1,
             ModelConfig.deleted_at.is_(None),
         )
         .order_by(ModelConfig.created_at.asc(), ModelConfig.id.asc())
     )
-    # 只认默认 embedding，未设默认视为未配置
+    # 只认默认且公司指定 embedding，未标记视为未配置
     return next(
         iter(_same_type_models(list(result.scalars().all()), "embedding")),
+        None,
+    )
+
+
+async def get_default_asr_model(
+    # 数据库会话
+    session: AsyncSession,
+) -> ModelConfig | None:
+    """内部接口：取语音输入可用的默认企业 asr 模型。
+
+    入参：session 会话。返回值：默认、启用、未删除且标记
+    公司指定的 asr 行；未配置或未标记返回 None。
+    语音内容属企业数据，只走企业明确授权可处理内部资料的
+    模型，在线或私有化由企业自主决定，系统不按厂商或地址
+    写死；未登记时聊天域明示语音未开通，不假装识别。
+    说明：返回行含 Key 密文，只供业务层内部调用，绝不直接出参。
+    """
+    # 查默认启用且公司指定企业模型，类型在业务层统一判定
+    result = await session.execute(
+        select(ModelConfig)
+        .where(
+            ModelConfig.scope == "company",
+            ModelConfig.company_designated == 1,
+            ModelConfig.is_default == 1,
+            ModelConfig.enabled == 1,
+            ModelConfig.deleted_at.is_(None),
+        )
+        .order_by(ModelConfig.created_at.asc(), ModelConfig.id.asc())
+    )
+    # 只认默认且公司指定 asr，未标记视为未配置
+    return next(
+        iter(_same_type_models(list(result.scalars().all()), "asr")),
         None,
     )
 

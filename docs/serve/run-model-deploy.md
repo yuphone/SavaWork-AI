@@ -3,7 +3,7 @@
 方案与十项拍板见 docs/serve/model-deploy-plan.md 第十、十二节。
 在 GPU 机（RTX 4090 24G、驱动 560、CUDA 12.6）执行，代码目录 /data。
 三服务只绑 WireGuard 内网 10.66.0.2，不开公网。所有安装走加速通道：
-Python 包清华镜像，权重 ModelScope 国内源。
+Python 包腾讯云镜像（默认，实测快于清华源；慢或缺包时换清华源备选），权重 ModelScope 国内源。
 
 ## 一、前置检查（先查后装）
 
@@ -26,10 +26,10 @@ vLLM 本体二进制；驱动 560/CUDA 12.6 装最新版（实测 0.34.0）会�
 
 ```bash
 mkdir -p /data/models /data/vllm && cd /data/vllm
-# uv 未装才装（清华镜像）
-export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+# uv 未装才装（腾讯云镜像，清华源备选）
+export UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
 export UV_LINK_MODE=copy   # /data 与缓存不同文件系统，免硬链接警告
-which uv || pip install uv -i https://pypi.tuna.tsinghua.edu.cn/simple
+which uv || pip install uv -i https://mirrors.cloud.tencent.com/pypi/simple
 # 若已按旧版装过最新 vLLM（报 libcudart.so.13），先整目录挪走重建：
 # deactivate; mv .venv .venv-cu13-broken
 uv venv --python 3.12 --seed
@@ -66,7 +66,12 @@ ls /data/models/*/LICENSE 2>/dev/null; du -sh /data/models/*
 注：LLM 用官方 AWQ 的 Qwen2.5-VL-7B（Qwen3-VL-8B 官方暂无 AWQ，
 见方案第十二节）。下载后核对各目录 LICENSE。
 
-## 四、启动三服务（各开一个窗口，顺序 LLM→Embedding→Reranker）
+## 四、启动三服务（systemd 守护，勿再开窗口前台跑）
+
+2026-12-28 起三服务改 systemd 守护：SSH 断开会杀前台进程，窗口跑法
+已弃用。安装与运维见 `docs/serve/run-gpu-systemd.md`，单元在
+`deploy/gpu-systemd/`。下面窗口命令只作参数口径对照与临时排障，
+日常启动用 `systemctl restart savawork-gpu.target`。
 
 显存分配（24G 总量，含 MinerU 约 0.3~2G）：LLM 上限 55%、
 Embedding 12%、Reranker 12%，留余量防 OOM。API Key 三服务共用一个
@@ -159,10 +164,10 @@ Reranker 一对打分。无 Key 调用应被拒。
 - `Found 1 <|image_pad|> tokens in the text but no images were passed`
   （Qwen2.5-VL 启动 profile dummy 阶段、EngineCore failed）：
   transformers 版本太新（实测 5.27.1），与 vLLM 0.19.1 不兼容。
-  已装环境直接降级（清华镜像）后重跑启动命令，不用重建 venv。
+  已装环境直接降级（腾讯云镜像，清华源备选）后重跑启动命令，不用重建 venv。
   注意 uv pip 默认不降级已装包：只写 `uv pip install "transformers==5.5.3"`
   会静默保持新版（实测仍 5.27.1），必须加 `--reinstall-package`：
-  `export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`
+  `export UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple`
   `uv pip install --reinstall-package transformers "transformers==5.5.3"`
   降完先验 `python -c "import transformers; print(transformers.__version__)"`
   输出 5.5.3，再 freeze 更新锁文件、重跑启动命令。
@@ -171,7 +176,7 @@ Reranker 一对打分。无 Key 调用应被拒。
   kernels 太新（实测 0.19.3）。kernels 0.15 起 LayerRepository 强制
   version/revision，transformers 5.5.3 的映射没传。降到 0.14.1
   （接受旧写法），同样必须加 `--reinstall-package`：
-  `export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`
+  `export UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple`
   `uv pip install --reinstall-package kernels "kernels==0.14.1"`
   降完验 `python -c "import kernels; print(kernels.__version__)"`
   输出 0.14.1，再 freeze 更新锁文件、重跑启动命令。

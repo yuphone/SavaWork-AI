@@ -1,14 +1,20 @@
 /**
  * 聊天/任务域 API 封装：会话、消息历史、两步 SSE、停止、重新生成、
- * 修改问题、评分、附件上传与本人上下文摘要查看。
+ * 修改问题、评分、附件上传、本人上下文摘要查看、分享链接与对话导出。
  *
  * 接口与字段严格按契约 docs/api/paths/chat.yaml；普通 JSON 请求统一经
  * apiFetch，附件经 apiUpload 报告真实上传进度，回答流经 apiFetchStream
- * 使用带 Authorization 与 X-Client-Platform 头的 fetch 读取。页面与 store
- * 只调用这里的函数，不各自拼路径、不直接处理令牌。分享、导出与动态推荐
- * 问题是后续能力，第一版前端不调用，故本文件不封装对应接口。
+ * 使用带 Authorization 与 X-Client-Platform 头的 fetch 读取，导出文件经
+ * apiFetchBlob 带鉴权下载。页面与 store 只调用这里的函数，不各自拼路径、
+ * 不直接处理令牌。动态推荐问题仍是后续能力，本文件不封装对应接口。
  */
-import { apiFetch, apiFetchStream, apiUpload, type TransferProgressCallback } from './client'
+import {
+  apiFetch,
+  apiFetchBlob,
+  apiFetchStream,
+  apiUpload,
+  type TransferProgressCallback,
+} from './client'
 
 /** 会话类型（契约 Conversation.kind）：chat 聊天、task 任务。 */
 export type ConversationKind = 'chat' | 'task'
@@ -31,7 +37,7 @@ export type AttachmentCategory =
 /** 附件解析状态（契约 ChatAttachment.parseStatus）。 */
 export type AttachmentParseStatus = 'ready' | 'pending_parse' | 'not_parsed' | 'failed'
 /** 附件分析方式（契约 ChatAttachment.analysisMode）。 */
-export type AttachmentAnalysisMode = 'text' | 'static_text' | 'none'
+export type AttachmentAnalysisMode = 'text' | 'static_text' | 'vision' | 'mineru' | 'none'
 /** 本地权限档位（契约 SendMessageRequest.permissionMode）：第一版只记界面状态与审计。 */
 export type PermissionMode = 'readonly' | 'default' | 'full'
 /** 回答流事件类型（契约 StreamEvent.type）：固定七种。 */
@@ -45,6 +51,15 @@ export type StreamStage =
   | 'waiting_model'
   | 'generating'
   | 'unavailable'
+
+/** 分享可见范围（契约 Share.visibility）：internal 企业内部须登录，public 公开链接无需登录。 */
+export type ShareVisibility = 'internal' | 'public'
+/** 分享状态（契约 Share.status）：active 有效、expired 已过期、revoked 已撤销。 */
+export type ShareStatus = 'active' | 'expired' | 'revoked'
+/** 分享有效期天数（契约 createShare.expiresInDays）：只许 1、7、30，不传为长期有效。 */
+export type ShareExpiresInDays = 1 | 7 | 30
+/** 对话导出格式（契约 exportConversation.format）：Markdown、PDF、DOCX。 */
+export type ExportFormat = 'markdown' | 'pdf' | 'docx'
 
 /** 上下文摘要状态（契约 ContextSummaryStatus）：列表与详情只带状态和覆盖范围，不含正文。 */
 export interface ContextSummaryStatus {
@@ -152,12 +167,113 @@ export interface ConfirmationOption {
   description?: string
 }
 
-/** 待确认内容（契约 Confirmation）：模糊问题澄清或未开通路线下一步选择。 */
+/**
+ * 高风险工具确认明细（插件域拍板第 3 项，契约扩展字段）：
+ * 写入/发送/删除/审批/付款类工具逐次弹窗确认，只读直接执行。
+ * 服务端在 waiting_confirmation 事件与消息 confirmation 中
+ * 下发本结构；参数只给摘要、敏感值由服务端脱敏，不下发明文密钥。
+ */
+export interface ToolConfirmation {
+  /** 本次确认标识，提交允许/拒绝时原样传回；逐次确认不复用。 */
+  confirmationId: string
+  /** 插件标识；服务端下发时有。 */
+  pluginId?: string
+  /** 插件名称，弹窗展示让用户知道是哪个连接器/技能。 */
+  pluginName?: string
+  /** 工具名称，MCP 工具原名或技能脚本名。 */
+  toolName: string
+  /** 风险等级原值（write/high 等）；弹窗按归一化文案展示。 */
+  riskLevel?: string
+  /** 参数摘要（脱敏后的人话/键值摘要）；无参数时缺省。 */
+  argumentsSummary?: string
+  /** 影响说明，如将发送给谁、写入哪里；服务端下发时有。 */
+  impact?: string
+  /** 确认过期时间，ISO 8601 带时区；过期后须重新发起。 */
+  expiresAt?: string
+}
+
+/** 工具调用过程条目（契约扩展）：回答中明示用了哪个插件哪个工具。 */
+export interface ToolCallInfo {
+  /** 插件名称；服务端下发时有。 */
+  pluginName?: string
+  /** 工具名称。 */
+  toolName: string
+  /** 调用状态原值（running/success/failed/rejected 等）；未知原样保留。 */
+  status?: string
+  /** 结果摘要；失败时为失败原因摘要。 */
+  summary?: string
+}
+
+/**
+ * 本地工作区动作（kind 为 local 时下发）：服务端不碰本机文件，
+ * 桌面端点「执行」后经主进程桥接在所选工作区执行。
+ */
+export interface LocalAction {
+  /** 本地工具名：列目录/读文件/写文件/运行命令。 */
+  tool: 'local_list' | 'local_read' | 'local_write' | 'local_run'
+  /** 工具参数：路径相对工作区，content 为写入全文，command 为完整命令。 */
+  arguments: {
+    /** 相对工作区路径，列目录时空串为根目录。 */
+    relativePath?: string
+    /** 写入文件的完整文本，local_write 时有。 */
+    content?: string
+    /** 要运行的完整命令，local_run 时有。 */
+    command?: string
+  }
+}
+
+/** 待确认内容（契约 Confirmation）：模糊问题澄清、未开通路线选择或高风险工具确认。 */
 export interface Confirmation {
   /** 向用户提出的问题或确认说明。 */
   prompt: string
-  /** 可选项；也可自由输入。 */
+  /** 可选项；也可自由输入。高风险工具确认时选项可为允许/拒绝两项。 */
   options: ConfirmationOption[]
+  /**
+   * 确认类型（契约扩展）：clarification 普通澄清、
+   * tool 高风险工具确认、local 本地工作区动作（消息内
+   * 提示点执行/取消，不弹窗）；未下发时按 toolConfirmation
+   * 是否存在与选项标识推断（见 isToolConfirmation）。
+   */
+  kind?: 'clarification' | 'tool' | 'local'
+  /** 高风险工具确认明细，kind 为 tool 时有。 */
+  toolConfirmation?: ToolConfirmation
+  /** 本地工作区动作明细，kind 为 local 时有。 */
+  localAction?: LocalAction
+}
+
+/**
+ * 判断待确认内容是否为高风险工具确认：显式 kind 为 tool、
+ * 带 toolConfirmation 明细、或选项含允许/拒绝工具标识时算。
+ * 普通澄清确认不弹窗、仍走消息内选项承接，避免打扰。
+ * @param confirmation 待确认内容，可缺省。
+ * @returns 是高风险工具确认返回 true。
+ */
+export function isToolConfirmation(
+  confirmation: Confirmation | null | undefined,
+): boolean {
+  if (!confirmation) return false
+  if (confirmation.kind === 'tool' || confirmation.toolConfirmation) return true
+  // ids：选项标识集合，兼容服务端只下发选项的旧口径
+  const ids = new Set(confirmation.options.map((option) => option.id))
+  return ids.has('approve_tool') || ids.has('reject_tool')
+}
+
+/**
+ * 取高风险工具确认明细：服务端只下发选项时用 prompt 与
+ * 选项组装最小明细（confirmationId 用选项标识承接），
+ * 弹窗不空白、不编造插件与参数。
+ * @param confirmation 待确认内容。
+ * @returns 工具确认明细；非工具确认返回 null。
+ */
+export function toolConfirmationOf(
+  confirmation: Confirmation | null | undefined,
+): ToolConfirmation | null {
+  if (!isToolConfirmation(confirmation) || !confirmation) return null
+  if (confirmation.toolConfirmation) return confirmation.toolConfirmation
+  return {
+    confirmationId: 'approve_tool',
+    toolName: confirmation.prompt,
+  }
 }
 
 /** 回答出处（契约 Source）：第一版普通聊天不伪造出处。 */
@@ -233,12 +349,16 @@ export interface ChatMessage {
   modelId?: string
   /** 本次是否真实启用深度思考。 */
   deepThinking?: boolean
+  /** 本地累积的真实思考内容，仅深度思考流式下发，不落库；刷新后省略。 */
+  reasoningContent?: string
   /** 本次发送时智能搜索开关状态；选中不等于已经联网。 */
   smartSearch?: boolean
   /** 意图路由结果；用户消息和尚未路由的生成中回答可省略。 */
   route?: RouteResult
-  /** 待用户选择或确认内容。 */
+  /** 待用户选择或确认内容；高风险工具确认时 kind 为 tool。 */
   confirmation?: Confirmation
+  /** 本次回答的工具调用过程（契约扩展）；未调用工具时缺省。 */
+  toolCalls?: ToolCallInfo[]
   /** 回答引用出处；第一版普通聊天不伪造。 */
   sources?: MessageSource[]
   /** 本次回答是否用到摘要未完成资料：true 时回答下明示
@@ -357,12 +477,18 @@ export interface StreamEvent {
   progressLabel?: string
   /** 正文增量，仅 delta 事件有。 */
   text?: string
+  /** 思考增量原文，仅深度思考真实推理时有，前端拼接后折叠展示。 */
+  reasoningText?: string
   /** 正文快照，事件过期重连时校正本地拼接结果。 */
   snapshotText?: string
   /** 出处列表，仅 sources 事件有。 */
   sources?: MessageSource[]
   /** 待确认内容，仅 waiting_confirmation 事件有。 */
   confirmation?: Confirmation
+  /** 高风险工具确认明细（契约扩展），waiting_confirmation 时也可直接下发。 */
+  toolConfirmation?: ToolConfirmation
+  /** 工具调用过程（契约扩展），tool_progress 事件下发当前调用。 */
+  toolCall?: ToolCallInfo
   /** 完整消息，completed 与 error 事件带落库后的最终形态。 */
   message?: ChatMessage
   /** 错误码，仅 error 事件有。 */
@@ -371,6 +497,34 @@ export interface StreamEvent {
   errorMessage?: string
   /** 是否可重新生成或切换模型重试，仅 error 事件有。 */
   retryable?: boolean
+}
+
+/** 创建分享请求（契约 POST /conversations/{id}/shares 请求体）。 */
+export interface CreateShareRequest {
+  /** 可见范围：internal 企业内部（打开须登录本企业账号），public 公开链接（无需登录）。 */
+  visibility: ShareVisibility
+  /** 有效期天数，只许 1、7、30；不传为长期有效（仍可手动撤销）。 */
+  expiresInDays?: ShareExpiresInDays
+}
+
+/** 分享链接条目（契约 Share）：分享的是创建时刻的对话快照，之后的新消息不出现在分享里。 */
+export interface Share {
+  /** 分享唯一标识，撤销时以此定位。 */
+  id: string
+  /** 被分享的会话标识。 */
+  conversationId: string
+  /** 可见范围：internal 企业内部（须登录），public 公开链接（可发客户）。 */
+  visibility: ShareVisibility
+  /** 分享链接完整地址，直接复制发送。 */
+  url: string
+  /** 状态：active 有效、expired 已过期、revoked 已撤销。 */
+  status: ShareStatus
+  /** 过期时间，ISO 8601 带时区；长期有效时省略。 */
+  expiresAt?: string
+  /** 创建时间，ISO 8601 带时区。 */
+  createdAt: string
+  /** 创建来源端：desktop 桌面端、web 网页端、mobile 手机端。 */
+  platform: 'desktop' | 'web' | 'mobile'
 }
 
 /**
@@ -731,4 +885,118 @@ export async function subscribeMessageStream(
     }
   }
   return latest
+}
+
+/**
+ * 创建分享链接（POST /conversations/{id}/shares）：分享创建时刻的对话快照，
+ * 服务端创建时重新判权并记审计（含来源端与可见范围）；internal 打开须登录
+ * 本企业账号且只能看其本来有权看的内容，public 无需登录。
+ * @param conversationId 被分享的会话标识。
+ * @param input 可见范围与可选有效期天数，见 CreateShareRequest。
+ * @returns 已创建分享，含可直接复制发送的完整链接 url。
+ * @throws ApiError：400 参数不合法、401 登录失效、403 管理员已关闭公开分享、
+ * 404 非本人或会话不存在。
+ */
+export async function createShare(
+  conversationId: string,
+  input: CreateShareRequest,
+): Promise<Share> {
+  return apiFetch<Share>(`/conversations/${encodeURIComponent(conversationId)}/shares`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+/**
+ * 本会话的分享列表（GET /conversations/{id}/shares）：含已过期与已撤销条目，
+ * 界面据 status 展示状态、只对 active 条目提供复制与撤销。
+ * @param conversationId 会话标识。
+ * @returns 分享条目列表（已解包契约响应的 items 数组）。
+ * @throws ApiError：401 登录失效、404 非本人或会话不存在。
+ */
+export async function listShares(conversationId: string): Promise<Share[]> {
+  /** result：契约响应体，条目在 items 数组里。 */
+  const result = await apiFetch<{ items: Share[] }>(
+    `/conversations/${encodeURIComponent(conversationId)}/shares`,
+  )
+  return result.items ?? []
+}
+
+/**
+ * 撤销分享（DELETE /shares/{shareId}）：撤销后链接立即失效，
+ * 服务端记录逻辑删除保留审计。
+ * @param shareId 要撤销的分享标识。
+ * @throws ApiError：401 登录失效、404 非本人或分享不存在。
+ */
+export async function revokeShare(shareId: string): Promise<void> {
+  await apiFetch<void>(`/shares/${encodeURIComponent(shareId)}`, { method: 'DELETE' })
+}
+
+/**
+ * 导出对话（GET /conversations/{id}/export?format=...）：服务端导出前重新判权
+ * 并记审计（含来源端与格式），返回文件流；经 apiFetchBlob 带 Authorization 与
+ * X-Client-Platform 头下载，保存文件名由调用方决定（a 标签直链带不了鉴权头）。
+ * @param conversationId 要导出的会话标识。
+ * @param format 导出格式：markdown、pdf 或 docx。
+ * @param onProgress 可选真实下载进度回调。
+ * @returns 导出文件内容 blob，类型沿用服务端 Content-Type。
+ * @throws ApiError：400 格式不合法、401 登录失效、404 非本人或会话不存在、
+ * status 0 服务端不可达。
+ */
+export async function exportConversation(
+  conversationId: string,
+  format: ExportFormat,
+  onProgress?: TransferProgressCallback,
+): Promise<Blob> {
+  return apiFetchBlob(
+    `/conversations/${encodeURIComponent(conversationId)}/export?format=${encodeURIComponent(format)}`,
+    {},
+    onProgress,
+  )
+}
+
+/**
+ * 提交高风险工具确认结果
+ * （POST /messages/{messageId}/tool-confirmations/{confirmationId}，
+ * 插件域扩展接口）：用户点允许才执行该工具、拒绝则不执行，
+ * 逐次确认不记住选择。服务端若仍走旧的确认选项承接口径
+ * （404/405），调用方回落 confirmationOptionId 发送，
+ * 两条口径只走一条、不重复执行。
+ * @param messageId 带待确认内容的回答消息标识。
+ * @param confirmationId 本次确认标识，服务端下发原样传回。
+ * @param approved true 允许执行、false 拒绝。
+ * @returns 服务端返回的更新后回答消息；无响应体时为 undefined。
+ * @throws ApiError：404 确认不存在/已过期或接口未实现、
+ *         409 已处理、401 登录失效。
+ */
+export async function resolveToolConfirmation(
+  messageId: string,
+  confirmationId: string,
+  approved: boolean,
+): Promise<ChatMessage | undefined> {
+  return apiFetch<ChatMessage | undefined>(
+    `/messages/${encodeURIComponent(messageId)}/tool-confirmations/${encodeURIComponent(confirmationId)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ approved }),
+    },
+  )
+}
+
+/**
+ * 本地工具执行后回写终态（POST /messages/{messageId}/local-confirmation）：
+ * 桌面端已执行或取消后调用，服务端清确认并把任务状态置 completed，
+ * 左侧列表不再停在待确认。
+ * @param messageId 带本地待确认的回答消息标识。
+ * @param approved true 本地已执行、false 已取消。
+ * @returns 服务端返回的更新后回答消息。
+ */
+export async function resolveLocalConfirmation(
+  messageId: string,
+  approved: boolean,
+): Promise<ChatMessage | undefined> {
+  return apiFetch<ChatMessage | undefined>(
+    `/messages/${encodeURIComponent(messageId)}/local-confirmation`,
+    { method: 'POST', body: JSON.stringify({ approved }) },
+  )
 }

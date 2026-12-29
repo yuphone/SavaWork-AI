@@ -132,7 +132,7 @@ DeepSeek 旗舰模型单卡私有化不现实（参数量级远超 24G），定�
 所选模型架构、量化格式的支持，版本锁死进部署记录，升级先测试机回归。
 
 权重下载：优先 ModelScope（魔搭）国内源，校验文件哈希后落盘；
-Python 依赖用清华镜像（UV_INDEX_URL）；GitHub 代码仅公开仓库走加速
+Python 依赖用腾讯云镜像（UV_INDEX_URL，清华源备选）；GitHub 代码仅公开仓库走加速
 通道，私有仓库与正式环境禁用第三方转发加速。
 
 ## 四、部署形态
@@ -234,7 +234,7 @@ GPU 关机影响（必须明示）：
 ## 九、实施顺序（拍板后执行）
 
 1. 核对并锁定三模型具体型号、版本、量化、许可证、权重哈希。
-2. GPU 机装推理框架（清华镜像），下载权重（ModelScope），逐个起
+2. GPU 机装推理框架（腾讯云镜像，清华源备选），下载权重（ModelScope），逐个起
    服务并探活，记录显存峰值。
 3. 主服务登记企业模型、标记公司指定，桌面端验证聊天。
 4. 已 ready 资料只补摘要，核对摘要质量。
@@ -302,4 +302,4 @@ Qwen3-Embedding-0.6B、Reranker 0.6B 档。生产环境 GPU 更强时，
   （uv pip install vllm --torch-backend=cu126），不能默认装。
   具体锁死版本号部署时以实际装成版本 freeze 记录，不预先编造。
 - 下载：ModelScope CLI `modelscope download --model <模型ID>
-  --local_dir <目录>`；Python 包走清华镜像。
+  --local_dir <目录>`；Python 包走腾讯云镜像（默认，实测快于清华源；慢或缺包时换清华源 `https://pypi.tuna.tsinghua.edu.cn/simple`）。

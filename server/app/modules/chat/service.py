@@ -7,7 +7,8 @@
 未开通明确提示、附件静态分析、普通聊天流式生成、上下文
 自动压缩、评分复盘、用量与审计均在本层收口；跨域只走
 auth、models、knowledge 业务层接口，不直查对方表。
-企业知识库、联网搜索、任务工具未开通时不调用模型冒充，
+企业知识库与联网搜索（Serper）真实检索带出处，
+任务工具未开通时不调用模型冒充，
 内部路线内容不发送给在线模型。
 """
 
@@ -19,6 +20,8 @@ import base64
 import json
 # logging：生成失败日志只记标识与错误码
 import logging
+# 正则：未找到回答剥引用编号
+import re
 # uuid：不透明字符串 ID 生成
 import uuid
 # datetime/timedelta/timezone：UTC 时间与过期计算
@@ -49,6 +52,16 @@ from app.core.storage import delete_file, local_path, save_upload
 from app.modules.auth.models import AuditLog, FileRecord, User
 # 知识库域内部接口：可执行隔离判定同一口径
 from app.modules.knowledge.service import is_executable_file
+# 知识库检索：双路召回精排、引用校验与数字型号防编造校验
+from app.modules.knowledge.retrieval import (
+    cited_source_hits,
+    ensure_answer_citations,
+    qualify_numeric_claims,
+    salvage_grounded_answer,
+    search_knowledge,
+    validate_answer_claims,
+    validate_citations,
+)
 # 模型域内部接口：可用模型、解密、深度思考、窗口、公司指定、
 # 地址复检、个人记忆只读与低分阈值
 from app.modules.models.service import (
@@ -60,6 +73,19 @@ from app.modules.models.service import (
     model_context_window_tokens,
     model_supports_deep_thinking,
     validate_saved_model_base_url,
+)
+# 通知域业务层：任务完成/失败提醒与低分复盘提醒经此落库，
+# 与回答终态、评分同一事务提交，在线端经通知 SSE 推送
+from app.modules.notifications.service import (
+    add_task_terminal_notification,
+    notify_admins,
+    should_notify_low_score,
+)
+# 聊天附件完善解析：MinerU 同步解析、表格结构化与临时检索
+from app.modules.chat.attachment_parse import (
+    parse_via_mineru,
+    select_relevant_chunks,
+    structure_table_text,
 )
 # 聊天附件分类与文本提取
 from app.modules.chat.attachments import (
@@ -104,6 +130,8 @@ from app.modules.chat.models import (
     MessageSource,
     UsageRecord,
 )
+# 联网搜索：选中智能搜索经 Serper 真联网，未配 Key 明示
+from app.modules.chat.web_search import search_web
 # 五路路由决定：语义分数为主，确定性状态与护栏为辅
 from app.modules.chat.router_intent import route_intent, route_result_dict
 # Embedding 语义分类：只调用企业已授权默认 embedding 模型
@@ -128,6 +156,7 @@ from app.modules.chat.schemas import (
     SendMessageOut,
     SourceOut,
     StructuredContextSummaryOut,
+    ToolCallInfoOut,
 )
 
 # 本模块日志器，只记标识与错误码不记正文密钥
@@ -497,10 +526,16 @@ def _route_out(
     routes = [str(item) for item in routes if item in (
         "general", "attachment", "knowledge", "web", "tool"
     )] or [message.route]
-    # 未开通路线从组合路线推导
-    unavailable = [
-        route for route in routes if route in ("knowledge", "web", "tool")
-    ]
+    # 未开通路线推导：工具已开通且可用时不算未开通，
+    # 部分可用或不可用且组合含工具时工具为未开通部分
+    unavailable = (
+        ["tool"]
+        if "tool" in routes
+        and message.route_availability in (
+            "partially_available", "not_available"
+        )
+        else []
+    )
     # 判断依据代码
     reasons = message.route_reason_codes
     reasons = (
@@ -528,6 +563,8 @@ def _message_out(
     attachments: list[ChatAttachmentOut] | None = None,
     # 回答出处出参列表，第一版通常为空
     sources: list[SourceOut] | None = None,
+    # 工具调用展示列表，插件工具执行后有
+    tool_calls: list | None = None,
 ) -> MessageOut:
     """把消息行转契约出参。
 
@@ -554,7 +591,8 @@ def _message_out(
         status=(
             message.status
             if message.role == "assistant" and message.status in (
-                "generating", "completed", "stopped", "failed"
+                "generating", "waiting_confirmation",
+                "completed", "stopped", "failed"
             )
             else None
         ),
@@ -573,6 +611,7 @@ def _message_out(
         ),
         route=_route_out(message) if message.role == "assistant" else None,
         confirmation=confirmation,
+        toolCalls=tool_calls or None,
         sources=sources or None,
         attachments=attachments or None,
         rating=message.score if message.role == "assistant" else None,
@@ -644,8 +683,35 @@ async def _message_out_full(
                     snippet=source.snippet,
                 )
             )
+    # 工具调用展示，回答关联插件调用记录
+    tool_call_outs: list[ToolCallInfoOut] = []
+    if message.role == "assistant":
+        # 延迟导入插件模型，避免聊天与插件编排循环引用
+        from app.modules.plugins.models import Plugin, PluginToolCall
+
+        call_result = await session.execute(
+            select(PluginToolCall, Plugin.name)
+            .join(Plugin, Plugin.id == PluginToolCall.plugin_id)
+            .where(
+                PluginToolCall.message_id == message.id,
+                PluginToolCall.deleted_at.is_(None),
+            )
+            .order_by(PluginToolCall.created_at)
+        )
+        tool_call_outs = [
+            ToolCallInfoOut(
+                pluginName=name,
+                toolName=call.tool_name,
+                status=call.status,
+                summary=(call.result_summary or call.error_message or "")[:200]
+                or None,
+            )
+            for call, name in call_result.all()
+        ]
     # 组装完整出参
-    return _message_out(message, attachment_outs, source_outs)
+    return _message_out(
+        message, attachment_outs, source_outs, tool_call_outs
+    )
 
 
 async def _messages_out_full(
@@ -708,12 +774,38 @@ async def _messages_out_full(
                 snippet=source.snippet,
             )
         )
+    # 工具调用按消息分组批量查询
+    tool_calls_by_message: dict[str, list[ToolCallInfoOut]] = {}
+    from app.modules.plugins.models import Plugin, PluginToolCall
+
+    call_result = await session.execute(
+        select(PluginToolCall, Plugin.name)
+        .join(Plugin, Plugin.id == PluginToolCall.plugin_id)
+        .where(
+            PluginToolCall.message_id.in_(message_ids),
+            PluginToolCall.deleted_at.is_(None),
+        )
+        .order_by(PluginToolCall.created_at)
+    )
+    for call, name in call_result.all():
+        if call.message_id:
+            tool_calls_by_message.setdefault(call.message_id, []).append(
+                ToolCallInfoOut(
+                    pluginName=name,
+                    toolName=call.tool_name,
+                    status=call.status,
+                    summary=(
+                        call.result_summary or call.error_message or ""
+                    )[:200] or None,
+                )
+            )
     # 按输入顺序组装
     return [
         _message_out(
             message,
             attachments_by_message.get(message.id),
             sources_by_message.get(message.id),
+            tool_calls_by_message.get(message.id),
         )
         for message in messages
     ]
@@ -878,6 +970,8 @@ async def _cleanup_duplicate_empty_conversations(
                 Conversation.kind == kind,
                 Conversation.deleted_at.is_(None),
                 Conversation.last_message_at.is_(None),
+                # 自动化执行会话不参与空会话清理，保留执行痕迹
+                Conversation.automation_id.is_(None),
                 ~select(Message.id)
                 .where(
                     Message.conversation_id == Conversation.id,
@@ -1021,6 +1115,9 @@ async def create_conversation(
     platform: str,
     # 操作 IP
     ip: str | None,
+    # 自动化来源任务标识，定时执行建任务会话时传入，
+    # 普通新建为空；非空时不复用空会话且抑制 task 通知
+    automation_id: str | None = None,
 ) -> ConversationOut:
     """新建聊天或任务会话。
 
@@ -1039,7 +1136,7 @@ async def create_conversation(
     # 默认占位标题：首条提问生成正式标题后替换
     default_title = "新任务" if body.kind == "task" else "新对话"
     requested_title = (body.title or "").strip()
-    if not requested_title:
+    if not requested_title and automation_id is None:
         # 查本人同类型未删除且从未发消息的空会话，最新一条复用
         empty_result = await session.execute(
             select(Conversation)
@@ -1048,6 +1145,8 @@ async def create_conversation(
                 Conversation.kind == body.kind,
                 Conversation.deleted_at.is_(None),
                 Conversation.last_message_at.is_(None),
+                # 只复用普通空会话，不占用自动化执行会话
+                Conversation.automation_id.is_(None),
                 ~select(Message.id)
                 .where(
                     Message.conversation_id == Conversation.id,
@@ -1082,7 +1181,7 @@ async def create_conversation(
         model_id=None,
         generating_message_id=None,
         last_message_at=None,
-        automation_id=None,
+        automation_id=automation_id,
         created_at=now,
         updated_at=now,
         deleted_at=None,
@@ -1453,6 +1552,22 @@ async def list_messages(
     return MessageListOut(items=items, nextCursor=next_cursor, hasMore=has_more)
 
 
+
+def _attachment_analyzable(
+    # 附件行
+    attachment: ChatAttachment,
+) -> bool:
+    """判定附件是否可分析：文本、图片视觉或待 MinerU 解析。
+
+    入参：attachment 附件行。返回值：可分析为 True。
+    说明：图片无提取文本但走视觉多模态；Office/PDF
+    pending_parse 发送时同步解析，均不得按未解析拦截。
+    """
+    if attachment.extracted_text and attachment.extracted_text.strip():
+        return True
+    return attachment.analysis_mode in ("vision", "mineru")
+
+
 async def upload_attachment(
     # 数据库会话
     session: AsyncSession,
@@ -1475,8 +1590,8 @@ async def upload_attachment(
     original_name 文件名、client_mime_type 客户端 MIME、
     platform 来源端、ip 操作 IP。
     返回值：ChatAttachmentOut，未绑定 24 小时过期。
-    文本代码脚本提取文本，图片 Office PDF 暂未解析，
-    可执行隔离只静态解读绝不执行。
+    文本代码脚本提取文本，图片待视觉分析，Office/PDF
+    待 MinerU 解析（不自动入库），可执行隔离绝不执行。
     """
     # 首次改密门禁
     _ensure_can_use_chat(user)
@@ -1966,6 +2081,10 @@ async def _route_with_semantic(
     previous_route: str | None,
     # 待确认选项
     confirmation_option_id: str | None,
+    # 本人是否有可用插件工具或技能
+    tool_available: bool = False,
+    # 是否自动化定时任务执行会话
+    automation_execution: bool = False,
 ) -> tuple[object, SemanticRouteResult | None]:
     """异步语义分类后生成五路路由决定。
 
@@ -1982,6 +2101,8 @@ async def _route_with_semantic(
             smart_search=smart_search, conversation_kind=conversation_kind,
             previous_route=previous_route,
             confirmation_option_id=confirmation_option_id,
+            tool_available=tool_available,
+            automation_execution=automation_execution,
         ), None
     # 调用语义分类，内部只选默认且公司指定 embedding
     semantic = await classify_semantic(session, content)
@@ -1993,6 +2114,8 @@ async def _route_with_semantic(
         previous_route=previous_route, confirmation_option_id=None,
         semantic_scores=semantic.scores, semantic_status=semantic.status,
         semantic_reason=semantic.unavailable_reason,
+        tool_available=tool_available,
+        automation_execution=automation_execution,
     )
     return decision, semantic
 
@@ -2150,6 +2273,32 @@ async def send_message(
                 )
             )
             reused_attachment_ids = list(reused_result.scalars().all())
+    # 会话附件复用：本条没带附件时，自动复用本会话最近
+    # 一条用户消息的附件，同一文件多轮分析不重复上传
+    # （2026-12-29 用户实测要求）
+    if not attachment_ids and not reused_attachment_ids and not body.confirmationOptionId:
+        latest_attachment_message = (
+            await session.execute(
+                select(ChatAttachment.message_id)
+                .join(Message, Message.id == ChatAttachment.message_id)
+                .where(
+                    Message.conversation_id == conversation_id,
+                    Message.role == "user",
+                    Message.deleted_at.is_(None),
+                    ChatAttachment.deleted_at.is_(None),
+                )
+                .order_by(ChatAttachment.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if latest_attachment_message:
+            reused_result = await session.execute(
+                select(ChatAttachment.id).where(
+                    ChatAttachment.message_id == latest_attachment_message,
+                    ChatAttachment.deleted_at.is_(None),
+                )
+            )
+            reused_attachment_ids = list(reused_result.scalars().all())
     # 上一轮路线供上下文延续
     previous = (
         await session.execute(
@@ -2165,19 +2314,103 @@ async def send_message(
         )
     ).scalar_one_or_none()
     # 附件可分析判定：任一附件有提取文本
+    # 可分析：有提取文本、图片视觉或待 MinerU 解析均可
     has_analyzable = any(
-        attachment.extracted_text and attachment.extracted_text.strip()
+        _attachment_analyzable(attachment)
         for attachment, _ in attachment_rows
     ) or bool(reused_attachment_ids)
+    # 插件可用性：有可用工具或技能时工具路线开通，
+    # 无可用时按未添加/停用/全局关闭定制提示
+    from app.modules.plugins import service as plugin_service
+
+    plugin_summary = await plugin_service.plugin_availability_summary(
+        session, user
+    )
+    # 高风险工具确认回落选项：确认接口不可用时前端走
+    # confirmationOptionId，本处执行或拒绝且只走一条防重复
+    tool_reply = ""
+    if body.confirmationOptionId in ("approve_tool", "reject_tool"):
+        # 取待确认明细中的调用标识
+        reply_row = (
+            await session.execute(
+                select(Message).where(
+                    Message.id == body.replyToMessageId,
+                    Message.conversation_id == conversation_id,
+                    Message.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        detail = (
+            (reply_row.confirmation or {}).get("toolConfirmation")
+            if reply_row and isinstance(reply_row.confirmation, dict)
+            else None
+        )
+        if not detail or not detail.get("confirmationId"):
+            raise ApiError(
+                400, "invalid_argument", "待确认工具调用不存在，请重新发起。",
+                [{"field": "confirmationOptionId",
+                  "message": "待确认工具调用不存在"}],
+            )
+        # 技能脚本附件按原问题重新读取
+        skill_files = await _attachment_files_for_message(
+            session, reply_row.parent_message_id
+        )
+        # 确认执行或拒绝，状态机防重复
+        _call, outcome = await plugin_service.decide_pending_confirmation(
+            session, user, str(detail["confirmationId"]),
+            body.confirmationOptionId == "approve_tool",
+            platform, ip, attachment_files=skill_files,
+        )
+        # 结果正文：拒绝明示未执行，执行带工具结果
+        if outcome is None:
+            tool_reply = "已取消，未执行该高风险操作。"
+        elif outcome.ok:
+            tool_reply = "已确认并执行完成。\n\n" + outcome.text
+        else:
+            tool_reply = "已确认执行，但工具返回失败：\n\n" + outcome.text
+        # 原待确认回答收口为已完成，避免重复确认
+        reply_row.status = "completed"
+        reply_row.confirmation = None
+        reply_row.updated_at = _now()
+        await session.commit()
     # 五路语义意图路由：只发给企业已授权默认 embedding 模型
     decision, semantic_result = await _route_with_semantic(
         session, body.content,
         bool(attachment_rows or reused_attachment_ids), has_analyzable,
         body.smartSearch, conversation.kind,
         previous.route if previous else None, body.confirmationOptionId,
+        tool_available=bool(plugin_summary["hasUsable"]),
+        automation_execution=conversation.automation_id is not None,
     )
+    # 工具未开通提示按插件状态定制，不笼统说未开通
+    if "tool" in decision.unavailable_routes and plugin_summary["notice"]:
+        decision.notice = plugin_summary["notice"]
     # 附件全不可分析时不调用模型假装看懂
     attachment_unparsed_only = bool(attachment_rows) and not has_analyzable
+    # 聊天创建定时任务：语义命中后结构化抽取校验创建，
+    # 回复确认或追问，不走普通生成；自动化执行会话内
+    # 不递归创建，指令像排期也只按本次执行处理
+    automation_reply = ""
+    if decision.automation_create:
+        if conversation.automation_id is not None:
+            automation_reply = (
+                "这是定时任务的执行会话，本次只执行已设定的指令，"
+                "不会再创建新的定时任务。如需新建，请在普通聊天里说明"
+                "或去自动化页手动新建。"
+            )
+        elif attachment_rows:
+            automation_reply = (
+                "这条消息带了附件，我先不创建定时任务，避免把附件内容"
+                "误当排期指令。请去掉附件后重新说明排期，或去自动化页手动新建。"
+            )
+        else:
+            # 延迟导入自动化域，避免与执行调聊天循环引用；
+            # 创建与本轮问答同一事务提交，超上限明示不乱建
+            from app.modules.automation.service import handle_chat_create
+
+            automation_reply = await handle_chat_create(
+                session, user, body.content, body.modelId, platform, ip
+            )
     # 当前时间与新消息标识
     now = _now()
     user_message_id = _new_id("msg")
@@ -2230,7 +2463,13 @@ async def send_message(
     will_call_model = decision.action == "model" and not attachment_unparsed_only
     # 未调用模型时回答正文：待确认提示或未开通说明或附件未解析说明
     unavailable_content = ""
-    if decision.action == "waiting_confirmation":
+    if tool_reply:
+        # 工具确认结果即为本轮回答正文
+        unavailable_content = tool_reply
+    elif automation_reply:
+        # 自动化创建确认或追问即为本轮回答正文
+        unavailable_content = automation_reply
+    elif decision.action == "waiting_confirmation":
         unavailable_content = (
             (decision.confirmation or {}).get("prompt") or decision.notice
         )
@@ -2338,6 +2577,20 @@ async def send_message(
                 "availability": decision.availability,
             },
         )
+    # 任务会话同步完成写完成提醒，与本轮问答同一事务提交；
+    # 等待确认未终态不提醒，普通聊天不打扰（通知域判定）
+    if (
+        not will_call_model
+        and decision.action != "waiting_confirmation"
+        and conversation.automation_id is None
+        and not getattr(decision, "automation_create", False)
+    ):
+        # 自动化会话只发 automation_done/failed 一条，
+        # 聊天创建确认不发 task 通知，避免重复打扰
+        add_task_terminal_notification(
+            session, user.id, conversation.kind, conversation.id,
+            conversation.title, "completed", platform,
+        )
     # 提交问答与绑定
     await session.commit()
     # 未调用模型发布终态事件供订阅补发
@@ -2370,6 +2623,52 @@ async def send_message(
     )
 
 
+async def wait_message_terminal(
+    # 回答消息标识
+    message_id: str,
+    # 最长等待秒数，自动化执行超时口径传入
+    timeout_seconds: int,
+) -> dict:
+    """等待回答进入终态，供自动化执行收结果。
+
+    入参：message_id 回答标识、timeout_seconds 超时秒数。
+    返回值：字典含 status 终态、content 全文、errorMessage
+    失败原因、confirmation 待确认内容（非空表示需人工
+    确认不是交付）。超时抛 TimeoutError，调用方按执行
+    失败重试口径处理；生成本身不因等待超时被取消。
+    """
+    # 截止时刻单调时钟
+    deadline = asyncio.get_event_loop().time() + max(1, timeout_seconds)
+    while True:
+        # 独立短事务读回答最新状态
+        async with async_session_factory() as session:
+            message = (
+                await session.execute(
+                    select(Message).where(Message.id == message_id)
+                )
+            ).scalar_one_or_none()
+        # 回答不存在属数据异常，按失败返回不无限等
+        if message is None:
+            return {
+                "status": "failed", "content": "",
+                "errorMessage": "执行结果会话异常，请稍后重试。",
+                "confirmation": None,
+            }
+        # 非生成中即终态或待确认完成态
+        if message.status != "generating":
+            return {
+                "status": message.status,
+                "content": message.content or "",
+                "errorMessage": message.error_message,
+                "confirmation": message.confirmation,
+            }
+        # 超时抛错，生成任务继续不取消
+        if asyncio.get_event_loop().time() >= deadline:
+            raise TimeoutError("等待执行结果超时")
+        # 短轮询等终态，间隔 2 秒数据库压力可控
+        await asyncio.sleep(2)
+
+
 async def _emit_event(
     # 回答消息标识
     message_id: str,
@@ -2385,6 +2684,8 @@ async def _emit_event(
     progress_label: str | None = None,
     # 正文增量，可为空
     text: str | None = None,
+    # 思考增量原文，仅深度思考真实推理时下发
+    reasoning_text: str | None = None,
     # 正文快照，可为空
     snapshot_text: str | None = None,
     # 完整消息出参字典，终态事件带
@@ -2395,6 +2696,12 @@ async def _emit_event(
     error_message: str | None = None,
     # 是否可重试，error 事件带
     retryable: bool | None = None,
+    # 待确认内容，waiting_confirmation 事件带
+    confirmation: dict | None = None,
+    # 高风险工具确认明细，waiting_confirmation 同步下发
+    tool_confirmation: dict | None = None,
+    # 当前工具调用进度，tool_progress 事件带
+    tool_call: dict | None = None,
 ) -> None:
     """发布一条 SSE 事件到短期保存。
 
@@ -2418,6 +2725,8 @@ async def _emit_event(
         event["progressLabel"] = progress_label
     if text is not None:
         event["text"] = text
+    if reasoning_text:
+        event["reasoningText"] = reasoning_text
     if snapshot_text is not None:
         event["snapshotText"] = snapshot_text
     if message_dict is not None:
@@ -2428,6 +2737,12 @@ async def _emit_event(
         event["errorMessage"] = error_message
     if retryable is not None:
         event["retryable"] = retryable
+    if confirmation is not None:
+        event["confirmation"] = confirmation
+    if tool_confirmation is not None:
+        event["toolConfirmation"] = tool_confirmation
+    if tool_call is not None:
+        event["toolCall"] = tool_call
     # 短期保存供订阅与重连
     await publish_event(message_id, event)
 
@@ -2455,6 +2770,9 @@ async def _finalize_generation(
     error_message: str | None = None,
     # 是否可重试，失败时有
     retryable: bool = True,
+    # 待确认内容，高风险工具待确认时有，状态落
+    # waiting_confirmation 等用户逐次确认
+    confirmation: dict | None = None,
 ) -> None:
     """落库生成终态、用量与审计，并发布终态事件。
 
@@ -2475,6 +2793,33 @@ async def _finalize_generation(
     now = _now()
     # 独立短事务落终态
     async with async_session_factory() as session:
+        # 终态字段：探测命中证据时主路线落 knowledge，
+        # 历史判权与出处口径以实际用没用资料为准
+        final_values: dict = {
+            "content": content,
+            "status": status,
+            "input_tokens": max(0, input_tokens),
+            "output_tokens": max(0, output_tokens),
+            "error_code": error_code,
+            "error_message": error_message,
+            "generation_finished_at": now,
+            "confirmation": confirmation,
+            "last_event_id": next_event_id,
+            "updated_at": now,
+            "updated_platform": platform,
+        }
+        # 路线以实际用没用资料为准：出处收窄到引用片段后
+        # knowledgeHits 可能为空，knowledgeUsed 仍标记本轮
+        # 证据进过上下文，历史判权不因出处收窄而放松
+        if context.get("knowledgeHits") or context.get(
+            "knowledgeUsed"
+        ):
+            final_values["route"] = "knowledge"
+            final_values["route_routes"] = list(decision.routes)
+        elif context.get("webHits"):
+            # 真联网命中主路线落 web，出处与历史口径一致
+            final_values["route"] = "web"
+            final_values["route_routes"] = list(decision.routes)
         # 条件更新：仍 generating 且未删除才写终态
         result = await session.execute(
             update(Message)
@@ -2483,18 +2828,7 @@ async def _finalize_generation(
                 Message.status == "generating",
                 Message.deleted_at.is_(None),
             )
-            .values(
-                content=content,
-                status=status,
-                input_tokens=max(0, input_tokens),
-                output_tokens=max(0, output_tokens),
-                error_code=error_code,
-                error_message=error_message,
-                generation_finished_at=now,
-                last_event_id=next_event_id,
-                updated_at=now,
-                updated_platform=platform,
-            )
+            .values(**final_values)
         )
         # 未更新说明已删或已终态，不复活不发终态事件
         if not result.rowcount:
@@ -2516,12 +2850,44 @@ async def _finalize_generation(
             # 任务状态映射回答终态
             if conversation.kind == "task":
                 conversation.task_status = (
-                    "completed" if status in ("completed", "stopped")
+                    "waiting_confirmation"
+                    if status == "waiting_confirmation"
+                    else "completed" if status in ("completed", "stopped")
                     else "failed"
                 )
             conversation.last_message_at = now
             conversation.updated_at = now
             conversation.updated_platform = platform
+        # 知识库出处落库，引用可定位资料页码元素
+        if status == "completed":
+            for index, hit in enumerate(context.get("knowledgeHits") or []):
+                session.add(MessageSource(
+                    id=_new_id("src"), message_id=assistant_id,
+                    source_type="document", document_id=hit.get("documentId"),
+                    chunk_id=None, element_id=hit.get("elementId"),
+                    title=(hit.get("title") or "")[:500], url=None,
+                    page_no=hit.get("page"),
+                    snippet=(hit.get("content") or "")[:2000],
+                    sort_order=index, created_at=now, updated_at=now,
+                    deleted_at=None, created_platform=platform,
+                    updated_platform=platform,
+                ))
+            # 联网出处落库，标题链接摘要供前端展示来源
+            web_offset = len(context.get("knowledgeHits") or [])
+            for index, hit in enumerate(context.get("webHits") or []):
+                session.add(MessageSource(
+                    id=_new_id("src"), message_id=assistant_id,
+                    source_type="web", document_id=None,
+                    chunk_id=None, element_id=None,
+                    title=(hit.get("title") or "")[:500],
+                    url=(hit.get("url") or "")[:2000],
+                    page_no=None,
+                    snippet=(hit.get("snippet") or "")[:2000],
+                    sort_order=web_offset + index,
+                    created_at=now, updated_at=now,
+                    deleted_at=None, created_platform=platform,
+                    updated_platform=platform,
+                ))
         # 真实调用模型才写用量，停止失败也记已确认用量
         if model_called:
             session.add(
@@ -2559,6 +2925,20 @@ async def _finalize_generation(
                 "message", assistant_id, context.get("ip"),
                 {"conversationId": conversation_id, "errorCode": error_code},
             )
+        # 任务会话终态写完成/失败提醒，与终态同一事务提交；
+        # 用户停止不提醒、普通聊天不打扰（通知域判定），
+        # 终态条件更新保证只落一次，不会重复通知
+        if (
+            conversation is not None
+            and conversation.automation_id is None
+            and status != "waiting_confirmation"
+        ):
+            # 自动化执行会话抑制 task 通知，自动化域终态
+            # 只发 automation_done/failed 一条防重复
+            add_task_terminal_notification(
+                session, context["userId"], conversation.kind,
+                conversation_id, conversation.title, status, platform,
+            )
         # 提交终态
         await session.commit()
         # 重读回答组装完整消息事件
@@ -2568,8 +2948,21 @@ async def _finalize_generation(
             )
         ).scalar_one()
         message_out = await _message_out_full(session, message)
-    # 发布终态事件：停止也走 completed，失败走 error
-    if status == "failed":
+    # 发布事件：待确认走 waiting_confirmation 带明细，
+    # 停止也走 completed，失败走 error
+    if status == "waiting_confirmation":
+        await _emit_event(
+            assistant_id, next_event_id, "waiting_confirmation", decision,
+            stage="tool",
+            progress_label="等待你确认后执行",
+            snapshot_text=content,
+            message_dict=message_out.model_dump(exclude_none=True),
+            confirmation=confirmation,
+            tool_confirmation=(
+                (confirmation or {}).get("toolConfirmation")
+            ),
+        )
+    elif status == "failed":
         await _emit_event(
             assistant_id, next_event_id, "error", decision,
             stage="generating", snapshot_text=content,
@@ -2597,9 +2990,10 @@ async def _run_generation(
     """后台执行一次模型生成：上下文、压缩、流式、落库。
 
     入参：context 生成上下文。返回值：无。
-    普通聊天与附件分析才进入本函数；知识库、联网、工具路线
-    已在发送层拦截不调用模型。个人记忆只读不自动写，
-    摘要只服务当前会话，附件不自动入库。
+    除纯工具、纯联网、等附件与注入拦截外，其余消息都进
+    入本函数并默认先检索探测企业资料，证据强弱由检索分
+    数裁决。个人记忆只读不自动写，摘要只服务当前会话，
+    附件不自动入库。
     """
     # 上下文常用标识
     assistant_id = context["assistantMessageId"]
@@ -2617,6 +3011,13 @@ async def _run_generation(
     model_called = False
     # 输入估算 token，供应商无用量时兜底
     estimated_input_tokens = 0
+    # 检索探测结果：证据文本、披露文案与确定性无依据回答
+    knowledge_text = ""
+    # 联网证据文本与披露文案
+    web_text = ""
+    web_notice = ""
+    retrieval_notice = ""
+    deterministic_content = ""
     try:
         # 开始事件
         event_id += 1
@@ -2665,6 +3066,125 @@ async def _run_generation(
             validated_url = await validate_saved_model_base_url(model)
             # 解密 Key，只进请求头
             api_key = decrypt_model_key(model)
+            # 默认检索探测：不预判问题主题，先查企业资料再由
+            # 相关性分数裁决。探测在上下文压缩与模型调用之前，
+            # 证据与内部问题不先发给未授权模型。
+            if decision.knowledge_probe:
+                # 明确指向内部来源时问题本身按内部资料对待，
+                # 非公司指定模型直接引导切换，不做通用冒充
+                if decision.internal_reference and not model_company_designated(model):
+                    raise ModelCallError(
+                        "COMPANY_MODEL_REQUIRED",
+                        "涉及公司内部资料时，使用公司指定模型。",
+                        retryable=True,
+                    )
+                if decision.internal_reference:
+                    event_id += 1
+                    await _emit_event(
+                        assistant_id, event_id, "tool_progress", decision,
+                        stage="searching_knowledge",
+                        progress_label="正在查企业资料",
+                    )
+                retrieval = await search_knowledge(
+                    session, user, context["content"]
+                )
+                context["knowledgeHits"] = retrieval.get("hits") or []
+                # 证据是否进上下文标记，终态路线与历史判权用
+                context["knowledgeUsed"] = (
+                    retrieval.get("status") == "ok"
+                    and bool(context["knowledgeHits"])
+                )
+                evidence_level = retrieval.get("evidenceLevel") or "none"
+                if retrieval.get("status") == "ok":
+                    # 证据强：内部资料进上下文前复核公司指定，
+                    # 非指定模型不接收证据，引导切换后重试
+                    if not model_company_designated(model):
+                        raise ModelCallError(
+                            "COMPANY_MODEL_REQUIRED",
+                            "企业资料中有相关依据，涉及公司内部资料时，使用公司指定模型。",
+                            retryable=True,
+                        )
+                    # 主路线升级为知识库，落库与历史判权以此为准
+                    decision.primary = "knowledge"
+                    if "knowledge" not in decision.routes:
+                        decision.routes.append("knowledge")
+                    retrieval_notice = retrieval.get("notice") or ""
+                    knowledge_parts = []
+                    for index, hit in enumerate(context["knowledgeHits"], 1):
+                        knowledge_parts.append(
+                            f"[{index}] 《{hit['title']}》"
+                            f"第{hit.get('page') or '-'}页 "
+                            f"{hit.get('sectionPath') or ''}\n"
+                            + (hit.get("content") or hit.get("summary") or "")[:4000]
+                        )
+                    knowledge_text = "\n\n".join(knowledge_parts)
+                elif decision.internal_reference and not context.get("attachmentIds"):
+                    # 明确指向内部来源却无足够依据：确定性明示，
+                    # 不调用大模型编造，也不拿通用答案冒充
+                    deterministic_content = (
+                        "企业资料中未找到足够相关的依据，本次没有按通用知识冒充公司资料回答。"
+                        + (retrieval.get("notice") or "")
+                        + "你可以换个说法再问，或明确回复“按通用知识回答”。"
+                    )
+                elif retrieval.get("status") == "unavailable":
+                    # 检索不可用透明降级：通用回答并明示未查资料
+                    retrieval_notice = (
+                        (retrieval.get("notice") or "企业知识库检索暂不可用。")
+                        + "本次按通用知识回答，不代表企业资料结论。"
+                    )
+                elif evidence_level == "weak" and not context.get("attachmentIds"):
+                    # 弱相关：沾边但不足以作答，确定性明示不知道，
+                    # 不调用大模型拿沾边片段硬凑数字型号；用户可
+                    # 换说法再问，或明确要求按通用知识回答
+                    deterministic_content = (
+                        "企业资料中未找到足够相关的依据，我不知道这个问题的"
+                        "企业资料结论，本次没有按通用知识冒充回答。"
+                        "你可以换个说法再问，或明确回复“按通用知识回答”。"
+                    )
+                elif evidence_level == "weak":
+                    # 弱相关但带附件：以附件分析为主，知识库弱证据
+                    # 不用并明示，不拿沾边片段补附件结论
+                    retrieval_notice = (
+                        "企业资料中未找到足够相关的依据，本次只按附件分析，"
+                        "不代表企业资料结论。"
+                    )
+                # evidence_level=none 且未指向内部来源：探测无相
+                # 关资料，普通通用回答，不声称查过企业资料
+            # 联网搜索：路线含 web 且未指向内部来源才真联网，
+            # 只发送当前问题，不发送企业资料与附件内容；
+            # 指向内部来源时不外发，披露已在路由说明中
+            if "web" in decision.routes and not decision.internal_reference:
+                event_id += 1
+                await _emit_event(
+                    assistant_id, event_id, "tool_progress", decision,
+                    stage="searching_web",
+                    progress_label="正在联网搜索",
+                )
+                web_result = await search_web(context["content"])
+                context["webHits"] = web_result.get("hits") or []
+                if web_result.get("status") == "ok":
+                    # 联网命中可作答，清掉弱证据确定性明示
+                    deterministic_content = ""
+                    web_parts = []
+                    for index, hit in enumerate(context["webHits"], 1):
+                        web_parts.append(
+                            f"[W{index}] {hit.get('title') or ''}"
+                            f" {hit.get('date') or ''}\n"
+                            f"{hit.get('url') or ''}\n"
+                            + (hit.get("snippet") or "")[:2000]
+                        )
+                    web_text = "\n\n".join(web_parts)
+                elif decision.primary == "web" and not context.get(
+                    "knowledgeHits"
+                ) and not context.get("attachmentIds"):
+                    # 纯联网无结果/未配 Key：确定性明示，
+                    # 不调用模型用旧信息冒充实时结果
+                    deterministic_content = web_result.get("notice") or (
+                        "联网搜索未拿到结果，本次不编造实时信息。"
+                    )
+                else:
+                    # 混合路线联网失败透明披露，其余路线继续
+                    web_notice = web_result.get("notice") or ""
             # 个人记忆只读注入，关闭或为空返回空
             personal_memory = await get_personal_memory_for_chat(session, user)
             # 最新摘要行
@@ -2703,12 +3223,27 @@ async def _run_generation(
                 .order_by(Message.created_at, Message.id)
             )
             history_messages = list(history_result.scalars().all())
+            # 历史含知识库回答时，原文与摘要都按内部资料对待：
+            # 非公司指定模型不接收历史，引导切换或新建会话，
+            # 避免上一轮内部内容随普通路线发给未授权模型
+            if (
+                not deterministic_content
+                and not model_company_designated(model)
+                and any(item.route == "knowledge" for item in history_messages)
+            ):
+                raise ModelCallError(
+                    "COMPANY_MODEL_REQUIRED",
+                    "较早对话含企业资料内容，涉及公司内部资料时，使用公司指定模型，或新建会话。",
+                    retryable=True,
+                )
             # 附件文本组装：绑定附件加复用原附件
             attachment_ids = list(context.get("attachmentIds") or []) + list(
                 context.get("reusedAttachmentIds") or []
             )
             # 附件文本片段
             attachment_parts: list[str] = []
+            # 图片附件 data URI 列表，无图片为空
+            attachment_images: list[str] = []
             if attachment_ids:
                 # 附件分析进度事件
                 event_id += 1
@@ -2727,24 +3262,128 @@ async def _run_generation(
                     )
                     .order_by(ChatAttachment.sort_order, ChatAttachment.created_at)
                 )
-                # 逐个拼附件数据段，截断与未解析明确标注
+                # 逐个处理附件：图片视觉、Office/PDF MinerU
+                # 解析回填、表格结构化、长文临时检索选块
                 for attachment, file_record in attachment_result.all():
                     # 文件名与类别
                     header = (
                         f"附件《{file_record.original_name or ''}》"
                         f"（类别 {attachment.category}）"
                     )
-                    if attachment.extracted_text and attachment.extracted_text.strip():
-                        # 截断提示
-                        truncated_note = (
-                            "\n[提取文本已截断，只分析前一部分]"
-                            if attachment.extracted_text_truncated else ""
+                    # 图片视觉：读原图组 data URI，超限明示
+                    if attachment.analysis_mode == "vision":
+                        # 单图大小上限字节
+                        image_max = max(
+                            1, settings.chat_attachment_image_max_mb
+                        ) * 1024 * 1024
+                        if (file_record.size_bytes or 0) > image_max:
+                            attachment_parts.append(
+                                header + "\n[图片超过视觉分析上限 "
+                                f"{settings.chat_attachment_image_max_mb}MB，"
+                                "本次未分析图片内容]"
+                            )
+                            continue
+                        try:
+                            # 读图片原字节
+                            image_data = Path(
+                                local_path(file_record.storage_key)
+                            ).read_bytes()
+                        except OSError:
+                            attachment_parts.append(
+                                header + "\n[图片文件读取失败，"
+                                "本次未分析图片内容]"
+                            )
+                            continue
+                        # base64 编码进 data URI
+                        encoded = base64.b64encode(image_data).decode("ascii")
+                        attachment_images.append(
+                            f"data:{file_record.mime_type or 'image/png'}"
+                            f";base64,{encoded}"
                         )
                         attachment_parts.append(
-                            header + truncated_note + "\n"
-                            + attachment.extracted_text
+                            header + "\n[图片已随本消息发送，请结合"
+                            "图中可见内容回答]"
                         )
-                    else:
+                        continue
+                    # Office/PDF 待解析：同步调 MinerU，结果只
+                    # 回填本附件供本会话使用，不自动入库
+                    if (
+                        attachment.analysis_mode == "mineru"
+                        and not (
+                            attachment.extracted_text
+                            and attachment.extracted_text.strip()
+                        )
+                    ):
+                        try:
+                            # 读原文件字节送解析服务
+                            file_data = Path(
+                                local_path(file_record.storage_key)
+                            ).read_bytes()
+                        except OSError:
+                            file_data = b""
+                        if file_data:
+                            # 同步解析等待完成
+                            parsed = await parse_via_mineru(
+                                file_record.original_name or "unnamed",
+                                file_data,
+                                file_record.mime_type
+                                or "application/octet-stream",
+                            )
+                        else:
+                            parsed = None
+                        if parsed is not None and parsed.ok:
+                            # 解析 Markdown 回填附件，后续追问复用
+                            max_chars = max(
+                                1,
+                                settings.chat_attachment_extracted_text_max_chars,
+                            )
+                            attachment.extracted_text = parsed.markdown[:max_chars]
+                            attachment.extracted_text_chars = len(
+                                attachment.extracted_text
+                            )
+                            attachment.extracted_text_truncated = (
+                                1 if len(parsed.markdown) > max_chars else 0
+                            )
+                            attachment.parse_status = "ready"
+                            attachment.parse_error_code = None
+                            attachment.parse_error_message = None
+                            attachment.updated_at = _now()
+                            await session.commit()
+                        else:
+                            # 解析失败明示并落状态，不假装看懂
+                            attachment.parse_status = "failed"
+                            attachment.parse_error_code = (
+                                parsed.error_code if parsed else "FILE_READ_FAILED"
+                            )
+                            attachment.parse_error_message = (
+                                parsed.error_message if parsed
+                                else "附件文件读取失败，暂未解析。"
+                            )
+                            attachment.updated_at = _now()
+                            await session.commit()
+                    if attachment.extracted_text and attachment.extracted_text.strip():
+                        # 表格结构化：CSV/TSV 转 Markdown 表格
+                        body_text = structure_table_text(
+                            file_record.original_name or "",
+                            attachment.extracted_text,
+                        )
+                        # 会话内临时检索：长附件按问题选块，
+                        # 不只截头部；短附件全文使用
+                        body_text, partial = select_relevant_chunks(
+                            context["content"], body_text,
+                            max(1000, settings.chat_attachment_retrieval_budget_chars),
+                        )
+                        # 截断与选块提示
+                        notes = ""
+                        if attachment.extracted_text_truncated:
+                            notes += "\n[提取文本已截断，只分析前一部分]"
+                        if partial:
+                            notes += (
+                                "\n[附件较长，已按问题在会话内临时"
+                                "检索相关片段，未自动入库]"
+                            )
+                        attachment_parts.append(header + notes + "\n" + body_text)
+                    elif attachment.analysis_mode != "vision":
                         # 未解析明确标注，不假装看懂
                         attachment_parts.append(
                             header + "\n[暂未解析出可分析文本："
@@ -2798,6 +3437,9 @@ async def _run_generation(
                 + estimate_tokens(summary_text)
                 + estimate_tokens(context["content"])
                 + estimate_tokens(attachment_text)
+                # 检索证据计入预算，超限先压缩较早轮次
+                + estimate_tokens(knowledge_text)
+                + estimate_tokens(web_text)
                 + 500
             )
             # 压缩计划
@@ -2811,11 +3453,15 @@ async def _run_generation(
                 recent_max_tokens=settings.chat_context_recent_max_tokens,
             )
             # 路由说明，压缩失败时追加披露
-            route_notice = decision.notice or ""
+            route_notice = " ".join(
+                part
+                for part in (decision.notice, retrieval_notice, web_notice)
+                if part
+            )
             # 最近轮次默认计划结果
             recent_rounds = plan.recent_rounds
             # 达到触发阈值先压缩较早轮次
-            if plan.should_compact:
+            if plan.should_compact and not deterministic_content:
                 # 含内部资料摘要只能公司指定模型生成
                 older_has_internal = summary_contains_internal or any(
                     item.route == "knowledge"
@@ -2984,6 +3630,8 @@ async def _run_generation(
                 attachment_text = attachment_text[:attachment_budget_tokens] + (
                     "\n[附件文本过长，本次只分析前一部分]"
                 )
+            # 检索探测已在压缩前完成，证据文本与披露文案
+            # 已备好，此处只组装模型消息
             # 组装模型消息
             model_messages = build_model_messages(
                 personal_memory=personal_memory,
@@ -2993,12 +3641,139 @@ async def _run_generation(
                 attachment_text=attachment_text,
                 route_notice=route_notice,
                 general_disclaimer=decision.general_disclaimer,
+                knowledge_text=knowledge_text,
+                web_text=web_text,
+                attachment_images=attachment_images,
+                automation_execution=conversation.automation_id is not None,
             )
             # 输入 token 估算兜底
-            estimated_input_tokens = sum(
-                estimate_tokens(str(item.get("content") or ""))
-                for item in model_messages
+            # 输入 token 估算：多模态只算文本段，图片按张估算，
+            # 不把 base64 长串当文本计数
+            estimated_input_tokens = 0
+            for item in model_messages:
+                content_value = item.get("content")
+                if isinstance(content_value, list):
+                    for part in content_value:
+                        if isinstance(part, dict) and part.get("type") == "text":
+                            estimated_input_tokens += estimate_tokens(
+                                str(part.get("text") or "")
+                            )
+                        elif isinstance(part, dict):
+                            # 每张图片固定估算视觉 token
+                            estimated_input_tokens += 1000
+                else:
+                    estimated_input_tokens += estimate_tokens(
+                        str(content_value or "")
+                    )
+        # 确定性无依据回答：不调用大模型，直接落完成终态
+        if deterministic_content:
+            event_id += 1
+            await _finalize_generation(
+                context, "completed", deterministic_content, event_id,
+                0, estimate_tokens(deterministic_content),
+                token_estimated=True, model_called=False,
             )
+            return
+        # 工具路线编排：有可用插件时模型选工具，只读直行、
+        # 高风险落待确认停下，技能语义触发与沙箱运行；
+        # 自动化会话同样走此路，高风险待确认由自动化层
+        # 按 confirmation 判失败通知本人，不无人值守执行
+        if "tool" in decision.routes:
+            # 延迟导入插件编排防循环引用
+            from app.modules.plugins.orchestration import (
+                run_tool_orchestration,
+            )
+
+            # 工具进度事件序号计数器，回调内递增
+            progress_counter = [event_id]
+
+            async def _tool_progress(
+                # 插件名称
+                plugin_name: str,
+                # 工具名称
+                tool_name: str,
+                # 调用状态
+                status: str,
+                # 结果摘要
+                summary: str,
+            ) -> None:
+                """发布工具调用进度事件。
+
+                入参：plugin_name、tool_name、status、summary。
+                返回值：无。
+                """
+                # 序号递增并发布 tool_progress 带 toolCall
+                progress_counter[0] += 1
+                await _emit_event(
+                    assistant_id, progress_counter[0],
+                    "tool_progress", decision,
+                    stage="tool",
+                    progress_label=(
+                        f"正在调用插件「{plugin_name}」的 {tool_name}"
+                        if status == "running"
+                        else f"插件「{plugin_name}」的 {tool_name} 已处理"
+                    ),
+                    tool_call={
+                        "pluginName": plugin_name,
+                        "toolName": tool_name,
+                        "status": status,
+                        "summary": summary or None,
+                    },
+                )
+
+            # 独立会话执行编排，附件字节作技能输入
+            model_called = True
+            async with async_session_factory() as tool_session:
+                # 当前用户重读，编排判权用
+                tool_user = (
+                    await tool_session.execute(
+                        select(User).where(User.id == user_id)
+                    )
+                ).scalar_one()
+                # 原问题附件文件
+                attachment_files = await _attachment_files_for_message(
+                    tool_session, context["userMessageId"]
+                )
+                # 执行编排循环
+                outcome = await run_tool_orchestration(
+                    tool_session, tool_user, model, validated_url,
+                    api_key, model_messages, context["content"],
+                    conversation_id, assistant_id, platform,
+                    context.get("ip"), attachment_files,
+                    on_progress=_tool_progress,
+                )
+            # 事件序号同步
+            event_id = progress_counter[0]
+            # 用量口径
+            tool_usage = outcome.usage or {}
+            input_tokens = int(
+                tool_usage.get("prompt_tokens") or estimated_input_tokens
+            )
+            output_tokens = int(
+                tool_usage.get("completion_tokens")
+                or estimate_tokens(outcome.text)
+            )
+            # 待确认落 waiting_confirmation，确认后执行
+            event_id += 1
+            if outcome.confirmation is not None:
+                await _finalize_generation(
+                    context, "waiting_confirmation", outcome.text,
+                    event_id, input_tokens, output_tokens,
+                    token_estimated=outcome.usage is None,
+                    model_called=True,
+                    confirmation=outcome.confirmation,
+                )
+            else:
+                # 完成终态，空正文明示
+                await _finalize_generation(
+                    context, "completed",
+                    outcome.text.strip()
+                    or "工具已处理，但没有生成说明文字。",
+                    event_id, input_tokens, output_tokens,
+                    token_estimated=outcome.usage is None,
+                    model_called=True,
+                )
+            return
         # 等待模型事件
         event_id += 1
         await _emit_event(
@@ -3023,19 +3798,27 @@ async def _run_generation(
             # 用量末帧记录
             if chunk.usage:
                 usage = chunk.usage
-            # 推理增量只发状态不作正文
-            if chunk.reasoning and not chunk.text:
+            # 推理增量：仅真实深度思考时下发原文供折叠展示，
+            # 普通模型不冒充；不拼正文、不落库
+            if chunk.reasoning and context["deepThinking"]:
                 event_id += 1
                 await _emit_event(
                     assistant_id, event_id, "tool_progress", decision,
                     stage="generating", progress_label="正在深度思考",
+                    reasoning_text=chunk.reasoning_text,
                 )
-                continue
+                if not chunk.text:
+                    continue
             # 无正文增量跳过
             if not chunk.text:
                 continue
             # 正文拼接
             content_parts.append(chunk.text)
+            # 知识库回答先缓冲不发增量：数字型号校验通过后才
+            # 以终态快照放行，防编造文本先被用户看到再撤回；
+            # 普通聊天仍逐字流式
+            if context.get("knowledgeHits"):
+                continue
             # 增量事件发布
             event_id += 1
             await _emit_event(
@@ -3078,8 +3861,153 @@ async def _run_generation(
                     ).first()
                     if stop_row and (stop_row[0] is not None or stop_row[1] != "generating"):
                         raise asyncio.CancelledError()
-        # 最终正文
+        # 最终正文，知识库回答先引用校验再数字型号校验
         final_content = "".join(content_parts)
+        if context.get("knowledgeHits"):
+            final_content, _invalid = validate_citations(
+                final_content, len(context.get("knowledgeHits") or [])
+            )
+            # 证据原文列表：标题、页码、章节与正文，和模型
+            # 实际看到的出处口径一致，校验与挽救共用一份
+            evidence_texts = [
+                (hit.get("title") or "")
+                + f"第{hit.get('page') or '-'}页"
+                + (hit.get("sectionPath") or "")
+                + (hit.get("content") or hit.get("summary") or "")
+                for hit in context.get("knowledgeHits") or []
+            ]
+            # 数值未写型号先确定性补限定：证据表格中数值
+            # 所属型号补回句中（如 25KB 补 1212C），不靠
+            # 重答；补完仍过下方校验，串型号会被拦下
+            final_content = qualify_numeric_claims(
+                final_content, evidence_texts, context["content"],
+            )
+            # 防编造校验：数字与型号须在证据原文或问题中出现
+            invalid_claims = validate_answer_claims(
+                final_content, evidence_texts, context["content"],
+            )
+            if invalid_claims:
+                # 记无依据声明本身便于排查误拦：声明只是
+                # 回答中的数字/型号串，不记回答正文与资料
+                # 原文；count 与 claims 一并记
+                logger.warning(
+                    "knowledge answer claims unsupported "
+                    "count=%s claims=%s",
+                    len(invalid_claims), invalid_claims,
+                )
+                # 拦截后重答一次：明确指出无依据声明，要求只用
+                # 证据作答、证据没有就明说不知道
+                try:
+                    retry_text, retry_usage = await collect_model_text(
+                        model, validated_url, api_key,
+                        model_messages + [
+                            {"role": "assistant", "content": final_content},
+                            {"role": "user", "content": (
+                                "上一回答中的以下数字或型号在企业资料证据中"
+                                "没有依据：" + "、".join(invalid_claims)
+                                + "。请重新回答：只能使用证据原文中出现的"
+                                "数字与型号；证据中相关型号、版本、"
+                                "类别逐行列全，不得只取一行代表全部；"
+                                "每个数值须写明对应型号；"
+                                "每一句每一行末尾标注引用编号如[1]；"
+                                "只回答证据能支撑的部分，证据没有"
+                                "写明的直接说明"
+                                "企业资料中未找到依据、不知道，不要"
+                                "推测或补全。"
+                            )},
+                        ],
+                    )
+                    # 重答用量并入本次用量估算口径
+                    if retry_usage:
+                        usage = {
+                            "prompt_tokens": int((usage or {}).get("prompt_tokens") or 0)
+                            + int(retry_usage.get("prompt_tokens") or 0),
+                            "completion_tokens": int((usage or {}).get("completion_tokens") or 0)
+                            + int(retry_usage.get("completion_tokens") or 0),
+                        }
+                    retry_text, _retry_invalid = validate_citations(
+                        retry_text, len(context.get("knowledgeHits") or [])
+                    )
+                    # 重答同样补型号限定后再校验，口径一致
+                    retry_text = qualify_numeric_claims(
+                        retry_text, evidence_texts, context["content"],
+                    )
+                    # 重答仍含无依据声明则不用重答正文，
+                    # 同样记声明本身便于排查误拦
+                    retry_invalid = validate_answer_claims(
+                        retry_text, evidence_texts, context["content"],
+                    )
+                    if retry_invalid:
+                        logger.warning(
+                            "knowledge answer retry claims "
+                            "unsupported count=%s claims=%s",
+                            len(retry_invalid), retry_invalid,
+                        )
+                    if not retry_invalid:
+                        final_content = retry_text
+                        invalid_claims = []
+                except Exception:
+                    # 重答失败不放行原回答，走下方明示分支
+                    logger.warning("knowledge answer retry failed")
+                if invalid_claims:
+                    # 先逐句挽救有依据部分：规格表式回答常
+                    # 一句合法一句越界，整答全弃会把有资料
+                    # 的问题答成不知道；挽救成功明示省略，
+                    # 出处只挂保留部分
+                    salvaged = salvage_grounded_answer(
+                        final_content, evidence_texts,
+                        context["content"],
+                    )
+                    if salvaged:
+                        final_content = (
+                            salvaged
+                            + "（部分内容因企业资料中无足够依据"
+                            "已省略。）"
+                        )
+                        invalid_claims = []
+                if invalid_claims:
+                    # 挽救后仍无依据：确定性明示不知道，不给结论，
+                    # 出处不落库，避免无依据回答挂企业资料出处
+                    final_content = (
+                        "企业资料中未找到足够依据支撑回答中的数字或型号，"
+                        "我不知道这个问题的企业资料结论，本次不给出该结论。"
+                        "你可以换个说法再问，或明确回复“按通用知识回答”。"
+                    )
+                    context["knowledgeHits"] = []
+        # 出处只挂实际引用片段：进上下文的命中可能多条，
+        # 回答只引用其中几条（或明示未找到依据一条未引）
+        # 时出处随之收窄，不挂一堆未用资料冒充依据；
+        # 路线与历史判权由 knowledgeUsed 标记保持不变
+        # 回答开头明示未找到/无依据：剥掉引用编号并清出处，
+        # 不挂无关资料冒充依据（报销问题曾挂 10 份 PLC 手册）
+        if context.get("knowledgeHits") and re.search(
+            r"未找到|没有找到|未查到|无足够依据|无法回答|没有.{0,10}相关内容|与.{0,10}无关|没有详细说明|未提及|没有提及|未说明|没有说明",
+            final_content[:200],
+        ):
+            final_content = re.sub(r"\[\d+\]", "", final_content)
+            context["knowledgeHits"] = []
+        if context.get("knowledgeHits"):
+            # 强证据回答必须带引用：小模型漏标编号时按句
+            # 匹配证据兜底补齐，否则出处收窄为空不显示，
+            # 用户无从核对；无依据明示分支已清空命中，
+            # 不会走到这里硬挂出处
+            final_content = ensure_answer_citations(
+                final_content, context["knowledgeHits"]
+            )
+            context["knowledgeHits"] = cited_source_hits(
+                final_content, context["knowledgeHits"]
+            )
+        # 联网回答来源兜底：模型漏标 W 编号时文末附来源
+        # 链接，保证用户能核对；出处表另行落库展示
+        if context.get("webHits") and "[W" not in final_content:
+            source_lines = [
+                f"[W{index}] {hit.get('title') or ''} {hit.get('url') or ''}"
+                for index, hit in enumerate(context["webHits"], 1)
+            ]
+            final_content = (
+                final_content.rstrip() + "\n\n来源：\n"
+                + "\n".join(source_lines)
+            )
         # 空正文视为模型异常明确失败
         if not final_content.strip():
             raise ModelCallError(
@@ -3524,15 +4452,26 @@ async def regenerate_message(
     original_attachments = list(attachment_result.scalars().all())
     attachment_ids = [item.id for item in original_attachments]
     has_analyzable = any(
-        item.extracted_text and item.extracted_text.strip()
-        for item in original_attachments
+        _attachment_analyzable(item) for item in original_attachments
+    )
+    # 插件可用性：重新生成与新发消息一致判定工具路线，
+    # 有可用技能时不误报任务工具尚未开通
+    from app.modules.plugins import service as plugin_service
+
+    plugin_summary = await plugin_service.plugin_availability_summary(
+        session, user
     )
     # 重新语义路由原问题，确认承接沿用原选项不重复调用
     decision, semantic_result = await _route_with_semantic(
         session, source_user.content or "", bool(original_attachments),
         has_analyzable, smart_search, conversation.kind, None,
         original.confirmation_option_id,
+        tool_available=bool(plugin_summary["hasUsable"]),
+        automation_execution=conversation.automation_id is not None,
     )
+    # 工具未开通提示按插件状态定制，不笼统说未开通
+    if "tool" in decision.unavailable_routes and plugin_summary["notice"]:
+        decision.notice = plugin_summary["notice"]
     # 附件全不可分析不调用模型
     attachment_unparsed_only = bool(original_attachments) and not has_analyzable
     will_call_model = decision.action == "model" and not attachment_unparsed_only
@@ -3637,6 +4576,20 @@ async def regenerate_message(
                 "unavailableRoutes": decision.unavailable_routes,
             },
         )
+    # 任务会话同步完成写完成提醒，与本轮问答同一事务提交；
+    # 等待确认未终态不提醒，普通聊天不打扰（通知域判定）
+    if (
+        not will_call_model
+        and decision.action != "waiting_confirmation"
+        and conversation.automation_id is None
+        and not getattr(decision, "automation_create", False)
+    ):
+        # 自动化会话只发 automation_done/failed 一条，
+        # 聊天创建确认不发 task 通知，避免重复打扰
+        add_task_terminal_notification(
+            session, user.id, conversation.kind, conversation.id,
+            conversation.title, "completed", platform,
+        )
     # 提交新分支
     await session.commit()
     # 未调用模型发终态事件，调用模型调度生成
@@ -3736,14 +4689,26 @@ async def edit_message(
     )
     # 路由修改后问题
     has_analyzable = any(
-        attachment.extracted_text and attachment.extracted_text.strip()
+        _attachment_analyzable(attachment)
         for attachment, _ in attachment_rows
+    )
+    # 插件可用性：修改问题再发与新发消息一致判定工具路线，
+    # 有可用技能时不误报任务工具尚未开通
+    from app.modules.plugins import service as plugin_service
+
+    plugin_summary = await plugin_service.plugin_availability_summary(
+        session, user
     )
     decision, semantic_result = await _route_with_semantic(
         session, body.content, bool(attachment_rows), has_analyzable,
         body.smartSearch, conversation.kind, None,
         body.confirmationOptionId,
+        tool_available=bool(plugin_summary["hasUsable"]),
+        automation_execution=conversation.automation_id is not None,
     )
+    # 工具未开通提示按插件状态定制，不笼统说未开通
+    if "tool" in decision.unavailable_routes and plugin_summary["notice"]:
+        decision.notice = plugin_summary["notice"]
     attachment_unparsed_only = bool(attachment_rows) and not has_analyzable
     will_call_model = decision.action == "model" and not attachment_unparsed_only
     # 当前时间与新消息标识
@@ -3915,6 +4880,20 @@ async def edit_message(
                 "unavailableRoutes": decision.unavailable_routes,
             },
         )
+    # 任务会话同步完成写完成提醒，与本轮问答同一事务提交；
+    # 等待确认未终态不提醒，普通聊天不打扰（通知域判定）
+    if (
+        not will_call_model
+        and decision.action != "waiting_confirmation"
+        and conversation.automation_id is None
+        and not getattr(decision, "automation_create", False)
+    ):
+        # 自动化会话只发 automation_done/failed 一条，
+        # 聊天创建确认不发 task 通知，避免重复打扰
+        add_task_terminal_notification(
+            session, user.id, conversation.kind, conversation.id,
+            conversation.title, "completed", platform,
+        )
     # 提交新分支
     await session.commit()
     # 未调用模型发事件，调用模型调度生成
@@ -4002,6 +4981,8 @@ async def rate_message(
             )
         )
     ).scalar_one_or_none()
+    # 评分前是否已在待复盘，决定低分提醒是否重复发送给管理员
+    was_pending_review = review is not None and review.status == "pending"
     # 是否低分
     is_low = body.score < threshold
     if is_low:
@@ -4043,6 +5024,16 @@ async def rate_message(
                 "threshold": threshold,
             },
         )
+        # 首次跌入低分给全部在职管理员发复盘提醒，与评分同一事务；
+        # 已在待复盘时重复低分不刷屏（通知域判定），正文只带
+        # 分数、阈值与会话标题，反馈全文在低分复盘记录里查看
+        if should_notify_low_score(body.score, threshold, was_pending_review):
+            await notify_admins(
+                session, "low_score_review", "低分回答待复盘",
+                f"会话「{conversation.title or '新对话'}」有回答被评 "
+                f"{body.score} 分，低于阈值 {threshold} 分，请复盘。",
+                "message", message_id, platform,
+            )
     elif review is not None and review.status == "pending":
         # 改到阈值以上退出待复盘保留痕迹
         review.status = "resolved"
@@ -4055,4 +5046,225 @@ async def rate_message(
     # 提交评分
     await session.commit()
     # 返回更新后消息
+    return await _message_out_full(session, message)
+
+
+async def _attachment_files_for_message(
+    # 数据库会话
+    session: AsyncSession,
+    # 用户消息标识，可为空
+    message_id: str | None,
+) -> list[tuple[str, bytes]]:
+    """读取某条用户消息附件字节，技能脚本输入用。
+
+    入参：session、message_id。返回值：(文件名, 字节)
+    列表，读不到的文件跳过。内部接口：工具确认与
+    编排附件输入共用。
+    """
+    # 无消息无附件
+    if not message_id:
+        return []
+    # 查附件与文件元数据
+    result = await session.execute(
+        select(ChatAttachment, FileRecord)
+        .join(FileRecord, FileRecord.id == ChatAttachment.file_id)
+        .where(
+            ChatAttachment.message_id == message_id,
+            ChatAttachment.deleted_at.is_(None),
+            FileRecord.deleted_at.is_(None),
+        )
+        .order_by(ChatAttachment.sort_order, ChatAttachment.created_at)
+    )
+    # 逐个读字节，失败跳过不阻断
+    files: list[tuple[str, bytes]] = []
+    for _attachment, file_record in result.all():
+        try:
+            data = Path(local_path(file_record.storage_key)).read_bytes()
+        except OSError:
+            continue
+        files.append((file_record.original_name or "attachment", data))
+    return files
+
+
+async def decide_tool_confirmation(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 待确认回答消息标识
+    message_id: str,
+    # 待确认调用标识
+    confirmation_id: str,
+    # true 批准执行 false 拒绝
+    approved: bool,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> MessageOut:
+    """高风险工具逐次确认，确认后执行并更新回答。
+
+    入参：session、user、message_id、confirmation_id、
+    approved、platform、ip。返回值：更新后回答 MessageOut。
+    限本人会话消息与待确认状态，状态机防重复执行；
+    与 confirmationOptionId 回落二选一。
+    """
+    # 门禁与归一化
+    _ensure_can_use_chat(user)
+    platform = _normalize_platform(platform)
+    # 查本人回答消息
+    message = (
+        await session.execute(
+            select(Message)
+            .join(
+                Conversation,
+                Conversation.id == Message.conversation_id,
+            )
+            .where(
+                Message.id == message_id,
+                Message.role == "assistant",
+                Message.deleted_at.is_(None),
+                Conversation.owner_user_id == user.id,
+                Conversation.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if message is None:
+        raise _not_found("消息")
+    # 校验确认明细匹配
+    detail = (
+        (message.confirmation or {}).get("toolConfirmation")
+        if isinstance(message.confirmation, dict)
+        else None
+    )
+    if not detail or str(detail.get("confirmationId")) != confirmation_id:
+        raise ApiError(
+            409, "confirmation_not_pending", "该工具调用已处理或不存在。"
+        )
+    # 技能脚本附件按原问题读取；本条复用会话附件时原问题
+    # 无绑定，回落本会话最近附件（2026-12-29 实测）
+    skill_files = await _attachment_files_for_message(
+        session, message.parent_message_id
+    )
+    if not skill_files:
+        latest_message_id = (
+            await session.execute(
+                select(ChatAttachment.message_id)
+                .join(Message, Message.id == ChatAttachment.message_id)
+                .where(
+                    Message.conversation_id == message.conversation_id,
+                    Message.role == "user",
+                    Message.deleted_at.is_(None),
+                    ChatAttachment.deleted_at.is_(None),
+                )
+                .order_by(ChatAttachment.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        skill_files = await _attachment_files_for_message(
+            session, latest_message_id
+        )
+    # 延迟导入插件业务层防循环引用
+    from app.modules.plugins import service as plugin_service
+
+    # 确认执行或拒绝
+    _call, outcome = await plugin_service.decide_pending_confirmation(
+        session, user, confirmation_id, approved, platform, ip,
+        attachment_files=skill_files,
+    )
+    # 更新回答正文与状态，确认内容清空防重复
+    if outcome is None:
+        message.content = "已取消，未执行该高风险操作。"
+    elif outcome.ok:
+        message.content = "已确认并执行完成。\n\n" + outcome.text
+    else:
+        message.content = "已确认执行，但工具返回失败：\n\n" + outcome.text
+    message.status = "completed"
+    message.confirmation = None
+    message.updated_at = _now()
+    message.updated_platform = platform
+    # 会话任务状态同步终态：确认已处理不再待确认，
+    # 工具失败记 failed，成功或取消记 completed
+    conversation = await session.get(Conversation, message.conversation_id)
+    if conversation is not None and conversation.kind == "task":
+        conversation.task_status = (
+            "failed" if outcome is not None and not outcome.ok else "completed"
+        )
+        conversation.updated_at = _now()
+        conversation.updated_platform = platform
+    # 审计确认决定，不记参数
+    _audit(
+        session, user.id, "chat.tool_confirmation_decided", platform,
+        "message", message_id, ip,
+        {"approved": approved, "confirmationId": confirmation_id},
+    )
+    await session.commit()
+    # 返回完整回答
+    return await _message_out_full(session, message)
+
+
+async def decide_local_confirmation(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 待确认回答消息标识
+    message_id: str,
+    # true 本地已执行 false 已取消
+    approved: bool,
+    # 来源端
+    platform: str,
+    # 操作 IP
+    ip: str | None,
+) -> MessageOut:
+    """本地工具执行后回写终态，防任务状态停在待确认。
+
+    入参：session、user、message_id、approved、platform、ip。
+    返回值：更新后回答 MessageOut。本地动作在桌面端执行，
+    服务端只校验本人消息确为 local 待确认后清确认、
+    消息与会话任务状态置 completed。
+    """
+    # 门禁与归一化
+    _ensure_can_use_chat(user)
+    platform = _normalize_platform(platform)
+    # 查本人回答消息
+    message = (
+        await session.execute(
+            select(Message)
+            .join(Conversation, Conversation.id == Message.conversation_id)
+            .where(
+                Message.id == message_id,
+                Message.role == "assistant",
+                Message.deleted_at.is_(None),
+                Conversation.owner_user_id == user.id,
+                Conversation.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if message is None:
+        raise _not_found("消息")
+    # 只接受 local 待确认，防重复回写
+    confirmation = message.confirmation if isinstance(message.confirmation, dict) else {}
+    if confirmation.get("kind") != "local":
+        raise ApiError(409, "confirmation_not_pending", "该本地操作已处理或不存在。")
+    # 消息终态：执行成功或取消都已处理
+    message.content = (
+        "已在本地工作区执行完成。" if approved else "已取消，未执行本地操作。"
+    )
+    message.status = "completed"
+    message.confirmation = None
+    message.updated_at = _now()
+    message.updated_platform = platform
+    # 会话任务状态同步 completed，左侧列表不再待确认
+    conversation = await session.get(Conversation, message.conversation_id)
+    if conversation is not None and conversation.kind == "task":
+        conversation.task_status = "completed"
+        conversation.updated_at = _now()
+        conversation.updated_platform = platform
+    # 审计本地确认决定，不记动作参数
+    _audit(
+        session, user.id, "chat.local_confirmation_decided", platform,
+        "message", message_id, ip, {"approved": approved},
+    )
+    await session.commit()
     return await _message_out_full(session, message)

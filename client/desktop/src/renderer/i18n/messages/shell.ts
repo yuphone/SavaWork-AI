@@ -36,6 +36,7 @@ export default {
       navPlugins: '插件 / 连接器 / 技能',
       navAutomation: '自动化定时任务',
       navApplications: '我的申请',
+      navNotifications: '通知',
       navAdmin: '管理',
       navSettings: '设置',
       // 当前用户行：姓名（演示数据）与角色拼装，角色文案随语言切换
@@ -55,6 +56,7 @@ export default {
       updateNotesFallback: '修复已知问题，提升流式回答稳定性。',
       updateSignedNote: '更新包已通过签名校验；升级后保留企业服务端地址，依然连接企业内网。',
       updateNow: '立即更新',
+      updateDownloading: '正在下载更新… {percent}%，完成后自动重启升级', 
       updateLater: '稍后再说',
       updateSkip: '跳过此版本',
       // 新版本提醒的 toast 反馈
@@ -109,6 +111,7 @@ export default {
       navPlugins: 'Plugins / Connectors / Skills',
       navAutomation: 'Scheduled automation',
       navApplications: 'My applications',
+      navNotifications: 'Notifications',
       navAdmin: 'Admin',
       navSettings: 'Settings',
       // Current-user row: name (demo data) combined with the localized role
@@ -129,6 +132,7 @@ export default {
       updateSignedNote:
         'The update package has passed signature verification. Your enterprise server address is kept after upgrading, so you stay connected to the company network.',
       updateNow: 'Update now',
+      updateDownloading: 'Downloading update… {percent}%. The app will restart to upgrade when done',
       updateLater: 'Remind me later',
       updateSkip: 'Skip this version',
       // Toast feedback for the update prompt actions

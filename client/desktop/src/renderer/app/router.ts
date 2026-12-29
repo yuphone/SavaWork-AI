@@ -41,6 +41,11 @@ export const router = createRouter({
           component: () => import('@/features/applications/ApplicationsPage.vue'),
         },
         {
+          // 站内通知：列表、未读筛选、标记已读/删除与点击跳转
+          path: 'notifications',
+          component: () => import('@/features/notifications/NotificationsPage.vue'),
+        },
+        {
           // 管理后台；meta.admin 标记仅管理员可进，由下方守卫拦截
           path: 'admin',
           component: () => import('@/features/admin/AdminPage.vue'),

@@ -13,11 +13,13 @@ import admin from '../src/renderer/i18n/messages/admin'
 import auth from '../src/renderer/i18n/messages/auth'
 import chat from '../src/renderer/i18n/messages/chat'
 import pages from '../src/renderer/i18n/messages/pages'
+import notifications from '../src/renderer/i18n/messages/notifications'
+import plugins from '../src/renderer/i18n/messages/plugins'
 import settings from '../src/renderer/i18n/messages/settings'
 import shell from '../src/renderer/i18n/messages/shell'
 
 /** 全部语言包片段：与 i18n/index.ts 的合并清单保持一致 */
-const FRAGMENTS = [shell, auth, pages, chat, settings, admin] as const
+const FRAGMENTS = [shell, auth, pages, chat, settings, admin, notifications, plugins] as const
 
 /**
  * 把文案树展开为「点路径 -> 文案」的扁平表，供中英 key 对照。

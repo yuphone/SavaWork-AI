@@ -206,7 +206,7 @@ const pwdNew2 = ref('')
 // 不靠几秒 toast；成功刷新后清除。为空不显示错误条。
 const modelsError = ref('')
 // 我可用的 chat 模型列表（GET /models 后过滤）：启用的企业对话模型加我的个人模型，
-// 默认排第一；embedding 语义向量模型只在管理员列表管理，不进个人设置与默认模型选择。
+// 默认排第一；embedding / reranker / asr 只在管理员列表管理，员工个人设置与默认模型选择不显示。
 const modelRows = ref<ModelEntry[]>([])
 // 模型列表加载进行中标记：加载时表格显示占位文案。
 const modelsLoading = ref(false)
@@ -556,8 +556,8 @@ async function loadModelsAndSettings(): Promise<void> {
   try {
     // [rows, settings]：可用模型与个人设置并行拉取
     const [rows, settings] = await Promise.all([listModels(), getMySettings()])
-    // 个人设置只展示 chat：embedding 不可聊天、不可设为个人默认，统一在此过滤
-    modelRows.value = rows.filter((md) => md.modelType !== 'embedding')
+    // 个人设置只展示 chat：embedding / reranker / asr 不可聊天、不可设为个人默认，统一在此过滤
+    modelRows.value = rows.filter((md) => md.modelType === 'chat')
     mySettings.value = settings
     modelsError.value = ''
     // 探知个人模型开关（仅模型分区需要，减少员工端无谓的 403 请求）：

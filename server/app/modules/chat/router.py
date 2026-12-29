@@ -1,9 +1,13 @@
 """聊天任务域接口层（chat）。
 
-对应契约 docs/api/paths/chat.yaml 第一版 14 接口：会话列表、
-新建、详情、重命名、删除、本人只读上下文摘要、消息游标历史、
-发送、SSE 流、停止、重新生成、修改问题、评分、附件上传。
-分享、导出与动态推荐后续实现，本层不挂对应路由。
+对应契约 docs/api/paths/chat.yaml 第一版 14 接口加语音转写：
+会话列表、新建、详情、重命名、删除、本人只读上下文摘要、
+消息游标历史、发送、SSE 流、停止、重新生成、修改问题、
+评分、附件上传、语音转写（点击录音追加回填）、
+分享创建/列表/撤销/查看、对话导出（Markdown/PDF/DOCX）。
+动态推荐后续实现，本层不挂对应路由。
+分享查看是本域唯一可匿名接口：public 无需登录，internal
+在业务层经可选 Authorization 头复用账号域校验判权。
 接口层只做参数与响应转换，业务在 service；成功直接返回数据，
 出错抛 ApiError 走统一 Error；本人隔离，非本人统一 404。
 """
@@ -35,6 +39,10 @@ from app.modules.auth.models import User
 from app.modules.auth.router import get_current_user
 # 本域业务层
 from app.modules.chat import service
+# 语音转写业务层：内存转发公司指定 asr 模型，录音不落盘
+from app.modules.chat import voice
+# 分享导出业务层：快照、令牌哈希、判权、审计与三格式渲染
+from app.modules.chat import share_export
 # 本域出入参模型
 from app.modules.chat.schemas import (
     ChatAttachmentOut,
@@ -42,6 +50,7 @@ from app.modules.chat.schemas import (
     ConversationListOut,
     ConversationOut,
     CreateConversationIn,
+    CreateShareIn,
     MessageListOut,
     MessageOut,
     RatingIn,
@@ -50,6 +59,11 @@ from app.modules.chat.schemas import (
     RenameConversationIn,
     SendMessageIn,
     SendMessageOut,
+    ToolConfirmationDecisionIn,
+    ShareListOut,
+    ShareOut,
+    ShareViewOut,
+    VoiceTranscriptionOut,
 )
 
 # 本域路由器，前缀与标签在 main 挂载时统一指定
@@ -562,5 +576,271 @@ async def upload_attachment(
     # 业务层上传
     return await service.upload_attachment(
         session, user, file, file.filename, file.content_type,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.post(
+    "/voice/transcriptions",
+    response_model=VoiceTranscriptionOut,
+    response_model_exclude_none=True,
+)
+async def transcribe_voice(
+    # 数据库会话，取 asr 模型登记
+    session: DbSession,
+    # 当前登录用户，未登录 401
+    current: CurrentUser,
+    # 上传录音文件，multipart 字段名 file
+    file: UploadFile = File(...),
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> VoiceTranscriptionOut:
+    """语音转写：点击录音后上传，文本追加回填输入框。
+
+    入参：session 会话、current 当前用户、file 录音、
+    platform 来源端。返回值：VoiceTranscriptionOut。
+    说明：单次上限 120 秒、语言自动识别；录音内存转发
+    公司指定 asr 模型不落盘；未开通、超时、不可用均明示，
+    不自动改走在线模型。platform 本接口只记来源不落库。
+    """
+    # 解包当前用户，登录鉴权已由依赖完成
+    user, _device_id = current
+    # 来源端参数保留与全域接口一致，本接口不落库不用
+    _ = platform
+    # 业务层校验格式大小并内存转发转写
+    return await voice.transcribe_voice(session, user, file)
+
+
+@router.post(
+    "/conversations/{conversationId}/shares",
+    response_model=ShareOut,
+    response_model_exclude_none=True,
+    status_code=201,
+)
+async def create_share(
+    # 会话标识路径参数
+    conversationId: str,
+    # 请求体：可见范围与可选有效期天数
+    body: CreateShareIn,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> ShareOut:
+    """创建分享链接，冻结创建时刻快照返回 201 与完整链接。
+
+    入参：conversationId 会话标识、body 可见范围与有效期、
+    session 会话、current 当前用户、request 请求、
+    platform 来源端。返回值：ShareOut，url 仅本次出现。
+    说明：internal 打开须登录、public 无需登录；管理员
+    关闭公开分享时创建 public 返回 403。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层创建并记审计
+    return await share_export.create_share(
+        session, user, conversationId, body,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.get(
+    "/conversations/{conversationId}/shares",
+    response_model=ShareListOut,
+    response_model_exclude_none=True,
+)
+async def list_shares(
+    # 会话标识路径参数
+    conversationId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> ShareListOut:
+    """本会话分享列表，含已过期与已撤销状态。
+
+    入参：conversationId 会话标识、session 会话、
+    current 当前用户、request 请求、platform 来源端。
+    返回值：ShareListOut；条目不含 url，库里只有令牌哈希。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层查询
+    return await share_export.list_shares(
+        session, user, conversationId,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.delete("/shares/{shareId}", status_code=204)
+async def revoke_share(
+    # 分享标识路径参数
+    shareId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> Response:
+    """撤销分享链接，立即失效返回 204，重复撤销幂等。
+
+    入参：shareId 分享标识、session 会话、current 当前用户、
+    request 请求、platform 来源端。返回值：204 Response。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层撤销并记审计
+    await share_export.revoke_share(
+        session, user, shareId, platform or "desktop", _client_ip(request)
+    )
+    # 204 无响应体
+    return Response(status_code=204)
+
+
+@router.get(
+    "/shares/view/{shareToken}",
+    response_model=ShareViewOut,
+    response_model_exclude_none=True,
+)
+async def view_share(
+    # 分享链接令牌路径参数
+    shareToken: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前请求，鉴权适配与取 IP 用
+    request: Request,
+    # 来源端请求头，分享页默认网页端
+    platform: ClientPlatform = None,
+    # 可选登录授权头：public 可不带，internal 必须带
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> ShareViewOut:
+    """打开分享链接查看对话快照，本域唯一可匿名接口。
+
+    入参：shareToken 链接令牌、session 会话、request 请求、
+    platform 来源端、authorization 可选授权头。
+    返回值：ShareViewOut 创建时刻快照。
+    说明：不挂强制登录依赖，业务层先按令牌哈希定位分享，
+    internal 再经授权头复用账号域 get_current_user 校验，
+    未登录或登录无效返回 401；过期、撤销、不存在统一 404。
+    """
+    # 业务层判权、计数与审计
+    return await share_export.view_share(
+        session, shareToken, authorization, request,
+        platform, _client_ip(request),
+    )
+
+
+@router.get("/conversations/{conversationId}/export")
+async def export_conversation(
+    # 会话标识路径参数
+    conversationId: str,
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 当前请求
+    request: Request,
+    # 导出格式查询参数，缺省 markdown
+    format: str = Query(default="markdown"),
+    # 来源端请求头
+    platform: ClientPlatform = None,
+) -> Response:
+    """导出本人对话文件，Markdown、PDF、DOCX 三种格式。
+
+    入参：conversationId 会话标识、session 会话、
+    current 当前用户、request 请求、format 导出格式、
+    platform 来源端。返回值：附件下载 Response，
+    文件名取会话标题清洗后拼扩展名，中文名走 RFC 5987。
+    说明：导出前重新判权本人会话，导出动作记审计。
+    """
+    # 解包当前用户
+    user, _device_id = current
+    # 业务层判权、渲染并记审计
+    content, media_type, filename = await share_export.export_conversation(
+        session, user, conversationId, format,
+        platform or "desktop", _client_ip(request),
+    )
+    # 附件下载响应，中文文件名编码进响应头
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": share_export.content_disposition(filename),
+        },
+    )
+
+
+@router.post(
+    "/messages/{message_id}/tool-confirmations/{confirmation_id}",
+    response_model=MessageOut,
+    response_model_exclude_none=True,
+)
+async def decide_tool_confirmation(
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 待确认回答消息标识
+    message_id: str,
+    # 待确认调用标识
+    confirmation_id: str,
+    # 确认决定入参
+    body: ToolConfirmationDecisionIn,
+    # 当前请求取 IP
+    request: Request,
+    # 来源端
+    platform: ClientPlatform = None,
+) -> MessageOut:
+    """高风险工具逐次确认，确认后执行并返回更新回答。
+
+    入参：session、current、message_id、confirmation_id、
+    body、request、platform。返回值：MessageOut。
+    与 confirmationOptionId 回落二选一防重复执行。
+    """
+    user, _device_id = current
+    return await service.decide_tool_confirmation(
+        session, user, message_id, confirmation_id, body.approved,
+        platform or "desktop", _client_ip(request),
+    )
+
+
+@router.post(
+    "/messages/{message_id}/local-confirmation",
+    response_model=MessageOut,
+    response_model_exclude_none=True,
+)
+async def decide_local_confirmation(
+    # 数据库会话
+    session: DbSession,
+    # 当前登录用户
+    current: CurrentUser,
+    # 待确认回答消息标识
+    message_id: str,
+    # 确认决定入参，approved 表示本地已执行
+    body: ToolConfirmationDecisionIn,
+    # 当前请求取 IP
+    request: Request,
+    # 来源端
+    platform: ClientPlatform = None,
+) -> MessageOut:
+    """本地工具桌面端执行后回写终态。
+
+    入参：session、current、message_id、body、request、platform。
+    返回值：MessageOut。清确认并把任务状态置 completed。
+    """
+    user, _device_id = current
+    return await service.decide_local_confirmation(
+        session, user, message_id, body.approved,
         platform or "desktop", _client_ip(request),
     )

@@ -1,0 +1,3806 @@
+"""知识库检索接入（knowledge.retrieval）。
+
+依据 docs/serve/retrieval-plan.md 六项拍板与
+docs/serve/knowledge-routing-arch.md 路由整改：聊天默认先
+检索探测，企业资料是否相关只由本模块的相关性分数裁决，
+不靠意图分类猜资料主题。Milvus 单独服务放 GPU 机、BM25
+进程内 rank-bm25 加 jieba、重排序透明降级、双路各召回
+40 精排取 8、语义缓存本期不做。MySQL 为唯一事实来源，
+Milvus 与 BM25 为可重建派生索引；权限过滤在召回层前置，
+无权内容不进大模型上下文；表格图片摘要加整表原文入
+索引、原件供引用，出处只挂实际引用片段。图谱八项拍板全 A：Neo4j 第三路召回、公司指定大模型抽取、通用七类实体、2 跳遍历权重 0.8、降级明示。
+"""
+
+# asyncio：同步 Milvus SDK 放线程池、worker 循环
+import asyncio
+# json：图抽取结构化输出解析
+import json
+# logging：检索与索引日志只记标识与计数，不记资料正文与密钥
+import logging
+# unicodedata：实体名称归一全半角
+import unicodedata
+# re：引用编号校验与分词兜底
+import re
+# datetime/timezone：UTC 时间
+from datetime import datetime, timedelta, timezone
+
+# httpx：向量与重排序模型 HTTP 调用
+import httpx
+# SQLAlchemy 查询与更新
+from sqlalchemy import and_, func, or_, select, update
+# SQLAlchemy 异步会话类型
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# 全局配置：Milvus 地址与检索参数
+from app.core.config import get_settings
+# 数据库会话工厂，worker 独立短事务
+from app.core.database import async_session_factory
+# 账号域用户模型，判权入参类型
+from app.modules.auth.models import User
+# 本域数据模型
+from app.modules.knowledge.models import (
+    Document,
+    DocumentElement,
+    DocumentVisibilityRole,
+    DocumentVisibilityUser,
+)
+# 模型类型判定与接口地址拼装纯逻辑
+from app.modules.models.model_capabilities import (
+    embedding_dimensions_from_params,
+    embeddings_url,
+    model_type_from_params,
+    rerank_url,
+)
+# 模型域数据模型与 Key 解密、地址复检
+from app.modules.models.models import ModelConfig
+from app.modules.models.service import (
+    decrypt_model_key,
+    validate_saved_model_base_url,
+)
+# 权限域判权：员工角色与个人授权
+from app.modules.permissions import service as permissions_service
+
+# 本模块日志器
+logger = logging.getLogger(__name__)
+# 全局配置单例
+settings = get_settings()
+# BM25 内存索引缓存：键为可见集合指纹，值为 (元素标识列表, BM25 对象, 文本列表)
+_bm25_cache: dict = {}
+# 索引文本组装版本：v2 起表格/图片整表原文入索引（见
+# element_index_text）；版本写入元素 index_model 后缀，
+# worker 据此自动重索引存量表格/图片元素，不需人工清库
+INDEX_TEXT_VERSION = "v2"
+
+
+def _now() -> datetime:
+    """当前 UTC 时间，库表存 naive UTC。返回值：naive datetime。"""
+    # 去时区与既有库表口径一致
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def tokenize(
+    # 待分词文本
+    text: str,
+) -> list[str]:
+    """中文分词：jieba 优先，缺失时字级加词级兜底。
+
+    入参：text 原文。返回值：小写词元列表，过滤空白与单字
+    标点；型号等字母数字串整段保留，保证专名精确召回。
+    """
+    # 空文本无词元
+    if not text:
+        return []
+    try:
+        # jieba 精确模式分词，锁版依赖
+        import jieba
+
+        # 分词并归一化
+        tokens = [item.strip().lower() for item in jieba.lcut(text)]
+    except Exception:
+        # 兜底：字母数字串整段、中文逐字加双字组合
+        tokens = re.findall(r"[a-z0-9][a-z0-9\-_./]*", text.lower())
+        # 中文连续段
+        for segment in re.findall(r"[\u4e00-\u9fff]+", text):
+            tokens.extend(list(segment))
+            tokens.extend(
+                segment[index:index + 2]
+                for index in range(len(segment) - 1)
+            )
+    # 过滤空与纯标点
+    return [
+        token for token in tokens
+        if token and re.search(r"[a-z0-9\u4e00-\u9fff]", token)
+    ]
+
+
+# 查询改写停用词：只含通用疑问与虚词，与资料领域无关；
+# 型号、专名、指标词一律保留，换工业/医学/法律资料不改
+_QUERY_STOPWORDS = {
+    "的", "了", "是", "在", "有", "和", "与", "或", "吗", "呢",
+    "什么", "怎么", "如何", "多少", "多大", "多长", "多高",
+    "请问", "一下", "这个", "那个", "哪些", "哪个", "是否",
+    "what", "how", "is", "are", "the", "a", "an", "of", "in",
+    "please", "tell", "me",
+}
+
+
+def query_variants(
+    # 用户问题原文
+    query: str,
+) -> list[str]:
+    """生成多路召回查询：原文加关键词改写。
+
+    入参：query 问题原文。返回值：去重后的查询列表，第一
+    条恒为原文。关键词路去掉通用疑问虚词、只留型号专名
+    与指标词（如「S7-1200 CPU 的工作存储器有多大」改写
+    为型号加工作存储器），向量与 BM25 各跑一路再融合，
+    避免疑问句式稀释专名权重、规格表行排不进候选。
+    改写只做通用语言处理，不含任何领域词表。
+    """
+    # 原文路恒保留，语义完整性靠它
+    variants = [query]
+    # 关键词路：分词去停用词与单字虚词，保序去重
+    keywords: list[str] = []
+    for token in tokenize(query):
+        if token in _QUERY_STOPWORDS or token in keywords:
+            continue
+        keywords.append(token)
+    # 关键词拼接与原文不同且非空才加一路，防无谓重复调用
+    keyword_query = " ".join(keywords)
+    if keyword_query and keyword_query.lower() != query.strip().lower():
+        variants.append(keyword_query)
+    return variants
+
+
+def cited_source_hits(
+    # 回答正文，含 [1] 形式引用编号
+    content: str,
+    # 本次进上下文的命中列表，编号从 1 起与正文对应
+    hits: list[dict],
+) -> list[dict]:
+    """出处只挂回答实际引用的片段。
+
+    入参：content 回答、hits 进上下文命中。返回值：被正文
+    [n] 引用到的命中，按首次引用顺序去重。无引用（包括
+    明示未找到依据的回答）返回空，出处不挂一堆未用片段
+    冒充依据；逐句挽救后只剩保留句的引用，口径自动一致。
+    """
+    # 按首次出现顺序收集有效引用编号
+    cited: list[dict] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"\[(\d+)\]", content or ""):
+        index = int(match.group(1)) - 1
+        if 0 <= index < len(hits):
+            element_id = str(hits[index].get("elementId") or index)
+            if element_id not in seen:
+                seen.add(element_id)
+                cited.append(hits[index])
+    return cited
+
+
+def ensure_answer_citations(
+    # 回答正文，可能漏标引用编号
+    content: str,
+    # 本次进上下文的命中列表，编号从 1 起
+    hits: list[dict],
+) -> str:
+    """强证据回答兜底补引用编号，保证出处可落库显示。
+
+    入参：content 回答、hits 进上下文命中。返回值：补齐
+    [n] 引用后的正文。提示词已要求逐句标注，但小模型常
+    漏标，漏标时 cited_source_hits 返回空、出处不显示，
+    用户无从核对。兜底按句/行与证据片段做词面匹配：
+    型号数字串精确命中权重最高，中文二元组重叠为辅，
+    把最匹配片段编号补到该句末尾；整答仍无引用时补
+    全文最匹配片段。只补编号不改结论，匹配不到任何
+    片段的句子不硬挂；无依据明示类回答不调用本函数。
+    """
+    # 无命中或空正文原样返回
+    if not hits or not (content or "").strip():
+        return content
+    # 证据片段文本：标题、章节与正文/摘要合并供匹配
+    hit_texts = [
+        ((hit.get("title") or "") + (hit.get("sectionPath") or "")
+         + (hit.get("content") or hit.get("summary") or "")).lower()
+        for hit in hits
+    ]
+
+    def _best_hit(
+        # 待匹配的句子或全文
+        text: str,
+    ) -> int:
+        """找与文本最匹配的证据下标，无匹配返回 -1。"""
+        # 型号数字串：字母数字连字符组合，精确命中强信号
+        tokens = re.findall(r"[a-z0-9][a-z0-9\-./]*", text.lower())
+        # 中文二元组：无分词依赖的粗粒度重叠信号
+        han = re.findall(r"[\u4e00-\u9fff]+", text)
+        bigrams = {
+            run[i:i + 2] for run in han for i in range(len(run) - 1)
+        }
+        # 逐片段计分：型号数字命中 3 分、二元组命中 1 分
+        best_index, best_score = -1, 0
+        for index, hit_text in enumerate(hit_texts):
+            score = sum(3 for token in tokens if token in hit_text)
+            score += sum(1 for gram in bigrams if gram in hit_text)
+            if score > best_score:
+                best_index, best_score = index, score
+        return best_index
+
+    # 逐行处理：已有引用的行、空行、省略披露行不补
+    lines = []
+    for line in content.split("\n"):
+        stripped = line.strip()
+        if (not stripped or re.search(r"\[\d+\]", line)
+                or "已省略" in line):
+            lines.append(line)
+            continue
+        # 该行最匹配片段编号补到行末（句号前不强求）
+        best = _best_hit(line)
+        lines.append(
+            line.rstrip() + f"[{best + 1}]" if best >= 0 else line
+        )
+    result = "\n".join(lines)
+    # 整答仍无引用：补全文最匹配片段，仍无匹配才原样
+    if not re.search(r"\[\d+\]", result):
+        best = _best_hit(result)
+        if best >= 0:
+            result = result.rstrip() + f"[{best + 1}]"
+    return result
+
+
+def element_index_text(
+    # 解析元素行
+    element: DocumentElement,
+) -> str:
+    """组装元素向量化与 BM25 共用索引文本。
+
+    入参：element 元素。返回值：章节路径加摘要、图注与
+    原文。表格/图片整表（整图 OCR）原文必须入索引并拆
+    子块：旧口径只索引摘要加图注，规格表数值行（如工作
+    存储器 50KB）不在摘要里就永远召不回，问答只能明示
+    无依据或串别家数字。摘要图注保留作语义路牌，原文
+    作数值与专名精确召回，两者互补。空文本返回空串，
+    调用方跳过不建索引。
+    """
+    # 章节路径前缀，脱离上下文也能判相关性
+    parts: list[str] = []
+    if element.section_path:
+        parts.append(element.section_path)
+    # 表格图片：摘要、图注与整表原文全入索引，超长由
+    # split_index_chunks 拆子块，不再截断丢数值行
+    if element.element_type in ("table", "image"):
+        if element.summary:
+            parts.append(element.summary)
+        if element.caption:
+            parts.append(element.caption)
+        if element.content:
+            parts.append(element.content)
+    else:
+        # 正文标题列表公式：原文
+        if element.content:
+            parts.append(element.content)
+        if element.caption:
+            parts.append(element.caption)
+    # 合并去空白
+    return "\n".join(part.strip() for part in parts if part and part.strip())
+
+
+def split_index_chunks(
+    # 索引文本
+    text: str,
+    # 单块最大字符数
+    max_chars: int = 800,
+    # 相邻块重叠字符数
+    overlap: int = 100,
+) -> list[str]:
+    """超长文本拆子块向量化，命中回查原元素。
+
+    入参：text 文本、max_chars 单块上限、overlap 重叠。
+    返回值：子块列表；短文本单块，长文本按字符窗口拆分
+    并保留重叠防语义切断。
+    """
+    # 短文本直接单块
+    if len(text) <= max_chars:
+        return [text] if text else []
+    # 子块列表与步长
+    chunks: list[str] = []
+    step = max(1, max_chars - overlap)
+    # 窗口滑动拆分
+    for start in range(0, len(text), step):
+        chunk = text[start:start + max_chars]
+        if chunk:
+            chunks.append(chunk)
+        if start + max_chars >= len(text):
+            break
+    return chunks
+
+
+def validate_citations(
+    # 模型回答正文，含 [1] 形式引用编号
+    content: str,
+    # 本次召回出处总数，编号从 1 起
+    source_count: int,
+) -> tuple[str, list[int]]:
+    """引用校验：编号必须对应真实召回元素。
+
+    入参：content 回答、source_count 出处数。
+    返回值：(清洗后正文, 无效编号列表)；越界编号移除并
+    记录，不原样输出指向不存在或无权资料的引用。
+    """
+    # 无效编号收集
+    invalid: list[int] = []
+
+    def _replace(
+        # 正则匹配对象
+        match: re.Match,
+    ) -> str:
+        """单个引用编号替换：有效保留、无效移除并记录。"""
+        # 编号整数
+        number = int(match.group(1))
+        if 1 <= number <= source_count:
+            return match.group(0)
+        invalid.append(number)
+        return ""
+
+    # 逐个校验 [数字] 引用
+    cleaned = re.sub(r"\[(\d+)\]", _replace, content)
+    return cleaned, invalid
+
+
+def _normalize_claim_number(
+    # 原始数字文本，可带千分位逗号与小数
+    raw: str,
+) -> str:
+    """归一化数字文本供证据比对。
+
+    入参：raw 原始数字。返回值：去千分位、去多余前导零与
+    小数尾零后的规范文本，如 4,096 与 4096.0 都归一为
+    4096，避免同一数值因写法不同被误拦。
+    """
+    # 去千分位逗号
+    text = raw.replace(",", "")
+    if "." in text:
+        # 小数去尾零，整数部分去前导零
+        integer, fraction = text.split(".", 1)
+        fraction = fraction.rstrip("0")
+        integer = integer.lstrip("0") or "0"
+        return integer + ("." + fraction if fraction else "")
+    # 整数去前导零
+    return text.lstrip("0") or "0"
+
+
+def _chinese_number_value(
+    # 中文数字文本，如六十四、四千零九十六
+    text: str,
+) -> int | None:
+    """把简单中文整数转成阿拉伯整数，无法解析返回 None。
+
+    入参：text 中文数字。返回值：整数或 None。只处理
+    零到亿的常规写法，供「六十四点」这类中文数字声明与
+    证据中的阿拉伯数字互相比对；解析不了不猜测。
+    """
+    # 中文数字字符映射
+    digits = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2,
+              "三": 3, "四": 4, "五": 5, "六": 6, "七": 7,
+              "八": 8, "九": 9}
+    # 小单位与大单位映射
+    small_units = {"十": 10, "百": 100, "千": 1000}
+    big_units = {"万": 10000, "亿": 100000000}
+    # 累计结果、当前节值与待乘数字
+    total = 0
+    section = 0
+    pending: int | None = None
+    for char in text:
+        if char in digits:
+            pending = digits[char]
+        elif char in small_units:
+            # 十位省略一时按一十处理，如十四
+            section += (pending if pending is not None else 1) * small_units[char]
+            pending = None
+        elif char in big_units:
+            section += pending or 0
+            total += (section or 1) * big_units[char]
+            section = 0
+            pending = None
+        else:
+            return None
+    return total + section + (pending or 0)
+
+
+# 通用单位等价表：别名 -> (量纲, 换算到基准单位的倍率,
+# 备选倍率或 None)。数字校验按「数值加单位」整体核对，
+# 不再只比裸数字：证据写 128KB、回答写 128M字节，裸数字
+# 都是 128 却差 1024 倍，必须拦下（2026-12-28 实测
+# S7-1200 工作存储器被答成 128M 字节）。等价只在同一
+# 量纲内成立，容量、长度、质量、时间、百分比互不冒充；
+# 容量保留 1024 与 1000 两种进制口径（50KB 既可写
+# 51200 字节也可写 0.05MB），其余量纲倍率唯一。单字母
+# 单位按大小写区分量纲：大写 K/M/G 为容量，小写 m 为
+# 米、g 为克，避免同一字母跨量纲误配。新领域资料出现
+# 新单位时只往本表加别名，不改校验逻辑。
+_UNIT_EQUIVALENTS: dict[str, tuple[str, float, float | None]] = {
+    # 容量，基准单位字节
+    "b": ("capacity", 1, None), "byte": ("capacity", 1, None),
+    "bytes": ("capacity", 1, None), "字节": ("capacity", 1, None),
+    "kb": ("capacity", 1024, 1000), "kib": ("capacity", 1024, None),
+    "kbyte": ("capacity", 1024, 1000), "kbytes": ("capacity", 1024, 1000),
+    "mbyte": ("capacity", 1024 ** 2, 1000 ** 2),
+    "mbytes": ("capacity", 1024 ** 2, 1000 ** 2),
+    "gbyte": ("capacity", 1024 ** 3, 1000 ** 3),
+    "gbytes": ("capacity", 1024 ** 3, 1000 ** 3),
+    "千字节": ("capacity", 1024, 1000),
+    "mb": ("capacity", 1024 ** 2, 1000 ** 2),
+    "mib": ("capacity", 1024 ** 2, None),
+    "兆字节": ("capacity", 1024 ** 2, 1000 ** 2),
+    "gb": ("capacity", 1024 ** 3, 1000 ** 3),
+    "gib": ("capacity", 1024 ** 3, None),
+    "吉字节": ("capacity", 1024 ** 3, 1000 ** 3),
+    "tb": ("capacity", 1024 ** 4, 1000 ** 4),
+    "tib": ("capacity", 1024 ** 4, None),
+    "太字节": ("capacity", 1024 ** 4, 1000 ** 4),
+    # 容量口语写法：128M字节、50K字节等同 MB、KB
+    "k字节": ("capacity", 1024, 1000),
+    "m字节": ("capacity", 1024 ** 2, 1000 ** 2),
+    "g字节": ("capacity", 1024 ** 3, 1000 ** 3),
+    # 容量单字母缩写，仅大写
+    "K": ("capacity", 1024, 1000),
+    "M": ("capacity", 1024 ** 2, 1000 ** 2),
+    "G": ("capacity", 1024 ** 3, 1000 ** 3),
+    # 长度，基准单位米
+    "mm": ("length", 0.001, None), "毫米": ("length", 0.001, None),
+    "cm": ("length", 0.01, None), "厘米": ("length", 0.01, None),
+    "m": ("length", 1, None), "米": ("length", 1, None),
+    "km": ("length", 1000, None), "千米": ("length", 1000, None),
+    "公里": ("length", 1000, None),
+    # 质量，基准单位克
+    "mg": ("mass", 0.001, None), "毫克": ("mass", 0.001, None),
+    "g": ("mass", 1, None), "克": ("mass", 1, None),
+    "kg": ("mass", 1000, None), "千克": ("mass", 1000, None),
+    "公斤": ("mass", 1000, None),
+    "t": ("mass", 1000000, None), "吨": ("mass", 1000000, None),
+    # 时间，基准单位秒
+    "ms": ("time", 0.001, None), "毫秒": ("time", 0.001, None),
+    "s": ("time", 1, None), "sec": ("time", 1, None),
+    "秒": ("time", 1, None),
+    "min": ("time", 60, None), "分钟": ("time", 60, None),
+    "h": ("time", 3600, None), "hr": ("time", 3600, None),
+    "小时": ("time", 3600, None),
+    # 百分比，基准为百分点本身
+    "%": ("percent", 1, None),
+}
+
+# 单位别名正则：长别名优先，防 MB 被 M 先截走；英文别名
+# 后不许再跟英文字母，防把普通英文词首字母当单位
+_UNIT_PATTERN = (
+    r"(?:千字节|兆字节|吉字节|太字节|K\s*字节|M\s*字节|G\s*字节|字节"
+    r"|毫米|厘米|千米|公里|毫克|千克|公斤|毫秒|分钟|小时"
+    r"|米|克|吨|秒|%"
+    r"|KiB|MiB|GiB|TiB|Kbytes|Kbyte|Mbytes|Mbyte|Gbytes|Gbyte|KB|MB|GB|TB|bytes|byte|mm|cm|km"
+    r"|mg|kg|ms|min|sec|hr|[KMG]|[Bbtshgm])(?![A-Za-z])"
+)
+
+
+def _extract_numeric_claims(
+    # 待抽取文本，型号串已由调用方移除或遮蔽
+    text: str,
+) -> list[dict]:
+    """抽取数值声明，保留数值、单位与量纲供整体核对。
+
+    入参：text 文本。返回值：声明字典列表，每项含 raw
+    原文、start 起始位置、number 数值、unit 单位别名
+    （无单位为 None）、dimension 量纲（无单位为 None）、
+    base_values 换算到基准单位的数值集合（容量含两种
+    进制口径）。阿拉伯数字与带量词或单位的中文数字都
+    抽；无单位数字是裸声明，带单位数字必须连单位一起
+    与证据核对，128M字节不得靠裸数字 128 命中 128KB。
+    """
+    # 全角数字与小数点、百分号转半角，统一抽取口径
+    normalized = text.translate(str.maketrans(
+        "０１２３４５６７８９．％", "0123456789.%"
+    ))
+    # 声明收集，按出现顺序
+    claims: list[dict] = []
+    # 阿拉伯数字加可选单位：千分位写法优先整体匹配
+    for match in re.finditer(
+        r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+        r"\s*(" + _UNIT_PATTERN + r")?",
+        normalized,
+    ):
+        claims.append(_make_numeric_claim(
+            match.group(), match.start(),
+            float(match.group(1).replace(",", "")),
+            match.group(2),
+        ))
+    # 中文数字加量词或单位：六十四点、一百二十八兆字节；
+    # 日常用语（一下、一般）无量词不抽，不误判声明
+    for match in re.finditer(
+        r"([零〇一二两三四五六七八九十百千万亿]+)"
+        r"\s*(" + _UNIT_PATTERN + r"|[点个台条项倍页年月日元])",
+        normalized,
+    ):
+        value = _chinese_number_value(match.group(1))
+        if value is None:
+            continue
+        # 量词不是量纲单位时按裸声明处理
+        unit = match.group(2)
+        claims.append(_make_numeric_claim(
+            match.group(), match.start(), float(value),
+            unit if _unit_entry(unit) else None,
+        ))
+    # 按位置排序，中文与阿拉伯声明混排时顺序一致
+    claims.sort(key=lambda item: item["start"])
+    return claims
+
+
+def _unit_entry(
+    # 单位别名原文，可为 None
+    unit: str | None,
+) -> tuple[str, float, float | None] | None:
+    """查单位等价表，返回 (量纲, 倍率, 备选倍率) 或 None。
+
+    入参：unit 单位别名。返回值：表项或 None。单字母
+    K/M/G 与 m/g 按大小写区分量纲，其余别名不分大小写。
+    """
+    if not unit:
+        return None
+    compact = unit.replace(" ", "")
+    if compact in _UNIT_EQUIVALENTS:
+        return _UNIT_EQUIVALENTS[compact]
+    return _UNIT_EQUIVALENTS.get(compact.lower())
+
+
+def _make_numeric_claim(
+    # 声明原文，如 128M字节
+    raw: str,
+    # 声明在文本中的起始位置
+    start: int,
+    # 声明数值部分
+    number: float,
+    # 单位别名原文，无单位为 None
+    unit: str | None,
+) -> dict:
+    """组装单条数值声明字典。
+
+    入参：raw 原文、start 位置、number 数值、unit 单位。
+    返回值：声明字典。带单位时 base_values 为换算到
+    基准单位的数值集合（容量两种进制各一份）；无单位
+    时量纲为空、base_values 只含数值本身。
+    """
+    entry = _unit_entry(unit)
+    if entry is None:
+        return {
+            "raw": raw, "start": start, "number": number,
+            "unit": None, "dimension": None,
+            "base_values": {number},
+        }
+    dimension, factor, alt_factor = entry
+    base_values = {number * factor}
+    if alt_factor is not None:
+        base_values.add(number * alt_factor)
+    return {
+        "raw": raw, "start": start, "number": number,
+        "unit": unit, "dimension": dimension,
+        "base_values": base_values,
+    }
+
+
+def _numeric_claim_grounded(
+    # 待核对的回答数值声明
+    claim: dict,
+    # 允许来源的数值声明列表（证据或问题）
+    allowed_claims: list[dict],
+) -> bool:
+    """判断一条数值声明是否在允许来源中有依据。
+
+    入参：claim 回答声明、allowed_claims 允许声明。
+    返回值：是否有据。带单位声明只认同量纲且换算到
+    基准单位后相等的允许声明（128MB 认 128M字节、
+    131072KB，不认 128KB），或数值恰等于其基准换算值
+    的裸声明（证据直接写字节数）；裸声明认同数值裸
+    声明，也认数值部分或基准换算值相等的带单位声明
+    （回答只写 51200、证据写 50KB 不误拦），但裸声明
+    的宽松不反向放行带单位声明的单位错误。
+    """
+    # 数值相等判定：相对容差吸收浮点换算误差
+    def _close(left: float, right: float) -> bool:
+        return abs(left - right) <= 1e-6 * max(1.0, abs(left), abs(right))
+
+    for allowed in allowed_claims:
+        if claim["unit"] is not None:
+            if allowed["unit"] is not None:
+                if allowed["dimension"] != claim["dimension"]:
+                    continue
+                if any(
+                    _close(mine, theirs)
+                    for mine in claim["base_values"]
+                    for theirs in allowed["base_values"]
+                ):
+                    return True
+            elif any(
+                _close(base, allowed["number"])
+                for base in claim["base_values"]
+            ):
+                return True
+        else:
+            if _close(claim["number"], allowed["number"]):
+                return True
+            if any(
+                _close(claim["number"], base)
+                for base in allowed["base_values"]
+            ):
+                return True
+    return False
+
+
+def _is_numeric_unit_token(
+    # 待判定词形，如 50KB、1211C
+    token: str,
+) -> bool:
+    """判断词形是否为数值加单位而非型号串。
+
+    入参：token 词形。返回值：50KB、128MB 这类数字加
+    单位返回 True，1211C、Q06HCPU 这类型号返回 False。
+    型号正则扩到数字开头后，数值加单位形似型号，须先
+    排除，否则 50KB 被当型号遮蔽、数值校验无从下手。
+    """
+    match = re.fullmatch(r"\d+(?:\.\d+)?(.+)", token)
+    return bool(match and _unit_entry(match.group(1)) is not None)
+
+
+def _mask_model_tokens(
+    # 待遮蔽文本
+    text: str,
+    # 型号串正则，与 validate_answer_claims 共用口径
+    model_pattern: str,
+    # 是否以等长空格遮蔽（同句配对需保持位置不变）
+    keep_length: bool = False,
+) -> str:
+    """遮蔽型号串但保留纯单位词，供数值声明抽取。
+
+    入参：text 文本、model_pattern 型号正则、keep_length
+    是否等长遮蔽。返回值：遮蔽后文本。KB、MB 这类纯
+    单位词形似型号串，若一并遮蔽，128MB 只剩裸数字
+    128，单位校验无从下手（2026-12-28 实测根因之一）；
+    故单位等价表中的纯字母别名原样保留，含数字的真
+    型号串才遮蔽，型号内数字不冒充数值依据。
+    """
+    def _replace(match: re.Match) -> str:
+        # 当前词形：纯单位词保留，其余遮蔽
+        token = match.group()
+        if not any(char.isdigit() for char in token) \
+                and _unit_entry(token) is not None:
+            return token
+        # 数值加单位（50KB）不是型号，不遮蔽
+        if _is_numeric_unit_token(token):
+            return token
+        return " " * len(token) if keep_length else " "
+
+    return re.sub(model_pattern, _replace, text)
+
+
+
+def _claim_context_keywords(
+    # 回答中含数值声明的句子原文
+    sentence: str,
+) -> set[str]:
+    """抽取数值声明所在句的上下文关键词，供窗口核对。
+
+    入参：sentence 回答句子。返回值：关键词集合，含英文词
+    （小写、至少两字母）与中文二元词组；虚词参与的二元
+    组剔除。只用于判断证据中与声明数值相邻的窗口是否在
+    谈同一件事，不做语义分类：同义词改写靠调用方「关键词
+    未在证据中出现则不核对」兜底，不硬编码领域同义词。
+    """
+    # 关键词集合，英文词与中文二元组统一小写存放
+    keywords: set[str] = set()
+    # 英文词：RAM、CPU 等缩写保留，单位词由数值抽取处理
+    for word in re.findall(r"[A-Za-z]{2,}", sentence):
+        if _unit_entry(word) is None:
+            keywords.add(word.lower())
+    # 中文二元组：工作存储器拆工作/作存/存储/储器，
+    # 任一命中证据窗口即算上下文相关
+    stop_chars = set("的是为有在和与及或了个之其该此")
+    for run in re.findall(r"[\u4e00-\u9fff]+", sentence):
+        for index in range(len(run) - 1):
+            pair = run[index:index + 2]
+            if not any(char in stop_chars for char in pair):
+                keywords.add(pair)
+    return keywords
+
+
+# 型号串正则：可字母开头（Q06HCPU）也可数字开头（1211C），
+# 数值加单位形似型号（50KB）由 _is_numeric_unit_token 排除。
+# 校验与型号限定后处理共用同一口径，换资料领域不改代码。
+_MODEL_TOKEN_PATTERN = (
+    r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+    r"|\d+[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)*"
+)
+
+
+def _compact_entity(
+    # 型号串原文
+    token: str,
+) -> str:
+    """型号串压紧形态：小写去空格连字符等分隔符。
+
+    入参：token 型号原文。返回值：压紧串，供写法差异
+    （S7-1200 与 S71200）下判同与判已出现。
+    """
+    return re.sub(r"[\s\-/_ ,，]", "", token.lower())
+
+
+def _specific_model_tokens(
+    # 待抽取文本
+    text: str,
+) -> list[tuple[int, int, str]]:
+    """抽取文本中的具体型号串位置表。
+
+    入参：text 文本。返回值：(起始, 结束, 型号原文) 列表，
+    只留含字母与数字、长度至少 3 且不是数值加单位词形
+    （50KB）的串；纯英文词、纯数字、年份都不是型号限定。
+    """
+    return [
+        (match.start(), match.end(), match.group())
+        for match in re.finditer(_MODEL_TOKEN_PATTERN, text)
+        if len(match.group()) >= 3
+        and any(char.isdigit() for char in match.group())
+        and any(char.isalpha() for char in match.group())
+        and not _is_numeric_unit_token(match.group())
+    ]
+
+
+def _table_models_for_claim(
+    # 证据片段原文，可能含 Markdown 或 HTML 表格
+    fragment: str,
+    # 数值声明在片段中的起始位置
+    claim_start: int,
+) -> tuple[list[str], str]:
+    """从表格结构找数值所属型号，只认同列/同行确证。
+
+    入参：fragment 证据片段、claim_start 数值位置。返回值：
+    (型号原文列表, 数值所在行与表头的上下文文本)。只认两种
+    确证表形：型号在表头同列、数值在该列数据行；型号在
+    数据行首列、数值在同行后列。Markdown 表必须有分隔行
+    且表头、分隔行、数据行列数一致；HTML 表（MinerU 常见
+    输出）表头行与数据行列数一致。表头格或首列格含多个
+    型号、表头与首列型号冲突、列数不一致、数值不在表格
+    数据行内，一律返回空表示不确定，调用方不补型号。
+    实测教训（2026-12-28）：摘要文本「1211C、1212C、
+    1214C 工作存储器分别为 25KB、25KB、50KB」曾被就近
+    型号簇把三个型号全补到 25KB 上，1214C 实际 50KB，
+    串错严重；故非表格文本一律不作型号归属依据。不含
+    任何领域词表，换资料领域不改代码。
+    """
+    # 型号格确证判定：格内恰好一个具体型号才算确证，
+    # 多个型号同格无法判定数值归谁，返回 None 表不确定
+    def _cell_model(
+        # 单元格原文
+        cell: str,
+    ) -> str | None:
+        """取单元格内唯一具体型号。
+
+        入参：cell 单元格文本。返回值：唯一型号原文；
+        无型号返回空串，多个型号返回 None 表不确定。
+        """
+        tokens = [
+            token for _s, _e, token in _specific_model_tokens(cell)
+        ]
+        if len(tokens) > 1:
+            return None
+        return tokens[0] if tokens else ""
+
+    # 表头同列与行首列两路合并：任一路不确定或两路冲突
+    # 都判不确定不补，宁可不补不可串错
+    def _merge_models(
+        # 表头同列格文本
+        header_cell: str,
+        # 数据行首列格文本，数值在首列时传空串
+        first_cell: str,
+    ) -> list[str]:
+        """合并表头同列与行首列的型号确证结果。
+
+        入参：header_cell 表头同列格、first_cell 行首列格。
+        返回值：确证型号列表，不确定或冲突返回空列表。
+        """
+        header_model = _cell_model(header_cell)
+        first_model = _cell_model(first_cell)
+        if header_model is None or first_model is None:
+            return []
+        models = [m for m in (header_model, first_model) if m]
+        if len(models) == 2 and _compact_entity(models[0]) \
+                != _compact_entity(models[1]):
+            return []
+        return models[:1]
+
+    # HTML 表格：MinerU 表格元素常以 <table> 输出，逐行
+    # 逐格定位数值所在格，表头取第一行
+    if "<tr" in fragment.lower():
+        # 全部行与其单元格（格内文本起止位置与原文）
+        html_rows: list[list[tuple[int, int, str]]] = []
+        for row_match in re.finditer(
+            r"<tr\b[^>]*>(.*?)</tr>", fragment, re.I | re.S
+        ):
+            cells = [
+                (
+                    row_match.start(1) + cell_match.start(1),
+                    row_match.start(1) + cell_match.end(1),
+                    re.sub(r"<[^>]+>", "", cell_match.group(1)),
+                )
+                for cell_match in re.finditer(
+                    r"<t[dh]\b[^>]*>(.*?)</t[dh]>",
+                    row_match.group(1), re.I | re.S,
+                )
+            ]
+            if cells:
+                html_rows.append(cells)
+        # 定位数值所在行列，数值不在任一格内即不确定
+        for row_index, cells in enumerate(html_rows):
+            for column, (cell_start, cell_end, _text) in \
+                    enumerate(cells):
+                if not cell_start <= claim_start < cell_end:
+                    continue
+                # 数值在表头行或列数不一致（疑似合并单元格）
+                # 都无法确证归属，不补
+                if row_index == 0 or len(cells) != len(html_rows[0]):
+                    return [], ""
+                header_cell = html_rows[0][column][2]
+                first_cell = cells[0][2] if column > 0 else ""
+                row_context = " ".join(
+                    text for index, (_s, _e, text) in enumerate(cells)
+                    if index != column
+                ) + " " + " ".join(
+                    # 表头数值列本身常是指标名（如工作存储器），
+                    # 一并作行上下文核对
+                    text for _s, _e, text in html_rows[0]
+                )
+                return _merge_models(header_cell, first_cell), \
+                    row_context
+        return [], ""
+
+    # Markdown 表格：逐行计算偏移，定位数值所在行
+    lines = fragment.splitlines(keepends=True)
+    offset = 0
+    row_index = -1
+    row_offset = 0
+    for index, line in enumerate(lines):
+        if offset <= claim_start < offset + len(line):
+            row_index, row_offset = index, offset
+            break
+        offset += len(line)
+    if row_index < 0 or "|" not in lines[row_index]:
+        return [], ""
+    # 表格块：数值行上下连续含竖线的行，块外文本不算表内
+    block_start = row_index
+    while block_start > 0 and "|" in lines[block_start - 1]:
+        block_start -= 1
+    block_end = row_index
+    while block_end + 1 < len(lines) \
+            and "|" in lines[block_end + 1]:
+        block_end += 1
+    # 分隔行取数值行上方最近一行，表头紧贴其上；多表
+    # 粘连时按最近分隔行分段，无分隔行结构不可信不补
+    def _is_separator(
+        # 待判行原文
+        line: str,
+    ) -> bool:
+        """判一行是否为 Markdown 表格分隔行。
+
+        入参：line 行原文。返回值：各格均为横线加可选
+        对齐冒号时 True。
+        """
+        cells = [cell.strip() for cell in line.strip().split("|")]
+        cells = [cell for cell in cells if cell]
+        return bool(cells) and all(
+            re.fullmatch(r":?-{1,}:?", cell) for cell in cells
+        )
+
+    separators = [
+        index for index in range(block_start, row_index)
+        if _is_separator(lines[index])
+    ]
+    if not separators:
+        return [], ""
+    separator_index = separators[-1]
+    # 表头须紧贴分隔行上方且本身不是分隔行
+    if separator_index - 1 < block_start \
+            or _is_separator(lines[separator_index - 1]):
+        return [], ""
+    header_cells = lines[separator_index - 1].split("|")
+    row_cells = lines[row_index].split("|")
+    separator_cells = lines[separator_index].split("|")
+    # 列数不一致说明表格结构已损坏或合并单元格，不补
+    if not len(header_cells) == len(row_cells) \
+            == len(separator_cells):
+        return [], ""
+    # 数值所在单元格序号：按竖线切分后逐格累加长度定位
+    column = -1
+    cursor = row_offset
+    for index, cell in enumerate(row_cells):
+        if cursor <= claim_start < cursor + len(cell) + 1:
+            column = index
+            break
+        cursor += len(cell) + 1
+    if column < 0:
+        return [], ""
+    # 首列序号：行首竖线切出的空串不算首列
+    first_column = 1 if row_cells and not row_cells[0].strip() else 0
+    header_cell = header_cells[column]
+    first_cell = row_cells[first_column] \
+        if column > first_column else ""
+    row_context = " ".join(
+        cell for index, cell in enumerate(row_cells)
+        if index != column
+    ) + " " + " ".join(
+        # 表头数值列本身常是指标名，一并作行上下文核对
+        cell for cell in header_cells
+    )
+    return _merge_models(header_cell, first_cell), row_context
+
+def qualify_numeric_claims(
+    # 模型回答正文，可能数值未写明对应型号
+    content: str,
+    # 本次证据原文列表，模型实际看到的出处文本
+    evidence_texts: list[str],
+    # 用户问题原文，用于实体作用域收窄
+    question_text: str = "",
+) -> str:
+    """给未写型号的数值声明确定性补型号限定。
+
+    入参：content 回答、evidence_texts 证据、question_text
+    问题。返回值：补限定后的正文。实测（2026-12-28）：
+    问 S7-1200 工作存储器，回答只写「25 KB」并带出处，
+    25KB 实际是表格中 CPU 1212C 一列的值，不写型号即
+    以偏概全。提示词已要求列全，但小模型仍漏写，故在
+    落库前做确定性后处理，不靠重答碰运气：数值句若已
+    含具体型号（问题点名的系列名不算，如 S7-1200）则
+    不动；否则只按证据表格同列/同行确证找所属型号，
+    补成「25 KB（1212C）」。同一数值在多个型号下都
+    成立时逐个列出（1211C、1212C）。非表格文本（摘要
+    「分别为」列举等）、结构不完整或归属不确定时原样
+    保留不补，宁可不补不可串错；候选过多（超过 6 个
+    疑似整表罗列）同样不补。型号从证据原文抽取、无领域词表，换医学、法律
+    等资料同法适用；补出的型号随后仍过数字型号校验，
+    串型号会被校验拦下走重答/挽救。
+    """
+    if not content or not evidence_texts:
+        return content
+    # 问题实体作用域与校验一致：问题点名型号时只认含该
+    # 型号的证据片段，防把别家文档的型号补进来
+    question_entities = {
+        _compact_entity(token)
+        for _s, _e, token in _specific_model_tokens(question_text)
+    }
+    if question_entities:
+        scoped_evidence = [
+            text for text in evidence_texts
+            if any(
+                entity in _compact_entity(text)
+                for entity in question_entities
+            )
+        ]
+    else:
+        scoped_evidence = list(evidence_texts)
+    if not scoped_evidence:
+        return content
+
+    def _candidates(
+        # 回答数值声明
+        claim: dict,
+        # 声明所在句可核对上下文关键词
+        checkable: set[str],
+        # 回答句中已出现的型号压紧形态集合
+        present: set[str],
+    ) -> list[str]:
+        """找证据表格中与数值声明同列/同行确证的型号候选。
+
+        入参：claim 数值声明、checkable 上下文关键词、
+        present 句中已有型号。返回值：型号原文列表，
+        按证据出现顺序去重，已在句中出现的型号不重复补。
+        """
+        found: dict[str, str] = {}
+        for fragment in scoped_evidence:
+            masked = _mask_model_tokens(
+                fragment, _MODEL_TOKEN_PATTERN, keep_length=True
+            )
+            for allowed in _extract_numeric_claims(masked):
+                if not _numeric_claim_grounded(claim, [allowed]):
+                    continue
+                # 上下文同窗与校验同口径：数值附近窗口须
+                # 谈同一件事，防同文档错行数值借型号
+                if checkable:
+                    window = fragment[
+                        max(0, allowed["start"] - 800):
+                        allowed["start"] + 800
+                    ].lower()
+                    hits = sum(
+                        1 for word in checkable if word in window
+                    )
+                    if hits < min(2, len(checkable)):
+                        continue
+                # 只认表格同列/同行确证：非表格文本的就近
+                # 共现不作归属依据（摘要「分别为」列举曾把
+                # 1214C 串到 25KB 上），不确定不补
+                models, row_context = _table_models_for_claim(
+                    fragment, allowed["start"]
+                )
+                if not models:
+                    continue
+                # 行上下文须与声明句谈同一指标：数值所在行
+                # 与表头（除数值格外）至少命中一个可核对词，
+                # 防同表错行数值借型号；对不上不补
+                # 指标词优先认中文词，cpu 这类拉丁泛词在表头
+                # 型号格里也会出现，不能算谈同一指标
+                indicator_words = [
+                    word for word in checkable
+                    if any("\u4e00" <= char <= "\u9fff"
+                           for char in word)
+                ] or list(checkable)
+                if indicator_words and not any(
+                    word in row_context.lower()
+                    for word in indicator_words
+                ):
+                    continue
+                for token in models:
+                    compact = _compact_entity(token)
+                    # 问题点名的系列名（如 S7-1200）不是具体
+                    # 型号限定，补了仍以偏概全，不作候选；
+                    # 句中已出现的型号不重复补
+                    if compact not in present \
+                            and compact not in question_entities:
+                        found.setdefault(compact, token)
+        return list(found.values())
+
+    # 逐句处理，保留句末标点与换行原样拼回
+    pieces: list[str] = []
+    for match in re.finditer(r"[^。；;\n]+[。；;]?|\n", content):
+        sentence = match.group()
+        if not sentence.strip():
+            pieces.append(sentence)
+            continue
+        # 句中已有具体型号（问题系列名除外）则整句不动：
+        # 已写型号的数值不再补，防重复与错配
+        present = {
+            _compact_entity(token)
+            for _s, _e, token in _specific_model_tokens(sentence)
+        }
+        specific_present = present - question_entities
+        if specific_present:
+            pieces.append(sentence)
+            continue
+        # 引用编号、页码定位、行首序号等长遮蔽，不算数值
+        masked_sentence = re.sub(
+            r"\[\d+\]|第\s*\d+\s*页",
+            lambda item: " " * len(item.group()),
+            sentence,
+        )
+        masked_sentence = re.sub(
+            r"^\s*\d+[.、)]\s*",
+            lambda item: " " * len(item.group()),
+            masked_sentence,
+        )
+        masked_sentence = _mask_model_tokens(
+            masked_sentence, _MODEL_TOKEN_PATTERN, keep_length=True
+        )
+        claims = [
+            claim
+            for claim in _extract_numeric_claims(masked_sentence)
+            # 裸年份不是规格数值，不补型号限定
+            if not (
+                claim["unit"] is None
+                and 1900 <= claim["number"] <= 2099
+                and claim["number"] == int(claim["number"])
+            )
+        ]
+        if not claims:
+            pieces.append(sentence)
+            continue
+        # 指标词不按证据过滤：证据里没有指标词说明该数值
+        # 行谈的不是同一指标，不能只剩 cpu 等泛词放行
+        checkable = _claim_context_keywords(sentence)
+        # 自后向前插入限定，前面的声明位置不受影响
+        qualified = sentence
+        for claim in reversed(claims):
+            candidates = _candidates(claim, checkable, present)
+            if not candidates or len(candidates) > 6:
+                continue
+            insert_at = claim["start"] + len(claim["raw"])
+            # 裸数值后跟量词（4096点）时限定补在量词之后，
+            # 不拆开数值与量词
+            if claim["unit"] is None and insert_at < len(qualified) \
+                    and qualified[insert_at] in "点个台条项倍页年月日元":
+                insert_at += 1
+            qualified = (
+                qualified[:insert_at]
+                + "（" + "、".join(candidates) + "）"
+                + qualified[insert_at:]
+            )
+            # 同句后续声明已补的型号记入 present 防重复
+            present.update(
+                _compact_entity(token) for token in candidates
+            )
+        pieces.append(qualified)
+    return "".join(pieces)
+
+
+def salvage_grounded_answer(
+    # 模型回答正文，校验未通过的原文
+    content: str,
+    # 本次证据原文列表
+    evidence_texts: list[str],
+    # 用户问题原文
+    question_text: str = "",
+) -> str:
+    """挽救回答中有依据的句子，整答不因一句无依据全弃。
+
+    入参：content 回答、evidence_texts 证据、question_text
+    问题。返回值：只保留逐句校验通过句子的文本，无可
+    保留句子返回空串。规格表式回答常一句合法一句越界，
+    全弃会把有资料的问题答成不知道；逐句挽救后由调用
+    方明示部分内容已省略，出处只挂保留部分。
+    """
+    # 按句末标点切分并保留标点，逐句校验
+    # 列表式回答常一行一条无句末标点，换行也切分挽救
+    parts = re.split(r"(?<=[。；;\n])", content)
+    # 保留句收集
+    kept = [
+        part.strip() for part in parts
+        if part.strip()
+        and not validate_answer_claims(
+            part, evidence_texts, question_text
+        )
+    ]
+    return "".join(kept)
+
+
+def validate_answer_claims(
+    # 模型回答正文
+    content: str,
+    # 本次证据原文列表，模型实际看到的出处文本
+    evidence_texts: list[str],
+    # 用户问题原文，问题里已给的数字型号允许复述
+    question_text: str = "",
+) -> list[str]:
+    """校验回答中的数字与型号是否在证据或问题中出现。
+
+    入参：content 回答、evidence_texts 证据原文列表、
+    question_text 用户问题。返回值：无依据声明列表，空表
+    示全部有据。规则：型号串（字母数字混合，如 Q06HCPU、
+    S7-1200）与数字（含中文数字加量词）逐个与证据加问题
+    比对；引用编号 [1] 与行首列表序号不算声明；型号比对
+    忽略大小写与连字符空格，数字连单位整体比对
+    （见 _UNIT_EQUIVALENTS 通用单位等价表），千分位
+    与尾零归一化，单位写错量级不放行。
+    这是防编造的确定性护栏：相关性分数只能保证召回沾边，
+    保证不了模型不把沾边片段里的数字安到别的型号上，
+    故回答落库前再逐个核对硬声明。
+    """
+    # 问题实体作用域：问题点名具体型号时，数值与型号
+    # 依据只认含该型号的证据片段（标题/章节/正文任一
+    # 处出现即可，证据文本已拼标题与章节）。实测教训
+    # （2026-12-28）：问 S7-1200 工作存储器，证据池混入
+    # 三菱 C 语言控制器手册，其中确有 128M 字节（其它
+    # 型号工作 RAM），旧校验把全部证据拼成一池核对，
+    # 空格写法 128M 字节本身抽取无误，却靠别家文档的
+    # 真数字放行。逐句挽救与重答共用本函数、同样带
+    # 问题原文，故三条路径一并受作用域约束，无旁路。
+    # 问题未点名型号时不收窄，仍用全部证据；点名但无
+    # 片段含该型号时依据只剩问题本身，数值声明判无
+    # 依据走明示不知道，不借其它文档数字凑答。跨文档
+    # 合法综合若数值片段未复述型号会被拦，防串答优先，
+    # 靠重答只答有依据部分与逐句挽救兜底。
+    # 型号可字母开头（Q06HCPU）也可数字开头（1211C），
+    # 后者旧正则抓不到，回答 1211C 被拆成裸数字 1211
+    # 误拦；数值加单位形似型号由 _is_numeric_unit_token
+    # 在各使用处排除
+    model_pattern = _MODEL_TOKEN_PATTERN
+    question_entities = {
+        re.sub(r"[\s\-/_ ,，]", "", token.lower())
+        for token in re.findall(model_pattern, question_text)
+        if any(char.isdigit() for char in token) and len(token) >= 3
+        and not _is_numeric_unit_token(token)
+    }
+    if question_entities:
+        scoped_evidence = [
+            text for text in evidence_texts
+            if any(
+                entity in re.sub(r"[\s\-/_ ,，]", "", text.lower())
+                for entity in question_entities
+            )
+        ]
+    else:
+        scoped_evidence = list(evidence_texts)
+    # 允许来源：问题加作用域内证据原文
+    allowed_text = question_text + "\n" + "\n".join(scoped_evidence)
+    # 回答先去掉引用编号与行首列表序号，不算数值声明；
+    # 「第N页」是出处定位不是资料数值声明，同样去掉，
+    # 否则模型标注页码会被误拦（2026-12-28 实测）
+    cleaned = re.sub(r"\[\d+\]", "", content)
+    cleaned = re.sub(r"第\s*\d+\s*页", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*\d+[.、)]\s*", "", cleaned)
+    # 型号串正则已在上方实体作用域处定义，共用口径
+    # 允许文本压紧形态：小写去空格连字符斜杠下划线逗号，
+    # 型号写法差异（Q06-CCPU-V 与 Q06CCPU-V）不误拦
+    allowed_compact = re.sub(
+        r"[\s\-/_ ,，]", "", allowed_text.lower()
+    )
+    # 无依据声明收集，保序去重
+    invalid: list[str] = []
+    for token in re.findall(model_pattern, cleaned):
+        # 只校验含数字的型号串，纯英文词不算硬声明
+        if not any(char.isdigit() for char in token):
+            continue
+        if len(token) < 3 or _is_numeric_unit_token(token):
+            continue
+        compact = re.sub(r"[\s\-/_ ,，]", "", token.lower())
+        # 型号带通用前缀或后缀写法不误拦：回答 CPU1211C、
+        # 证据只写 1211C（规格表表头常见），或反之。只认
+        # 证据中含数字的型号串与回答型号互为子串且较短者
+        # 至少 4 字符，防短串偶然包含放行编造型号
+        contained = compact in allowed_compact or any(
+            len(other) >= 4 and (other in compact or compact in other)
+            for other in {
+                re.sub(r"[\s\-/_ ,，]", "", item.lower())
+                # 证据型号可数字开头（1211C），字母开头
+                # 正则抓不到，须用数字字母混合口径抽取
+                for item in re.findall(
+                    r"[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)*",
+                    allowed_text,
+                )
+                if any(char.isdigit() for char in item)
+                and any(char.isalpha() for char in item)
+            }
+        )
+        if not contained and token not in invalid:
+            invalid.append(token)
+    # 数字校验前移除型号串，型号里的数字不单独算声明，
+    # 证据侧同样移除，防拿型号内数字冒充数值依据
+    # 等长遮蔽保持字符位置不变，声明位置可回溯到原句
+    answer_numeric = _mask_model_tokens(
+        cleaned, model_pattern, keep_length=True
+    )
+    # 允许数值声明逐片段抽取并保留所属片段原文：数值
+    # 连单位整体核对（50KB 与 51200 字节、0.05MB 等价，
+    # 128M字节不认 128KB），且须与声明上下文同窗出现，
+    # 防同文档里把存储卡容量安到工作存储器上。问题本
+    # 身作为一个片段，问题已给数字允许复述
+    allowed_entries: list[tuple[dict, str]] = []
+    for fragment in [question_text] + scoped_evidence:
+        masked_fragment = _mask_model_tokens(
+            fragment, model_pattern, keep_length=True
+        )
+        for allowed in _extract_numeric_claims(masked_fragment):
+            allowed_entries.append((allowed, fragment))
+    allowed_claims = [item[0] for item in allowed_entries]
+    # 回答句子区间表：(起始, 结束, 句子原文)，供声明
+    # 按位置找回上下文关键词
+    sentence_spans = [
+        (match.start(), match.end(), match.group())
+        for match in re.finditer(r"[^。；;\n]+", cleaned)
+    ]
+    # 作用域证据小写全文：判断上下文关键词是否在证据
+    # 中出现过，出现过才有资格做窗口核对；同义改写词
+    # 证据里根本没有，不拿它误拦合法回答
+    scoped_lower = allowed_text.lower()
+    for claim in _extract_numeric_claims(answer_numeric):
+        # 无依据声明带单位原文回报，如 128M字节，重答
+        # 提示能明确指出错在数值还是单位
+        label = claim["raw"].replace(" ", "")
+        # 声明所在句与可核对上下文关键词
+        sentence = next(
+            (text for start, end, text in sentence_spans
+             if start <= claim["start"] < end),
+            cleaned,
+        )
+        checkable = {
+            word for word in _claim_context_keywords(sentence)
+            if word in scoped_lower
+        }
+        # 有据须同时满足：数值连单位在某片段成立，且该
+        # 数值在片段中的相邻窗口（前后 800 字，容规格
+        # 表表头与行值距离）含至少一个可核对上下文词；
+        # 无可核对词时只看数值本身
+        grounded = False
+        for allowed, fragment in allowed_entries:
+            if not _numeric_claim_grounded(claim, [allowed]):
+                continue
+            if not checkable:
+                grounded = True
+                break
+            # 窗口 800 字：整表原文入证据后表头/行标签与
+            # 深处数值距离常超 400，窗口太小合法数值被拦
+            window = fragment[
+                max(0, allowed["start"] - 800):
+                allowed["start"] + 800
+            ].lower()
+            # 至少命中两个可核对词（只有一个时命中它）：
+            # 单个二元组太泛，存储卡含「存储」不等于在谈
+            # 工作存储器，防同文档错行数字借泛词过窗
+            hits = sum(1 for word in checkable if word in window)
+            if hits >= min(2, len(checkable)):
+                grounded = True
+                break
+        if not grounded and label not in invalid:
+            invalid.append(label)
+    # 同句共现校验：型号与数字各自在证据里出现还不够，
+    # 防把 I/O 模块的 64 点安到 CPU 型号上。配对按最近
+    # 型号原则：每个数字只与同句中离它最近的前置型号
+    # 配对（无前置型号时与最近的后置型号配对），不再把
+    # 一句里多个型号与多个数字交叉配对——规格表式回答
+    # 「1211C 为 50KB，1214C 为 100KB」交叉配对会把
+    # 1211C+100、1214C+50 误判无依据（2026-12-28 实测
+    # S7-1200 工作存储器有资料却被整答拦截）
+    for sentence in re.split(r"[。；;\n]", cleaned):
+        # 本句型号串位置表：(起始位置, 型号原文)
+        model_spans = [
+            (match.start(), match.group())
+            for match in re.finditer(model_pattern, sentence)
+            if any(char.isdigit() for char in match.group())
+            and len(match.group()) >= 3
+            and not _is_numeric_unit_token(match.group())
+        ]
+        if not model_spans:
+            continue
+        # 数字位置表：型号串先以等长空格遮蔽再抽数字，
+        # 型号内数字不单独成声明，位置保持不变
+        masked = _mask_model_tokens(
+            sentence, model_pattern, keep_length=True
+        )
+        for claim in _extract_numeric_claims(masked):
+            # 当前声明原文（数值加单位）与位置
+            number = claim["raw"].replace(" ", "")
+            # 最近前置型号优先，无前置取最近后置型号
+            preceding = [
+                item for item in model_spans if item[0] < claim["start"]
+            ]
+            token = (
+                preceding[-1][1] if preceding else model_spans[0][1]
+            )
+            compact = re.sub(r"[\s\-/_ ,，]", "", token.lower())
+            # 任一证据片段同时含该型号与该数值声明（连
+            # 单位整体核对，128M字节不认同片段的 128KB）
+            # 才放行；型号与数字分属不同片段的合法跨片段
+            # 综合靠上方最近配对加下方整答挽救兜底，不在
+            # 此放宽到同文档共现，防沾边数字安到别型号上
+            # 共现作用域：同一资料的相邻片段合并核对。规格
+            # 表表头型号与数值行常被解析拆成不同元素、邻居
+            # 扩展后分属不同证据片段，逐片段共现会把合法
+            # 规格表回答整答拦下（2026-12-28 实测精排
+            # strong 仍明示无依据）。证据文本以资料标题加
+            # 页码开头，按标题分组即同资料；跨资料仍不合并，
+            # 防别家文档数字串答。数值本身另有上下文同窗
+            # 校验兜底，同资料错行数字仍会被拦
+            def _doc_key(text: str) -> str:
+                # 标题为页码标记前部分，无标记时整段为一组
+                return re.split(r"第[^页]{0,6}页", text, maxsplit=1)[0]
+
+            groups: dict[str, list[str]] = {}
+            for text in scoped_evidence:
+                groups.setdefault(_doc_key(text), []).append(text)
+            grounded = any(
+                any(
+                    compact in re.sub(
+                        r"[\s\-/_ ,，]", "", text.lower()
+                    )
+                    or any(
+                        len(other) >= 4 and other in compact
+                        for other in {
+                            re.sub(
+                                r"[\s\-/_ ,，]", "", item.lower()
+                            )
+                            for item in re.findall(
+                                r"[A-Za-z0-9]+"
+                                r"(?:[-/][A-Za-z0-9]+)*",
+                                text,
+                            )
+                            if any(
+                                char.isdigit() for char in item
+                            )
+                            and any(
+                                char.isalpha() for char in item
+                            )
+                        }
+                    )
+                    for text in group
+                )
+                and _numeric_claim_grounded(
+                    claim,
+                    [
+                        item
+                        for text in group
+                        for item in _extract_numeric_claims(
+                            _mask_model_tokens(text, model_pattern)
+                        )
+                    ],
+                )
+                for group in groups.values()
+            )
+            claim = token + "+" + number
+            if not grounded and claim not in invalid:
+                invalid.append(claim)
+    return invalid
+
+
+def fuse_rankings(
+    # 各路召回元素标识有序列表（向量/BM25 × 查询改写多路）
+    *rankings: list[str],
+) -> list[tuple[str, float]]:
+    """多路召回 RRF 融合排序，重排序降级时也用此序。
+
+    入参：任意多路有序标识。返回值：(标识, 融合分) 按分
+    降序；RRF 只看名次不看原始分数量纲，多路都命中自然
+    靠前，单路靠前（如关键词路命中规格表行）也能进候选。
+    """
+    # 融合分累加表
+    scores: dict[str, float] = {}
+    return fuse_weighted_rankings([(ranking, 1.0) for ranking in rankings])
+
+
+def fuse_weighted_rankings(
+    # 各路召回及权重：向量/BM25 为 1.0，图路初值 0.8
+    weighted_rankings: list[tuple[list[str], float]],
+) -> list[tuple[str, float]]:
+    """加权 RRF 融合，图路权重略低防噪声压过原文路。
+
+    入参：(有序标识列表, 权重) 列表。返回值：(标识, 融合分)
+    降序。权重可配置，测评集校准。
+    """
+    # 融合分累加表
+    scores: dict[str, float] = {}
+    # 各路按权重乘名次分计分，常数 60 为 RRF 平滑值
+    for ranking, weight in weighted_rankings:
+        for index, element_id in enumerate(ranking):
+            scores[element_id] = scores.get(element_id, 0.0) + weight / (
+                60 + index + 1
+            )
+    return sorted(scores.items(), key=lambda item: item[1], reverse=True)
+
+
+def milvus_search_ef(
+    # Milvus 本次搜索返回条数上限，即 HNSW 的 k
+    limit: int,
+) -> int:
+    """计算 Milvus HNSW 搜索参数 ef，随返回条数自适应。
+
+    入参：limit 本次搜索 limit，也就是 Milvus 报错口径中的
+    k。返回值：ef 整数。Milvus 要求 ef 必须大于 k；向量
+    召回为子块去重会请求 top_k*2 条，若 ef 固定 64，k=80
+    时直接报 ef should be larger than k 并使整路召回失败。
+    因此 ef 取至少 128 与 limit*2 的较大值，召回规模调整
+    时自动跟随，不再依赖人工同步改常量。
+    """
+    # 128 保证当前及较小召回有足够候选宽度，limit*2 保证
+    # 大召回时 ef 始终严格大于 k
+    return max(128, limit * 2)
+
+
+def prefilter_candidates(
+    # 候选命中字典列表，含 vectorScore 与 bm25Norm
+    candidates: list[dict],
+    # 向量余弦预过滤下限
+    vector_min_score: float,
+) -> list[dict]:
+    """精排前预过滤：无关候选不送重排序模型。
+
+    入参：candidates 候选、vector_min_score 向量下限。
+    返回值：保留候选。规则：向量余弦达到下限保留；向量略
+    低但 BM25 强命中（归一化不低于 0.5 且向量不低于 0.35）
+    也保留，照顾型号、条款号等字面精确查询；BM25 原始分
+    极强（专名加指标词精确命中）即使未进向量召回也保留
+    送精排裁决，防规格表行被预过滤挡在门外。默认检索
+    探测下普通问题大多在此被滤掉，不产生精排调用成本。
+    """
+    # 逐条按向量与 BM25 强度保留
+    return [
+        item for item in candidates
+        if float(item.get("vectorScore") or 0.0) >= vector_min_score
+        or (
+            float(item.get("bm25Norm") or 0.0) >= 0.5
+            and float(item.get("vectorScore") or 0.0) >= 0.35
+        )
+        or (
+            float(item.get("bm25Norm") or 0.0) >= 0.9
+            and float(item.get("bm25Score") or 0.0) >= 12.0
+        )
+        # 图路命中：实体链接加可见边遍历确证，送精排裁决
+        or float(item.get("graphScore") or 0.0) > 0.0
+    ]
+
+
+def evidence_gate(
+    # 候选命中字典列表，精排后 score 为相关性分
+    candidates: list[dict],
+    # 精排是否生效
+    reranked: bool,
+    # 精排使用阈值
+    relevance_threshold: float,
+    # 弱证据阈值
+    weak_threshold: float,
+    # 精排降级时向量余弦使用下限
+    degraded_vector_min_score: float,
+    # 进上下文条数上限
+    final_top_k: int,
+) -> tuple[str, list[dict], str, float]:
+    """证据门槛裁决：相关性分数决定用不用企业资料。
+
+    入参：candidates 候选、reranked 精排是否生效、三档阈
+    值、final_top_k 条数上限。返回值：(status, hits,
+    evidence_level, top_score)，status 为 ok/no_evidence，
+    evidence_level 为 strong/weak/none。规则：精排生效时逐
+    条过滤，达到使用阈值才进上下文；最高分只到弱阈值判
+    weak；精排降级时改用更高的向量余弦下限逐条过滤，达
+    不到不拿融合序冒充相关性。
+    """
+    # 无候选直接无证据
+    if not candidates:
+        return "no_evidence", [], "none", 0.0
+    if reranked:
+        # 精排最高分与逐条过滤后的强证据
+        top_score = max(float(item.get("score") or 0.0) for item in candidates)
+        strong = [
+            item for item in candidates
+            if float(item.get("score") or 0.0) >= relevance_threshold
+        ]
+        if strong:
+            # 已有强证据时纳入略低于使用阈值的支持片段
+            # （下限为使用阈值减 0.15 且不低于弱阈值）：
+            # 规格表常拆成多个元素，关键行精排分可能只
+            # 到 0.2，只取强片段会缺数值行、模型答完又被
+            # 数字校验整答拦截。弱证据单独出现仍不用，
+            # 门槛裁决不变，数字型号校验继续兜底防编造
+            support_floor = max(
+                weak_threshold, relevance_threshold - 0.15
+            )
+            hits = [
+                item for item in candidates
+                if float(item.get("score") or 0.0) >= support_floor
+            ][:final_top_k]
+            return "ok", hits, "strong", top_score
+        # 弱相关：有点关系但不足以作答依据，明示不用
+        if top_score >= weak_threshold:
+            return "no_evidence", [], "weak", top_score
+        return "no_evidence", [], "none", top_score
+    # 精排降级：向量余弦逐条过滤，门槛高于预过滤下限
+    top_score = max(
+        float(item.get("vectorScore") or 0.0) for item in candidates
+    )
+    strong = [
+        item for item in candidates
+        if float(item.get("vectorScore") or 0.0)
+        >= degraded_vector_min_score
+        or float(item.get("graphScore") or 0.0) >= 0.5
+    ]
+    if strong:
+        # 降级同理：已有强片段时纳入下限减 0.10 的支持
+        # 片段补齐规格表行，单独弱片段仍判无足够依据
+        hits = [
+            item for item in candidates
+            if float(item.get("vectorScore") or 0.0)
+            >= degraded_vector_min_score - 0.10
+            or float(item.get("graphScore") or 0.0) >= 0.4
+        ][:final_top_k]
+        return "ok", hits, "strong", top_score
+    if top_score >= degraded_vector_min_score - 0.15:
+        return "no_evidence", [], "weak", top_score
+    return "no_evidence", [], "none", top_score
+
+
+async def pick_company_model(
+    # 数据库会话
+    session: AsyncSession,
+    # 目标类型 embedding/reranker/chat
+    target_type: str,
+) -> ModelConfig | None:
+    """取公司指定模型，按类型隔离防选错。
+
+    入参：session 会话、target_type 类型。
+    返回值：启用企业模型中标记公司指定的同类型一个，
+    默认优先；无则 None，调用方明示不冒充。
+    """
+    # 查启用公司指定企业模型，类型在 params 过滤
+    result = await session.execute(
+        select(ModelConfig)
+        .where(
+            ModelConfig.scope == "company",
+            ModelConfig.company_designated == 1,
+            ModelConfig.enabled == 1,
+            ModelConfig.deleted_at.is_(None),
+        )
+        .order_by(ModelConfig.is_default.desc(), ModelConfig.created_at.asc())
+    )
+    # 只留同类型
+    for candidate in result.scalars().all():
+        if model_type_from_params(candidate.params) == target_type:
+            return candidate
+    return None
+
+
+async def visible_document_ids(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+) -> list[str]:
+    """算当前用户可见且已入库资料集合，权限前置过滤用。
+
+    入参：session 会话、user 用户。返回值：资料标识列表。
+    口径与知识库判权一致：管理员全可见；个人授权叠加含
+    admin_only；company 全体；roles 角色交集；users 本人
+    名单。只含 ready 且未删除资料，隔离资料无元素不入选。
+    """
+    # 查全部 ready 未删除资料的标识与可见范围
+    result = await session.execute(
+        select(Document.id, Document.visibility).where(
+            Document.status == "ready",
+            Document.deleted_at.is_(None),
+        )
+    )
+    # 资料范围列表
+    documents = result.all()
+    # 管理员全可见
+    if user.role == "admin":
+        return [item[0] for item in documents]
+    # 可见集合先收全公司档
+    visible = {
+        item[0] for item in documents if item[1] == "company"
+    }
+    # 全部资料标识，名单批量查询用
+    all_ids = [item[0] for item in documents]
+    if not all_ids:
+        return []
+    # 员工所属角色
+    my_role_ids = await permissions_service.user_role_ids(session, user.id)
+    # 可见角色名单批量查
+    role_result = await session.execute(
+        select(DocumentVisibilityRole.document_id, DocumentVisibilityRole.role_id)
+        .where(
+            DocumentVisibilityRole.document_id.in_(all_ids),
+            DocumentVisibilityRole.deleted_at.is_(None),
+        )
+    )
+    # 角色命中放行
+    for document_id, role_id in role_result.all():
+        if role_id in my_role_ids:
+            visible.add(document_id)
+    # 可见人员名单批量查，本人命中放行
+    user_result = await session.execute(
+        select(DocumentVisibilityUser.document_id).where(
+            DocumentVisibilityUser.document_id.in_(all_ids),
+            DocumentVisibilityUser.user_id == user.id,
+            DocumentVisibilityUser.deleted_at.is_(None),
+        )
+    )
+    visible.update(item[0] for item in user_result.all())
+    # 个人授权叠加：未放行资料逐个查有效授权
+    for document_id, _visibility in documents:
+        if document_id not in visible and await (
+            permissions_service.has_active_document_grant(
+                session, user.id, document_id
+            )
+        ):
+            visible.add(document_id)
+    return sorted(visible)
+
+
+def _milvus_client():
+    """建 Milvus 客户端，同步 SDK 只在线程池里调用。
+
+    返回值：MilvusClient；地址端口走配置，只绑内网。
+    """
+    # 延迟导入，Milvus 未启用时不拖累主服务启动
+    from pymilvus import MilvusClient
+
+    # 连接串拼装，鉴权账号密码配置了才带
+    uri = f"http://{settings.milvus_host}:{settings.milvus_port}"
+    if settings.milvus_user:
+        return MilvusClient(
+            uri=uri,
+            user=settings.milvus_user,
+            password=settings.milvus_password,
+            timeout=settings.retrieval_milvus_timeout_seconds,
+        )
+    return MilvusClient(
+        uri=uri, timeout=settings.retrieval_milvus_timeout_seconds
+    )
+
+
+def _collection_name(
+    # 向量维度
+    dimensions: int,
+) -> str:
+    """集合名带维度，换模型换维度走新集合重建。
+
+    入参：dimensions 维度。返回值：集合名。
+    """
+    # 配置前缀加维度后缀
+    return f"{settings.retrieval_collection_prefix}_{dimensions}"
+
+
+def _ensure_collection_sync(
+    # 向量维度
+    dimensions: int,
+) -> str:
+    """确保 Milvus 集合与 HNSW 索引存在，同步执行。
+
+    入参：dimensions 维度。返回值：集合名。字段含元素、
+    资料、版本标识与向量，权限过滤按资料标识表达式前置。
+    """
+    # 客户端与集合名
+    client = _milvus_client()
+    name = _collection_name(dimensions)
+    # 已存在直接用
+    if client.has_collection(name):
+        return name
+    # 建集合：主键子块标识、元素资料版本元数据、向量
+    from pymilvus import DataType
+
+    schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
+    schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=100)
+    schema.add_field("element_id", DataType.VARCHAR, max_length=36)
+    schema.add_field("document_id", DataType.VARCHAR, max_length=36)
+    schema.add_field("version_id", DataType.VARCHAR, max_length=36)
+    schema.add_field("vector", DataType.FLOAT_VECTOR, dim=dimensions)
+    # HNSW 索引，余弦度量
+    index_params = client.prepare_index_params()
+    index_params.add_index(
+        field_name="vector",
+        index_type="HNSW",
+        metric_type="COSINE",
+        params={"M": 16, "efConstruction": 200},
+    )
+    client.create_collection(
+        collection_name=name, schema=schema, index_params=index_params
+    )
+    return name
+
+
+async def milvus_health() -> bool:
+    """Milvus 健康检查，健康接口与问答前置用。返回值：可达 True。"""
+    # 未启用直接不可达口径
+    if not settings.retrieval_enabled:
+        return False
+    try:
+        # 线程池里列集合探活
+        await asyncio.to_thread(
+            lambda: _milvus_client().list_collections()
+        )
+        return True
+    except Exception:
+        # 不可达记日志不抛错
+        logger.warning("Milvus 健康检查失败")
+        return False
+
+
+async def embed_texts(
+    # 公司指定向量模型行
+    model: ModelConfig,
+    # 待向量化文本列表
+    texts: list[str],
+) -> list[list[float]]:
+    """批量调用向量模型，不传 dimensions 本地校验维度。
+
+    入参：model 模型行、texts 文本。返回值：向量列表与
+    输入同序。异常：服务不可达或形态不对抛 RuntimeError。
+    """
+    # 地址复检与 Key 解密：复检函数入参为模型行，内部按 scope 分口径
+    base_url = await validate_saved_model_base_url(model)
+    api_key = decrypt_model_key(model)
+    # 请求头，有 Key 才带鉴权
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    # 发请求，维度绝不传供应商
+    async with httpx.AsyncClient(
+        timeout=settings.retrieval_model_timeout_seconds
+    ) as client:
+        response = await client.post(
+            embeddings_url(base_url),
+            json={"model": model.model_name, "input": texts},
+            headers=headers,
+        )
+        response.raise_for_status()
+        data = response.json()
+    # 按 index 排序取向量
+    items = sorted(data.get("data") or [], key=lambda item: item.get("index", 0))
+    vectors = [item.get("embedding") for item in items]
+    # 形态与维度本地校验
+    expected = embedding_dimensions_from_params(model.params)
+    if len(vectors) != len(texts) or any(
+        not isinstance(vector, list) or not vector for vector in vectors
+    ):
+        raise RuntimeError("向量模型返回形态不正确")
+    if expected is not None and any(len(vector) != expected for vector in vectors):
+        raise RuntimeError("向量维度与配置不一致")
+    return vectors
+
+
+async def _refresh_index_counts(
+    # 数据库会话
+    session: AsyncSession,
+    # 资料标识
+    document_id: str,
+) -> None:
+    """刷新资料索引计数与徽标状态。
+
+    入参：session 会话、document_id 资料。返回值：无。
+    当前版本元素全 done 为 done，有 failed 为 failed，
+    其余 pending/generating 口径与摘要徽标一致。
+    """
+    # 查资料行
+    document = await session.get(Document, document_id)
+    if document is None or not document.current_version_id:
+        return
+    # 当前版本元素索引状态分组计数
+    result = await session.execute(
+        select(DocumentElement.index_status, func.count())
+        .where(
+            DocumentElement.document_id == document_id,
+            DocumentElement.document_version_id == document.current_version_id,
+            DocumentElement.deleted_at.is_(None),
+        )
+        .group_by(DocumentElement.index_status)
+    )
+    # 状态计数表
+    counts = {row[0]: row[1] for row in result.all()}
+    total = sum(counts.values())
+    done = counts.get("done", 0)
+    # 写回资料索引字段
+    document.index_total_count = total
+    document.index_done_count = done
+    if total and done == total:
+        document.index_status = "done"
+    elif counts.get("failed"):
+        document.index_status = "failed"
+    elif counts.get("indexing"):
+        document.index_status = "indexing"
+    else:
+        document.index_status = "pending"
+    document.updated_at = _now()
+
+
+async def process_index_batch(
+    # 数据库会话
+    session: AsyncSession,
+) -> dict:
+    """处理一批待向量化元素，索引 worker 每轮调用。
+
+    入参：session 会话。返回值：统计字典。存量 ready 资料
+    元素 index_status 默认 pending 自动补齐；批次内逐元素
+    复查资料删除状态，已删跳过不烧算力；无公司指定向量
+    模型或 Milvus 不可达保持 pending 明示不冒充。
+    """
+    # 未启用检索不处理
+    if not settings.retrieval_enabled:
+        return {"done": 0, "failed": 0, "skipped": 0}
+    # 取公司指定向量模型
+    model = await pick_company_model(session, "embedding")
+    if model is None:
+        return {"done": 0, "failed": 0, "skipped": 1}
+    # 本轮待索引元素：当前版本、资料 ready 未删除；含
+    # 索引文本版本过期（index_model 后缀非当前版）的存量
+    # 表格/图片元素，整表原文入索引后自动重向量化，
+    # 正文元素组装口径未变不全库重跑
+    result = await session.execute(
+        select(DocumentElement)
+        .join(Document, Document.id == DocumentElement.document_id)
+        .where(
+            or_(
+                DocumentElement.index_status.in_(
+                    ("pending", "failed")
+                ),
+                (
+                    DocumentElement.element_type.in_(
+                        ("table", "image")
+                    )
+                    & (
+                        DocumentElement.index_model.is_(None)
+                        | ~DocumentElement.index_model.endswith(
+                            ":" + INDEX_TEXT_VERSION
+                        )
+                    )
+                ),
+            ),
+            DocumentElement.deleted_at.is_(None),
+            Document.current_version_id == DocumentElement.document_version_id,
+            Document.status == "ready",
+            Document.deleted_at.is_(None),
+        )
+        .order_by(DocumentElement.document_id, DocumentElement.sort_order)
+        .limit(max(1, settings.retrieval_index_batch_size))
+    )
+    elements = list(result.scalars().all())
+    if not elements:
+        return {"done": 0, "failed": 0, "skipped": 0}
+    # 组装子块：元素标识到子块文本列表
+    chunk_rows: list[tuple[DocumentElement, int, str]] = []
+    for element in elements:
+        text = element_index_text(element)
+        if not text:
+            # 空文本直接 done 并记索引版本，不建向量也不
+            # 被版本过期条件反复捞起重跑
+            element.index_status = "done"
+            element.index_model = (
+                f"{model.id}:{model.model_name}"
+                f":{INDEX_TEXT_VERSION}"
+            )[:200]
+            element.indexed_at = _now()
+            continue
+        for chunk_index, chunk in enumerate(split_index_chunks(
+            text,
+            settings.retrieval_chunk_max_chars,
+            settings.retrieval_chunk_overlap_chars,
+        )):
+            chunk_rows.append((element, chunk_index, chunk))
+    # 统计
+    done_count = 0
+    failed_count = 0
+    try:
+        # 批量向量化子块
+        vectors = await embed_texts(
+            model, [row[2] for row in chunk_rows]
+        ) if chunk_rows else []
+        # 写 Milvus 子块记录，主键元素加子块序号幂等覆盖
+        if chunk_rows:
+            dimensions = len(vectors[0])
+
+            def _upsert_sync() -> None:
+                """同步写 Milvus，线程池执行。"""
+                name = _ensure_collection_sync(dimensions)
+                records = [
+                    {
+                        "id": f"{element.id}:{chunk_index}",
+                        "element_id": element.id,
+                        "document_id": element.document_id,
+                        "version_id": element.document_version_id,
+                        "vector": vector,
+                    }
+                    for (element, chunk_index, _text), vector in zip(
+                        chunk_rows, vectors
+                    )
+                ]
+                _milvus_client().upsert(collection_name=name, data=records)
+
+            await asyncio.to_thread(_upsert_sync)
+        # 逐元素复查删除后回写状态
+        indexed_ids = {row[0].id for row in chunk_rows}
+        for element in elements:
+            if element.id not in indexed_ids and element.index_status == "done":
+                continue
+            document = await session.get(Document, element.document_id)
+            # 批次内删除复查：已删资料迟到结果丢弃
+            if document is None or document.deleted_at is not None:
+                continue
+            element.index_status = "done"
+            element.index_model = (
+                f"{model.id}:{model.model_name}"
+                f":{INDEX_TEXT_VERSION}"
+            )[:200]
+            element.index_error = None
+            element.indexed_at = _now()
+            element.updated_at = _now()
+            done_count += 1
+    except Exception as exc:  # noqa: BLE001 单批失败不拖垮 worker
+        # 失败标记待重试，原因不存供应商原始响应
+        logger.warning("向量化批次失败：%s", exc)
+        for element in elements:
+            if element.index_status != "done":
+                element.index_status = "failed"
+                element.index_error = str(exc)[:500]
+                failed_count += 1
+    # 刷新涉及资料计数后提交
+    for document_id in {element.document_id for element in elements}:
+        await _refresh_index_counts(session, document_id)
+    await session.commit()
+    # BM25 缓存失效，下次查询重建
+    _bm25_cache.clear()
+    return {"done": done_count, "failed": failed_count, "skipped": 0}
+
+
+async def run_index_loop() -> None:
+    """向量化 worker 循环，启动先补存量再按间隔轮询。"""
+    while True:
+        try:
+            # 独立短事务处理一批
+            async with async_session_factory() as session:
+                await process_index_batch(session)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("向量化 worker 本轮失败")
+        # 轮询间隔可配置
+        await asyncio.sleep(max(1, settings.retrieval_index_interval_seconds))
+
+
+async def delete_document_index(
+    # 资料标识
+    document_id: str,
+) -> bool:
+    """删除资料全部向量，删除进回收站与物理删共用。
+
+    入参：document_id 资料。返回值：成功或未启用 True，
+    Milvus 不可达 False，调用方记日志靠权限复核兜底，
+    恢复或重建时重新向量化。
+    """
+    # 图谱同步删该资料节点边，失败靠权限过滤兜底
+    await delete_document_graph(document_id)
+    if not settings.retrieval_enabled:
+        return True
+    try:
+        def _delete_sync() -> None:
+            """同步按资料标识删全部集合向量。"""
+            client = _milvus_client()
+            for name in client.list_collections():
+                if name.startswith(settings.retrieval_collection_prefix):
+                    client.delete(
+                        collection_name=name,
+                        filter=f'document_id == "{document_id}"',
+                    )
+
+        await asyncio.to_thread(_delete_sync)
+        _bm25_cache.clear()
+        return True
+    except Exception:
+        logger.warning("删除资料向量失败 documentId=%s", document_id)
+        return False
+
+
+async def _bm25_search(
+    # 数据库会话
+    session: AsyncSession,
+    # 可见资料标识集合
+    visible_ids: list[str],
+    # 查询文本
+    query: str,
+    # 召回条数
+    top_k: int,
+) -> list[tuple[str, float]]:
+    """BM25 关键词召回，只在可见集合内检索。
+
+    入参：session、visible_ids、query、top_k。
+    返回值：(元素标识, BM25 原始分) 有序列表，只含分数大
+    于 0 的命中。内存索引按可见集合缓存，索引变更时清缓
+    存重建。原始分量纲随语料变化，只作预过滤强度参考，
+    不直接作证据门槛。
+    """
+    if not visible_ids:
+        return []
+    # 缓存键：可见集合指纹
+    # 缓存键含索引文本版本，组装口径升级后旧缓存自动失效
+    cache_key = hash((INDEX_TEXT_VERSION, tuple(visible_ids)))
+    cached = _bm25_cache.get(cache_key)
+    if cached is None:
+        # 查可见资料当前版本全部元素
+        result = await session.execute(
+            select(DocumentElement)
+            .join(Document, Document.id == DocumentElement.document_id)
+            .where(
+                DocumentElement.document_id.in_(visible_ids),
+                DocumentElement.deleted_at.is_(None),
+                Document.current_version_id
+                == DocumentElement.document_version_id,
+                Document.deleted_at.is_(None),
+            )
+            .order_by(DocumentElement.document_id, DocumentElement.sort_order)
+        )
+        elements = list(result.scalars().all())
+        # 元素标识与分词文本
+        element_ids = [item.id for item in elements]
+        corpus = [tokenize(element_index_text(item)) for item in elements]
+        # 建 BM25 索引，空语料不建
+        bm25 = None
+        if corpus and any(corpus):
+            from rank_bm25 import BM25Okapi
+
+            bm25 = BM25Okapi(corpus)
+        cached = (element_ids, bm25)
+        _bm25_cache.clear()
+        _bm25_cache[cache_key] = cached
+    element_ids, bm25 = cached
+    if bm25 is None:
+        return []
+    # 查询分词打分取前 top_k 且分数大于 0
+    scores = bm25.get_scores(tokenize(query))
+    ranked = sorted(
+        zip(element_ids, scores), key=lambda item: item[1], reverse=True
+    )
+    return [
+        (item[0], float(item[1]))
+        for item in ranked[:top_k] if item[1] > 0
+    ]
+
+
+async def _vector_search(
+    # 公司指定向量模型
+    model: ModelConfig,
+    # 可见资料标识集合
+    visible_ids: list[str],
+    # 查询文本
+    query: str,
+    # 召回条数
+    top_k: int,
+) -> list[tuple[str, float]]:
+    """Milvus 向量召回，权限过滤表达式前置。
+
+    入参：model、visible_ids、query、top_k。
+    返回值：(元素标识, 余弦相似度) 有序列表，子块命中回
+    查原元素去重并保留该元素最高子块分。余弦分供预过滤
+    与精排降级门槛使用，不在此处截断。
+    """
+    if not visible_ids:
+        return []
+    # 问题向量化
+    vectors = await embed_texts(model, [query])
+    vector = vectors[0]
+    dimensions = len(vector)
+    # 权限过滤表达式：只召回可见资料
+    quoted = ", ".join(f'"{item}"' for item in visible_ids)
+    filter_expr = f"document_id in [{quoted}]"
+
+    def _search_sync() -> list[tuple[str, float]]:
+        """同步 Milvus 检索，线程池执行。"""
+        name = _ensure_collection_sync(dimensions)
+        # 子块命中回原元素去重，搜索条数取目标元素数两倍；
+        # 该值同时是 Milvus HNSW 的 k，ef 必须随它自适应
+        search_limit = top_k * 2
+        # ef 至少 128 且为 k 的两倍，避免 ef<=k 时 Milvus
+        # 直接拒绝搜索、知识库整路召回失败
+        search_ef = milvus_search_ef(search_limit)
+        results = _milvus_client().search(
+            collection_name=name,
+            data=[vector],
+            filter=filter_expr,
+            limit=search_limit,
+            output_fields=["element_id"],
+            search_params={
+                "metric_type": "COSINE",
+                "params": {"ef": search_ef},
+            },
+        )
+        # 子块命中去重回原元素，保留最高余弦分；COSINE 度量
+        # 下 Milvus distance 即余弦相似度，越大越相关
+        best: dict[str, float] = {}
+        order: list[str] = []
+        for hit in results[0] if results else []:
+            element_id = hit.get("entity", {}).get("element_id")
+            if not element_id:
+                continue
+            score = float(hit.get("distance") or 0.0)
+            if element_id not in best:
+                order.append(element_id)
+                best[element_id] = score
+            elif score > best[element_id]:
+                best[element_id] = score
+            if len(order) >= top_k and element_id in order[:top_k]:
+                # 已凑够元素数，后续子块只可能更新已有元素分数
+                continue
+        return [(item, best[item]) for item in order[:top_k]]
+
+    return await asyncio.to_thread(_search_sync)
+
+
+# 重排序单条候选送模型的最大字符数：候选原文供引用不截断，
+# 送精排只取前段判相关性，避免单条超模型上下文导致整批 400
+RERANK_DOCUMENT_MAX_CHARS = 1200
+# 重排序单批候选数：40 条整批一请求时任一条超长或整批超时
+# 会全批降级，分小批并行后单批失败不拖垮其余批次
+RERANK_BATCH_SIZE = 8
+
+
+def rerank_document_text(
+    # 候选索引文本，可能很长
+    text: str,
+    # 送重排序模型的最大字符数
+    max_chars: int = RERANK_DOCUMENT_MAX_CHARS,
+    # 查询文本，超长时按关键词命中窗口摘录
+    query: str = "",
+) -> str:
+    """截断送重排序模型的候选文本，原文引用不受影响。
+
+    入参：text 候选索引文本、max_chars 上限、query 查询。
+    返回值：不超过上限的文本。超长整表只取前段会把深处
+    数值行截掉、精排判不相关；改为前段（章节与表头）
+    加关键词命中窗口摘录，让精排看得到问题所问那一行。
+    无关键词命中时退回取前段，防超模型上下文整批被拒。
+    """
+    # 空文本原样返回，调用方候选本就有文本
+    if not text or len(text) <= max_chars:
+        return text[:max_chars] if text else ""
+    # 查询关键词（去停用词、长度至少 2），小写匹配
+    keywords = [
+        token for token in tokenize(query)
+        if token not in _QUERY_STOPWORDS and len(token) >= 2
+    ]
+    lowered = text.lower()
+    # 收集关键词命中窗口：命中点前后各 200 字
+    windows: list[str] = []
+    seen_starts: set[int] = set()
+    for keyword in keywords:
+        start = lowered.find(keyword)
+        while start >= 0 and len(windows) < 4:
+            window_start = max(0, start - 200)
+            if window_start not in seen_starts:
+                seen_starts.add(window_start)
+                windows.append(text[window_start:start + 200])
+            start = lowered.find(keyword, start + len(keyword))
+    if not windows:
+        # 无命中窗口退回前段，章节路径在前部保主题信息
+        return text[:max_chars]
+    # 前段保章节表头，其余预算给命中窗口，省略号分隔
+    head = text[:300]
+    excerpt = head + " … " + " … ".join(windows)
+    return excerpt[:max_chars]
+
+
+def rerank_batches(
+    # 候选命中字典列表
+    candidates: list[dict],
+    # 单批候选数
+    batch_size: int = RERANK_BATCH_SIZE,
+) -> list[list[dict]]:
+    """把重排序候选切小批，单批失败不拖垮整批精排。
+
+    入参：candidates 候选、batch_size 单批条数。
+    返回值：候选子列表的列表，保持原融合序切分。
+    """
+    # 批大小至少 1，防配置误传 0 死循环
+    size = max(1, batch_size)
+    # 按原序切分，批内 index 回填时以批为单位对齐
+    return [
+        candidates[start:start + size]
+        for start in range(0, len(candidates), size)
+    ]
+
+
+async def _rerank(
+    # 数据库会话
+    session: AsyncSession,
+    # 查询文本
+    query: str,
+    # 候选命中字典列表，含 text
+    candidates: list[dict],
+) -> tuple[list[dict], bool]:
+    """重排序精排，失败透明降级回融合序。
+
+    入参：session、query、candidates。
+    返回值：(排序后候选, 是否精排生效)；无公司指定重
+    排序模型或全部批次失败返回原序与 False，界面明示。
+    候选分小批并行、单条文本截断后送模型，单批失败只
+    丢该批并记日志原因，其余批次分数照常精排，避免
+    一条超长候选或整批超时导致全部降级答非所问。
+    """
+    model = await pick_company_model(session, "reranker")
+    if model is None:
+        # 登记缺失与服务故障分开记日志，排查先看模型登记
+        logger.warning(
+            "重排序未生效：未找到公司指定重排序模型，"
+            "请核对企业模型登记类型与公司指定标记"
+        )
+        return candidates, False
+    if not candidates:
+        return candidates, False
+    try:
+        # 地址复检入参为模型行，内部按 scope 分口径
+        base_url = await validate_saved_model_base_url(model)
+        api_key = decrypt_model_key(model)
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+    except Exception as exc:
+        # 地址或 Key 配置问题同样透明降级，日志记类型不记密钥
+        logger.warning(
+            "重排序配置不可用，透明降级融合序：%s",
+            type(exc).__name__,
+        )
+        return candidates, False
+
+    async def _rerank_batch(
+        # 本批候选子列表
+        batch: list[dict],
+    ) -> list[dict]:
+        """单批重排序打分，失败抛异常由调用方记日志。
+
+        入参：batch 本批候选。返回值：带相关性分的候选
+        列表；HTTP 错误、超时与空结果都抛异常，不静默。
+        """
+        async with httpx.AsyncClient(
+            timeout=settings.retrieval_model_timeout_seconds
+        ) as client:
+            response = await client.post(
+                rerank_url(base_url),
+                json={
+                    "model": model.model_name,
+                    "query": query,
+                    # 单条截断防超上下文整批被拒，原文不改
+                    "documents": [
+                        rerank_document_text(item["text"], query=query)
+                        for item in batch
+                    ],
+                },
+                headers=headers,
+            )
+            response.raise_for_status()
+            data = response.json()
+        # 按批内 index 回填相关性分数
+        scored: list[dict] = []
+        for item in data.get("results") or []:
+            index = item.get("index")
+            if isinstance(index, int) and 0 <= index < len(batch):
+                candidate = dict(batch[index])
+                candidate["score"] = float(
+                    item.get("relevance_score") or 0
+                )
+                scored.append(candidate)
+        if not scored:
+            # 空结果按失败处理，日志能区分接口形态异常
+            raise ValueError("rerank results empty")
+        return scored
+
+    # 小批并行送模型，return_exceptions 让单批失败不取消其余批
+    batches = rerank_batches(candidates)
+    results = await asyncio.gather(
+        *(_rerank_batch(batch) for batch in batches),
+        return_exceptions=True,
+    )
+    # 汇总成功批次，失败批次记原因：状态码或异常类型与规模，
+    # 只记计数不记问题与资料正文
+    ranked: list[dict] = []
+    for batch, result in zip(batches, results):
+        if isinstance(result, Exception):
+            # HTTP 错误记状态码，超时与连接错误记异常类型
+            status = getattr(
+                getattr(result, "response", None), "status_code", None
+            )
+            logger.warning(
+                "重排序单批失败：type=%s status=%s batch=%s "
+                "maxChars=%s，其余批次继续精排",
+                type(result).__name__, status, len(batch),
+                max((len(item["text"]) for item in batch), default=0),
+            )
+            continue
+        ranked.extend(result)
+    if not ranked:
+        # 全部批次失败才整路降级，调用方明示精排未生效
+        logger.warning(
+            "重排序全部批次失败，透明降级融合序：candidates=%s",
+            len(candidates),
+        )
+        return candidates, False
+    # 跨批相关性分同口径，合并后统一降序
+    ranked.sort(key=lambda item: item["score"], reverse=True)
+    return ranked, True
+
+async def _expand_neighbor_hits(
+    # 数据库会话
+    session: AsyncSession,
+    # 可见资料标识集合，邻居同样权限前置
+    visible_ids: list[str],
+    # 证据门槛通过的命中列表
+    hits: list[dict],
+) -> list[dict]:
+    """命中片段邻居扩展：补同资料相邻元素。
+
+    入参：session、visible_ids、hits。返回值：原命中加
+    相邻元素（sort_order 前后各一）后的列表，总数不超
+    final_top_k 加 4。规格表表头、型号行、数值行常被
+    解析拆成相邻元素，只取命中单个元素会缺行缺列；
+    邻居带 neighbor 标记与原命中同口径组装，引用编号
+    按扩展后顺序，模型实际看到什么出处就挂什么。
+    """
+    if not hits:
+        return hits
+    # 已有元素集合与邻居坐标（资料标识加顺序号）
+    known = {hit["elementId"] for hit in hits}
+    coords = {
+        (hit["documentId"], (hit.get("sortOrder") or 0) + delta)
+        for hit in hits for delta in (-1, 1)
+    }
+    if not coords:
+        return hits
+    # 查邻居元素，权限与当前版本复核与召回同口径
+    result = await session.execute(
+        select(DocumentElement, Document)
+        .join(Document, Document.id == DocumentElement.document_id)
+        .where(
+            # 只查命中资料内邻居顺序号，不全表扫描可见元素
+            DocumentElement.document_id.in_(
+                [hit["documentId"] for hit in hits]
+            ),
+            DocumentElement.sort_order.in_(
+                [order for _doc, order in coords]
+            ),
+            DocumentElement.deleted_at.is_(None),
+            Document.current_version_id
+            == DocumentElement.document_version_id,
+            Document.deleted_at.is_(None),
+        )
+    )
+    # 坐标精确匹配后组装，防同顺序号串到别家资料
+    expanded = list(hits)
+    cap = settings.retrieval_final_top_k + 4
+    for element, document in result.all():
+        if len(expanded) >= cap:
+            break
+        if element.id in known:
+            continue
+        if (element.document_id, element.sort_order) not in coords:
+            continue
+        known.add(element.id)
+        expanded.append({
+            "elementId": element.id,
+            "documentId": document.id,
+            "title": document.title,
+            "page": element.page_no or None,
+            "sectionPath": element.section_path,
+            "elementType": element.element_type,
+            "sortOrder": element.sort_order,
+            "content": element.content or element.summary or "",
+            "summary": element.summary,
+            "text": element_index_text(element),
+            # 邻居无独立相关性分，记 0 只作上下文补齐
+            "score": 0.0,
+            "vectorScore": 0.0,
+            "bm25Norm": 0.0,
+            "bm25Score": 0.0,
+            "summaryComplete": document.summary_status == "done",
+            "neighbor": True,
+        })
+    return expanded
+
+
+async def search_knowledge(
+    # 数据库会话
+    session: AsyncSession,
+    # 当前用户
+    user: User,
+    # 查询文本
+    query: str,
+) -> dict:
+    """企业知识库双路召回加精排，聊天问答入口。
+
+    入参：session、user、query。
+    返回值：字典含 status（ok/no_evidence/unavailable）、
+    hits 命中列表（资料名页码章节原文分数）、reranked 是
+    否精排、evidenceLevel 证据等级 strong/weak/none、
+    topScore 最高相关性分、notice 明示文案。默认检索探测
+    下由证据等级裁决用不用资料：strong 带引用回答，weak
+    明示未找到足够相关依据，none 按通用知识回答不冒充。
+    权限前置加召回后复核，无权内容不进上下文；服务不可
+    达明确 unavailable，不降级为无依据回答。
+    """
+    # 未启用或无向量模型明确不可用
+    if not settings.retrieval_enabled:
+        return {"status": "unavailable", "hits": [], "reranked": False,
+                "evidenceLevel": "none", "topScore": 0.0,
+                "notice": "企业知识库检索尚未启用。"}
+    model = await pick_company_model(session, "embedding")
+    if model is None:
+        return {"status": "unavailable", "hits": [], "reranked": False,
+                "evidenceLevel": "none", "topScore": 0.0,
+                "notice": "未配置公司指定向量模型，知识库检索暂不可用。"}
+    # 权限前置：可见资料集合
+    visible_ids = await visible_document_ids(session, user)
+    if not visible_ids:
+        return {"status": "no_evidence", "hits": [], "reranked": False,
+                "evidenceLevel": "none", "topScore": 0.0,
+                "notice": "当前账号没有可检索的企业资料。"}
+    try:
+        # 查询改写多路：原文加关键词路，每路向量与 BM25
+        # 各召回 top_k，带原始分数供预过滤与门槛裁决；
+        # 关键词路照顾型号加指标词的规格表行精确命中
+        rankings: list[list[str]] = []
+        vector_scores: dict[str, float] = {}
+        bm25_scores: dict[str, float] = {}
+        graph_scores: dict[str, float] = {}
+        graph_degraded = False
+        for variant in query_variants(query):
+            vector_hits = await _vector_search(
+                model, visible_ids, variant,
+                settings.retrieval_recall_top_k,
+            )
+            bm25_hits = await _bm25_search(
+                session, visible_ids, variant,
+                settings.retrieval_recall_top_k,
+            )
+            rankings.append([item[0] for item in vector_hits])
+            rankings.append([item[0] for item in bm25_hits])
+            # 同一元素多路命中保留最高原始分
+            for element_id, score in vector_hits:
+                vector_scores[element_id] = max(
+                    score, vector_scores.get(element_id, 0.0)
+                )
+            for element_id, score in bm25_hits:
+                bm25_scores[element_id] = max(
+                    score, bm25_scores.get(element_id, 0.0)
+                )
+    except Exception:
+        logger.exception("知识库召回失败")
+        return {"status": "unavailable", "hits": [], "reranked": False,
+                "evidenceLevel": "none", "topScore": 0.0,
+                "notice": "知识库检索暂不可用，请稍后重试。"}
+    # 图路召回：权限前置遍历，失败透明降级双路并明示
+    graph_hits, graph_degraded = await _graph_search(visible_ids, query)
+    for element_id, score in graph_hits:
+        graph_scores[element_id] = max(score, graph_scores.get(element_id, 0.0))
+    # BM25 归一化（除以全部路最高分）
+    bm25_max = max(bm25_scores.values(), default=0.0)
+    # 三路加权融合：向量/BM25 权重 1.0，图路 0.8
+    fused = fuse_weighted_rankings(
+        [(ranking, 1.0) for ranking in rankings]
+        + [([item[0] for item in graph_hits], settings.graph_rrf_weight)]
+    )
+    candidate_ids = [
+        item[0] for item in fused[:settings.retrieval_candidate_top_k]
+    ]
+    if not candidate_ids:
+        return {"status": "no_evidence", "hits": [], "reranked": False,
+                "evidenceLevel": "none", "topScore": 0.0,
+                "notice": "企业资料中未找到相关依据。"}
+    # 回查元素与资料，召回后复核可见与当前版本
+    result = await session.execute(
+        select(DocumentElement, Document)
+        .join(Document, Document.id == DocumentElement.document_id)
+        .where(
+            DocumentElement.id.in_(candidate_ids),
+            DocumentElement.document_id.in_(visible_ids),
+            DocumentElement.deleted_at.is_(None),
+            Document.current_version_id == DocumentElement.document_version_id,
+            Document.deleted_at.is_(None),
+        )
+    )
+    # 按融合序组装候选，带两路原始分
+    rows = {element.id: (element, document) for element, document in result.all()}
+    candidates: list[dict] = []
+    for element_id, score in fused:
+        if element_id not in rows:
+            continue
+        element, document = rows[element_id]
+        candidates.append({
+            "elementId": element.id,
+            "documentId": document.id,
+            "title": document.title,
+            "page": element.page_no or None,
+            "sectionPath": element.section_path,
+            "elementType": element.element_type,
+            # 元素在资料内顺序，邻居扩展补规格表相邻行用
+            "sortOrder": element.sort_order,
+            # 原件供引用：表格整表、图片摘要加图注、正文原文
+            "content": element.content or element.summary or "",
+            "summary": element.summary,
+            "text": element_index_text(element),
+            "score": score,
+            # 向量余弦分与 BM25 归一化分，预过滤与降级门槛用
+            "vectorScore": vector_scores.get(element_id, 0.0),
+            "bm25Norm": (
+                bm25_scores.get(element_id, 0.0) / bm25_max
+                if bm25_max > 0 else 0.0
+            ),
+            # BM25 原始分，预过滤极强精确命中例外用
+            "bm25Score": bm25_scores.get(element_id, 0.0),
+            # 图路分数，预过滤与降级门槛用
+            "graphScore": graph_scores.get(element_id, 0.0),
+            "summaryComplete": document.summary_status == "done",
+        })
+    # 预过滤：无关候选不送精排，普通问题在此判无证据
+    filtered = prefilter_candidates(
+        candidates, settings.retrieval_vector_min_score
+    )
+    if not filtered:
+        # 分数日志供阈值校准：只记分数不记资料正文
+        logger.info(
+            "knowledge probe prefiltered topVector=%.3f "
+            "topBm25Norm=%.3f candidates=%s",
+            max((item["vectorScore"] for item in candidates),
+                default=0.0),
+            max((item["bm25Norm"] for item in candidates),
+                default=0.0),
+            len(candidates),
+        )
+        # 最高向量分接近下限判弱相关，其余判无相关
+        top_vector = max(
+            (item["vectorScore"] for item in candidates), default=0.0
+        )
+        level = (
+            "weak"
+            if top_vector >= settings.retrieval_vector_min_score - 0.10
+            else "none"
+        )
+        return {"status": "no_evidence", "hits": [], "reranked": False,
+                "evidenceLevel": level, "topScore": top_vector,
+                "notice": "企业资料中未找到足够相关的依据。"}
+    # 重排序精排，失败透明降级回融合序
+    ranked, reranked = await _rerank(session, query, filtered)
+    # 证据门槛逐条过滤：分数决定用不用资料，不看问题主题
+    status, hits, level, top_score = evidence_gate(
+        ranked, reranked,
+        settings.retrieval_relevance_threshold,
+        settings.retrieval_weak_threshold,
+        settings.retrieval_degraded_vector_min_score,
+        settings.retrieval_final_top_k,
+    )
+    # 分数日志供阈值校准：等级、最高分与命中分数，
+    # 只记分数不记问题与资料正文
+    logger.info(
+        "knowledge probe level=%s reranked=%s topScore=%.3f "
+        "hitScores=%s hitVectorScores=%s",
+        level, reranked, top_score,
+        [round(float(hit.get("score") or 0.0), 3) for hit in hits],
+        [round(float(hit.get("vectorScore") or 0.0), 3)
+         for hit in hits],
+    )
+    if status != "ok":
+        return {"status": "no_evidence", "hits": [], "reranked": reranked,
+                "evidenceLevel": level, "topScore": top_score,
+                "notice": "企业资料中未找到足够相关的依据。"}
+    # 邻居扩展：规格表常拆成表头与数值行等相邻元素，
+    # 命中片段的同资料前后相邻元素一并进上下文（上限
+    # final_top_k 加 4），防数值行与表头分家答不出；
+    # 邻居仍过权限与当前版本复核，数字校验继续兜底，
+    # 出处只挂回答实际引用到的片段
+    hits = await _expand_neighbor_hits(session, visible_ids, hits)
+    # 明示文案：精排降级与摘要未完整分别披露
+    notices: list[str] = []
+    if not reranked:
+        notices.append("重排序未生效，本次按召回融合排序。")
+    if graph_degraded:
+        notices.append("图关系召回未生效，本次按向量与关键词双路召回。")
+    if any(not hit["summaryComplete"] for hit in hits):
+        notices.append("部分资料摘要未完整，回答可能不完整。")
+    return {
+        "status": "ok",
+        "hits": hits,
+        "reranked": reranked,
+        "evidenceLevel": level,
+        "topScore": top_score,
+        "notice": " ".join(notices),
+        "graphDegraded": graph_degraded,
+    }
+
+
+# =====================================================================
+# 图谱第三路（graph-plan 八项拍板全 A）
+# =====================================================================
+# 实体通用七类，换领域不改代码
+GRAPH_ENTITY_TYPES = {
+    "Person", "Organization", "Product", "Concept",
+    "Process", "Location", "Event",
+}
+# 关系受控词表，自由短语存 relText
+GRAPH_RELATION_TYPES = {
+    "属于", "支持", "适用于", "位于", "负责", "依赖",
+    "替代", "包含", "关联", "前置", "导致", "使用",
+}
+# 抽取 Schema 版本，升级按版本重抽
+GRAPH_SCHEMA_VERSION = "v1"
+
+
+def normalize_entity_name(
+    # 实体原始名称
+    name: str,
+) -> str:
+    """实体名称归一：全半角、大小写、空白连字符统一。
+
+    入参：name 原始名。返回值：归一键，同名同类型合并用。
+    """
+    # NFKC 全半角归一后小写去空白与连字符
+    text = unicodedata.normalize("NFKC", name or "").lower()
+    return re.sub(r"[\s\-_·]+", "", text).strip()
+
+
+def validate_graph_extraction(
+    # 模型结构化输出字典
+    payload: dict,
+    # 元素原文，证据子串核对用
+    source_text: str,
+    # 置信度下限
+    confidence_threshold: float = 0.6,
+) -> tuple[list[dict], list[dict]]:
+    """校验抽取结果：类型白名单、证据子串、置信度过滤。
+
+    入参：payload 模型 JSON、source_text 原文、阈值。
+    返回值：(实体列表, 关系列表)，不合格条目丢弃不整批失败。
+    关系主体客体必须是已校验实体，证据必须逐字出自原文。
+    """
+    # 实体校验与归一键集合
+    entities: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in payload.get("entities") or []:
+        if not isinstance(item, dict):
+            continue
+        # 名称与类型
+        name = str(item.get("name") or "").strip()
+        entity_type = str(item.get("type") or "").strip()
+        if not name or entity_type not in GRAPH_ENTITY_TYPES:
+            continue
+        if name not in source_text:
+            continue
+        key = (normalize_entity_name(name), entity_type)
+        if key in seen:
+            continue
+        seen.add(key)
+        # 别名只留原文出现过的
+        aliases = [
+            str(alias).strip()
+            for alias in (item.get("aliases") or [])
+            if str(alias).strip() and str(alias).strip() in source_text
+        ]
+        entities.append({
+            "name": name, "type": entity_type,
+            "key": key[0], "aliases": aliases,
+        })
+    # 实体名集合，关系端点校验用
+    names = {item["name"] for item in entities}
+    relations: list[dict] = []
+    for item in payload.get("relations") or []:
+        if not isinstance(item, dict):
+            continue
+        # 主体、客体、关系短语、证据、置信度
+        subject = str(item.get("subject") or "").strip()
+        obj = str(item.get("object") or "").strip()
+        rel_text = str(item.get("relText") or item.get("relation") or "").strip()
+        evidence = str(item.get("evidence") or "").strip()
+        try:
+            confidence = float(item.get("confidence") or 0)
+        except (TypeError, ValueError):
+            continue
+        if subject not in names or obj not in names or subject == obj:
+            continue
+        if not evidence or evidence not in source_text:
+            continue
+        if confidence < confidence_threshold:
+            continue
+        # 受控类型：词表内用原值，否则归关联、短语保留
+        rel_type = rel_text if rel_text in GRAPH_RELATION_TYPES else "关联"
+        relations.append({
+            "subject": subject, "object": obj,
+            "relType": rel_type, "relText": rel_text or rel_type,
+            "evidence": evidence, "confidence": confidence,
+        })
+    return entities, relations
+
+
+# 型号类词形：字母与数字混排（如 1212C、S7-1200、Q06HCPU），
+# 短元素含此类词形可能是实体，不按短文本跳过
+_GRAPH_MODEL_TOKEN_RE = re.compile(
+    r"(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9][A-Za-z0-9\-/]{2,}"
+)
+# 全大写缩略词（如 PROFINET、CC-Link 中的大写段），短元素实体信号
+_GRAPH_ACRONYM_RE = re.compile(r"[A-Z]{3,}")
+
+
+def graph_skip_reason(
+    # 元素抽取文本
+    text: str,
+    # 元素类型：heading/text/table/image/formula/list
+    element_type: str,
+    # 有意义字符下限，少于此值且无实体信号才跳过
+    min_chars: int = 12,
+) -> str | None:
+    """判断无实体短元素是否跳过抽取直接标记完成。
+
+    入参：text 文本、element_type 类型、min_chars 下限。
+    返回值：跳过原因字符串（empty/no_meaningful/too_short），
+    不跳过返回 None。口径保守宁可多抽不可漏实体：空文本、
+    纯符号页码、过短且无型号词形与大写缩略词才跳过；标题
+    元素不按长度跳过（章节名本身常是概念实体，合并后成本
+    可忽略）；表格图片有摘要图注时文本通常不短，同样适用。
+    跳过不等于丢弃：调用方仍写空图清旧边并标记 done。
+    """
+    # 去空白后为空：无内容可抽
+    stripped = (text or "").strip()
+    if not stripped:
+        return "empty"
+    # 有意义字符：汉字、字母、数字；纯标点符号分隔线无实体
+    meaningful = re.findall(r"[一-鿿A-Za-z0-9]", stripped)
+    if not meaningful:
+        return "no_meaningful"
+    # 纯数字加标点（页码、序号、尺寸碎片）无实体
+    if not re.search(r"[一-鿿A-Za-z]", stripped):
+        return "no_meaningful"
+    # 标题不按长度跳过
+    if element_type == "heading":
+        return None
+    # 过短且无型号词形、无大写缩略词：注意/警告类标签碎片
+    if len(meaningful) < max(1, min_chars):
+        if _GRAPH_MODEL_TOKEN_RE.search(stripped):
+            return None
+        if _GRAPH_ACRONYM_RE.search(stripped):
+            return None
+        return "too_short"
+    return None
+
+
+def build_graph_chunks(
+    # 待抽取条目：每条含 element 元素对象与 text 抽取文本
+    entries: list[dict],
+    # 合并块文本上限字符
+    max_chars: int = 6000,
+    # 合并块最多元素数
+    max_elements: int = 20,
+) -> list[list[dict]]:
+    """同资料相邻元素合并成抽取块，一次模型调用抽多元素。
+
+    入参：entries 按资料与顺序号排好的条目、块上限。
+    返回值：块列表，每块为条目列表。只合并同一资料同一
+    版本的相邻元素，跨资料不合并防权限与归属串扰；单元素
+    超长拆成多片分属不同块（条目带 piece 序号），调用方
+    按元素汇总各片结果后一次写图，不截断丢内容。
+    """
+    # 块上限钳制防配置误填
+    max_chars = max(500, max_chars)
+    max_elements = max(1, max_elements)
+    chunks: list[list[dict]] = []
+    # 当前块与当前块字符数
+    current: list[dict] = []
+    current_chars = 0
+
+    def _flush() -> None:
+        """收尾当前块。"""
+        nonlocal current, current_chars
+        if current:
+            chunks.append(current)
+        current = []
+        current_chars = 0
+
+    for entry in entries:
+        # 元素对象与文本
+        element = entry["element"]
+        text = entry["text"] or ""
+        # 超长元素拆片：每片独立成块，汇总时按元素合并
+        if len(text) > max_chars:
+            _flush()
+            for piece_index, start in enumerate(
+                range(0, len(text), max_chars)
+            ):
+                chunks.append([{
+                    "element": element,
+                    "text": text[start:start + max_chars],
+                    "piece": piece_index,
+                }])
+            continue
+        # 跨资料或跨版本先收尾，绝不跨资料合并
+        if current:
+            first = current[0]["element"]
+            if (
+                first.document_id != element.document_id
+                or first.document_version_id
+                != element.document_version_id
+            ):
+                _flush()
+        # 块满（字符或元素数）先收尾
+        if current and (
+            current_chars + len(text) > max_chars
+            or len(current) >= max_elements
+        ):
+            _flush()
+        current.append(
+            {"element": element, "text": text, "piece": 0}
+        )
+        current_chars += len(text)
+    _flush()
+    return chunks
+
+
+def attribute_graph_extraction(
+    # 校验后实体列表
+    entities: list[dict],
+    # 校验后关系列表
+    relations: list[dict],
+    # 本块条目：element 与 text
+    entries: list[dict],
+) -> dict[str, tuple[list[dict], list[dict]]]:
+    """把合并块抽取结果按原文出现位置归属到具体元素。
+
+    入参：entities、relations、entries。
+    返回值：元素标识到 (实体列表, 关系列表) 的字典，块内
+    每元素都有键。实体归属到名称或别名实际出现的每个元素
+    （提及边准确，不整块乱挂）；关系归属到证据所在元素，
+    证据跨元素时退到主体客体同现元素，再退主体所在元素，
+    只挂一处防重复边。名称只出现在章节路径等块外文本的
+    实体无归属直接丢弃，宁可漏不可串。
+    """
+    # 每元素结果与去重集合
+    result: dict[str, tuple[list[dict], list[dict]]] = {
+        entry["element"].id: ([], []) for entry in entries
+    }
+    seen_entities: dict[str, set] = {
+        entry["element"].id: set() for entry in entries
+    }
+    seen_relations: dict[str, set] = {
+        entry["element"].id: set() for entry in entries
+    }
+    # 实体按名称别名出现位置归属
+    for entity in entities:
+        # 名称与别名候选
+        names = [entity["name"], *(entity.get("aliases") or [])]
+        for entry in entries:
+            element_id = entry["element"].id
+            if not any(name and name in entry["text"] for name in names):
+                continue
+            key = (entity["key"], entity["type"])
+            if key in seen_entities[element_id]:
+                continue
+            seen_entities[element_id].add(key)
+            result[element_id][0].append(entity)
+    # 关系按证据位置归属一处
+    for relation in relations:
+        # 归属候选按优先级：证据同现、主客同现、主体出现
+        target_id: str | None = None
+        for predicate in (
+            lambda text: relation["evidence"] in text,
+            lambda text: (
+                relation["subject"] in text
+                and relation["object"] in text
+            ),
+            lambda text: relation["subject"] in text,
+        ):
+            for entry in entries:
+                if predicate(entry["text"]):
+                    target_id = entry["element"].id
+                    break
+            if target_id:
+                break
+        if target_id is None:
+            continue
+        key = (
+            relation["subject"], relation["object"],
+            relation["relText"],
+        )
+        if key in seen_relations[target_id]:
+            continue
+        seen_relations[target_id].add(key)
+        result[target_id][1].append(relation)
+    return result
+
+
+def _neo4j_driver():
+    """建 Neo4j 同步驱动，只在线程池调用。
+
+    返回值：GraphDatabase driver；密码只从配置读不记日志。
+    """
+    # 延迟导入，未启用图谱不拖累启动
+    from neo4j import GraphDatabase
+
+    return GraphDatabase.driver(
+        settings.neo4j_uri,
+        auth=(settings.neo4j_user, settings.neo4j_password),
+        connection_timeout=settings.graph_query_timeout_seconds,
+    )
+
+
+async def neo4j_health() -> bool:
+    """Neo4j 健康检查，未启用返回 False 明示。
+
+    返回值：连通 True，否则 False，不抛错。
+    """
+    if not settings.graph_enabled:
+        return False
+    try:
+        def _check() -> bool:
+            """同步探活，线程池执行。"""
+            driver = _neo4j_driver()
+            try:
+                driver.verify_connectivity()
+                return True
+            finally:
+                driver.close()
+
+        return await asyncio.wait_for(
+            asyncio.to_thread(_check),
+            timeout=settings.graph_query_timeout_seconds + 1,
+        )
+    except Exception as exc:
+        # 只记异常类型与地址不记密码，区分连不上/鉴权失败/超时
+        logger.warning(
+            "Neo4j 健康检查失败 uri=%s type=%s",
+            settings.neo4j_uri, type(exc).__name__,
+        )
+        return False
+
+
+def _write_graph_one_sync(
+    # Neo4j 会话，调用方批量共用
+    session,
+    # 资料标识
+    document_id: str,
+    # 版本标识
+    version_id: str,
+    # 元素标识
+    element_id: str,
+    # 页码
+    page_no: int,
+    # 章节路径
+    section_path: str | None,
+    # 元素类型
+    element_type: str,
+    # 校验后实体
+    entities: list[dict],
+    # 校验后关系
+    relations: list[dict],
+) -> None:
+    """在既有会话写单个元素图谱：先删旧边再建新边。
+
+    入参：session 与资料/版本/元素标识、校验后实体关系。
+    返回值：无。实体按归一键加类型合并，别名并入；边带
+    documentId、elementId、versionId 供权限过滤与删除清理。
+    空实体关系也写：清旧边并留元素节点，跳过元素同样适用。
+    """
+    # 删本元素旧提及与关系边，版本切换不留旧边
+    session.run(
+        "MATCH ()-[r:MENTIONS|RELATES]->() "
+        "WHERE r.elementId = $elementId DELETE r",
+        elementId=element_id,
+    )
+    # 资料与元素节点
+    session.run(
+        "MERGE (d:Document {id: $documentId}) "
+        "SET d.versionId = $versionId "
+        "MERGE (e:Element {id: $elementId}) "
+        "SET e.documentId = $documentId, e.versionId = $versionId, "
+        "e.page = $page, e.sectionPath = $sectionPath, "
+        "e.elementType = $elementType "
+        "MERGE (d)-[:CONTAINS {versionId: $versionId}]->(e)",
+        documentId=document_id, versionId=version_id,
+        elementId=element_id, page=page_no,
+        sectionPath=section_path or "", elementType=element_type,
+    )
+    # 实体合并与提及边
+    for entity in entities:
+        session.run(
+            "MERGE (n:Entity {key: $key, type: $type}) "
+            "ON CREATE SET n.name = $name, n.aliases = $aliases "
+            "ON MATCH SET n.aliases = "
+            "[a IN coalesce(n.aliases, []) + $aliases "
+            "WHERE a <> ''] "
+            "WITH n MATCH (e:Element {id: $elementId}) "
+            "MERGE (e)-[:MENTIONS {documentId: $documentId, "
+            "elementId: $elementId, versionId: $versionId}]->(n)",
+            key=entity["key"], type=entity["type"],
+            name=entity["name"], aliases=entity["aliases"],
+            elementId=element_id, documentId=document_id,
+            versionId=version_id,
+        )
+    # 关系边，端点按名称匹配本元素实体
+    by_name = {item["name"]: item for item in entities}
+    for relation in relations:
+        subject = by_name[relation["subject"]]
+        obj = by_name[relation["object"]]
+        session.run(
+            "MATCH (a:Entity {key: $sKey, type: $sType}), "
+            "(b:Entity {key: $oKey, type: $oType}) "
+            "MERGE (a)-[r:RELATES {documentId: $documentId, "
+            "elementId: $elementId, relText: $relText}]->(b) "
+            "SET r.relType = $relType, r.versionId = $versionId, "
+            "r.confidence = $confidence",
+            sKey=subject["key"], sType=subject["type"],
+            oKey=obj["key"], oType=obj["type"],
+            documentId=document_id, elementId=element_id,
+            relText=relation["relText"],
+            relType=relation["relType"], versionId=version_id,
+            confidence=relation["confidence"],
+        )
+
+
+def _write_graph_batch_sync(
+    # 待写条目：每条为 _write_graph_one_sync 的入参元组
+    # (资料, 版本, 元素, 页码, 章节, 类型, 实体, 关系)
+    items: list[tuple],
+) -> None:
+    """批量写图：共用一个驱动与会话，约束只建一次。
+
+    入参：items 条目列表。返回值：元素标识到错误消息的
+    字典，空字典表示全成功。旧口径每元素新建驱动并重复
+    建三条约束；批量共用连接。逐元素隔离失败：一个元素
+    写图出错只标记该元素，不整批 256 个一起 failed。
+    """
+    if not items:
+        return {}
+    # 逐元素写图失败记录
+    errors: dict[str, str] = {}
+    driver = _neo4j_driver()
+    try:
+        with driver.session() as session:
+            # 约束幂等创建，整批只建一次；约束失败整批不可写
+            for statement in (
+                "CREATE CONSTRAINT document_id IF NOT EXISTS "
+                "FOR (d:Document) REQUIRE d.id IS UNIQUE",
+                "CREATE CONSTRAINT element_id IF NOT EXISTS "
+                "FOR (e:Element) REQUIRE e.id IS UNIQUE",
+                "CREATE CONSTRAINT entity_key IF NOT EXISTS "
+                "FOR (e:Entity) REQUIRE (e.key, e.type) IS UNIQUE",
+            ):
+                session.run(statement).consume()
+            # 逐元素写边隔离失败，共用会话
+            for item in items:
+                try:
+                    _write_graph_one_sync(session, *item)
+                except Exception as exc:  # noqa: BLE001 单元素隔离
+                    errors[item[2]] = str(exc)[:500]
+    except Exception as exc:  # noqa: BLE001 连接或约束失败整批
+        for item in items:
+            errors.setdefault(item[2], str(exc)[:500])
+    finally:
+        driver.close()
+    return errors
+
+
+def _write_graph_sync(
+    # 资料标识
+    document_id: str,
+    # 版本标识
+    version_id: str,
+    # 元素标识
+    element_id: str,
+    # 页码
+    page_no: int,
+    # 章节路径
+    section_path: str | None,
+    # 元素类型
+    element_type: str,
+    # 校验后实体
+    entities: list[dict],
+    # 校验后关系
+    relations: list[dict],
+) -> None:
+    """写单个元素图谱，兼容入口转批量写。
+
+    入参：资料/版本/元素标识与校验后实体关系。返回值：无。
+    """
+    _write_graph_batch_sync([(
+        document_id, version_id, element_id, page_no,
+        section_path, element_type, entities, relations,
+    )])
+
+
+async def delete_document_graph(
+    # 资料标识
+    document_id: str,
+) -> bool:
+    """删资料全部图谱节点边，孤立实体一并清理。
+
+    入参：document_id。返回值：成功或未启用 True，
+    不可达 False 靠权限过滤兜底。
+    """
+    if not settings.graph_enabled:
+        return True
+    try:
+        def _delete() -> None:
+            """同步删图，线程池执行。"""
+            driver = _neo4j_driver()
+            try:
+                with driver.session() as session:
+                    session.run(
+                        "MATCH (d:Document {id: $id})-[:CONTAINS]->"
+                        "(e:Element) DETACH DELETE e, d",
+                        id=document_id,
+                    )
+                    session.run(
+                        "MATCH ()-[r:MENTIONS|RELATES]->() "
+                        "WHERE r.documentId = $id DELETE r",
+                        id=document_id,
+                    )
+                    session.run(
+                        "MATCH (n:Entity) WHERE NOT (n)<-[:MENTIONS]-() "
+                        "DETACH DELETE n"
+                    )
+            finally:
+                driver.close()
+
+        await asyncio.to_thread(_delete)
+        return True
+    except Exception:
+        logger.warning("删除资料图谱失败 documentId=%s", document_id)
+        return False
+
+
+async def _graph_search(
+    # 可见资料集合，权限前置
+    visible_ids: list[str],
+    # 查询文本
+    query: str,
+) -> tuple[list[tuple[str, float]], bool]:
+    """图路召回：实体链接加可见边遍历，权限前置过滤。
+
+    入参：visible_ids、query。返回值：(元素标识与图分列表,
+    是否降级)。遍历只走可见资料边，实体只能经可见提及
+    到达；Neo4j 不可达降级双路并明示，链接不到实体图路
+    自然为空不算降级。
+    """
+    if not settings.graph_enabled or not visible_ids:
+        return [], False
+    # 跳数钳制 1 到 3 防配置误填爆炸
+    hops = max(1, min(3, settings.graph_traversal_hops))
+
+    def _search() -> list[tuple[str, float]]:
+        """同步遍历，线程池执行。"""
+        driver = _neo4j_driver()
+        try:
+            with driver.session() as session:
+                # 种子实体：问题含实体名或别名，且经可见资料提及
+                records = session.run(
+                    "MATCH (el:Element)-[m:MENTIONS]->(seed:Entity) "
+                    "WHERE m.documentId IN $visible "
+                    "AND ($query CONTAINS seed.name OR any(a IN "
+                    "coalesce(seed.aliases, []) WHERE $query CONTAINS a)) "
+                    "WITH DISTINCT seed "
+                    f"OPTIONAL MATCH path = (seed)-[rels:RELATES*1..{hops}]"
+                    "-(neighbor:Entity) "
+                    "WHERE all(r IN rels WHERE r.documentId IN $visible) "
+                    "WITH seed, neighbor, rels "
+                    "OPTIONAL MATCH (el2:Element)-[m2:MENTIONS]->(neighbor) "
+                    "WHERE m2.documentId IN $visible "
+                    "RETURN collect(DISTINCT el2.id) AS elementIds, "
+                    "collect(DISTINCT [r IN rels | r.elementId]) "
+                    "AS relElementIds, "
+                    "max(size(rels)) AS maxHops",
+                    {"visible": visible_ids, "query": query},
+                )
+                # 汇总元素与衰减分：关系溯源元素优先
+                scores: dict[str, float] = {}
+                for record in records:
+                    for element_id in record["elementIds"] or []:
+                        if element_id:
+                            scores[element_id] = max(
+                                scores.get(element_id, 0.0), 0.6
+                            )
+                    for group in record["relElementIds"] or []:
+                        for element_id in group or []:
+                            if element_id:
+                                scores[element_id] = max(
+                                    scores.get(element_id, 0.0), 0.8
+                                )
+                # 种子提及元素本身也召回
+                seed_records = session.run(
+                    "MATCH (el:Element)-[m:MENTIONS]->(seed:Entity) "
+                    "WHERE m.documentId IN $visible "
+                    "AND ($query CONTAINS seed.name OR any(a IN "
+                    "coalesce(seed.aliases, []) WHERE $query CONTAINS a)) "
+                    "RETURN DISTINCT el.id AS elementId LIMIT $limit",
+                    {"visible": visible_ids, "query": query,
+                     "limit": settings.graph_recall_top_k},
+                )
+                for record in seed_records:
+                    scores[record["elementId"]] = max(
+                        scores.get(record["elementId"], 0.0), 1.0
+                    )
+                ranked = sorted(
+                    scores.items(), key=lambda item: item[1], reverse=True
+                )
+                return ranked[:settings.graph_recall_top_k]
+        finally:
+            driver.close()
+
+    try:
+        hits = await asyncio.wait_for(
+            asyncio.to_thread(_search),
+            timeout=settings.graph_query_timeout_seconds + 1,
+        )
+        return hits, False
+    except Exception:
+        logger.warning("图路召回失败，透明降级双路", exc_info=True)
+        return [], True
+
+
+
+def parse_graph_payload(
+    # 模型原始输出文本
+    content: str,
+) -> dict:
+    """宽容解析模型抽取输出为 JSON 字典。
+
+    入参：content 模型原文。返回值：含 entities/relations
+    的字典，缺键补空列表（模型判定无实体是合法结果）。
+    7B 模型常带代码围栏、前后说明文字或尾随逗号，严格
+    json.loads 会整块失败；这里截取首个左花括号到末个右
+    花括号并修复尾随逗号。仍解析不了抛 ValueError 且
+    消息带 OUTPUT_PARSE 前缀，供失败分类与拆块重试。
+    """
+    # 去代码围栏后截取 JSON 对象主体
+    text = re.sub(r"^```(?:json)?|```$", "", (content or "").strip(),
+                  flags=re.M).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("OUTPUT_PARSE: 模型输出无 JSON 对象")
+    candidate = text[start:end + 1]
+    try:
+        payload = json.loads(candidate)
+    except json.JSONDecodeError:
+        # 修复尾随逗号后重试一次，仍失败按解析失败分类
+        repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+        try:
+            payload = json.loads(repaired)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"OUTPUT_PARSE: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("OUTPUT_PARSE: 模型输出不是 JSON 对象")
+    # 缺键补空：无实体无关系是合法抽取结果，不算失败
+    if not isinstance(payload.get("entities"), list):
+        payload["entities"] = []
+    if not isinstance(payload.get("relations"), list):
+        payload["relations"] = []
+    return payload
+
+
+def classify_graph_error(
+    # 抽取或写图异常
+    exc: BaseException,
+) -> tuple[str, bool]:
+    """图抽取失败分类：返回 (分类代码, 是否值得重试)。
+
+    入参：exc 异常。返回值：代码落 graph_error_code 供
+    分组统计，是否重试决定退避重领还是直接停在 failed。
+    输出解析/超时/连接/限流/服务端错误重试（重试时缩小
+    合并块）；鉴权与请求被拒重试无意义，停下等管理员修
+    配置，避免无限重试打爆模型服务。
+    """
+    # 模型调用超时：并发下 7B 生成慢，重试缩小块
+    if isinstance(exc, httpx.TimeoutException):
+        return "MODEL_TIMEOUT", True
+    # 连接失败：模型服务未启动或网络不通，退避后重试
+    if isinstance(exc, httpx.ConnectError):
+        return "MODEL_UNAVAILABLE", True
+    # HTTP 状态：429 限流与 5xx 重试，413 块太大缩小重试，
+    # 401/403 鉴权与其它 4xx 配置问题重试无意义
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in (401, 403):
+            return "MODEL_AUTH", False
+        if status == 413:
+            return "MODEL_TOO_LARGE", True
+        if status == 429 or status >= 500:
+            return f"MODEL_HTTP_{status}", True
+        return f"MODEL_HTTP_{status}", False
+    # 输出解析失败：拆块缩小后重试
+    if isinstance(exc, ValueError) and "OUTPUT_PARSE" in str(exc):
+        return "OUTPUT_PARSE", True
+    # 响应结构异常：choices 缺失等，按输出形态重试
+    if isinstance(exc, (KeyError, IndexError, TypeError)):
+        return "OUTPUT_SHAPE", True
+    # 未知异常保守重试，但受最大尝试次数封顶
+    return "UNKNOWN", True
+
+
+async def _extract_graph_payload(
+    # 公司指定大模型行
+    model: ModelConfig,
+    # 元素文本
+    text: str,
+) -> dict:
+    """调用公司指定大模型结构化抽取实体关系。
+
+    入参：model、text。返回值：解析后 JSON 字典。
+    只抽原文明确出现内容，证据逐字出自原文。
+    """
+    base_url = await validate_saved_model_base_url(model)
+    api_key = decrypt_model_key(model)
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    # 对话接口地址拼装
+    root = base_url.rstrip("/")
+    url = root + "/chat/completions" if root.endswith("/v1") else root + "/v1/chat/completions"
+    prompt = (
+        "从以下企业资料片段抽取实体与关系，只抽原文明确出现的，"
+        "不推测不补全。实体类型只能是 Person/Organization/Product/"
+        "Concept/Process/Location/Event。关系短语用原文说法。"
+        "只输出 JSON：{\"entities\":[{\"name\":\"\",\"type\":\"\","
+        "\"aliases\":[]}],\"relations\":[{\"subject\":\"\","
+        "\"object\":\"\",\"relText\":\"\",\"evidence\":\"逐字原文片段\","
+        "\"confidence\":0.0}]}。\n\n" + text
+    )
+    async with httpx.AsyncClient(
+        timeout=settings.retrieval_model_timeout_seconds
+    ) as client:
+        response = await client.post(
+            url,
+            json={
+                "model": model.model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+                # 输出上限防长篇拖慢整批，截断时拆块重试
+                "max_tokens": max(
+                    256, settings.graph_extract_max_output_tokens
+                ),
+            },
+            headers=headers,
+        )
+        response.raise_for_status()
+        # 响应结构守卫：缺 choices 按输出形态失败分类，不裸抛 KeyError
+        choices = response.json().get("choices") or []
+        if not choices:
+            raise ValueError("OUTPUT_PARSE: 模型响应无 choices")
+        content = choices[0]["message"]["content"] or ""
+    # 宽容解析：围栏、前后说明、尾随逗号不整块失败
+    return parse_graph_payload(content)
+
+
+async def _refresh_graph_counts(
+    # 数据库会话
+    session: AsyncSession,
+    # 资料标识
+    document_id: str,
+) -> None:
+    """刷新资料图谱计数与徽标状态，口径同索引徽标。
+
+    入参：session、document_id。返回值：无。
+    """
+    document = await session.get(Document, document_id)
+    if document is None or not document.current_version_id:
+        return
+    result = await session.execute(
+        select(DocumentElement.graph_status, func.count())
+        .where(
+            DocumentElement.document_id == document_id,
+            DocumentElement.document_version_id == document.current_version_id,
+            DocumentElement.deleted_at.is_(None),
+        )
+        .group_by(DocumentElement.graph_status)
+    )
+    counts = {row[0]: row[1] for row in result.all()}
+    total = sum(counts.values())
+    done = counts.get("done", 0)
+    document.graph_total_count = total
+    document.graph_done_count = done
+    if total and done == total:
+        document.graph_status = "done"
+    elif counts.get("failed"):
+        document.graph_status = "failed"
+    elif counts.get("extracting"):
+        document.graph_status = "extracting"
+    else:
+        document.graph_status = "pending"
+    document.updated_at = _now()
+
+
+async def _extract_graph_chunk(
+    # 公司指定大模型行
+    model: ModelConfig,
+    # 合并块条目：element 与 text
+    chunk: list[dict],
+    # 并发信号量，限制同时调用模型数
+    semaphore: asyncio.Semaphore,
+) -> tuple[dict, dict]:
+    """抽取一个合并块，失败拆半重试且保留成功一半。
+
+    入参：model、chunk、semaphore。
+    返回值：(归属结果字典, 失败字典)，失败字典为元素标识
+    到 (分类代码, 错误消息, 是否可重试)。旧口径拆半用
+    gather 不隔离，一半单元素毒块抛错会把另一半已成功
+    的元素整块标记 failed（存量 1677 failed 的放大器）；
+    现在一半成功一半失败只标记失败元素。不可重试失败
+    （鉴权等）不拆块，直接标记整块等管理员修配置。
+    """
+    # 合并文本：相邻元素以空行分隔，证据子串校验对合并文本
+    merged_text = "\n\n".join(entry["text"] for entry in chunk)
+    try:
+        async with semaphore:
+            payload = await _extract_graph_payload(model, merged_text)
+        entities, relations = validate_graph_extraction(
+            payload, merged_text, settings.graph_confidence_threshold
+        )
+        return attribute_graph_extraction(entities, relations, chunk), {}
+    except Exception as exc:  # noqa: BLE001 分类后决定拆或标记
+        code, retryable = classify_graph_error(exc)
+        # 单元素或不可重试：标记本块全部元素（同元素多片去重）
+        if len(chunk) <= 1 or not retryable:
+            failures = {
+                entry["element"].id: (code, str(exc)[:500], retryable)
+                for entry in chunk
+            }
+            return {}, failures
+        # 拆半重试，两半隔离：一半失败不拖垮另一半成功结果
+        middle = len(chunk) // 2
+        outcomes = await asyncio.gather(
+            _extract_graph_chunk(model, chunk[:middle], semaphore),
+            _extract_graph_chunk(model, chunk[middle:], semaphore),
+            return_exceptions=True,
+        )
+        merged: dict[str, tuple[list[dict], list[dict]]] = {}
+        failures: dict[str, tuple[str, str, bool]] = {}
+        for half, outcome in zip(
+            (chunk[:middle], chunk[middle:]), outcomes
+        ):
+            if isinstance(outcome, Exception):
+                # 理论上子调用已自理失败，这里兜底分类标记
+                code, retryable = classify_graph_error(outcome)
+                for entry in half:
+                    failures[entry["element"].id] = (
+                        code, str(outcome)[:500], retryable)
+                continue
+            part_results, part_failures = outcome
+            failures.update(part_failures)
+            for element_id, (entities, relations) in part_results.items():
+                if element_id in merged:
+                    merged[element_id][0].extend(entities)
+                    merged[element_id][1].extend(relations)
+                else:
+                    merged[element_id] = (list(entities), list(relations))
+        return merged, failures
+
+
+async def process_graph_batch(
+    # 数据库会话
+    session: AsyncSession,
+) -> dict:
+    """处理一批待抽取元素：合并、跳过短元素、并发抽取。
+
+    入参：session。返回值：统计字典，含 busy 标记供循环
+    判断有无积压。优化口径（存量 13979 元素逐个串行太慢）：
+    同资料相邻元素合并成块一次调用抽多元素；无实体短元素
+    直接标记完成不调模型；多块并发调用与模型服务序列上限
+    对齐；写图整批共用一个 Neo4j 连接。无公司指定大模型
+    或 Neo4j 不可达保持 pending 明示；写图前复查删除，
+    迟到结果丢弃不复活。
+    """
+    if not settings.graph_enabled:
+        logger.warning("图抽取跳过：GRAPH_ENABLED 未启用")
+        return {"done": 0, "failed": 0, "skipped": 0, "busy": False}
+    model = await pick_company_model(session, "chat")
+    if model is None:
+        logger.warning("图抽取跳过：无公司指定对话模型")
+        return {"done": 0, "failed": 0, "skipped": 1, "busy": False}
+    if not await neo4j_health():
+        logger.warning("图抽取跳过：Neo4j 不可达 uri=%s", settings.neo4j_uri)
+        return {"done": 0, "failed": 0, "skipped": 1, "busy": False}
+    # 领取口径：pending 全领；failed 只领未达尝试上限且
+    # 退避到期的，达到上限停在 failed 不无限重试
+    max_attempts = max(1, settings.graph_extract_max_attempts)
+    result = await session.execute(
+        select(DocumentElement)
+        .join(Document, Document.id == DocumentElement.document_id)
+        .where(
+            or_(
+                DocumentElement.graph_status == "pending",
+                and_(
+                    DocumentElement.graph_status == "failed",
+                    DocumentElement.graph_attempt_count < max_attempts,
+                    or_(
+                        DocumentElement.graph_next_retry_at.is_(None),
+                        DocumentElement.graph_next_retry_at <= _now(),
+                    ),
+                ),
+            ),
+            DocumentElement.deleted_at.is_(None),
+            Document.current_version_id == DocumentElement.document_version_id,
+            Document.status == "ready",
+            Document.deleted_at.is_(None),
+        )
+        # pending 优先于 failed：失败元素不堵队头，存量先推进
+        .order_by(
+            DocumentElement.graph_status.desc(),
+            DocumentElement.document_id,
+            DocumentElement.sort_order,
+        )
+        .limit(max(1, settings.graph_extract_batch_size))
+    )
+    elements = list(result.scalars().all())
+    if not elements:
+        return {"done": 0, "failed": 0, "skipped": 0, "busy": False}
+    # 分流：无实体短元素跳过，其余进合并块
+    entries: list[dict] = []
+    skipped_elements: list[tuple[DocumentElement, str]] = []
+    for element in elements:
+        # 抽取文本不截断，超长由合并拆片处理
+        text = element_index_text(element)
+        reason = graph_skip_reason(
+            text, element.element_type,
+            settings.graph_extract_min_chars,
+        )
+        if reason:
+            skipped_elements.append((element, reason))
+        else:
+            entries.append({"element": element, "text": text})
+    # 首次元素正常合并；失败重试元素按尝试次数缩小合并块
+    # （字符与元素数逐次减半，下限 1000 字/1 元素），输出
+    # 截断与解析失败类毒块越重试块越小，不原样重撞
+    fresh_entries = [
+        entry for entry in entries
+        if not entry["element"].graph_attempt_count
+    ]
+    chunks = build_graph_chunks(
+        fresh_entries,
+        settings.graph_extract_chunk_max_chars,
+        settings.graph_extract_chunk_max_elements,
+    )
+    retry_by_attempt: dict[int, list[dict]] = {}
+    for entry in entries:
+        attempts = entry["element"].graph_attempt_count or 0
+        if attempts:
+            retry_by_attempt.setdefault(attempts, []).append(entry)
+    for attempts, retry_entries in sorted(retry_by_attempt.items()):
+        shrink = 2 ** min(attempts, 3)
+        chunks.extend(build_graph_chunks(
+            retry_entries,
+            max(1000, settings.graph_extract_chunk_max_chars // shrink),
+            max(1, settings.graph_extract_chunk_max_elements // shrink),
+        ))
+    # 并发上限钳制 1 到 8，防配置误填打爆模型服务
+    concurrency = max(1, min(8, settings.graph_extract_concurrency))
+    logger.info(
+        "图抽取本批元素数=%s 跳过短元素=%s 合并块=%s 并发=%s model=%s",
+        len(elements), len(skipped_elements), len(chunks),
+        concurrency, model.model_name,
+    )
+    # 并发抽块：信号量限流，单块失败只记该块元素
+    semaphore = asyncio.Semaphore(concurrency)
+    chunk_results = await asyncio.gather(
+        *(
+            _extract_graph_chunk(model, chunk, semaphore)
+            for chunk in chunks
+        ),
+        return_exceptions=True,
+    )
+    # 按元素汇总各块各片结果；任一片失败整元素失败重试
+    aggregated: dict[str, tuple[list[dict], list[dict]]] = {}
+    # 失败字典：元素标识到 (分类代码, 错误消息, 是否可重试)
+    failed_ids: dict[str, tuple[str, str, bool]] = {}
+    for chunk, outcome in zip(chunks, chunk_results):
+        if isinstance(outcome, Exception):
+            code, retryable = classify_graph_error(outcome)
+            logger.warning(
+                "图抽取块失败 elements=%s code=%s %s",
+                len(chunk), code, outcome,
+            )
+            for entry in chunk:
+                failed_ids[entry["element"].id] = (
+                    code, str(outcome)[:500], retryable)
+            continue
+        chunk_results_map, chunk_failures = outcome
+        failed_ids.update(chunk_failures)
+        for element_id, (entities, relations) in chunk_results_map.items():
+            if element_id in aggregated:
+                aggregated[element_id][0].extend(entities)
+                aggregated[element_id][1].extend(relations)
+            else:
+                aggregated[element_id] = (
+                    list(entities), list(relations)
+                )
+    # 汇总去重：超长元素多片结果实体关系可能重复
+    for entities, relations in aggregated.values():
+        seen_entity_keys: set = set()
+        entities[:] = [
+            item for item in entities
+            if (item["key"], item["type"]) not in seen_entity_keys
+            and not seen_entity_keys.add((item["key"], item["type"]))
+        ]
+        seen_relation_keys: set = set()
+        relations[:] = [
+            item for item in relations
+            if (item["subject"], item["object"], item["relText"])
+            not in seen_relation_keys
+            and not seen_relation_keys.add(
+                (item["subject"], item["object"], item["relText"])
+            )
+        ]
+    # 写图前复查删除：资料已删迟到结果丢弃不写不标记
+    document_ids = {element.document_id for element in elements}
+    deleted_document_ids: set[str] = set()
+    for document_id in document_ids:
+        document = await session.get(Document, document_id)
+        if document is None or document.deleted_at is not None:
+            deleted_document_ids.add(document_id)
+    # 组装批量写图条目：抽取成功元素加跳过元素（空图清旧边）
+    write_items: list[tuple] = []
+    element_by_id = {element.id: element for element in elements}
+    for element_id, (entities, relations) in aggregated.items():
+        element = element_by_id[element_id]
+        if element.document_id in deleted_document_ids:
+            continue
+        if element_id in failed_ids:
+            continue
+        write_items.append((
+            element.document_id, element.document_version_id,
+            element.id, element.page_no or 0,
+            element.section_path, element.element_type,
+            entities, relations,
+        ))
+    for element, _reason in skipped_elements:
+        if element.document_id in deleted_document_ids:
+            continue
+        write_items.append((
+            element.document_id, element.document_version_id,
+            element.id, element.page_no or 0,
+            element.section_path, element.element_type,
+            [], [],
+        ))
+    # 整批共用一个 Neo4j 连接写图；逐元素隔离写失败，
+    # 一个元素写出错不整批标记 failed
+    write_errors: dict[str, str] = {}
+    try:
+        write_errors = await asyncio.to_thread(
+            _write_graph_batch_sync, write_items)
+    except Exception as exc:  # noqa: BLE001 写图失败不拖垮 worker
+        logger.warning("图抽取批量写图失败 %s", exc)
+        write_errors = {
+            item[2]: str(exc)[:500] for item in write_items
+        }
+    if write_errors:
+        logger.warning(
+            "图抽取写图失败 elements=%s", len(write_errors))
+    # 回写元素状态
+    done_count = 0
+    failed_count = 0
+    # 本批失败分类计数，日志与管理员分组统计对齐
+    failure_codes: dict[str, int] = {}
+    backoff_base = max(0, settings.graph_extract_retry_backoff_seconds)
+    for element in elements:
+        if element.document_id in deleted_document_ids:
+            continue
+        # 抽取失败优先，写图失败次之（分类 GRAPH_WRITE 可重试）
+        failure = failed_ids.get(element.id)
+        if failure is None and element.id in write_errors:
+            failure = ("GRAPH_WRITE", write_errors[element.id], True)
+        if failure is not None:
+            code, message, retryable = failure
+            failure_codes[code] = failure_codes.get(code, 0) + 1
+            element.graph_status = "failed"
+            element.graph_error_code = code
+            element.graph_error = message
+            # 尝试次数加一；不可重试直接封顶停领等修配置，
+            # 可重试按指数退避排下次，达到上限不再领取
+            element.graph_attempt_count = (
+                (element.graph_attempt_count or 0) + 1
+                if retryable else max_attempts
+            )
+            if retryable and element.graph_attempt_count < max_attempts:
+                element.graph_next_retry_at = _now() + timedelta(
+                    seconds=backoff_base
+                    * (2 ** (element.graph_attempt_count - 1))
+                )
+            else:
+                element.graph_next_retry_at = None
+            element.updated_at = _now()
+            failed_count += 1
+            continue
+        entities, relations = aggregated.get(element.id, ([], []))
+        element.graph_status = "done"
+        element.graph_model = f"{model.id}:{model.model_name}"[:200]
+        element.graph_schema_version = GRAPH_SCHEMA_VERSION
+        element.graph_error = None
+        # 成功清失败分类与重试状态，后续重抽从零计
+        element.graph_error_code = None
+        element.graph_attempt_count = 0
+        element.graph_next_retry_at = None
+        element.graph_extracted_at = _now()
+        element.graph_entity_count = len(entities)
+        element.graph_relation_count = len(relations)
+        element.updated_at = _now()
+        done_count += 1
+    # 跳过元素模型标识记跳过原因，便于审计为何无实体
+    for element, reason in skipped_elements:
+        if element.graph_status == "done":
+            element.graph_model = f"skipped:{reason}"[:200]
+    for document_id in document_ids - deleted_document_ids:
+        await _refresh_graph_counts(session, document_id)
+    await session.commit()
+    logger.info(
+        "图抽取本批完成 done=%s failed=%s skipped=%s failureCodes=%s",
+        done_count, failed_count, len(skipped_elements),
+        failure_codes or "-",
+    )
+    return {
+        "done": done_count,
+        "failed": failed_count,
+        "skipped": len(skipped_elements),
+        # 取满一批说明还有积压，循环不等间隔连续处理
+        "busy": len(elements) >= max(
+            1, settings.graph_extract_batch_size
+        ),
+    }
+
+
+async def run_graph_loop() -> None:
+    """图抽取 worker 循环：有积压连续处理，空闲才等间隔。"""
+    while True:
+        # 本轮是否有积压
+        busy = False
+        try:
+            async with async_session_factory() as session:
+                outcome = await process_graph_batch(session)
+                busy = bool(outcome.get("busy"))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("图抽取 worker 本轮失败")
+        if not busy:
+            await asyncio.sleep(
+                max(1, settings.graph_extract_interval_seconds)
+            )

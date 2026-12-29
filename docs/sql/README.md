@@ -12,6 +12,10 @@
 | 003_knowledge.sql | 知识库域增量：资料处理状态注释加 pending_parse 待解析，可重复执行 |
 | 004_models.sql | 模型/设置域增量：企业名称、个人模型开关与相关注释对齐，可重复执行 |
 | 005_chat.sql | 聊天/任务域增量：消息分支与路由、附件解析、上下文摘要表、公司指定模型标记，可重复执行；评审确认后执行 |
+| 013_plugins.sql | 插件域增量：plugins/user_plugins 加列、工具调用/技能运行/产物/OAuth 状态四表、内置周报与 Excel 技能种子，可重复执行 |
+| 015_weekly_skill_grounding.sql | 周报技能防编造增量：内置周报技能正文升级 1.0.1，无具体事项时先追问或给待确认模板，可重复执行 |
+| 016_weekly_skill_no_repeat_ask.sql | 周报技能不重复追问增量：正文升级 1.0.2，已提供具体事项时直接按模板成文，可重复执行 |
+| 017_task_status_width.sql | 任务状态字段加宽：conversations.task_status 改 varchar(32)，容纳 waiting_confirmation，可重复执行 |
 
 ## 执行顺序与方法
 

@@ -10,7 +10,7 @@ apiKey 没传不改、传空字符串清除为无 Key；defaultModelId 没传
 不改、传空字符串清除偏好回落企业默认。
 """
 
-# typing.Literal：模型类型枚举 chat/embedding
+# typing.Literal：模型类型枚举 chat/embedding/reranker/asr
 from typing import Literal
 
 # pydantic 基础模型、配置、字段定义与字段校验器
@@ -60,9 +60,9 @@ class ModelRequestIn(_CamelModel):
     # 访问 Key，可选；不传或空字符串为无 Key 本地模型，
     # 服务端 Fernet 加密存储，接口不回显
     apiKey: str | None = None
-    # 模型类型：chat 对话模型 / embedding 向量模型，历史缺省 chat；
-    # 个人模型只许 chat，企业 embedding 供语义路由与知识检索
-    modelType: Literal["chat", "embedding"] = "chat"
+    # 模型类型：chat 对话 / embedding 向量 / reranker 重排序 /
+    # asr 语音，历史缺省 chat；个人模型只许 chat，企业 asr 供语音输入
+    modelType: Literal["chat", "embedding", "reranker", "asr"] = "chat"
     # 向量维度，仅 embedding 模型可选；有值时连通与调用显式传 dimensions
     embeddingDimensions: int | None = Field(default=None, ge=1, le=65536)
     # 是否支持深度思考，决定输入框深度思考开关是否可用，默认不支持
@@ -101,7 +101,7 @@ class UpdateAdminModelIn(_CamelModel):
     # 新 Key，未传不改、传空字符串清除；加密存储不回显
     apiKey: str | None = None
     # 模型类型，未传不改；改类型时业务层按同类型重新处理默认隔离
-    modelType: Literal["chat", "embedding"] | None = None
+    modelType: Literal["chat", "embedding", "reranker", "asr"] | None = None
     # 向量维度，未传不改；仅 embedding 模型使用
     embeddingDimensions: int | None = Field(default=None, ge=1, le=65536)
     # 是否支持深度思考，未传不改
@@ -185,8 +185,9 @@ class ModelOut(_CamelModel):
     isDefault: bool
     # 是否启用中，停用企业模型只在管理员列表出现
     enabled: bool
-    # 模型类型：chat 对话 / embedding 向量，历史模型缺省 chat
-    modelType: Literal["chat", "embedding"]
+    # 模型类型：chat 对话 / embedding 向量 / reranker 重排序 /
+    # asr 语音，历史模型缺省 chat，默认按类型隔离
+    modelType: Literal["chat", "embedding", "reranker", "asr"]
     # 向量维度，未配置时省略
     embeddingDimensions: int | None = None
     # 是否支持深度思考
@@ -281,6 +282,9 @@ class AdminSettingsIn(_CamelModel):
     allowPersonalModels: bool | None = None
     # 低分阈值，1 到 10，未传不改；随管理统计域低分复盘执行
     lowScoreThreshold: int | None = Field(default=None, ge=1, le=10)
+    # 每人定时任务上限，1 到 1000，未传不改；默认 20，
+    # 调低后存量保留只拦新建，自动化域执行
+    automationLimitPerUser: int | None = Field(default=None, ge=1, le=1000)
 
 
 class AdminSettingsOut(_CamelModel):
@@ -298,6 +302,8 @@ class AdminSettingsOut(_CamelModel):
     allowPersonalModels: bool
     # 低分阈值，评分低于此值进复盘清单，默认 6
     lowScoreThreshold: int
+    # 每人定时任务上限，默认 20，管理员可调
+    automationLimitPerUser: int
 
 
 class PublicSettingsOut(_CamelModel):

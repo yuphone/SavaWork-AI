@@ -68,10 +68,10 @@ cd ~/savawork/mineru-service && cp .env.example .env
 
 ## 第四步：装依赖并按顺序启动
 
-国内服务器直连 PyPI 慢，用清华镜像加速（锁文件哈希仍校验，版本不变）：
+国内服务器直连 PyPI 慢，用腾讯云镜像加速（默认，实测快于清华源；慢或缺包时换清华源 `https://pypi.tuna.tsinghua.edu.cn/simple`；锁文件哈希仍校验，版本不变）：
 
 ```bash
-export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+export UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
 cd ~/savawork/server && uv sync
 cd ~/savawork/mineru-service && uv sync
 ```

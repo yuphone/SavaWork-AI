@@ -99,6 +99,18 @@ class Document(Base):
     summary_total_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0
     )
+    # 索引状态 pending/generating/done/failed（007 加列）
+    index_status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    # 索引已完成元素数（007 加列）
+    index_done_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 索引元素总数（007 加列）
+    index_total_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 图谱状态 pending/extracting/done/failed（008 加列）
+    graph_status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    # 图谱已完成元素数（008 加列）
+    graph_done_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 图谱需抽取元素总数（008 加列）
+    graph_total_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # 当前版本解析完成时间 UTC，契约 parsedAt（006 加列）
     parsed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # 上传者 ID，关联 users.id，出参 uploadedBy 取此人当前姓名
@@ -344,6 +356,34 @@ class DocumentElement(Base):
     content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # 版面坐标 JSON，如 bbox 四元组
     bbox: Mapped[dict | list | None] = mapped_column(JSON, nullable=True)
+    # 索引状态 pending/generating/done/failed（007 加列）
+    index_status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    # 向量化所用模型标识（007 加列）
+    index_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # 向量化失败原因（007 加列）
+    index_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 向量化完成时间 UTC（007 加列）
+    indexed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 图谱抽取状态 pending/extracting/done/failed（008 加列）
+    graph_status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    # 抽取所用公司指定大模型标识（008 加列）
+    graph_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # 抽取 Schema 版本，升级按版本重抽（008 加列）
+    graph_schema_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 图谱抽取失败原因（008 加列）
+    graph_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 图谱抽取完成时间 UTC（008 加列）
+    graph_extracted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 本元素抽出实体数（008 加列）
+    graph_entity_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 本元素抽出关系数（008 加列）
+    graph_relation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 图抽取已尝试次数，达到上限停在 failed 不再重试（014 加列）
+    graph_attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 图抽取失败分类代码，如 OUTPUT_PARSE/MODEL_TIMEOUT（014 加列）
+    graph_error_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 图抽取下次可重试时间 UTC，退避未到 worker 不领取（014 加列）
+    graph_next_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # 所属切片 ID，后续切片阶段写，本期为空
     chunk_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # 创建时间，UTC

@@ -57,6 +57,16 @@ const fallback: DesktopApi = {
   pickWorkspace: async () => null,
   /** 选择文件：同上返回空数组，表示未选任何文件。 */
   pickFiles: async () => [],
+  /** 列工作区：浏览器无本地文件系统，如实返回失败不冒充空目录。 */
+  listWorkspace: async () => ({ ok: false, entries: [], truncated: false, error: 'web preview has no workspace' }),
+  /** 读工作区文件：同上如实失败。 */
+  readWorkspaceFile: async () => ({ ok: false, error: 'web preview has no workspace' }),
+  /** 写工作区文件：同上如实失败，绝不假装写入。 */
+  writeWorkspaceFile: async (relativePath) => ({ ok: false, path: relativePath, error: 'web preview has no workspace' }),
+  /** 运行本地命令：浏览器做不到且绝不模拟执行，如实返回未批准。 */
+  runCommand: async () => ({ ok: false, approved: false, exitCode: null, stdout: '', stderr: '', truncated: false, timedOut: false, error: 'web preview cannot run commands' }),
+  /** 访问本地网络：浏览器预览不发内网请求，如实失败。 */
+  localNetworkRequest: async () => ({ ok: false, truncated: false, error: 'web preview cannot access local network' }),
   /** 系统通知：浏览器预览不弹，空操作，避免打扰调试。 */
   showNotification: async () => undefined,
   /** 任务栏/托盘角标：浏览器无此概念，空操作。 */
@@ -106,6 +116,8 @@ const fallback: DesktopApi = {
   checkUpdate: async () => ({ status: 'unconfigured', currentVersion: '0.1.0' }),
   /** 下载并安装更新：浏览器做不到，返回 false 表示未执行。 */
   downloadUpdate: async () => false,
+  /** 订阅更新下载进度：浏览器预览永不下载，回调永不触发，取消订阅为空操作。 */
+  onUpdateProgress: () => () => undefined,
   /** 本机设备名：浏览器拿不到主机名，如实返回 null，登录回退固定文案。 */
   getDeviceName: async () => null,
   /** 保存 refresh 令牌：浏览器预览无主进程加密保管，空操作，绝不把令牌存进 localStorage。 */

@@ -16,6 +16,11 @@ export type { AppSettings, UpdateChannel, UpdateCheckResult } from './settings'
 export const IpcChannel = {
   pickWorkspace: 'desktop:pick-workspace',
   pickFiles: 'desktop:pick-files',
+  workspaceList: 'desktop:workspace-list',
+  workspaceRead: 'desktop:workspace-read',
+  workspaceWrite: 'desktop:workspace-write',
+  runCommand: 'desktop:run-command',
+  localNetwork: 'desktop:local-network',
   showNotification: 'desktop:show-notification',
   setBadge: 'desktop:set-badge',
   openExternal: 'desktop:open-external',
@@ -25,6 +30,8 @@ export const IpcChannel = {
   checkUpdate: 'desktop:check-update',
   deviceName: 'desktop:device-name',
   downloadUpdate: 'desktop:download-update',
+  // 更新下载进度推送（主进程单向 send，非 invoke）：界面订阅刷新进度条
+  updateProgress: 'desktop:update-progress',
   credentialSet: 'credential:set-refresh-token',
   credentialClear: 'credential:clear-refresh-token',
   credentialRefresh: 'credential:refresh-session',
@@ -84,6 +91,111 @@ export interface DiagnosticResult {
   reason?: string
 }
 
+
+/** 工作区目录条目：路径一律为相对工作区的正斜杠路径，不暴露工作区外绝对路径 */
+export interface WorkspaceEntry {
+  /** 文件或文件夹名（最后一段） */
+  name: string
+  /** 相对工作区的路径，继续列目录/读文件时原样传回 */
+  path: string
+  /** 是否为文件夹 */
+  isDirectory: boolean
+  /** 文件大小（字节），文件夹为 0 */
+  sizeBytes: number
+  /** 最后修改时间（ISO 8601 字符串） */
+  modifiedAt: string
+}
+
+/** 列工作区目录结果：失败如实带原因，不用空数组冒充空目录 */
+export interface WorkspaceListResult {
+  /** 是否成功 */
+  ok: boolean
+  /** 目录条目（ok 时），按文件夹在前、名称排序 */
+  entries: WorkspaceEntry[]
+  /** 条目超过上限被截断时为 true */
+  truncated: boolean
+  /** 失败原因（未授权/路径越界/不存在等），成功时缺省 */
+  error?: string
+}
+
+/** 读工作区文件结果：只读文本，二进制与超限明确报错 */
+export interface WorkspaceReadResult {
+  /** 是否成功 */
+  ok: boolean
+  /** 文件文本内容（ok 时） */
+  content?: string
+  /** 失败原因，成功时缺省 */
+  error?: string
+}
+
+/** 写工作区文件结果：新建或覆盖（覆盖须调用方显式声明并经用户确认） */
+export interface WorkspaceWriteResult {
+  /** 是否成功写入 */
+  ok: boolean
+  /** 相对工作区的目标路径 */
+  path: string
+  /** 实际写入字节数（ok 时） */
+  bytesWritten?: number
+  /** 失败原因（未授权/越界/已存在未声明覆盖/用户取消覆盖等） */
+  error?: string
+}
+
+/** 运行本地命令结果：approved 为 false 表示用户在确认弹窗点了取消、命令未执行 */
+export interface RunCommandResult {
+  /** 命令是否执行完成且退出码为 0 */
+  ok: boolean
+  /** 用户是否在确认弹窗点了允许执行 */
+  approved: boolean
+  /** 进程退出码，未执行或被信号结束时为 null */
+  exitCode: number | null
+  /** 标准输出（超限截断） */
+  stdout: string
+  /** 标准错误（超限截断） */
+  stderr: string
+  /** 输出是否被截断 */
+  truncated: boolean
+  /** 是否因超时被强制结束 */
+  timedOut: boolean
+  /** 失败原因（未授权/用户取消/启动失败等） */
+  error?: string
+}
+
+/** 本地网络请求参数：只许访问内网/本机地址，非 GET 请求执行前弹窗确认 */
+export interface LocalNetworkRequest {
+  /** 目标 URL（http/https 且主机为私网/本机/.local） */
+  url: string
+  /** 请求方法，只支持 GET 与 POST，缺省 GET */
+  method?: 'GET' | 'POST'
+  /** 请求头（键值对），主进程过滤危险头后发送 */
+  headers?: Record<string, string>
+  /** 请求体文本（POST 时），不进审计日志 */
+  body?: string
+}
+
+/** 本地网络请求结果：HTTP 状态如实返回，响应体超限截断并标记 */
+export interface LocalNetworkResult {
+  /** 是否成功拿到响应（HTTP 4xx/5xx 也算拿到响应，ok 仍为 true） */
+  ok: boolean
+  /** HTTP 状态码（ok 时） */
+  status?: number
+  /** 响应体文本（超限截断） */
+  body?: string
+  /** 响应体是否被截断 */
+  truncated: boolean
+  /** 失败原因（未授权/地址不许/用户取消/网络错误等） */
+  error?: string
+}
+
+/** 更新下载进度：主进程经 updateProgress 通道推送，界面进度条展示用 */
+export interface UpdateProgress {
+  /** 下载百分比，0–100 整数 */
+  percent: number
+  /** 已下载字节数 */
+  transferredBytes: number
+  /** 更新包总字节数，未知时为 0 */
+  totalBytes: number
+}
+
 /**
  * 渲染进程可调用的桌面能力接口（经预加载脚本挂在 window.savawork 上）。
  * 每项本地能力调用都会在主进程先查授权：未授权时按各方法注释返回
@@ -102,6 +214,30 @@ export interface DesktopApi {
   pickWorkspace(): Promise<string | null>
   /** 选择文件；未授权 pick-files 时返回空数组 */
   pickFiles(): Promise<string[]>
+
+  /** 列工作区目录（相对路径，空串为根目录）；未授权 read-workspace 或越界时 ok=false */
+  listWorkspace(relativePath: string): Promise<WorkspaceListResult>
+  /** 读工作区文本文件（相对路径）；未授权/越界/二进制/超限时 ok=false */
+  readWorkspaceFile(relativePath: string): Promise<WorkspaceReadResult>
+  /**
+   * 写工作区文本文件（相对路径，自动建父目录）；文件已存在时须 overwrite=true
+   * 且用户弹窗确认覆盖，否则拒绝。未授权 write-workspace 时 ok=false。
+   */
+  writeWorkspaceFile(
+    relativePath: string,
+    content: string,
+    overwrite?: boolean,
+  ): Promise<WorkspaceWriteResult>
+  /**
+   * 运行本地命令（工作目录为工作区）：未授权 run-command 直接拒绝；
+   * 已授权也逐次弹窗显示完整命令，用户点允许才执行，默认按钮为取消。
+   */
+  runCommand(command: string, timeoutSeconds?: number): Promise<RunCommandResult>
+  /**
+   * 访问本地网络：只许私网/本机/.local 地址，公网一律拒绝；
+   * 未授权 local-network 直接拒绝，POST 执行前弹窗确认。
+   */
+  localNetworkRequest(request: LocalNetworkRequest): Promise<LocalNetworkResult>
   /** 发送系统通知；未授权 notification 时静默不发 */
   showNotification(title: string, body: string): Promise<void>
   /** 设置任务栏/程序坞角标数字（0 表示清除）；未授权 notification 时不设置 */
@@ -118,6 +254,11 @@ export interface DesktopApi {
   checkUpdate(): Promise<UpdateCheckResult>
   /** 立即更新：下载并重启升级；无更新源/失败时返回 false */
   downloadUpdate(): Promise<boolean>
+  /**
+   * 订阅更新下载进度：回调收到百分比与字节数；返回取消订阅函数，
+   * 组件卸载时必须调用防泄漏。浏览器预览永不回调。
+   */
+  onUpdateProgress(callback: (progress: UpdateProgress) => void): () => void
   /**
    * 本机设备名（主进程 os.hostname，去掉 .local 后缀）：登录时作 deviceName
    * 记入服务端设备列表，显示真实机器名而非固定文案。取不到时返回 null，

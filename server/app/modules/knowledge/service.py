@@ -659,6 +659,9 @@ async def _documents_out(
                 summaryStatus=doc.summary_status or "pending",
                 summaryDoneCount=doc.summary_done_count or 0,
                 summaryTotalCount=doc.summary_total_count or 0,
+                indexStatus=getattr(doc, 'index_status', None) or 'pending',
+                indexDoneCount=getattr(doc, 'index_done_count', 0) or 0,
+                indexTotalCount=getattr(doc, 'index_total_count', 0) or 0,
                 parsedAt=_iso_utc(doc.parsed_at),
                 quarantined=(
                     file_quarantined.get(version.file_id, False)
@@ -1457,6 +1460,9 @@ async def delete_document(
     )
     # 提交事务
     await session.commit()
+    # 同步下线检索索引，失败靠权限复核兜底不复活
+    from app.modules.knowledge.retrieval import delete_document_index
+    await delete_document_index(document_id)
 
 
 async def update_document_content(
@@ -2244,6 +2250,12 @@ async def restore_document(
                 if document.summary_status == "generating"
                 else document.summary_status
             ),
+            # 删除时向量已下线，恢复后索引回待重建
+            index_status="pending",
+            index_done_count=0,
+            # 删除时图谱已下线，恢复后回待重抽
+            graph_status="pending",
+            graph_done_count=0,
         )
     )
     # 已被并发恢复或物理删除
@@ -2252,6 +2264,12 @@ async def restore_document(
         raise ApiError(
             409, "document_not_in_recycle_bin", "资料不在回收站"
         )
+    # 元素索引回待重建，向量化 worker 自动补
+    await session.execute(
+        update(DocumentElement)
+        .where(DocumentElement.document_id == document_id, DocumentElement.deleted_at.is_(None))
+        .values(index_status="pending", graph_status="pending", updated_at=now)
+    )
     # 名单复活时间窗口：与资料删除时间相同或相差不超过容差
     window_start = deleted_at - timedelta(
         seconds=RECYCLE_VISIBILITY_RESTORE_TOLERANCE_SECONDS
@@ -2466,6 +2484,9 @@ async def _purge_document(
         # 重试时缺失文件视为已删，删库可继续完成
         await session.rollback()
         raise
+    # 同步删派生向量索引，物理删不留残留
+    from app.modules.knowledge.retrieval import delete_document_index
+    await delete_document_index(document_id)
     # 返回释放字节
     return released_bytes
 

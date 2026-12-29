@@ -19,8 +19,15 @@ import { apiErrorMessage } from '@/lib/api/permissions'
 import { useModelsStore } from '../modelStore'
 import { useChatStore, type ChatSendOptions } from '../store'
 import { uploadChatAttachment, type ChatAttachment, type PermissionMode } from '@/lib/api/chat'
+import { transcribeVoice } from '@/lib/api/voice'
+import {
+  appendTranscript,
+  formatVoiceDuration,
+  pickVoiceMimeType,
+  VOICE_MAX_DURATION_SECONDS,
+} from '@/lib/voiceRecording'
 
-/** 国际化取词函数与当前语言：界面文案经 t() 取词，语音识别语言跟随 locale。 */
+/** 国际化取词函数与当前语言：界面文案经 t() 取词，切语言时重拉模型列表。 */
 const { t, locale } = useI18n()
 /** 全局 toast store：操作成功/失败反馈。 */
 const demo = useDemoStore()
@@ -64,8 +71,12 @@ interface PendingAttachment {
 const attachments = ref<PendingAttachment[]>([])
 /** 正在修改的原用户消息标识；为 null 表示普通发送。 */
 const editingMessageId = ref<string | null>(null)
-/** 是否正在语音录入；为 true 时话筒按钮显示红色波纹，再点一次结束。 */
+/** 是否正在录音；为 true 时话筒按钮显示红色波纹，再点一次结束并转写。 */
 const recording = ref(false)
+/** 是否正在上传转写；为 true 时话筒禁用、不可发送，状态条显示转写中。 */
+const transcribing = ref(false)
+/** 本次已录秒数（整数），录音状态条按 m:ss 显示，达到上限自动结束。 */
+const recordSeconds = ref(0)
 /** 隐藏的文件选择 input 的 DOM 引用，点「上传文件」时程序化触发它打开系统文件选择框。 */
 const fileInput = ref<HTMLInputElement | null>(null)
 /** 文本框 DOM 引用，用于自适应高度与回填问题后聚焦。 */
@@ -98,6 +109,8 @@ const canSend = computed(
     Boolean(modelsStore.selectedId) &&
     !chat.generating &&
     !chat.sending &&
+    !recording.value &&
+    !transcribing.value &&
     !attachments.value.some((a) => a.uploading || a.error),
 )
 /** 当前模型是否为公司指定模型：企业自主设置，个人模型恒为 false。 */
@@ -191,6 +204,8 @@ function triggerLabel(kind: MenuKind): string {
       return modelsStore.loading ? t('chat.modelLoading') : t('chat.modelNone')
     return modelsStore.selected?.modelName ?? t('chat.modelNone')
   }
+  if (kind === 'workspace' && workspace.value.includes('/'))
+    return workspace.value.split('/').filter(Boolean).pop() ?? workspace.value
   return optionsOf(kind).find((o) => o.value === selectedOf(kind))?.label ?? ''
 }
 /**
@@ -219,7 +234,14 @@ function pickOption(kind: MenuKind, value: string): void {
   if (kind === 'model') {
     modelsStore.selectedId = value
   } else if (kind === 'workspace') {
-    workspace.value = value
+    if (value === '选择本地文件夹…') {
+      // 调主进程目录选择对话框：选定目录保存为工作区边界，取消则保持原选择
+      void window.savawork.pickWorkspace().then((picked) => {
+        if (picked) workspace.value = picked
+      })
+    } else {
+      workspace.value = value
+    }
   } else if (permission.value !== value) {
     permission.value = value as PermissionMode
     demo.toast(t('chat.permissionSwitchedToast', { permission: permLabel(value) }))
@@ -388,6 +410,36 @@ async function onFiles(e: Event): Promise<void> {
   /** files：本次选中文件列表。 */
   const files = [...(inp.files ?? [])]
   inp.value = ''
+  await addFiles(files)
+}
+/** dragActive：文件拖到输入框上方时高亮边框，提示可松手添加。 */
+const dragActive = ref(false)
+/**
+ * 拖拽进入/悬停：阻止浏览器默认打开文件行为并高亮输入框。
+ * @param e 拖拽事件。
+ */
+function onDragOver(e: DragEvent): void {
+  e.preventDefault()
+  dragActive.value = true
+}
+/** 拖拽离开输入框：取消高亮。 */
+function onDragLeave(): void {
+  dragActive.value = false
+}
+/**
+ * 文件拖放回调：取拖入文件走与点选相同的预检与上传。
+ * @param e 拖放事件。
+ */
+async function onDrop(e: DragEvent): Promise<void> {
+  e.preventDefault()
+  dragActive.value = false
+  await addFiles([...(e.dataTransfer?.files ?? [])])
+}
+/**
+ * 添加附件文件：数量与大小前端预检后逐个真实上传，点选与拖放共用。
+ * @param files 本次添加文件列表。
+ */
+async function addFiles(files: File[]): Promise<void> {
   if (!files.length) return
   if (attachments.value.length + files.length > 5) {
     demo.toast(t('chat.attachmentTooMany'))
@@ -415,15 +467,18 @@ async function onFiles(e: Event): Promise<void> {
       uploading: true,
     }
     attachments.value.push(item)
+    // 取数组中的响应式条目更新进度：写原始对象不触发
+    // 视图刷新，上传成功也一直显示上传中 0%（2026-12-29 实测）
+    const reactiveItem = attachments.value[attachments.value.length - 1]
     try {
-      item.attachment = await uploadChatAttachment(file, (progress) => {
-        item.percent = progress.percent
+      reactiveItem.attachment = await uploadChatAttachment(file, (progress) => {
+        reactiveItem.percent = progress.percent
       })
-      item.percent = null
+      reactiveItem.percent = null
     } catch (err) {
-      item.error = t('chat.attachmentUploadFailed', { message: apiErrorMessage(err, t) })
+      reactiveItem.error = t('chat.attachmentUploadFailed', { message: apiErrorMessage(err, t) })
     } finally {
-      item.uploading = false
+      reactiveItem.uploading = false
     }
   }
   if (attachments.value.some((a) => a.attachment)) {
@@ -464,93 +519,204 @@ async function submit(): Promise<void> {
     demo.toast(t('chat.sendFailed', { message: apiErrorMessage(err, t) }))
   }
 }
-/**
- * 浏览器语音识别对象（Web Speech API）的最小类型声明：
- * 标准 TS 类型库未完整覆盖 SpeechRecognition，这里只声明本组件用到的成员。
- */
-interface Recog {
-  /** 识别语言，设为当前界面语言（locale）做对应语言识别。 */
-  lang: string
-  /** 是否返回中间结果；为 true 时边说边把已识别文本填入输入框。 */
-  interimResults: boolean
-  /** 开始识别。 */
-  start(): void
-  /** 停止识别。 */
-  stop(): void
-  /** 识别结果回调，results 为历次识别片段，每段取第一个候选的 transcript 拼接。 */
-  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null
-  /** 识别自然结束（说完停顿）回调，用于复位录入状态。 */
-  onend: (() => void) | null
-  /** 识别出错（如无麦克风权限）回调，用于复位状态并提示。 */
-  onerror: (() => void) | null
+/** 当前录音器实例；未录音时为 null，再点话筒结束/取消时靠它 stop。 */
+let mediaRecorder: MediaRecorder | null = null
+/** 当前麦克风媒体流；录音结束/取消/卸载时逐轨 stop，释放麦克风占用。 */
+let mediaStream: MediaStream | null = null
+/** 本次录音分片，结束时拼成完整 Blob 上传转写；取消时直接丢弃不上传。 */
+let voiceChunks: Blob[] = []
+/** 录音计时器标识（setInterval），更新已录秒数并在达到上限时自动结束。 */
+let recordTimer: ReturnType<typeof setInterval> | null = null
+/** 本次录音开始时刻（Date.now 毫秒），已录秒数按真实流逝时间算，不靠计时器次数累加。 */
+let recordStartedAt = 0
+/** 是否丢弃本次录音：点取消或组件卸载时为 true，onstop 时不上传转写。 */
+let discardRecording = false
+/** 丢弃时是否静默：录音出错已单独提示、组件卸载无人看提示时为 true，不再弹已取消。 */
+let silentDiscard = false
+/** 是否因达到时长上限自动结束：onstop 转写前先明确提示已达上限。 */
+let autoStoppedRecording = false
+/** 是否正在申请麦克风权限（getUserMedia 等待中）：防连点重复申请多条流。 */
+let startingRecording = false
+
+/** 清理录音计时器：结束、取消、出错与卸载共用，重复调用无副作用。 */
+function clearRecordTimer(): void {
+  if (recordTimer !== null) {
+    clearInterval(recordTimer)
+    recordTimer = null
+  }
 }
-/** 当前语音识别实例；未录入或环境不支持时为 null，再点话筒结束时靠它 stop。 */
-let recog: Recog | null = null
+
+/** 释放麦克风媒体流全部轨道并清空引用：录音一结束就释放，不占着麦克风。 */
+function releaseMediaStream(): void {
+  mediaStream?.getTracks().forEach((track) => track.stop())
+  mediaStream = null
+}
+
 /**
- * 话筒按钮的开关逻辑：录入中再点为结束；开始前先查「麦克风」本地能力授权，未授权只提示。
- * 环境支持 Web Speech API 时真识别并实时回填文本；不支持时明确提示不可用，
- * 不填入示例问题冒充识别结果。
+ * 录音停止后的收尾（MediaRecorder onstop）：释放麦克风与计时器；
+ * 取消的录音直接丢弃并提示；正常结束把分片拼成 webm/opus 等实际格式 Blob，
+ * 上传 POST /voice/transcriptions 转写（语言服务端自动识别），
+ * 成功把文本追加回填到输入框当前文字之后、不自动发送，并提示录音已删除；
+ * 失败或未识别到语音时保留已有文字、明确 toast 原因，不假装已填入。
  */
-function voiceIn(): void {
-  if (
-    !recording.value &&
-    settingsStore.settings &&
-    !settingsStore.settings.capabilities.microphone
-  ) {
+async function onRecordingStop(): Promise<void> {
+  clearRecordTimer()
+  releaseMediaStream()
+  recording.value = false
+  /** recorder：本次录音器，取其实际 mimeType 作 Blob 类型；用完即清空引用。 */
+  const recorder = mediaRecorder
+  mediaRecorder = null
+  /** chunks：本次录音分片快照，清空共享数组避免下一段录音串入。 */
+  const chunks = voiceChunks
+  voiceChunks = []
+  if (discardRecording) {
+    discardRecording = false
+    autoStoppedRecording = false
+    recordSeconds.value = 0
+    if (!silentDiscard) demo.toast(t('chat.voiceCancelledToast'))
+    silentDiscard = false
+    return
+  }
+  if (autoStoppedRecording) {
+    autoStoppedRecording = false
+    demo.toast(t('chat.voiceMaxDurationToast', { max: VOICE_MAX_DURATION_SECONDS }))
+  }
+  /** audio：拼好的完整录音，类型为录音器实际编码格式（如 audio/webm;codecs=opus）。 */
+  const audio = new Blob(chunks, { type: recorder?.mimeType || 'audio/webm' })
+  recordSeconds.value = 0
+  if (!audio.size) {
+    demo.toast(t('chat.voiceEmptyToast'))
+    return
+  }
+  transcribing.value = true
+  try {
+    /** result：服务端转写结果，text 追加回填，language 为自动识别语言。 */
+    const result = await transcribeVoice(audio)
+    if (!result.text.trim()) {
+      demo.toast(t('chat.voiceEmptyToast'))
+      return
+    }
+    // 追加到完成时刻的当前文字之后：录音/转写期间用户新打的字一并保留，不自动发送
+    text.value = appendTranscript(text.value, result.text)
+    autogrow()
+    area.value?.focus()
+    demo.toast(t('chat.voiceDoneToast'))
+  } catch (err) {
+    // 转写失败保留已有文字不动，明确提示服务端原因，用户可改打字或重试
+    demo.toast(t('chat.voiceTranscribeFailed', { message: apiErrorMessage(err, t) }))
+  } finally {
+    transcribing.value = false
+  }
+}
+
+/**
+ * 结束当前录音并转写：点话筒再点一次、或达到时长上限自动调用。
+ * 只调 recorder.stop，真正的拼包上传在 onstop 里做（最后分片在 stop 后才到齐）。
+ * @param auto 是否因达到时长上限自动结束，决定是否提示已达上限。
+ */
+function stopRecording(auto = false): void {
+  if (!recording.value || !mediaRecorder) return
+  autoStoppedRecording = auto
+  clearRecordTimer()
+  try {
+    mediaRecorder.stop()
+  } catch {
+    // 录音器已异常停止时手动走收尾，避免状态卡在录音中、麦克风不释放
+    void onRecordingStop()
+  }
+}
+
+/** 取消当前录音：标记丢弃后停止，onstop 时不上传、不回填，只提示已取消。 */
+function cancelRecording(): void {
+  if (!recording.value) return
+  discardRecording = true
+  stopRecording()
+}
+
+/**
+ * 话筒按钮开关逻辑（点击开始、再点结束）：转写中不响应；
+ * 录音中再点为结束并转写；开始前先查「麦克风」本地能力授权，
+ * 关闭时明确提示先开启、不申请系统权限；环境不支持 getUserMedia /
+ * MediaRecorder 时明确提示不可用；系统麦克风权限被拒时明确提示检查权限。
+ * 录音用 webm/opus 优先编码，状态条显示已录时长与取消按钮，
+ * 达到 120 秒上限自动结束转写。
+ */
+async function voiceIn(): Promise<void> {
+  if (transcribing.value || startingRecording) return
+  if (recording.value) {
+    stopRecording()
+    return
+  }
+  if (settingsStore.settings && !settingsStore.settings.capabilities.microphone) {
     demo.toast(t('chat.micDeniedToast'))
     return
   }
-  if (recording.value) {
-    recording.value = false
-    try {
-      recog?.stop()
-    } catch {
-      /* 已停止 */
-    }
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    demo.toast(t('chat.voiceUnavailableToast'))
     return
   }
-  recording.value = true
-  demo.toast(t('chat.voiceRecordingToast'))
-  /** window 的宽松视图，用于探测标准与 webkit 前缀两种语音识别构造器。 */
-  const w = window as unknown as {
-    /** 标准语音识别构造器（部分浏览器提供）。 */
-    SpeechRecognition?: new () => Recog
-    /** webkit 前缀语音识别构造器（Chromium 系提供）。 */
-    webkitSpeechRecognition?: new () => Recog
+  startingRecording = true
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true })
+  } catch {
+    // 系统权限被拒或无可用麦克风：已有文字不动，明确提示检查权限
+    demo.toast(t('chat.voicePermissionDeniedToast'))
+    return
+  } finally {
+    startingRecording = false
   }
-  /** 实际可用的语音识别构造器，标准优先、其次 webkit 前缀；都无则提示不可用。 */
-  const SR = w.SpeechRecognition ?? w.webkitSpeechRecognition
-  if (SR) {
-    recog = new SR()
-    recog.lang = locale.value
-    recog.interimResults = true
-    /** 开始录入前输入框已有的文本，识别结果追加在它后面，不覆盖用户已输入内容。 */
-    const base = text.value
-    recog.onresult = (e) => {
-      /** 本次回调里全部识别片段拼接成的文本。 */
-      let t = ''
-      for (const r of Array.from(e.results)) t += r[0]?.transcript ?? ''
-      text.value = base + t
-    }
-    recog.onend = () => (recording.value = false)
-    recog.onerror = () => {
-      recording.value = false
-      demo.toast(t('chat.voiceUnavailableToast'))
-    }
-    try {
-      recog.start()
-    } catch {
-      recording.value = false
-    }
-  } else {
-    recording.value = false
+  /** mimeType：本环境支持的录音编码，webm/opus 优先；空串时用浏览器默认格式。 */
+  const mimeType = pickVoiceMimeType((candidate) => MediaRecorder.isTypeSupported(candidate))
+  try {
+    mediaRecorder = mimeType
+      ? new MediaRecorder(mediaStream, { mimeType })
+      : new MediaRecorder(mediaStream)
+  } catch {
+    releaseMediaStream()
     demo.toast(t('chat.voiceUnavailableToast'))
+    return
   }
+  voiceChunks = []
+  discardRecording = false
+  silentDiscard = false
+  autoStoppedRecording = false
+  mediaRecorder.ondataavailable = (event) => {
+    if (event.data.size > 0) voiceChunks.push(event.data)
+  }
+  mediaRecorder.onstop = () => void onRecordingStop()
+  mediaRecorder.onerror = () => {
+    // 录音中途出错：丢弃本次录音、释放麦克风并明确提示，不上传残缺音频
+    discardRecording = true
+    silentDiscard = true
+    demo.toast(t('chat.voiceUnavailableToast'))
+    stopRecording()
+  }
+  recordSeconds.value = 0
+  recordStartedAt = Date.now()
+  recording.value = true
+  // 250ms 分片：中途出错/取消时已有分片可控；计时器同频刷新秒数并查上限
+  mediaRecorder.start(250)
+  recordTimer = setInterval(() => {
+    recordSeconds.value = Math.floor((Date.now() - recordStartedAt) / 1000)
+    if (recordSeconds.value >= VOICE_MAX_DURATION_SECONDS) stopRecording(true)
+  }, 250)
+  demo.toast(t('chat.voiceRecordingToast'))
 }
+
+// 组件卸载时若还在录音：丢弃并释放麦克风与计时器，不上传、不留占用
+onBeforeUnmount(() => {
+  if (recording.value) {
+    discardRecording = true
+    silentDiscard = true
+    stopRecording()
+  }
+  clearRecordTimer()
+  releaseMediaStream()
+})
 </script>
 
 <template>
-  <div class="composer">
+  <div class="composer" :class="{ dragActive }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
     <!-- 公司指定模型常驻提示：当前模型未被企业指定时显示，在线标识与提示同现 -->
     <div v-if="modelsStore.selected && !companyDesignated" class="designatedHint" role="note">
       <span class="onlineBadge">{{ t('chat.onlineModel') }}</span>
@@ -571,6 +737,23 @@ function voiceIn(): void {
     </div>
     <!-- 隐藏的文件选择框，由「上传文件」按钮程序化触发 -->
     <input ref="fileInput" type="file" multiple style="display: none" @change="onFiles">
+    <!-- 语音录音状态条：录音中显示已录时长/上限与取消（复用 editBar 与 tbtn 样式），
+         转写中显示上传转写提示；转写文本追加回填不自动发送，录音转写后删除 -->
+    <div v-if="recording || transcribing" class="voiceBar" role="status">
+      <span v-if="recording">
+        {{
+          t('chat.voiceRecording', {
+            duration: formatVoiceDuration(recordSeconds),
+            max: formatVoiceDuration(VOICE_MAX_DURATION_SECONDS),
+          })
+        }}
+        <span class="voiceHint">{{ t('chat.voiceRecordingHint') }}</span>
+      </span>
+      <span v-else>{{ t('chat.voiceTranscribing') }}</span>
+      <button v-if="recording" class="tbtn" @click="cancelRecording">
+        {{ t('chat.voiceCancel') }}
+      </button>
+    </div>
     <!-- 问题文本框：Enter 发送、Shift+Enter 换行，高度随内容自适应 -->
     <textarea
       ref="area"
@@ -727,7 +910,9 @@ function voiceIn(): void {
       <button
         class="tbtn voiceBtn"
         :class="{ rec: recording }"
-        :title="t('chat.voiceInput')"
+        :disabled="transcribing"
+        :title="recording ? t('chat.voiceStop') : t('chat.voiceInput')"
+        :aria-pressed="recording"
         @click="voiceIn"
       >
         <AppIcon name="mic" />
@@ -755,6 +940,10 @@ function voiceIn(): void {
   border-radius: 24px;
   padding: 18px 18px 12px;
   box-shadow: 0 12px 36px #1f293714;
+  &.dragActive {
+    border-color: #e8590c;
+    box-shadow: 0 0 0 3px #e8590c33;
+  }
   textarea {
     width: 100%;
     border: 0;
@@ -795,7 +984,8 @@ function voiceIn(): void {
       font-weight: 700;
     }
   }
-  .editBar {
+  .editBar,
+  .voiceBar {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -820,6 +1010,11 @@ function voiceIn(): void {
         color: var(--sw-text-strong);
       }
     }
+  }
+  // 录音状态条辅助说明：与主状态同行弱化显示（再点结束/自动识别/转写后删除）
+  .voiceBar .voiceHint {
+    color: var(--sw-faint);
+    margin-left: 6px;
   }
   .attachBar {
     display: flex;

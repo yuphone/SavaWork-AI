@@ -1,6 +1,7 @@
 # 适配层入口：FastAPI 应用
 # 正式对接接口（内部契约 docs/api/internal/parse-service.yaml）：
-#   GET /health 健康检查、GET /tasks/{taskId} 巡检查询、
+#   GET /health 健康检查、POST /attachments/parse 聊天附件同步解析、
+#   GET /tasks/{taskId} 巡检查询、
 #   GET /tasks/{taskId}/result-package 结果包短期地址下载（Range 断点续传）
 # 队列消费：启动时按配置拉起 Redis 队列消费线程（密钥未配置时跳过并记日志）
 # demo 接口保留：页面、/api/health、/api/parse、/api/jobs、/api/results，
@@ -211,6 +212,61 @@ def create_app(
         if reasons:
             payload_out["reason"] = "；".join(reasons)
         return JSONResponse(payload_out)
+
+    @app.post("/attachments/parse")
+    def parse_attachment(request: Request, file: UploadFile = File(...)) -> JSONResponse:
+        """聊天附件同步解析：Office/PDF 经 MinerU 转 Markdown。
+
+        入参 request: HTTP 请求，须带共享密钥；file: 上传文件。
+        出参: JSON 含 markdown、tier、durationMs、parserVersion；
+        密钥错 401、文件过大 413、类型不支持 400、解析失败 422。
+        说明：同步等待解析完成，结果只返回主服务供本会话分析，
+        不落任务表、不入库、不建索引；预检选档与档位封顶、
+        页数护栏与 demo/正式任务同一口径。
+        """
+        denied = check_parse_service_key(request)
+        if denied is not None:
+            return denied
+        # 读入文件字节，聊天附件上限内整文件进内存
+        data = file.file.read()
+        if len(data) > settings.max_upload_bytes:
+            return _error_response(
+                413, "FILE_TOO_LARGE",
+                f"文件超过解析上限 {settings.max_upload_bytes} 字节",
+            )
+        # 原始文件名，缺失时给占位名
+        file_name = file.filename or "unnamed"
+        try:
+            # 预检定性与建议档位
+            pre = preflight(file_name, data)
+        except ValueError as exc:
+            return _error_response(400, "FORMAT_UNSUPPORTED", str(exc))
+        # 档位封顶与页数护栏，防小内存机器被大文件拖死
+        requested_tier = cap_tier(pre.suggested_tier, settings.tier_ceiling)
+        page_count = pre.signals.get("page_count", 0)
+        if requested_tier != "flash" and page_count > settings.max_model_pages:
+            return _error_response(
+                422, "PAGE_LIMIT_EXCEEDED",
+                f"这份文件 {page_count} 页，超过本机模型档上限 "
+                f"{settings.max_model_pages} 页，请拆分后重新上传。",
+            )
+        try:
+            # 同步调用 MinerU 本体解析，等待至完成或超时
+            outcome = mineru_client().parse_file(file_name, data, requested_tier)
+        except MineruError as exc:
+            return _error_response(422, exc.code, exc.message)
+        # 解析未完成按失败返回，不给空 Markdown 冒充
+        if outcome.status != "completed":
+            return _error_response(
+                422, outcome.error_code or "PARSE_FAILED",
+                outcome.error_message or "附件解析失败",
+            )
+        return JSONResponse({
+            "markdown": outcome.markdown,
+            "tier": outcome.actual_tier,
+            "durationMs": outcome.duration_ms,
+            "parserVersion": outcome.parser_version,
+        })
 
     @app.get("/tasks/{task_id}")
     def patrol_task(task_id: str, request: Request) -> JSONResponse:

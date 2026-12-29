@@ -39,7 +39,15 @@ dependencies = [
     "pymilvus==3.0.7",
     "neo4j==6.4.1",
     "rank-bm25==0.2.2",
+    # jieba：BM25 中文分词，精确锁定
+    "jieba==0.42.1",
     "mcp==2.4.1",
+    # openpyxl：Skills 沙箱批量读写 Excel（.xlsx），精确锁定；
+    # 沙箱脚本以服务端同一虚拟环境解释器运行，缺失时 Excel 技能明确失败
+    "openpyxl==3.1.5",
+    # matplotlib：Skills 沙箱生成图表图片，精确锁定；
+    # 沙箱内强制 Agg 无头后端与独立缓存目录，不依赖桌面环境
+    "matplotlib==3.10.8",
     # greenlet：SQLAlchemy 异步引擎运行时隐式需要，代码不直接 import，
     # 缺失时启动即报 greenlet 缺失；精确锁定与 uv.lock 一致
     "greenlet==3.5.6",

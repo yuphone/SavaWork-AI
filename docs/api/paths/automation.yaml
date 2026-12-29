@@ -1,12 +1,21 @@
 # 自动化域：定时任务的创建、启停、立即执行与执行记录。
 # 任务以创建者本人的权限执行，结果只推给本人；创建者账号停用后任务自动暂停。
-# 每次执行生成一条任务会话并推送通知，事事有回应。
+# 每次执行生成一条任务会话并只推送一条 automation_done/automation_failed
+# 通知，不再重复发任务会话通知，事事有回应。
+# 每人上限默认 20 个、管理员在企业设置 automationLimitPerUser 可调
+# （1 到 1000）；启用与暂停都计数、删除释放名额，超限新建返回 400
+# 明示上限；管理员调低后存量保留只拦新建。聊天里也可创建：语义路由
+# 命中通用排期表达后结构化抽取校验创建，确认名称排期下次执行，
+# 不确定追问不乱建，无 Embedding 时明示去自动化页手动建。
+# 排期时刻按 Asia/Shanghai 解释；暂停到点不执行、恢复重算下次；
+# 失败自动重试一次（同一执行记录、第一次失败不通知），停机错过
+# 的排期只补跑一次其余跳过。
 paths:
   /automations:
     get:
       tags: [自动化]
       summary: 我的定时任务列表
-      description: 当前员工创建的全部定时任务，含启用状态与下次执行时间，页码分页。
+      description: 当前员工创建的全部定时任务，含启用状态与下次执行时间，页码分页；响应同时下发 automationLimitPerUser 每人上限，前端据此显示已用/上限。
       operationId: listAutomations
       parameters:
         - name: enabled
@@ -25,19 +34,25 @@ paths:
                 allOf:
                   - $ref: '../openapi.yaml#/components/schemas/PageInfo'
                   - type: object
-                    required: [items]
+                    required: [items, automationLimitPerUser]
                     properties:
                       # 本页任务条目。
                       items:
                         type: array
                         items:
                           $ref: '#/components/schemas/Automation'
+                      # 每人定时任务上限，默认 20、管理员在企业设置可调 1 到 1000，前端显示已用/上限用。
+                      automationLimitPerUser:
+                        type: integer
+                        minimum: 1
+                        maximum: 1000
+                        example: 20
         '401':
           $ref: '../openapi.yaml#/components/responses/Unauthorized'
     post:
       tags: [自动化]
       summary: 新建定时任务
-      description: 设定要 AI 定期做的事与排期；创建后默认启用，到点以本人权限执行并推送结果。
+      description: 设定要 AI 定期做的事与排期；创建后默认启用，到点以本人权限执行并推送结果。每人上限默认 20 个、管理员可调，超限返回 400 明示上限。
       operationId: createAutomation
       requestBody:
         required: true
@@ -60,7 +75,7 @@ paths:
     patch:
       tags: [自动化]
       summary: 修改定时任务
-      description: 改名称、指令、排期或模型；改排期后下次执行时间重新计算。
+      description: 改名称、指令、排期、模型或联网开关 smartSearch；改排期后启用中任务下次执行时间重新计算，暂停中恢复时再算。
       operationId: updateAutomation
       parameters:
         - $ref: '#/components/parameters/AutomationId'
@@ -86,6 +101,9 @@ paths:
                 # 执行用的模型标识，不传沿用原模型。
                 modelId:
                   type: string
+                # 是否联网搜索，不传沿用原设置；true 联网查询，false 只搜内部资料。
+                smartSearch:
+                  type: boolean
       responses:
         '200':
           description: 修改后的任务
@@ -148,7 +166,7 @@ paths:
     post:
       tags: [自动化]
       summary: 立即执行一次
-      description: 不等排期马上跑一次，结果照常生成任务会话并推送；不影响原排期。
+      description: 不等排期马上跑一次，结果照常生成任务会话并只推送一条结果通知；不影响原排期，暂停中的任务也可立即运行；已有执行中返回 409。
       operationId: runAutomationNow
       parameters:
         - $ref: '#/components/parameters/AutomationId'
@@ -213,19 +231,19 @@ components:
     # 排期：人话方式选频率与时间，不暴露 cron 表达式。
     Schedule:
       type: object
-      required: [frequency, time]
+      required: [frequency]
       properties:
-        # 频率：daily 每天、weekdays 工作日、weekly 每周、monthly 每月。
+        # 频率：daily 每天、weekdays 工作日、weekly 每周、monthly 每月、interval 每 N 分钟。
         frequency:
           type: string
-          enum: [daily, weekdays, weekly, monthly]
+          enum: [daily, weekdays, weekly, monthly, interval]
           example: weekdays
-        # 执行时刻，24 小时制，如 09:00；按企业所在时区。
+        # 执行时刻，24 小时制，如 09:00；按 Asia/Shanghai，其余频率必填，interval 时可不填、带了服务端忽略清空只按 intervalMinutes 排期。
         time:
           type: string
           pattern: '^([01]\d|2[0-3]):[0-5]\d$'
           example: '09:00'
-        # 每周哪几天，frequency 为 weekly 时必填；1 周一到 7 周日。
+        # 每周哪几天多选，frequency 为 weekly 时必填；1 周一到 7 周日。
         weekdays:
           type: array
           items:
@@ -239,6 +257,12 @@ components:
           minimum: 1
           maximum: 31
           example: 1
+        # 间隔分钟数，frequency 为 interval 时必填，5 到 10080；如每小时填 60、每半小时填 30。
+        intervalMinutes:
+          type: integer
+          minimum: 5
+          maximum: 10080
+          example: 60
     # 新建定时任务请求。
     AutomationRequest:
       type: object

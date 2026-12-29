@@ -16,11 +16,14 @@ export type ModelSource = 'company' | 'personal'
 
 /**
  * 模型类型（契约 Model.modelType）：chat 对话模型可用于聊天生成；
- * embedding 语义向量模型只把文本转成向量，用于意图语义识别与知识检索，
- * 不能出现在聊天模型选择或个人默认模型中。个人模型固定为 chat，
- * 只有管理员可添加企业 embedding 模型；已有模型类型不可修改。
+ * embedding 语义向量模型只把文本转成向量，用于意图语义识别与知识检索；
+ * reranker 重排序模型只对检索召回的候选片段按相关性重新排序，提升引用质量；
+ * asr 语音识别模型只把聊天录音转写成文本（语言自动识别，录音转写后删除）。
+ * embedding、reranker 与 asr 均不能出现在聊天模型选择、个人默认模型或员工模型列表中，
+ * 只在管理员企业模型列表中管理。个人模型固定为 chat，
+ * 只有管理员可添加企业 embedding / reranker / asr 模型；已有模型类型不可修改。
  */
-export type ModelType = 'chat' | 'embedding'
+export type ModelType = 'chat' | 'embedding' | 'reranker' | 'asr'
 
 /** 模型条目（契约 Model）：企业模型与个人模型共用，source 区分；出参永不带 Key。 */
 export interface ModelEntry {
@@ -34,9 +37,9 @@ export interface ModelEntry {
   baseUrl?: string
   /** 来源：company 企业统一配置、personal 员工个人添加。 */
   source: ModelSource
-  /** 模型类型：chat 对话模型、embedding 语义向量模型；个人模型恒为 chat。 */
+  /** 模型类型：chat 对话模型、embedding 语义向量模型、reranker 重排序模型、asr 语音识别模型；个人模型恒为 chat。 */
   modelType: ModelType
-  /** 向量维度：仅 embedding 模型有值，chat 模型缺省或为 null。 */
+  /** 向量维度：仅 embedding 模型有值，chat / reranker / asr 模型缺省或为 null。 */
   embeddingDimensions?: number | null
   /** 是否企业默认模型；个人模型恒为 false，个人偏好走 MySettings.defaultModelId。 */
   isDefault: boolean
@@ -67,13 +70,13 @@ export interface ModelRequest {
   /** 访问 Key，可选；不传或空字符串为无 Key 本地模型，服务端加密存储不回显。 */
   apiKey?: string
   /**
-   * 模型类型：管理员添加企业模型时选择 chat 或 embedding；
-   * 个人模型固定传 chat。连通测试也靠本字段区分对话接口与向量接口。
+   * 模型类型：管理员添加企业模型时选择 chat、embedding、reranker 或 asr；
+   * 个人模型固定传 chat。连通测试也靠本字段区分对话、向量、重排序与语音识别接口。
    */
   modelType?: ModelType
   /** 向量维度：仅 embedding 模型填写，表单默认 1024，须与服务商实际输出维度一致。 */
   embeddingDimensions?: number
-  /** 是否支持深度思考，缺省 false；embedding 模型恒为 false。 */
+  /** 是否支持深度思考，缺省 false；embedding / reranker / asr 模型恒为 false。 */
   supportsDeepThinking?: boolean
   /**
    * 是否公司指定模型：企业自主设置，仅管理员添加企业模型时可设 true；
@@ -97,9 +100,9 @@ export interface UpdateAdminModelInput {
   baseUrl?: string
   /** 新 Key：不传不改、传空字符串清除为无 Key、传非空整体更换。 */
   apiKey?: string
-  /** 向量维度：仅 embedding 模型可改，不传不改；chat 模型不发送。 */
+  /** 向量维度：仅 embedding 模型可改，不传不改；chat / reranker / asr 模型不发送。 */
   embeddingDimensions?: number
-  /** 是否支持深度思考；不传不改，embedding 模型恒为 false。 */
+  /** 是否支持深度思考；不传不改，embedding / reranker / asr 模型恒为 false。 */
   supportsDeepThinking?: boolean
   /** 是否公司指定模型；企业自主设置，只有管理员可改，不传不改。 */
   companyDesignated?: boolean
@@ -169,6 +172,11 @@ export interface AdminSettings {
   allowPersonalModels?: boolean
   /** 低分阈值，1–10 整数，默认 6；评分低于此值进复盘清单，随管理统计功能生效。 */
   lowScoreThreshold?: number
+  /**
+   * 每人定时任务上限，默认 20；管理员在企业设置里调整，
+   * 保存后立即生效，员工新建定时任务超过上限时服务端拒绝。
+   */
+  automationLimitPerUser?: number
 }
 
 /**
@@ -184,8 +192,8 @@ export interface PublicSettings {
 
 /**
  * 我可用的模型列表（GET /models，登录用户）：启用的企业模型加我的个人模型，
- * 默认模型排第一。服务端可能同时下发 embedding 模型，聊天 store 与个人设置
- * 只保留 chat 模型，embedding 只在管理员企业模型列表中管理。
+ * 默认模型排第一。服务端即使下发 embedding / reranker / asr 模型，聊天 store 与个人设置
+ * 也只保留 chat 模型，embedding / reranker / asr 只在管理员企业模型列表中管理，员工不显示。
  * 企业模型不下发 baseUrl，个人模型带本人 baseUrl；
  * 企业个人模型开关关闭时不下发个人模型。
  * @returns 模型条目列表，默认模型排第一。
@@ -211,8 +219,9 @@ export async function listAdminModels(): Promise<ModelEntry[]> {
 
 /**
  * 添加企业模型（POST /admin/models，管理员）：只 OpenAI 兼容协议，
- * 可添加 chat 对话模型或 embedding 语义向量模型；Key 可空（无 Key 本地模型）。
- * 第一个企业 chat 模型自动设为默认，embedding 不参与聊天默认模型。
+ * 可添加 chat 对话模型、embedding 语义向量模型、reranker 重排序模型或 asr 语音识别模型；
+ * Key 可空（无 Key 本地模型）。默认模型按类型隔离：第一个企业 chat 模型自动
+ * 设为聊天默认，embedding / reranker / asr 各自成为本类型默认，不参与聊天默认模型。
  * @param input 添加入参，见 ModelRequest。
  * @returns 已创建的企业模型。
  * @throws ApiError：409 企业模型名称已存在、400 参数不合法、403 非管理员。
@@ -226,7 +235,8 @@ export async function createAdminModel(input: ModelRequest): Promise<ModelEntry>
 
 /**
  * 测试企业模型连通性（POST /admin/models/test，管理员）：用提交的地址与 Key
- * 按 modelType 验证：chat 发最小对话请求，embedding 发最小向量请求；不落库。
+ * 按 modelType 验证：chat 发最小对话请求，embedding 发最小向量请求，
+ * reranker 发最小重排序请求（一条查询加少量候选片段），asr 发最小语音转写请求；不落库。
  * 管理员可测内网地址，云元数据等危险目标仍被服务端拦截。
  * @param input 待测试的模型配置，见 ModelRequest。
  * @returns 测试结果：是否连通、耗时与失败原因。
@@ -266,12 +276,15 @@ export async function updateAdminModel(
  * @throws ApiError：409 该模型是当前默认模型、404 模型不存在、403 非管理员。
  */
 export async function deleteAdminModel(modelId: string): Promise<void> {
-  await apiFetch<void>(`/admin/models/${encodeURIComponent(modelId)}`, { method: 'DELETE' })
+  await apiFetch<void>(`/admin/models/${encodeURIComponent(modelId)}`, {
+    method: 'DELETE',
+  })
 }
 
 /**
  * 设为企业默认模型（PUT /admin/models/{modelId}/default，管理员）：
- * 新会话默认使用该模型，员工仍可自行切换；只许启用的 chat 模型。
+ * 默认模型按类型隔离：chat 为新会话聊天默认（员工仍可自行切换），
+ * embedding 为语义识别/检索向量默认，reranker 为检索重排序默认，asr 为聊天录音转写默认；只许启用模型。
  * @param modelId 企业模型标识。
  * @returns 设置后的企业模型（isDefault 为 true）。
  * @throws ApiError：409 停用模型不能设为默认、404 模型不存在、403 非管理员。

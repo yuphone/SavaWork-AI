@@ -1,9 +1,10 @@
 """聊天任务域出入参模型（chat）。
 
 请求与响应结构按契约 docs/api/paths/chat.yaml 第一版 14 接口
-定义，字段小驼峰、ID 字符串、时间 ISO 8601 带时区。分享、
-导出与动态推荐问题为后续能力，本文件不定义其出入参，服务端
-第一版不实现对应接口。未评分 rating、未调用模型 modelId 等
+加语音转写接口
+定义，字段小驼峰、ID 字符串、时间 ISO 8601 带时区。分享与
+导出出入参在本文件末尾定义；动态推荐问题仍为后续能力，
+本文件不定义其出入参。未评分 rating、未调用模型 modelId 等
 可空字段由接口层 exclude_none 省略，0 分与未评分严格区分。
 """
 
@@ -32,7 +33,7 @@ RouteAvailability = Literal[
 # 消息角色枚举，契约只下发 user 与 assistant
 MessageRole = Literal["user", "assistant"]
 # 回答状态枚举
-MessageStatus = Literal["generating", "completed", "stopped", "failed"]
+MessageStatus = Literal["generating", "completed", "stopped", "failed", "waiting_confirmation"]
 # 来源端枚举
 PlatformName = Literal["desktop", "web", "mobile"]
 # 附件类别枚举
@@ -42,7 +43,7 @@ AttachmentCategory = Literal[
 # 附件解析状态枚举
 AttachmentParseStatus = Literal["ready", "pending_parse", "not_parsed", "failed"]
 # 附件分析方式枚举
-AttachmentAnalysisMode = Literal["text", "static_text", "none"]
+AttachmentAnalysisMode = Literal["text", "static_text", "vision", "mineru", "none"]
 # 本地权限档位枚举，第一版只记状态与审计
 PermissionMode = Literal["readonly", "default", "full"]
 # SSE 事件类型枚举，固定七种
@@ -53,6 +54,7 @@ StreamEventType = Literal[
 # SSE 阶段代码枚举
 StreamStage = Literal[
     "routing", "compacting_context", "analyzing_attachment",
+    "searching_knowledge", "searching_web", "tool",
     "waiting_model", "generating", "unavailable",
 ]
 
@@ -251,13 +253,69 @@ class ConfirmationOptionOut(_CamelModel):
     description: str | None = None
 
 
+class ToolConfirmationOut(_CamelModel):
+    """高风险工具待确认明细，逐次确认展示影响范围。"""
+
+    # 待确认调用标识，确认接口路径参数
+    confirmationId: str
+    # 插件标识
+    pluginId: str | None = None
+    # 插件名称展示
+    pluginName: str | None = None
+    # 工具名称
+    toolName: str
+    # 风险等级 read/high，高风险才待确认
+    riskLevel: str | None = None
+    # 参数脱敏摘要文本，敏感值已打码
+    argumentsSummary: str | None = None
+    # 影响说明人话
+    impact: str | None = None
+    # 确认过期时间，ISO 8601 带时区
+    expiresAt: str | None = None
+
+
+class ToolCallInfoOut(_CamelModel):
+    """回答关联工具调用展示信息，进度与历史共用。"""
+
+    # 插件名称
+    pluginName: str | None = None
+    # 工具名称
+    toolName: str
+    # 调用状态 running/succeeded/failed/rejected/expired
+    status: str | None = None
+    # 结果或失败摘要
+    summary: str | None = None
+
+
+class LocalActionOut(_CamelModel):
+    """本地工作区动作出参，桌面端点执行后经桥接在本机执行。"""
+
+    # 本地工具名 local_list/local_read/local_write/local_run
+    tool: str
+    # 工具参数：relativePath/content/command，路径相对工作区
+    arguments: dict[str, str] = {}
+
+
 class ConfirmationOut(_CamelModel):
-    """待确认内容出参，只问一个问题并给可点选项。"""
+    """待确认内容出参，只问一个问题并给可点选项。
+
+    kind=clarification 为路线澄清，kind=tool 为高风险
+    工具逐次确认并带 toolConfirmation 明细，kind=local
+    为本地工作区动作并带 localAction 明细、消息内提示
+    点执行/取消不弹窗。
+    """
 
     # 向用户提出的问题或确认说明
     prompt: str
-    # 可选项列表
+    # 可选项列表，工具确认含 approve_tool/reject_tool，
+    # 本地动作含 approve_local/reject_local
     options: list[ConfirmationOptionOut]
+    # 确认类别，缺省 clarification 兼容旧前端
+    kind: Literal["clarification", "tool", "local"] | None = None
+    # 高风险工具确认明细，kind=tool 时有
+    toolConfirmation: ToolConfirmationOut | None = None
+    # 本地工作区动作明细，kind=local 时有
+    localAction: LocalActionOut | None = None
 
 
 class SourceOut(_CamelModel):
@@ -339,6 +397,8 @@ class MessageOut(_CamelModel):
     route: RouteResultOut | None = None
     # 待用户选择或确认内容
     confirmation: ConfirmationOut | None = None
+    # 本回答关联工具调用，插件工具执行后下发
+    toolCalls: list[ToolCallInfoOut] | None = None
     # 回答引用出处，第一版普通聊天不伪造
     sources: list[SourceOut] | None = None
     # 提问附件，仅 user 消息有
@@ -527,6 +587,10 @@ class StreamEventOut(_CamelModel):
     sources: list[SourceOut] | None = None
     # 待确认内容，仅 waiting_confirmation 事件有
     confirmation: ConfirmationOut | None = None
+    # 高风险工具确认明细，waiting_confirmation 同步下发
+    toolConfirmation: ToolConfirmationOut | None = None
+    # 当前工具调用进度，tool_progress 事件下发
+    toolCall: ToolCallInfoOut | None = None
     # 完整消息，completed 与 error 事件带最终形态
     message: MessageOut | None = None
     # 错误码，仅 error 事件有
@@ -535,3 +599,118 @@ class StreamEventOut(_CamelModel):
     errorMessage: str | None = None
     # 是否可重新生成或切换模型重试，仅 error 事件有
     retryable: bool | None = None
+
+
+class VoiceTranscriptionOut(_CamelModel):
+    """语音转写出参，对应 POST /voice/transcriptions。
+
+    前端把 text 追加回填输入框已有文字之后，不自动发送，
+    可修改后手动发送；text 为空表示没听清，前端明示不编造。
+    """
+
+    # 转写文本，去首尾空格；纯静音或无语音时为空字符串
+    text: str
+    # 识别语言代码，如 zh/en；自动识别结果，服务未返回时省略
+    language: str | None = None
+    # 录音时长秒数，服务未返回时省略
+    durationSeconds: float | None = None
+
+
+# 分享可见范围枚举：internal 企业内部须登录、public 公开链接无需登录
+ShareVisibility = Literal["internal", "public"]
+# 分享状态枚举：active 有效、expired 已过期、revoked 已撤销
+ShareStatus = Literal["active", "expired", "revoked"]
+# 分享有效期天数枚举：1、7、30，不传长期有效
+ShareExpiresInDays = Literal[1, 7, 30]
+# 导出格式枚举
+ExportFormat = Literal["markdown", "pdf", "docx"]
+
+
+class CreateShareIn(_CamelModel):
+    """创建分享入参，对应 POST /conversations/{conversationId}/shares。"""
+
+    # 可见范围：internal 企业内部，public 公开链接
+    visibility: ShareVisibility
+    # 有效期天数，可选 1、7、30，不传长期有效仍可手动撤销
+    expiresInDays: ShareExpiresInDays | None = None
+
+
+class ShareOut(_CamelModel):
+    """分享出参，创建响应与分享列表共用。
+
+    url 只在创建响应出现：库里只存令牌 sha256 哈希，
+    列表拼不出完整链接故省略该字段，丢了只能撤销重建。
+    """
+
+    # 分享唯一标识，撤销时以此定位
+    id: str
+    # 被分享的会话标识
+    conversationId: str
+    # 可见范围：internal 企业内部，public 公开链接
+    visibility: ShareVisibility
+    # 分享链接完整地址，仅创建响应有，列表省略
+    url: str | None = None
+    # 状态：active 有效、expired 已过期、revoked 已撤销
+    status: ShareStatus
+    # 过期时间，长期有效时省略
+    expiresAt: str | None = None
+    # 创建时间，ISO 8601 带时区
+    createdAt: str
+    # 创建来源端
+    platform: PlatformName
+    # 累计查看次数
+    viewCount: int = Field(default=0, ge=0)
+
+
+class ShareListOut(_CamelModel):
+    """本会话分享列表出参，含已过期与已撤销条目。"""
+
+    # 分享条目列表，创建时间倒序
+    items: list[ShareOut]
+
+
+# 分享快照出处出参与回答出处同结构，复用 SourceOut 不重复定义
+ShareSourceOut = SourceOut
+
+
+class ShareMessageOut(_CamelModel):
+    """分享快照单条消息出参，只含查看所需字段。
+
+    不下发评分、路由、附件等内部字段；出处含标题、链接、
+    页码与引用片段，与创建时刻冻结内容一致。
+    """
+
+    # 发送方：user 员工本人，assistant AI
+    role: MessageRole
+    # 消息正文 Markdown 文本，渲染时转义不执行
+    content: str
+    # 发送时间，ISO 8601 带时区
+    createdAt: str
+    # 回答引用出处，无出处省略
+    sources: list[ShareSourceOut] | None = None
+
+
+class ShareViewOut(_CamelModel):
+    """打开分享链接查看出参，对应 GET /shares/view/{shareToken}。
+
+    public 无需登录，internal 须登录本企业账号；
+    返回创建时刻冻结的对话快照，之后的新消息不出现。
+    """
+
+    # 会话标题快照
+    title: str
+    # 可见范围：internal 企业内部，public 公开链接
+    visibility: ShareVisibility
+    # 快照消息列表，按时间正序
+    messages: list[ShareMessageOut]
+    # 分享创建时间，ISO 8601 带时区
+    sharedAt: str
+    # 过期时间，长期有效时省略
+    expiresAt: str | None = None
+
+
+class ToolConfirmationDecisionIn(_CamelModel):
+    """高风险工具确认决定入参，逐次确认不批量放行。"""
+
+    # true 批准执行，false 拒绝不执行
+    approved: bool

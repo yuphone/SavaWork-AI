@@ -1,0 +1,25 @@
+# 随应AI大模型服务单元：Qwen2.5-VL-7B-Instruct-AWQ，端口 8300。
+# 注释必须独立成行：systemd 不支持行尾注释，行尾注释会被当参数解析。
+[Unit]
+Description=SavaWork LLM vLLM service
+# 等网络与 WireGuard 起来再绑 10.66.0.2，否则绑定失败反复重启。
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+# 不限制重启次数：崩溃或被杀后一直拉起，不因短时多次失败被 systemd 放弃。
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/data/vllm
+# API Key 从独立文件读，不写进单元明文、不进 Git。
+EnvironmentFile=/etc/savawork/models.env
+# 启动参数与 docs/serve/run-model-deploy.md 第四节窗口一逐项一致。
+ExecStart=/data/vllm/.venv/bin/vllm serve /data/models/Qwen2.5-VL-7B-Instruct-AWQ --host 10.66.0.2 --port 8300 --served-model-name savawork-llm --quantization awq --dtype float16 --max-model-len 32768 --limit-mm-per-prompt '{"image": 4, "video": 0}' --gpu-memory-utilization 0.55 --max-num-seqs 4 --api-key ${VLLM_API_KEY}
+# 崩溃自动拉起，间隔 10 秒防疯狂重试占满显存。
+Restart=on-failure
+RestartSec=10
+# 停止时给足时间释放显存，超时才强杀。
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

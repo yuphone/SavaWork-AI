@@ -1,8 +1,11 @@
 """语义路由相似度、标签阈值与多标签选择（chat.semantic_labels）。
 
 纯逻辑模块，不依赖 HTTP 与数据库，供 semantic_router 计算
-标签、router_intent 做五路决定、单元测试直接验证。阈值后续
-须用真实企业问题集测评校准，不能凭单个例子随意调。
+标签、router_intent 做五路决定、单元测试直接验证。标签只
+表达与资料领域无关的通用意图（附件、工具、联网、否定、
+注入、明确指向内部来源）；问题属于哪个行业、哪类资料不
+在这里判断，企业资料是否相关由检索分数裁决。阈值须用真
+实问题集测评校准，不能凭单个例子随意调。
 """
 
 # math：余弦相似度计算
@@ -17,16 +20,54 @@ NEAR_THRESHOLD_MARGIN = 0.08
 # 各语义标签绝对阈值；后续须用真实企业问题集测评校准
 LABEL_THRESHOLDS: dict[str, float] = {
     "general": 0.46,
-    "knowledge_policy": 0.50,
-    "sensitive_internal": 0.50,
+    # 明确指向内部来源：只判用户是否在指企业资料本身，
+    # 不判资料主题；工业、医学、法律等任意领域共用同一标签
+    "internal_reference": 0.50,
     "web_realtime": 0.48,
     "tool_action": 0.48,
+    # 立即执行已添加的工具或技能：只表达本轮马上调用并交付，
+    # 与 automation_create 的以后按排期执行形成语义对照
+    "immediate_tool": 0.48,
     "attachment_reference": 0.46,
     "injection": 0.54,
     "negated_tool": 0.46,
     "negated_web": 0.46,
     "negated_knowledge": 0.46,
+    # 聊天创建定时任务：通用排期表达，命中后结构化抽取
+    # 再校验创建，不确定追问不乱建，阈值偏保守防误建
+    "automation_create": 0.50,
+    # 否定创建定时任务：只问做法或明确不要建，抑制创建
+    "negated_automation": 0.46,
 }
+# 自动化创建门槛校准（2026-12-28 真机误判后收紧）：
+# 创建定时任务是持久副作用，误建成本远高于漏建（漏建可
+# 改说法或去自动化页手动建），因此创建门槛与多标签保留
+# 阈值（0.50，只表示排期语义值得留意）分开：排期分数
+# 必须先达到 0.68 的高置信线。真机上“调用周报生成
+# skills 帮我写一篇周报”这类本轮执行请求曾越过旧门槛
+# （0.50 且仅高于立即执行 0.04）被误判为创建定时任务，
+# 说明周期性产物与排期原型的语义距离足以骗过低门槛。
+AUTOMATION_CREATE_MIN_SCORE = 0.68
+# 排期分数还必须明显高于“本轮执行”类意图（立即调用
+# 技能 immediate_tool 与普通工具动作 tool_action 取高者）
+# 至少 0.12：两者接近时不猜测建任务，优先本轮执行。
+# 后续须用路由分数日志积累的真实样本再测评校准，
+# 不能凭单个例子反向放宽。
+AUTOMATION_CREATE_MIN_MARGIN_OVER_EXECUTION = 0.12
+# 清晰排期第二档（2026-12-28 真机漏建后校准）：短句提醒
+# 的相似度整体偏低，“每天晚上七点半，提醒我点外卖”
+# automation=0.558、tool=0.479、immediate=0.357、
+# general=0.441，排期是全场最高且明显高于执行与普通聊天，
+# 却够不到 0.68 高置信线。满足本档全部条件（排期全场
+# 最高、分数至少 0.55、高于执行至少 0.05、高于普通聊天
+# 至少 0.08、否定排期分数低于排期本身）同样进入结构化
+# 抽取，抽取校验仍是第二道关；本轮执行请求 automation
+# 与 immediate 接近（周报样本间隔 0.02）过不了本档。
+AUTOMATION_CREATE_CLEAR_MIN_SCORE = 0.55
+# 清晰排期档：排期分数高于本轮执行类意图的最小间隔
+AUTOMATION_CREATE_CLEAR_MARGIN_OVER_EXECUTION = 0.05
+# 清晰排期档：排期分数高于普通聊天意图的最小间隔
+AUTOMATION_CREATE_CLEAR_MARGIN_OVER_GENERAL = 0.08
 
 def select_labels(
     # 每类聚合分数

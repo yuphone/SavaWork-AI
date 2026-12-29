@@ -74,6 +74,8 @@ class StreamChunk:
     text: str = ""
     # 是否内部推理增量，只显示状态不保存正文
     reasoning: bool = False
+    # 推理增量原文，仅深度思考时由服务层下发展示，不落库
+    reasoning_text: str = ""
     # 供应商用量字典，未返回时为 None
     usage: dict | None = None
     # 是否流结束标记
@@ -129,11 +131,14 @@ def parse_openai_sse_line(
     # 正文增量，只认字符串
     content = delta.get("content")
     text = content if isinstance(content, str) else ""
-    # 推理增量只标记不作正文
+    # 推理增量单独保存，不混入正文
     reasoning_content = delta.get("reasoning_content")
-    reasoning = isinstance(reasoning_content, str) and bool(reasoning_content)
+    reasoning_text = reasoning_content if isinstance(reasoning_content, str) else ""
+    reasoning = bool(reasoning_text)
     # 组装归一化增量
-    return StreamChunk(text=text, reasoning=reasoning, usage=usage)
+    return StreamChunk(
+        text=text, reasoning=reasoning, reasoning_text=reasoning_text, usage=usage
+    )
 
 
 def _payload(
@@ -362,3 +367,225 @@ async def collect_model_text(
             usage = chunk.usage
     # 返回完整文本与用量
     return "".join(parts), usage
+
+
+@dataclass
+class ToolCallRequest:
+    """模型选出的单次工具调用请求归一化结构。"""
+
+    # 模型侧调用标识，回填 tool 消息时对应
+    call_id: str
+    # 工具函数名，编排层映射回插件工具或技能
+    name: str
+    # 调用参数字典，已 JSON 解析
+    arguments: dict
+
+
+@dataclass
+class ToolCallTurn:
+    """模型一轮工具选择结果：正文或工具调用二选一。"""
+
+    # 模型正文，无工具调用时为最终回答
+    text: str = ""
+    # 工具调用列表，非空表示需执行后回填再问模型
+    tool_calls: list[ToolCallRequest] = None  # type: ignore[assignment]
+    # 供应商用量，未返回时为 None
+    usage: dict | None = None
+
+    def __post_init__(self) -> None:
+        """初始化后归一化工具调用列表默认值。
+
+        入参：无。返回值：无。
+        """
+        # None 归一化为空列表，调用方无需判空
+        if self.tool_calls is None:
+            self.tool_calls = []
+
+
+async def collect_tool_calls(
+    # 模型配置行
+    model: object,
+    # 复检后的归一化服务地址
+    validated_base_url: str,
+    # 解密后的 Key 明文或 None，只进请求头
+    api_key: str | None,
+    # OpenAI 兼容消息列表，含历史 tool 回填
+    messages: list[dict],
+    # OpenAI tools 定义列表
+    tools: list[dict],
+    # 工具选择策略：auto 自选，required 必须调用
+    tool_choice: str = "auto",
+) -> ToolCallTurn:
+    """非流式调用模型做工具选择，原生 tool calling。
+
+    入参：model、validated_base_url、api_key、messages、
+    tools。返回值：ToolCallTurn，正文或工具调用。
+    异常：模型不支持 tools 参数时抛
+    TOOL_CALLING_UNSUPPORTED 供编排层回落结构化 JSON
+    选工具；其余失败同 stream_model 分类。
+    """
+    # 全局配置与超时
+    settings = get_settings()
+    connect_timeout = max(1, settings.chat_model_connect_timeout_seconds)
+    total_timeout = max(1, settings.chat_model_total_timeout_seconds)
+    # 对话接口地址
+    url = model_chat_completions_url(validated_base_url)
+    # 请求头
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    # 请求体：非流式带 tools，深度思考关闭保选择稳定
+    payload = _payload(model, messages, deep_thinking=False)
+    payload["stream"] = False
+    payload.pop("stream_options", None)
+    payload["tools"] = tools
+    payload["tool_choice"] = tool_choice
+    # 超时设置
+    timeout = httpx.Timeout(
+        connect=connect_timeout, read=total_timeout,
+        write=connect_timeout, pool=connect_timeout,
+    )
+    try:
+        # 不跟随重定向、不读环境代理
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=False, trust_env=False
+        ) as client:
+            response = await client.post(url, json=payload, headers=headers)
+    except httpx.TimeoutException:
+        raise ModelCallError(
+            "MODEL_TIMEOUT", "模型响应超时，请重新生成或切换模型。", True
+        ) from None
+    except httpx.HTTPError:
+        logger.warning("chat model tool call connection failed")
+        raise ModelCallError(
+            "MODEL_CONNECTION_FAILED",
+            "无法连接模型服务，请稍后重新生成或切换模型。", True,
+        ) from None
+    # 非 200 分类，400 多为不支持 tools 参数
+    if response.status_code != 200:
+        if response.status_code == 400:
+            raise ModelCallError(
+                "TOOL_CALLING_UNSUPPORTED",
+                "当前模型不支持原生工具调用。", retryable=False,
+            )
+        if response.status_code in (401, 403):
+            raise ModelCallError(
+                "MODEL_AUTH_FAILED",
+                "模型鉴权失败，请管理员检查模型 Key 配置。",
+                retryable=False,
+            )
+        if response.status_code == 429:
+            raise ModelCallError(
+                "MODEL_RATE_LIMITED", "模型服务繁忙，请稍后重新生成。", True
+            )
+        raise ModelCallError(
+            "MODEL_SERVICE_ERROR",
+            "模型服务暂时不可用，请稍后重新生成或切换模型。", True,
+        )
+    # 解析响应 JSON
+    try:
+        data = response.json()
+    except ValueError:
+        raise ModelCallError(
+            "MODEL_SERVICE_ERROR", "模型响应无法解析，请重新生成。", True
+        ) from None
+    # 取首个 choice 消息
+    choices = data.get("choices") if isinstance(data, dict) else None
+    message = {}
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict) and isinstance(first.get("message"), dict):
+            message = first["message"]
+    # 工具调用归一化
+    tool_calls: list[ToolCallRequest] = []
+    raw_calls = message.get("tool_calls")
+    if isinstance(raw_calls, list):
+        for index, raw in enumerate(raw_calls):
+            if not isinstance(raw, dict):
+                continue
+            function = raw.get("function")
+            if not isinstance(function, dict) or not function.get("name"):
+                continue
+            # 参数 JSON 字符串解析，失败按空对象交校验层报错
+            arguments: dict = {}
+            raw_arguments = function.get("arguments")
+            if isinstance(raw_arguments, dict):
+                arguments = raw_arguments
+            elif isinstance(raw_arguments, str) and raw_arguments.strip():
+                try:
+                    parsed = json.loads(raw_arguments)
+                    arguments = parsed if isinstance(parsed, dict) else {}
+                except ValueError:
+                    arguments = {}
+            tool_calls.append(
+                ToolCallRequest(
+                    call_id=str(raw.get("id") or f"call_{index}"),
+                    name=str(function["name"]),
+                    arguments=arguments,
+                )
+            )
+    # 返回一轮结果
+    return ToolCallTurn(
+        text=str(message.get("content") or ""),
+        tool_calls=tool_calls,
+        usage=data.get("usage") if isinstance(data, dict) else None,
+    )
+
+
+def parse_json_tool_selection(
+    # 模型结构化 JSON 回落输出文本
+    text: str,
+) -> ToolCallTurn:
+    """解析结构化 JSON 选工具回落输出。
+
+    入参：text 模型文本，期望 {"tool": 名称或 null,
+    "arguments": {...}, "answer": 正文}。
+    返回值：ToolCallTurn。解析失败按纯正文处理，
+    不冒充已选工具。内部接口：编排层回落路径调用。
+    """
+    # 提取首个 JSON 对象片段，容忍代码围栏
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start < 0 or end <= start:
+        return ToolCallTurn(text=text or "")
+    try:
+        parsed = json.loads(cleaned[start:end + 1])
+    except ValueError:
+        # 模型 JSON 常因 answer 内未转义引号/换行不合法，
+        # 原样返回会把 {"tool": null...} 泄漏给用户；
+        # 提取 answer 字段后正文，剥掉 JSON 外壳
+        marker = cleaned.find('"answer"')
+        if marker >= 0:
+            colon = cleaned.find(":", marker)
+            quote = cleaned.find('"', colon + 1) if colon >= 0 else -1
+            if quote >= 0:
+                body = cleaned[quote + 1:].rstrip()
+                if body.endswith("}"):
+                    body = body[:-1].rstrip()
+                if body.endswith('"'):
+                    body = body[:-1]
+                return ToolCallTurn(text=body.replace("\\n", "\n"))
+        return ToolCallTurn(text=text or "")
+    if not isinstance(parsed, dict):
+        return ToolCallTurn(text=text or "")
+    # 工具名为空表示直接回答
+    tool_name = parsed.get("tool")
+    if not tool_name or not isinstance(tool_name, str):
+        return ToolCallTurn(text=str(parsed.get("answer") or text or ""))
+    # 参数字典归一化
+    arguments = parsed.get("arguments")
+    return ToolCallTurn(
+        text=str(parsed.get("answer") or ""),
+        tool_calls=[
+            ToolCallRequest(
+                call_id="call_json_0",
+                name=tool_name,
+                arguments=arguments if isinstance(arguments, dict) else {},
+            )
+        ],
+    )

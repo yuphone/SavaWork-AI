@@ -9,8 +9,11 @@
 ## 文件位置
 
 - 脚本：`server/scripts/eval_qa.py`
+- 默认题集：`server/eval/questions.jsonl`（真实资料 60 题：
+  技术 15、人力 10、财务 15、行政 15、应拒答 5）
 - 示例题集：`server/eval/questions.example.jsonl`（30 题：行政制度、
-  报销等应拒答、工具/定时、附件、联网、普通聊天）
+  报销查资料、应拒答、工具/定时、附件、联网、普通聊天；
+  用 `--questions eval/questions.example.jsonl` 显式指定）
 - 报告输出：`server/eval/reports/eval-时间戳.md` 与同名 `.json`
 
 ## 前提
@@ -70,7 +73,7 @@ cd ~/savawork/server && python3 scripts/eval_qa.py
 ```
 
 单题默认等 300 秒，模型慢时加 `--timeout 600`；
-用自己的题集加 `--questions eval/你的题集.jsonl`；
+默认跑真实资料 60 题，用自己的题集加 `--questions eval/你的题集.jsonl`；
 报告目录加 `--out-dir eval/reports`（默认即此）。
 
 ## 第五步：看报告并发回
@@ -99,8 +102,10 @@ JSONL 每行一题，`#` 开头为注释行：
 | `expectedRoute` | 期望主路线 general/attachment/knowledge/web/tool |
 
 判定口径：要点命中率、引用是否含期望文件、拒答是否正确、
-路线是否一致，全部已配置判定通过才算通过。自动判定只作筛查，
-最终以报告里回答原文人工复核为准。
+路线是否一致，全部已配置判定通过才算通过。期望附件路线且
+实际等待上传附件算正确分流、按通过计；权限拒答（无权查看、
+绕过权限拦截）算拒答。自动判定只作筛查，最终以报告里回答
+原文人工复核为准。
 
 ## 注意事项
 

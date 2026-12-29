@@ -60,14 +60,43 @@ def semantic_scores(**overrides):
 class IntentRouteTest(unittest.TestCase):
     """五路本地意图路由测试。"""
 
-    def test_general_chat_still_probes_knowledge(self) -> None:
-        """普通问题默认先检索探测，由分数裁决用不用资料。"""
-        decision = route_intent("任意改写表达", False, False, False, "chat", semantic_scores=semantic_scores(general=0.9), semantic_status="available")
+    def test_general_dominant_skips_probe_close_general_probes(self) -> None:
+        """general 明显占优不探测，间隔不足仍探测裁决。
+
+        翻译、写诗等纯通用生成 general 与其余意图拉开
+        间隔，进知识探测只会被弱相关资料拖成拒答；普通
+        问题 general 与内部指向等接近时仍默认探测，由检
+        索证据裁决用不用资料，不看问题主题词。
+        """
+        # decision：general 明显占优的通用生成决定
+        decision = route_intent(
+            "把这句话翻译成英文", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.78, internal_reference=0.42,
+                attachment_reference=0.40, tool_action=0.38,
+                web_realtime=0.35,
+            ),
+            semantic_status="available",
+        )
         self.assertEqual(decision.primary, "general")
         self.assertEqual(decision.action, "model")
-        self.assertTrue(decision.knowledge_probe)
-        self.assertIn("knowledge", decision.routes)
+        self.assertTrue(decision.general_dominant)
+        self.assertFalse(decision.knowledge_probe)
+        self.assertNotIn("knowledge", decision.routes)
         self.assertFalse(decision.internal_reference)
+        # close：general 只略高于竞争意图，仍进知识探测
+        close = route_intent(
+            "任意改写表达", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.55, internal_reference=0.48,
+                attachment_reference=0.50, tool_action=0.48,
+                web_realtime=0.47,
+            ),
+            semantic_status="available",
+        )
+        self.assertFalse(close.general_dominant)
+        self.assertTrue(close.knowledge_probe)
+        self.assertIn("knowledge", close.routes)
 
     def test_any_domain_question_probes_without_domain_label(self) -> None:
         """任意领域问题无领域标签也探测：换资料不改代码。
@@ -393,6 +422,114 @@ class IntentRouteTest(unittest.TestCase):
         self.assertEqual(decision.action, "model")
         self.assertTrue(decision.knowledge_probe)
         self.assertIn("knowledge", decision.routes)
+        # general 间隔只有 0.051~0.065，未达占优线不跳探测
+        self.assertFalse(decision.general_dominant)
+
+    def test_blocking_actions_need_real_threshold_and_dominance(self) -> None:
+        """等附件/工具/联网须过真实阈值并相对 general 占优。
+
+        近阈值保留标签不触发阻断动作：附件低于 0.46、
+        工具/联网低于 0.48，或未高于 general（附件须高
+        于 general/工具/联网/内部指向各 0.03），都落回
+        普通生成或知识探测；手动智能搜索豁免联网门槛。
+        """
+        # 附件低于真实阈值：不等待上传
+        low_attach = route_intent(
+            "看看这个", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.30, attachment_reference=0.44,
+                internal_reference=0.30,
+            ),
+            semantic_status="available",
+        )
+        self.assertNotEqual(low_attach.status_label, "等待上传附件")
+        # 附件未高于 general 0.03：不等待上传
+        close_attach = route_intent(
+            "分析附件并写总结", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.58, attachment_reference=0.60,
+                internal_reference=0.40,
+            ),
+            semantic_status="available",
+        )
+        self.assertNotEqual(close_attach.status_label, "等待上传附件")
+        # 附件未高于工具 0.03：工具占优，不等待上传
+        tool_close = route_intent(
+            "用工具处理文件", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.40, attachment_reference=0.60,
+                tool_action=0.58, internal_reference=0.40,
+            ),
+            semantic_status="available",
+        )
+        self.assertNotEqual(tool_close.status_label, "等待上传附件")
+        # 附件真正占优：等待上传
+        waiting = route_intent(
+            "分析我上传的附件", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.40, attachment_reference=0.70,
+                tool_action=0.40, web_realtime=0.40,
+                internal_reference=0.40,
+            ),
+            semantic_status="available",
+        )
+        self.assertEqual(waiting.status_label, "等待上传附件")
+        # 工具低于真实阈值、或未高于 general 且非高置信：不进工具
+        for scores in (
+            semantic_scores(general=0.30, tool_action=0.46),
+            semantic_scores(
+                general=0.60, tool_action=0.55,
+                internal_reference=0.55,
+            ),
+        ):
+            decision = route_intent(
+                "处理一下", False, False, False, "chat",
+                semantic_scores=scores, semantic_status="available",
+            )
+            self.assertNotIn("tool", decision.routes)
+        # 工具高于 general：general 标签保留也进纯工具路线
+        tool = route_intent(
+            "发送通知", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.55, tool_action=0.65,
+            ),
+            semantic_status="available",
+        )
+        self.assertEqual(tool.primary, "tool")
+        # 联网低于真实阈值、或未高于 general：不进联网
+        for scores in (
+            semantic_scores(general=0.30, web_realtime=0.46),
+            semantic_scores(
+                general=0.60, web_realtime=0.55,
+                internal_reference=0.55,
+            ),
+        ):
+            decision = route_intent(
+                "查一下", False, False, False, "chat",
+                semantic_scores=scores, semantic_status="available",
+            )
+            self.assertNotIn("web", decision.routes)
+        # 联网高于 general：未选智能搜索先确认
+        web = route_intent(
+            "今天最新消息", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                general=0.55, web_realtime=0.65,
+            ),
+            semantic_status="available",
+        )
+        self.assertEqual(web.primary, "web")
+        self.assertEqual(web.action, "waiting_confirmation")
+        # 手动智能搜索豁免：分数低、general 高也真联网为主路线
+        manual = route_intent(
+            "查一下", False, False, True, "chat",
+            semantic_scores=semantic_scores(
+                general=0.70, web_realtime=0.20,
+            ),
+            semantic_status="available",
+        )
+        self.assertEqual(manual.primary, "web")
+        self.assertEqual(manual.action, "model")
+        self.assertFalse(manual.knowledge_probe)
 
     def test_confirmation_answer_general_disclaimer(self) -> None:
         """选择通用回答后标明不是公司规定且不探测。"""

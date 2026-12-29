@@ -7,6 +7,7 @@ import unittest
 from app.modules.knowledge.retrieval import (
     STRONG_EVIDENCE_GENERATION_FAILED_ANSWER,
     WEAK_EVIDENCE_ANSWER,
+    apply_document_quota,
     cited_source_hits,
     correct_knowledge_refusal,
     ensure_answer_citations,
@@ -102,7 +103,11 @@ class RetrievalPureTest(unittest.TestCase):
 
     def test_evidence_gate_reranked_strong_weak_none(self):
         """精排逐条过滤：强证据用、弱相关不用、无相关通用。"""
-        strong = [{"score": 0.4}, {"score": 0.02}, {"score": 0.2}]
+        strong = [
+            {"score": 0.4, "documentId": "doc-a", "elementId": "a1"},
+            {"score": 0.02, "documentId": "doc-a", "elementId": "a2"},
+            {"score": 0.2, "documentId": "doc-a", "elementId": "a3"},
+        ]
         status, hits, level, _top = evidence_gate(
             strong, True, 0.30, 0.10, 0.60, 8
         )
@@ -118,6 +123,81 @@ class RetrievalPureTest(unittest.TestCase):
             [{"score": 0.05}], True, 0.30, 0.10, 0.60, 8
         )
         self.assertEqual((status, level), ("no_evidence", "none"))
+
+    def test_document_quota_and_same_document_support(self):
+        """单文档配额防挤满，支持片段只取同文档。
+
+        候选配额：同一资料最多 8 条进精排，其余资料补位；
+        最终配额：同一资料最多 4 条进上下文；支持片段只
+        认与强证据同一资料，别家弱片段不进上下文串答。
+        """
+        # candidates：两份资料各 20 条，配额后各保留 8 条
+        candidates = (
+            [{"documentId": "doc-a", "elementId": f"a{i}"}
+             for i in range(20)]
+            + [{"documentId": "doc-b", "elementId": f"b{i}"}
+               for i in range(20)]
+        )
+        kept = apply_document_quota(candidates, 16, 8)
+        self.assertEqual(len(kept), 16)
+        self.assertEqual(
+            sum(1 for item in kept if item["documentId"] == "doc-a"), 8
+        )
+        # ranked：doc-a 强证据 6 条、doc-b 强证据 4 条，
+        # 另有 doc-c 支持片段 0.2 分，最终 doc-a 只留 4 条、
+        # doc-c 支持片段因与强证据不同文档被排除
+        ranked = (
+            [{"score": 0.9 - i * 0.01, "documentId": "doc-a",
+              "elementId": f"a{i}"} for i in range(6)]
+            + [{"score": 0.8 - i * 0.01, "documentId": "doc-b",
+                "elementId": f"b{i}"} for i in range(4)]
+            + [{"score": 0.2, "documentId": "doc-c",
+                "elementId": "c1"}]
+        )
+        status, hits, level, _top = evidence_gate(
+            ranked, True, 0.30, 0.10, 0.60, 8
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(len(hits), 8)
+        self.assertEqual(
+            sum(1 for item in hits if item["documentId"] == "doc-a"), 4
+        )
+        self.assertNotIn(
+            "doc-c", [item["documentId"] for item in hits]
+        )
+        # 同文档支持片段保留：doc-a 强 1 条加支持 1 条，
+        # doc-b 支持片段排除
+        _status, hits, _level, _top = evidence_gate(
+            [
+                {"score": 0.4, "documentId": "doc-a",
+                 "elementId": "a1"},
+                {"score": 0.2, "documentId": "doc-b",
+                 "elementId": "b1"},
+                {"score": 0.2, "documentId": "doc-a",
+                 "elementId": "a2"},
+            ],
+            True, 0.30, 0.10, 0.60, 8,
+        )
+        self.assertEqual(
+            [item["elementId"] for item in hits], ["a1", "a2"]
+        )
+
+    def test_rerank_text_includes_title_and_section(self):
+        """精排文本带文档标题与章节，截断优先保留。"""
+        # 短文本：标题章节在前、正文随后
+        text = rerank_document_text(
+            "正文内容", title="财务部_报销办法.md",
+            section_path="第一章 总则",
+        )
+        self.assertIn("文档标题：财务部_报销办法.md", text)
+        self.assertIn("章节：第一章 总则", text)
+        self.assertIn("正文内容", text)
+        # 超长文本：总长不超上限且标题章节不被截掉
+        long_text = rerank_document_text(
+            "甲" * 5000, title="某资料.md", section_path="某章节",
+        )
+        self.assertLessEqual(len(long_text), 1200)
+        self.assertTrue(long_text.startswith("文档标题：某资料.md"))
 
     def test_evidence_gate_degraded_uses_vector_threshold(self):
         """精排降级改用更高向量下限，不拿融合序冒充相关。"""

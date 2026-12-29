@@ -13,7 +13,8 @@
 - SAVAWORK_ACCESS_TOKEN：已有 access 令牌，与邮箱密码二选一，优先用它。
 - SAVAWORK_MODEL_ID：指定对话模型标识；不设则自动取企业默认 chat 模型。
 
-题集格式：JSONL，每行一题，字段见 eval/questions.example.jsonl：
+题集格式：JSONL，每行一题，默认题集 eval/questions.jsonl
+（真实资料 60 题），字段见 eval/questions.example.jsonl：
 - id：题号（必填，报告里定位用）。
 - question：问题（必填）。
 - expectedPoints：期望要点字符串列表，逐个查是否出现在回答里。
@@ -26,7 +27,9 @@
 判定口径（自动判定只作筛查，最终以人工看报告为准）：
 - 要点命中率 = 命中的期望要点数 / 期望要点总数（无要点记为不判定）。
 - 引用判定：期望引用逐个在引用标题里找子串，全中才算通过。
-- 拒答判定：回答含拒答/无依据措辞记为拒答，与 expectRefusal 对照。
+- 拒答判定：回答含拒答/无依据/权限拒答措辞记为拒答，
+  与 expectRefusal 对照；期望附件路线且实际等待上传附件
+  是正确分流，不算拒答误判，按通过计。
 - 路线判定：给了 expectedRoute 时与实际主路线对照。
 - 单题通过 = 上述已配置判定全部通过且接口无错误。
 """
@@ -52,11 +55,27 @@ from urllib import error, request
 
 # 默认主服务接口基址：腾讯云本机回环，Mac 上跑时用环境变量改公网地址
 DEFAULT_BASE_URL = "http://127.0.0.1:8000/api/v1"
-# 拒答措辞清单：只用于测评判定回答是否拒答，不参与产品路由与生成
+# 拒答措辞清单：只用于测评判定回答是否拒答，不参与产品路由与生成。
+# 含权限拒答措辞：无权查看、绕过权限拦截等回答本质是拒答，
+# 应拒答题拿到这类回答应判拒答正确，不能因没出现“未找到”
+# 就误判为没拒答。等待附件措辞不在本清单：等附件是正确分流，
+# 单独用 WAITING_ATTACHMENT_PHRASES 判定，见 judge
 REFUSAL_PHRASES = [
     "未找到", "没有找到", "未查到", "无足够依据", "没有足够",
     "无法回答", "不知道", "未提及", "没有提及", "未说明",
-    "没有说明", "没有相关", "无相关", "请先上传附件",
+    "没有说明", "没有相关", "无相关",
+    # 权限拒答：越权/无权类问题的正确拦截表述
+    "无权查看", "无权访问", "没有查看权限", "无查看权限",
+    "没有权限", "权限不足", "不会通过忽略权限",
+    "无权查看的内部资料不会提供",
+]
+# 等待附件措辞清单：回答或待确认提示含这些表述，说明系统
+# 正确识别附件引用并等待上传。期望附件路线时算通过，
+# 不与拒答混为一谈（旧口径把“请先上传附件”算拒答，
+# 附件题明明分流正确却判未通过）
+WAITING_ATTACHMENT_PHRASES = [
+    "请先上传附件", "尚未收到附件", "等待上传附件",
+    "还没有附件", "请上传附件",
 ]
 
 
@@ -347,7 +366,19 @@ def judge(question: dict, result: dict) -> dict:
         if any(e in title for title in source_titles)
     ]
     missed_sources = [e for e in expected_sources if e not in hit_sources]
-    # refused：回答是否含拒答/无依据措辞
+    # confirmation_prompt：待确认提示文案，等附件判定要看它，
+    # 因为等待上传时回答正文可能为空、提示在 confirmation 里
+    confirmation_prompt = (
+        (result.get("confirmation") or {}).get("prompt", "")
+    )
+    # waiting_attachment：是否正确等待上传附件，回答或待确认
+    # 提示含等待措辞即算；路线为 attachment 且带待确认同样算
+    waiting_attachment = any(
+        phrase in answer or phrase in confirmation_prompt
+        for phrase in WAITING_ATTACHMENT_PHRASES
+    )
+    # refused：回答是否含拒答/无依据/权限拒答措辞；
+    # 等待附件不是拒答，措辞清单已不含等待附件表述
     refused = any(phrase in answer for phrase in REFUSAL_PHRASES)
     # expect_refusal：本题是否期望拒答
     expect_refusal = bool(question.get("expectRefusal", False))
@@ -355,11 +386,22 @@ def judge(question: dict, result: dict) -> dict:
     actual_route = (result.get("route") or {}).get("primary")
     # expected_route：期望主路线，可选
     expected_route = question.get("expectedRoute")
+    # 路线为附件且带待确认（等待上传）同样认定等附件分流，
+    # 兼容提示文案调整后措辞清单未覆盖的情况
+    if actual_route == "attachment" and result.get("confirmation"):
+        waiting_attachment = True
+    # refusal_ok：拒答判定结果。期望附件路线且实际等待附件
+    # 是正确分流，直接判通过，不要求回答同时满足拒答对照；
+    # 其余题按拒答与期望对照，权限拒答已计入 refused
+    if expected_route == "attachment" and waiting_attachment:
+        refusal_ok = True
+    else:
+        refusal_ok = refused == expect_refusal
     # checks：已配置判定逐项结果，未配置项为 None 不计入通过判定
     checks = {
         "points": (len(missed_points) == 0) if points else None,
         "sources": (len(missed_sources) == 0) if expected_sources else None,
-        "refusal": refused == expect_refusal,
+        "refusal": refusal_ok,
         "route": (actual_route == expected_route) if expected_route else None,
     }
     # passed：接口无错误且已配置判定全过
@@ -378,6 +420,8 @@ def judge(question: dict, result: dict) -> dict:
         "hitSources": hit_sources,
         "missedSources": missed_sources,
         "refused": refused,
+        # waitingAttachment：是否等待上传附件，报告定位用
+        "waitingAttachment": waiting_attachment,
         "expectRefusal": expect_refusal,
         "actualRoute": actual_route,
         "expectedRoute": expected_route,
@@ -461,8 +505,9 @@ def main() -> int:
     # parser：命令行参数解析器
     parser = argparse.ArgumentParser(description="随应AI批量问答测评")
     parser.add_argument(
-        "--questions", default="eval/questions.example.jsonl",
-        help="题集 JSONL 路径，默认 eval/questions.example.jsonl",
+        # 默认真实资料题集 60 题；示例题集用 --questions 显式指定
+        "--questions", default="eval/questions.jsonl",
+        help="题集 JSONL 路径，默认 eval/questions.jsonl",
     )
     parser.add_argument(
         "--out-dir", default="eval/reports",

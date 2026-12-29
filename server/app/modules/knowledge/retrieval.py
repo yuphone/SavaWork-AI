@@ -1647,6 +1647,113 @@ def top_hit_log_items(
     ]
 
 
+# 单文档候选配额：融合候选进预过滤/精排前，同一资料最
+# 多保留 8 条。财务、行政等模板化资料彼此高度相似，一份
+# 资料的多个片段曾挤满候选池，目标资料根本进不了精排；
+# 配额保证候选池至少容纳多份资料，由精排分数再裁决。
+# 领域无关：只按 documentId 计数，不看资料主题
+CANDIDATE_PER_DOCUMENT_LIMIT = 8
+# 单文档最终配额：进上下文的命中同一资料最多 4 条（最
+# 终上限默认 8 条的一半）。防一份沾边资料的多个片段占
+# 满上下文、把真正相关的其它资料挤出；规格表相邻行仍
+# 可由邻居扩展补齐，不靠最终命中堆同一资料片段
+FINAL_PER_DOCUMENT_LIMIT = 4
+# 候选回查放大倍数：先按融合序回查候选上限 3 倍的元
+# 素再做单文档配额，否则配额只能在已被挤满的候选池内
+# 删条、补不回被挤出的目标资料。回查仍过权限与版本复核
+CANDIDATE_LOOKUP_MULTIPLIER = 3
+
+
+def apply_document_quota(
+    # 候选或命中字典列表，已按相关性/融合序排列
+    items: list[dict],
+    # 保留总条数上限
+    total_limit: int,
+    # 同一资料保留条数上限
+    per_document_limit: int,
+) -> list[dict]:
+    """按单文档配额截取已排序候选，保持原相对顺序。
+
+    入参：items 已排序列表（含 documentId）、total_limit
+    总上限、per_document_limit 单文档上限。返回值：配额
+    内条目列表。无 documentId 的条目各自独立计数不互相
+    挤占（纯逻辑测试与旧数据兼容）；配额小于 1 时按 1
+    处理防误配置把证据全滤掉。只计数不看主题，领域无关。
+    """
+    # 总上限非正直接返回空，调用方配置错误时不猜
+    if total_limit <= 0:
+        return []
+    # 单文档上限至少 1
+    per_doc = max(1, per_document_limit)
+    # 每份资料已保留条数
+    counts: dict[str, int] = {}
+    # 配额内结果
+    kept: list[dict] = []
+    for item in items:
+        if len(kept) >= total_limit:
+            break
+        # 文档标识：缺失时用元素标识兜底，各自独立
+        document_id = str(
+            item.get("documentId") or item.get("elementId") or ""
+        )
+        if document_id and counts.get(document_id, 0) >= per_doc:
+            continue
+        if document_id:
+            counts[document_id] = counts.get(document_id, 0) + 1
+        kept.append(item)
+    return kept
+
+
+def _select_hits_with_quota(
+    # 强证据条目，已按相关性降序
+    strong: list[dict],
+    # 支持片段条目（低于使用阈值、高于支持下限），已排序
+    support: list[dict],
+    # 进上下文总条数上限
+    final_top_k: int,
+    # 同一资料条数上限
+    per_document_limit: int,
+) -> list[dict]:
+    """强证据优先、支持片段只取同文档，按配额组装命中。
+
+    入参：strong 强证据、support 支持片段、final_top_k
+    总上限、per_document_limit 单文档上限。返回值：命中
+    列表，强证据在前、支持片段随后，各自保持原序。支持
+    片段只允许与已选强证据同一资料：规格表拆行靠同资料
+    片段补齐数值行，别家资料的弱片段进上下文只会串答
+    （借别家数字冒充本资料结论），一律不用。无强证据时
+    返回空，弱证据单独出现仍判无足够依据，门槛不变。
+    """
+    # 先按单文档配额选强证据
+    selected = apply_document_quota(
+        strong, final_top_k, per_document_limit
+    )
+    if not selected:
+        return []
+    # 已选强证据的资料集合：支持片段只认这些资料
+    strong_document_ids = {
+        str(item.get("documentId") or "")
+        for item in selected
+        if item.get("documentId")
+    }
+    # 同资料支持片段，排除已选元素本身
+    selected_ids = {
+        str(item.get("elementId") or "") for item in selected
+    }
+    same_document_support = [
+        item for item in support
+        if str(item.get("documentId") or "") in strong_document_ids
+        and str(item.get("elementId") or "") not in selected_ids
+    ]
+    # 强证据加支持片段合并后再过一次配额：支持片段不能
+    # 把单文档条数顶过上限，也不能挤掉已选强证据（强在前）
+    return apply_document_quota(
+        selected + same_document_support,
+        final_top_k,
+        per_document_limit,
+    )
+
+
 def evidence_gate(
     # 候选命中字典列表，精排后 score 为相关性分
     candidates: list[dict],
@@ -1660,16 +1767,20 @@ def evidence_gate(
     degraded_vector_min_score: float,
     # 进上下文条数上限
     final_top_k: int,
+    # 同一资料进上下文条数上限，防单文档挤满最终命中
+    per_document_limit: int = FINAL_PER_DOCUMENT_LIMIT,
 ) -> tuple[str, list[dict], str, float]:
     """证据门槛裁决：相关性分数决定用不用企业资料。
 
     入参：candidates 候选、reranked 精排是否生效、三档阈
-    值、final_top_k 条数上限。返回值：(status, hits,
-    evidence_level, top_score)，status 为 ok/no_evidence，
-    evidence_level 为 strong/weak/none。规则：精排生效时逐
-    条过滤，达到使用阈值才进上下文；最高分只到弱阈值判
-    weak；精排降级时改用更高的向量余弦下限逐条过滤，达
-    不到不拿融合序冒充相关性。
+    值、final_top_k 条数上限、per_document_limit 单文档
+    上限。返回值：(status, hits, evidence_level,
+    top_score)，status 为 ok/no_evidence，evidence_level
+    为 strong/weak/none。规则：精排生效时逐条过滤，达到
+    使用阈值才进上下文；最高分只到弱阈值判 weak；精排降
+    级时改用更高的向量余弦下限逐条过滤，达不到不拿融合
+    序冒充相关性。最终命中过单文档配额，支持片段只取与
+    强证据同一资料的片段，防别家弱片段串答。
     """
     # 无候选直接无证据
     if not candidates:
@@ -1691,10 +1802,17 @@ def evidence_gate(
             support_floor = max(
                 weak_threshold, relevance_threshold - 0.15
             )
-            hits = [
+            # 支持片段：低于使用阈值但不低于支持下限，只取
+            # 与强证据同一资料者（见 _select_hits_with_quota）
+            support = [
                 item for item in candidates
-                if float(item.get("score") or 0.0) >= support_floor
-            ][:final_top_k]
+                if support_floor
+                <= float(item.get("score") or 0.0)
+                < relevance_threshold
+            ]
+            hits = _select_hits_with_quota(
+                strong, support, final_top_k, per_document_limit
+            )
             return "ok", hits, "strong", top_score
         # 弱相关：有点关系但不足以作答依据，明示不用
         if top_score >= weak_threshold:
@@ -1712,13 +1830,22 @@ def evidence_gate(
     ]
     if strong:
         # 降级同理：已有强片段时纳入下限减 0.10 的支持
-        # 片段补齐规格表行，单独弱片段仍判无足够依据
-        hits = [
+        # 片段补齐规格表行，单独弱片段仍判无足够依据；
+        # 支持片段同样只取与强证据同一资料并过单文档配额
+        # 强证据对象标识集合，支持片段排除强证据本身
+        strong_object_ids = {id(item) for item in strong}
+        support = [
             item for item in candidates
-            if float(item.get("vectorScore") or 0.0)
-            >= degraded_vector_min_score - 0.10
-            or float(item.get("graphScore") or 0.0) >= 0.4
-        ][:final_top_k]
+            if id(item) not in strong_object_ids
+            and (
+                float(item.get("vectorScore") or 0.0)
+                >= degraded_vector_min_score - 0.10
+                or float(item.get("graphScore") or 0.0) >= 0.4
+            )
+        ]
+        hits = _select_hits_with_quota(
+            strong, support, final_top_k, per_document_limit
+        )
         return "ok", hits, "strong", top_score
     if top_score >= degraded_vector_min_score - 0.15:
         return "no_evidence", [], "weak", top_score
@@ -2333,18 +2460,37 @@ def rerank_document_text(
     max_chars: int = RERANK_DOCUMENT_MAX_CHARS,
     # 查询文本，超长时按关键词命中窗口摘录
     query: str = "",
+    # 文档标题：同名模板资料靠标题区分是哪一份
+    title: str = "",
+    # 章节路径：片段在资料内的位置主题
+    section_path: str = "",
 ) -> str:
-    """截断送重排序模型的候选文本，原文引用不受影响。
+    """组装送重排序模型的候选文本，原文引用不受影响。
 
-    入参：text 候选索引文本、max_chars 上限、query 查询。
-    返回值：不超过上限的文本。超长整表只取前段会把深处
-    数值行截掉、精排判不相关；改为前段（章节与表头）
-    加关键词命中窗口摘录，让精排看得到问题所问那一行。
-    无关键词命中时退回取前段，防超模型上下文整批被拒。
+    入参：text 候选索引文本、max_chars 上限、query 查询、
+    title 文档标题、section_path 章节路径。返回值：不超
+    过上限的文本，开头带文档标题与章节。模板化资料正文
+    高度相似（各部门制度共用套话），只送正文精排分不清
+    是哪一份资料，标题与章节是区分相关性的关键信息，必
+    须随正文一起送且截断时优先保留。超长整表只取前段会
+    把深处数值行截掉、精排判不相关；改为标题章节加前段
+    （表头）加关键词命中窗口摘录，让精排看得到问题所问
+    那一行。无关键词命中时退回取前段，防超模型上下文整
+    批被拒。
     """
-    # 空文本原样返回，调用方候选本就有文本
-    if not text or len(text) <= max_chars:
-        return text[:max_chars] if text else ""
+    # 标题章节前缀：非空才拼，索引文本已含章节时重复一
+    # 次无妨，精排更易定位；前缀计入上限且截断时保留
+    prefix_parts = []
+    if (title or "").strip():
+        prefix_parts.append(f"文档标题：{title.strip()}")
+    if (section_path or "").strip():
+        prefix_parts.append(f"章节：{section_path.strip()}")
+    prefix = ("\n".join(prefix_parts) + "\n") if prefix_parts else ""
+    # 正文预算：总上限减前缀长度，至少留一半给正文防标题
+    # 过长把正文全挤掉
+    body_budget = max(max_chars // 2, max_chars - len(prefix))
+    if not text or len(text) <= body_budget:
+        return (prefix + (text or ""))[:max_chars]
     # 查询关键词（去停用词、长度至少 2），小写匹配
     keywords = [
         token for token in tokenize(query)
@@ -2363,12 +2509,13 @@ def rerank_document_text(
                 windows.append(text[window_start:start + 200])
             start = lowered.find(keyword, start + len(keyword))
     if not windows:
-        # 无命中窗口退回前段，章节路径在前部保主题信息
-        return text[:max_chars]
-    # 前段保章节表头，其余预算给命中窗口，省略号分隔
+        # 无命中窗口退回前段，标题章节前缀保主题信息
+        return (prefix + text[:body_budget])[:max_chars]
+    # 前段保表头，其余预算给命中窗口，省略号分隔；
+    # 标题章节前缀始终在最前，截断只截正文部分
     head = text[:300]
     excerpt = head + " … " + " … ".join(windows)
-    return excerpt[:max_chars]
+    return (prefix + excerpt[:body_budget])[:max_chars]
 
 
 def rerank_batches(
@@ -2452,7 +2599,13 @@ async def _rerank(
                     "query": query,
                     # 单条截断防超上下文整批被拒，原文不改
                     "documents": [
-                        rerank_document_text(item["text"], query=query)
+                        # 标题与章节随正文送精排，模板化资料
+                        # 靠标题区分是哪一份，见函数注释
+                        rerank_document_text(
+                            item["text"], query=query,
+                            title=item.get("title") or "",
+                            section_path=item.get("sectionPath") or "",
+                        )
                         for item in batch
                     ],
                 },
@@ -2668,8 +2821,14 @@ async def search_knowledge(
         [(ranking, 1.0) for ranking in rankings]
         + [([item[0] for item in graph_hits], settings.graph_rrf_weight)]
     )
+    # 回查放大：先取候选上限 3 倍元素回查资料归属，再做
+    # 单文档配额收回候选上限。只回查候选上限时，一份模
+    # 板资料的片段可能已挤满池子，配额删条也补不回目标
     candidate_ids = [
-        item[0] for item in fused[:settings.retrieval_candidate_top_k]
+        item[0] for item in fused[
+            :settings.retrieval_candidate_top_k
+            * CANDIDATE_LOOKUP_MULTIPLIER
+        ]
     ]
     if not candidate_ids:
         return {"status": "no_evidence", "hits": [], "reranked": False,
@@ -2720,6 +2879,13 @@ async def search_knowledge(
             "graphScore": graph_scores.get(element_id, 0.0),
             "summaryComplete": document.summary_status == "done",
         })
+    # 单文档候选配额：同一资料最多 8 条进预过滤/精排，
+    # 总数收回候选上限，保证多份资料都有机会被精排裁决
+    candidates = apply_document_quota(
+        candidates,
+        settings.retrieval_candidate_top_k,
+        CANDIDATE_PER_DOCUMENT_LIMIT,
+    )
     # 预过滤：无关候选不送精排，普通问题在此判无证据
     filtered = prefilter_candidates(
         candidates, settings.retrieval_vector_min_score

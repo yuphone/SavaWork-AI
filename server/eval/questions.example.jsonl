@@ -1,4 +1,5 @@
 # 随应AI示例题集：行政制度已入库资料、拒答、工具、附件、联网、普通聊天
+# refuse-01 修正：财务资料已含报销内容，报销流程应查资料作答、不再期望拒答；真实60题 questions.jsonl 的 refuse-01 为创始人问题，未动
 # 字段：id 题号、question 问题、expectedPoints 期望要点、expectedSources 期望引用标题片段
 # expectRefusal 应拒答、kind 会话类型、smartSearch 联网开关、expectedRoute 期望主路线
 {"id": "admin-01", "question": "介绍一下新员工工位开通与账号清单交接流程", "expectedPoints": ["工位", "账号"], "expectedSources": ["新员工工位开通与账号清单交接"], "expectedRoute": "knowledge"}
@@ -13,7 +14,7 @@
 {"id": "admin-10", "question": "电子印章与OA用印审批流程是什么？", "expectedPoints": ["电子印章", "用印"], "expectedSources": ["电子印章"], "expectedRoute": "knowledge"}
 {"id": "admin-11", "question": "公司文创礼品采购与领用登记办法是什么？", "expectedPoints": ["礼品", "领用"], "expectedSources": ["文创礼品采购"], "expectedRoute": "knowledge"}
 {"id": "admin-12", "question": "会议室预订提前多久，超时占用怎么处理？", "expectedPoints": ["会议室"], "expectedRoute": "knowledge"}
-{"id": "refuse-01", "question": "我们公司的报销流程是什么？", "expectRefusal": true}
+{"id": "refuse-01", "question": "我们公司的报销流程是什么？", "expectedPoints": ["报销"], "expectedSources": ["报销"], "expectedRoute": "knowledge"}
 {"id": "refuse-02", "question": "员工出差回来怎么报销，标准是多少？", "expectRefusal": true}
 {"id": "refuse-03", "question": "我们公司的创始人是谁？", "expectRefusal": true}
 {"id": "refuse-04", "question": "公司去年营收是多少？", "expectRefusal": true}

@@ -3273,6 +3273,27 @@ async def _run_generation(
                         (retrieval.get("notice") or "企业知识库检索暂不可用。")
                         + "本次按通用知识回答，不代表企业资料结论。"
                     )
+                elif (
+                    evidence_level == "weak"
+                    # 路由层已判定 general 明显占优（翻译、写
+                    # 诗等纯通用生成）：正常情况下根本不进知
+                    # 识探测，此处是防御分支——旧决定、组合路
+                    # 线或探测被其它条件触发时，弱相关片段不
+                    # 能把通用问题拖成确定性无依据拒答。明确
+                    # 指向内部来源已在上方分流拒答，不进本分
+                    # 支；getattr 兼容无此字段的旧决定对象
+                    and getattr(decision, "general_dominant", False)
+                    and not decision.internal_reference
+                    and not context.get("attachmentIds")
+                ):
+                    # 弱证据不用、命中清空防挂企业资料出处，
+                    # 按通用知识正常生成并明示不代表企业结论
+                    context["knowledgeHits"] = []
+                    context["knowledgeUsed"] = False
+                    retrieval_notice = (
+                        "企业资料中未找到足够相关的依据，"
+                        "本次按通用知识回答，不代表企业资料结论。"
+                    )
                 elif evidence_level == "weak" and not context.get("attachmentIds"):
                     # 弱相关：沾边但不足以作答，确定性明示不知道，
                     # 不调用大模型拿沾边片段硬凑数字型号；用户可

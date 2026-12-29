@@ -34,6 +34,8 @@ from app.modules.knowledge.retrieval import (
     tokenize,
     validate_answer_claims,
     validate_citations,
+    _neighbor_cap,
+    _order_hits_with_neighbors,
 )
 from app.modules.chat.context import build_model_messages
 from app.modules.models.model_capabilities import (
@@ -2764,3 +2766,115 @@ class SpecBearingRegressionTest(unittest.TestCase):
         self.assertGreater(
             alone["interval"], scores["interval"]
         )
+
+
+    def test_neighbor_cap_order_and_anchored_bearing_priority(self):
+        """邻居不翻倍稀释、紧跟命中、锚定承载优先。
+
+        测评 tech-01/09/12/13 形态：diagnostics
+        stage=ok、hitCount 18/14/18/18 却零引用整题
+        拒答。门槛命中只有六至九条，邻居却补八至十
+        二条整段追加在全部命中之后，承载数值行被样
+        板证据与邻居稀释；非锚定承载段还可凭承载分
+        压过锚定资料数值行先占配额；超长表摘录按关
+        键词个数选行，只复述指标词的样板行占满预算、
+        数值行被截掉。修复后邻居补入封顶六条且紧跟
+        同资料最近命中，锚定承载段优先合并，摘录行
+        评分认内容词与带单位数值共现的承载行。夹具
+        只用通用系列码与表格形态，领域无关。
+        """
+        # 邻居上限：门槛命中六/九/十二条时邻居至多
+        # 补六条，总数不超最终上限加额外上限；命中
+        # 已达总数封顶时不再补邻居
+        self.assertEqual(_neighbor_cap(6, 12), 6)
+        self.assertEqual(_neighbor_cap(9, 12), 6)
+        self.assertEqual(_neighbor_cap(12, 12), 6)
+        self.assertEqual(_neighbor_cap(18, 12), 0)
+        # 邻居呈现：同资料邻居紧跟最近命中并按资料
+        # 内顺序排列，无同资料命中的邻居追加末尾
+        hits = [
+            {"elementId": "a", "documentId": "da",
+             "sortOrder": 10},
+            {"elementId": "b", "documentId": "db",
+             "sortOrder": 5},
+        ]
+        neighbors = [
+            {"elementId": "n12", "documentId": "da",
+             "sortOrder": 12},
+            {"elementId": "n9", "documentId": "da",
+             "sortOrder": 9},
+            {"elementId": "nc", "documentId": "dc",
+             "sortOrder": 1},
+        ]
+        self.assertEqual(
+            [item["elementId"] for item in
+             _order_hits_with_neighbors(hits, neighbors)],
+            ["a", "n9", "n12", "b", "nc"],
+        )
+        # 锚定承载优先：非锚定承载段承载分与字面分
+        # 更高（正文含完整系列名与更多数值），锚定
+        # 资料数值行仍居命中首位先过配额
+        question = (
+            "AB1X系列的运算处理速度是多少？"
+            "应用指令有多少种、多少个？"
+        )
+
+        def cand(element_id, score, content, doc, title):
+            # 候选夹具：标识、精排分、正文、资料与标题
+            return {
+                "elementId": element_id, "documentId": doc,
+                "title": title, "content": content,
+                "text": title + "\n" + content,
+                "score": score, "vectorScore": 0.5,
+                "bm25Norm": 0.5,
+            }
+
+        candidates = [
+            cand(
+                "spec", 0.01,
+                "运算处理速度 0.065μs 应用指令 219种",
+                "hw", "AB1X系列用户手册硬件篇.pdf",
+            ),
+            cand(
+                "prog", 0.60, "AB1X系列 说明 注意事项",
+                "prog", "AB1X系列编程手册.pdf",
+            ),
+            cand(
+                "other", 0.01,
+                "AB1X 运算处理速度 0.065μs 应用指令 "
+                "219种 498个 响应时间 10ms",
+                "other", "其他手册.pdf",
+            ),
+        ] + [
+            cand(
+                f"f{index}", 0.05, "无关说明",
+                f"d{index}", f"资料{index}.pdf",
+            )
+            for index in range(8)
+        ]
+        ranked = sort_candidates_for_quota(
+            candidates, question
+        )
+        status, gate_hits, level, _top = evidence_gate(
+            ranked, True, 0.30, 0.10, 0.60, 12,
+            query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(gate_hits[0]["elementId"], "spec")
+        # 摘录承载行优先：二十行只复述指标词与系列
+        # 名的样板行在前、数值行在表尾，摘录预算只
+        # 够数行时数值行仍入摘录不被样板行挤出
+        rows = ["| 项目 | 规格 | 说明 |", "| --- | --- | --- |"]
+        for index in range(20):
+            rows.append(
+                "| AB1X系列 运算处理速度 应用指令 规格 "
+                f"说明 注意事项{index} | 见下表 | "
+                "通用说明文字填充 |"
+            )
+        rows.append(
+            "| 运算处理速度 | 0.065μs | 应用指令 219种 |"
+        )
+        excerpt = evidence_excerpt_text(
+            "\n".join(rows), question, 300
+        )
+        self.assertIn("0.065", excerpt)

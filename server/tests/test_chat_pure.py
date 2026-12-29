@@ -2584,6 +2584,100 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
         self.assertIn("不引入新的无依", service_text)
 
 
+    def test_cross_table_real_shapes_completion(self) -> None:
+        """真实证据形态串表漏项确定性补齐，领域无关。
+
+        测评 tech-02/14、hr-09：规格行英文逗号连写
+        多档值且别表否定行串答、单位只在表头/行标
+        签的裸数值、两项逐行清单分块无标题、整表英
+        文碎片挤占清单名额。型号与条目为测试假数
+        据，结构形态与报告证据一致，逻辑只认表格/
+        清单/数值形态。
+        """
+        # 确定性补齐后缀函数
+        suffix = self.ns["_deterministic_completion_suffix"]
+        # 逗号枚举续值与否定串表：规格行五档速率全
+        # 补，别表否定行裸数字不算已覆盖，极值修饰
+        # 的连接计数一并补齐，整表碎片不进证据清单
+        speed_suffix = suffix(
+            "AB12-16CCL-M作为主站支持哪些传输速度？"
+            "最多连接多少站？",
+            "传输速度 625kbps 156kbps "
+            "10,5,和2.5Mbps不存在",
+            [
+                "手册\n第3页\n"
+                "<table><tr><td>项目</td><td>规格</td>"
+                "<td>备注</td></tr>"
+                "<tr><td>传输速度</td><td>625kbps</td>"
+                "<td>156kbps</td>"
+                "<td>10,5,和2.5Mbps不存在</td></tr>"
+                "<tr><td>连接电缆</td>"
+                "<td>FANC-SB、CSFV-SLAB</td>"
+                "<td>专用电缆</td></tr></table>",
+                "手册\n第4页\n"
+                "| 项目 | 规格 |\n"
+                "| 传送速度 | 可选择(用旋转拨码开关)"
+                "156kbps, 625kbps, 2.5Mbps, 5Mbps, "
+                "和 10Mbps |\n"
+                "| 最多可连接的模块数 | 远程站:最多 7 个"
+                "(每个站占用 32 点)。远程设备站:最多 "
+                "8 个 |",
+            ],
+        )
+        for expected in (
+            "2.5Mbps", "5Mbps", "10Mbps", "7个", "8个",
+        ):
+            self.assertIn(expected, speed_suffix)
+        self.assertNotIn("FANC-SB", speed_suffix)
+        self.assertNotIn("32点", speed_suffix)
+        # 表头单位裸数值：点数列裸数字与行标签单位
+        # 裸数字补齐，型号表合计列裸数值不串成系统
+        # 值（回答已答逐型号输入输出点数）
+        relay_suffix = suffix(
+            "AB12系列输入、输出继电器各多少点？"
+            "系统最大输入输出合计多少点？",
+            "AB12-48MR输入24点，输出24点，"
+            "系统最大输入输出合计128点。",
+            [
+                "手册\n第1页\n"
+                "<table><tr><td colspan=\"3\">"
+                "输入输出点数</td><td>型号</td></tr>"
+                "<tr><td>合计点数</td><td>输入点数</td>"
+                "<td>输出点数</td><td>型号</td></tr>"
+                "<tr><td>48</td><td>24</td><td>24</td>"
+                "<td>AB12-48MR</td></tr>"
+                "<tr><td>128</td><td>64</td><td>64</td>"
+                "<td>AB12-128MR</td></tr></table>",
+                "手册\n第2页\n"
+                "| 软元件 | 编号 | 点数 |\n"
+                "| 输入继电器 | X000～X367 | 248 |\n"
+                "| 输出继电器 | Y000～Y367 | 248 |",
+                "手册\n第3页\n"
+                "| 项目 | 规格 |\n"
+                "| 输入输出点数 | 最大256"
+                "（输入输出合计） |",
+            ],
+        )
+        self.assertIn("248点", relay_suffix)
+        self.assertIn("256点", relay_suffix)
+        self.assertNotRegex(relay_suffix, r"(?<![0-9])48点")
+        # 两项逐行清单分块无标题：缩写后跟英文词的
+        # 条目整组补齐，不因只剩一项不成组而漏答
+        cert_suffix = suffix(
+            "某人有哪些容器与监控相关技能和证书？",
+            "技能包括Docker、Kubernetes、Prometheus。",
+            [
+                "简历\n第1页\n"
+                "技能：Docker、Kubernetes、Prometheus",
+                "简历\n第2页\n"
+                "- RHCE 红帽认证工程师\n"
+                "- CKA Kubernetes认证管理员",
+            ],
+        )
+        self.assertIn("RHCE", cert_suffix)
+        self.assertIn("CKA", cert_suffix)
+
+
 if __name__ == "__main__":
     # 直接运行全部测试
     unittest.main()

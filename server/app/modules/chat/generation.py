@@ -35,6 +35,13 @@ from app.modules.chat.thinking import thinking_params
 # 本模块日志器
 logger = logging.getLogger(__name__)
 
+# 企业资料证据段结构标记：context.build_model_messages
+# 注入证据时固定以此句开头。生成层只认这一结构标记判
+# 断本次调用是否带企业证据，从而收紧单次时限与输出
+# 上限；不按问题词面做语义判断，换任何资料领域标记
+# 不变。标记文案变更时须同步此处与回归测试
+KNOWLEDGE_EVIDENCE_MARKER = "以下为企业资料检索证据"
+
 
 class ModelCallError(Exception):
     """模型调用失败，携带可展示错误码与人话原因。
@@ -141,6 +148,80 @@ def parse_openai_sse_line(
     )
 
 
+def is_knowledge_evidence_prompt(
+    # OpenAI 兼容消息列表，content 可为文本或多模态段列表
+    messages: list[dict],
+) -> bool:
+    """判断消息是否带企业资料证据段。
+
+    入参：messages 消息列表。返回值：任一消息文本含证据
+    段结构标记时 True。只查结构标记不判问题语义：证据
+    是否相关由检索层分数裁决，本函数只决定生成预算口
+    径。历史轮次里用户粘贴的同名文字也会命中，代价只
+    是该次调用预算收紧，不改变回答路线与内容口径。
+    """
+    # 逐条消息查文本段，形态异常按无标记处理不抛错
+    for item in messages or []:
+        # 消息内容：字符串或多模态段列表
+        content = item.get("content") if isinstance(item, dict) else None
+        # 纯文本内容直接查标记
+        if isinstance(content, str):
+            if KNOWLEDGE_EVIDENCE_MARKER in content:
+                return True
+        # 多模态段列表逐段查文本段，图片段跳过
+        elif isinstance(content, list):
+            for part in content:
+                # 段文本：只认 dict 段的 text 字符串字段
+                text = part.get("text") if isinstance(part, dict) else None
+                if isinstance(text, str) and \
+                        KNOWLEDGE_EVIDENCE_MARKER in text:
+                    return True
+    # 无任一消息带标记：普通聊天、附件或联网口径
+    return False
+
+
+def effective_total_timeout(
+    # 全局配置，读单次上限与知识问答上限
+    settings: object,
+    # 调用方传入的整条生成剩余预算秒数，None 表示未传
+    timeout_seconds: float | None,
+    # 本次是否带企业资料证据段
+    knowledge_prompt: bool,
+) -> float:
+    """计算本次模型调用实际可用秒数。
+
+    入参：settings 配置、timeout_seconds 整条生成剩余预
+    算或 None、knowledge_prompt 是否证据问答。返回值：
+    可用秒数，下限 0.1 秒防零超时硬发。口径：单次调用
+    上限与剩余预算取小；证据问答再与知识问答上限取
+    小，沾边证据的应拒答问题不耗满整条总预算，提前落
+    终态并给可选重生成留预算。配置缺字段时按不收紧处
+    理，兼容旧配置对象。
+    """
+    # 单次调用上限：配置缺失或非法时退回 300 秒
+    total_timeout = max(
+        0.1,
+        float(getattr(settings, "chat_model_total_timeout_seconds", 300.0) or 300.0),
+    )
+    # 整条生成剩余预算：传入时取小，多次调用不突破总限
+    if timeout_seconds is not None:
+        total_timeout = min(total_timeout, max(0.1, timeout_seconds))
+    # 证据问答收紧：配置为正数才生效，0 或负数表示关闭
+    if knowledge_prompt:
+        # 知识问答单次上限秒数，旧配置无此字段为 0 不收紧
+        knowledge_cap = float(
+            getattr(
+                settings,
+                "chat_knowledge_generation_timeout_seconds",
+                0.0,
+            ) or 0.0
+        )
+        if knowledge_cap > 0:
+            total_timeout = min(total_timeout, max(0.1, knowledge_cap))
+    # 返回实际可用秒数
+    return total_timeout
+
+
 def _payload(
     # 模型配置行，含 model_name 与 params
     model: object,
@@ -148,14 +229,20 @@ def _payload(
     messages: list[dict],
     # 是否真实启用深度思考
     deep_thinking: bool,
+    # 全局配置，证据问答输出上限与重复惩罚来源；None 时
+    # 只组装基础请求体（连通测试等不收紧场景）
+    settings: object | None = None,
 ) -> dict:
     """组装模型请求体。
 
-    入参：model 模型行、messages 消息、deep_thinking 深度思考。
-    返回值：请求体字典。深度思考时优先 params.reasoningModelName
-    切换推理模型名；已知混合思考模型显式传开启或关闭参数，
-    params.providerParams 可覆盖供应商参数，但不得覆盖
-    model、messages、stream。
+    入参：model 模型行、messages 消息、deep_thinking 深度思考、
+    settings 配置或 None。返回值：请求体字典。深度思考时优先
+    params.reasoningModelName 切换推理模型名；已知混合思考模型
+    显式传开启或关闭参数，params.providerParams 可覆盖供应商
+    参数，但不得覆盖 model、messages、stream。带企业证据段且
+    配置给出正数时加 max_tokens 输出上限与 frequency_penalty
+    重复惩罚，防小模型复读证据原文耗满总时限；普通聊天不加，
+    长文写作不受影响。
     """
     # 模型参数 JSON，形态异常按空处理
     params = getattr(model, "params", None)
@@ -180,6 +267,24 @@ def _payload(
     for key, value in thinking_params(model_name, params, deep_thinking).items():
         if key not in ("model", "messages", "stream", "api_key"):
             payload[str(key)] = value
+    # 证据问答输出收紧：只对带证据段的调用加输出上限与
+    # 重复惩罚。模型 params 已显式给出同名字段时尊重模
+    # 型级配置，不覆盖管理员为该模型定的口径
+    if settings is not None and is_knowledge_evidence_prompt(messages):
+        # 输出 token 上限：配置为正整数才传，0 表示关闭
+        max_output_tokens = int(
+            getattr(settings, "chat_knowledge_max_output_tokens", 0) or 0
+        )
+        if max_output_tokens > 0 and "max_tokens" not in payload:
+            payload["max_tokens"] = max_output_tokens
+        # 重复惩罚：钳制到 OpenAI 兼容取值范围，0 不传
+        frequency_penalty = float(
+            getattr(settings, "chat_knowledge_frequency_penalty", 0.0) or 0.0
+        )
+        frequency_penalty = max(-2.0, min(2.0, frequency_penalty))
+        if frequency_penalty != 0.0 and \
+                "frequency_penalty" not in payload:
+            payload["frequency_penalty"] = frequency_penalty
     # 返回请求体
     return payload
 
@@ -215,11 +320,14 @@ async def stream_model(
     connect_timeout = max(1, settings.chat_model_connect_timeout_seconds)
     # 首字超时秒数
     first_token_timeout = max(1, settings.chat_model_first_token_timeout_seconds)
-    # 总时长上限秒数：配置单次上限与调用方传入的整条
-    # 生成剩余预算取较小值，多次调用叠加不突破总预算
-    total_timeout = max(0.1, settings.chat_model_total_timeout_seconds)
-    if timeout_seconds is not None:
-        total_timeout = min(total_timeout, max(0.1, timeout_seconds))
+    # 本次是否带企业证据段：决定时限与输出收紧口径
+    knowledge_prompt = is_knowledge_evidence_prompt(messages)
+    # 总时长上限秒数：单次上限、整条生成剩余预算与证
+    # 据问答上限取最小值，多次调用叠加不突破总预算，
+    # 沾边证据的应拒答问题不耗满整条预算才落终态
+    total_timeout = effective_total_timeout(
+        settings, timeout_seconds, knowledge_prompt
+    )
     # 首字超时不得超过本次总时长，避免预算已收紧时首
     # 字等待仍按旧上限拖长整条链路
     first_token_timeout = min(first_token_timeout, total_timeout)
@@ -229,8 +337,8 @@ async def stream_model(
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    # 请求体
-    payload = _payload(model, messages, deep_thinking)
+    # 请求体：传配置供证据问答加输出上限与重复惩罚
+    payload = _payload(model, messages, deep_thinking, settings)
     # httpx 超时：连接、读、写、连接池分开设置
     timeout = httpx.Timeout(
         connect=connect_timeout,
@@ -448,18 +556,21 @@ async def collect_tool_calls(
     # 全局配置与超时
     settings = get_settings()
     connect_timeout = max(1, settings.chat_model_connect_timeout_seconds)
-    # 总时长取配置单次上限与整条生成剩余预算较小值
-    total_timeout = max(0.1, settings.chat_model_total_timeout_seconds)
-    if timeout_seconds is not None:
-        total_timeout = min(total_timeout, max(0.1, timeout_seconds))
+    # 总时长取单次上限、整条生成剩余预算与证据问答上
+    # 限最小值，与流式调用同口径，组合路线不绕过收紧
+    total_timeout = effective_total_timeout(
+        settings, timeout_seconds,
+        is_knowledge_evidence_prompt(messages),
+    )
     # 对话接口地址
     url = model_chat_completions_url(validated_base_url)
     # 请求头
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    # 请求体：非流式带 tools，深度思考关闭保选择稳定
-    payload = _payload(model, messages, deep_thinking=False)
+    # 请求体：非流式带 tools，深度思考关闭保选择稳定；
+    # 传配置供证据问答加输出上限与重复惩罚
+    payload = _payload(model, messages, deep_thinking=False, settings=settings)
     payload["stream"] = False
     payload.pop("stream_options", None)
     payload["tools"] = tools

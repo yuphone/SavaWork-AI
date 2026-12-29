@@ -167,6 +167,39 @@ NEIGHBOR_EXTRA_CAP = 6
 _SPEC_BEARING_QUERY_CACHE: dict = {}
 
 
+def _neighbor_cap(
+    # 证据门槛通过的命中条数
+    hit_count: int,
+    # 进上下文条数上限（配置 retrieval_final_top_k）
+    final_top_k: int,
+) -> int:
+    """算邻居扩展可补入条数上限，领域无关。
+
+    入参：hit_count 门槛命中条数、final_top_k 进上下文
+    上限。返回值：可补邻居条数，恒不超过
+    NEIGHBOR_EXTRA_CAP，且命中加邻居不超 final_top_k
+    加 NEIGHBOR_EXTRA_CAP。旧口径只按总数封顶：门槛
+    命中只有六条时邻居可补十二条（测评 tech-12/13
+    hitCount 18、neighborCount 12），距离二的表格/
+    数值邻居整段进上下文，证据条数翻倍、每条摘录
+    再占数千字，真正承载数值的片段被邻居稀释，模型
+    看不到或不敢引用只能整题拒答、零引用。邻居是补
+    齐表头/数值行的辅助，不是第二批命中：补入条数
+    本身封顶 NEIGHBOR_EXTRA_CAP，优先序仍由
+    _prioritize_neighbor_candidates 按承载确证裁决，
+    表头与数值行邻居先补、无关邻居不进。只认条数，
+    不看资料主题，换领域同法适用。
+    """
+    # 邻居上限：额外上限与总数缺口取较小者，下限零
+    return max(
+        0,
+        min(
+            NEIGHBOR_EXTRA_CAP,
+            final_top_k + NEIGHBOR_EXTRA_CAP - hit_count,
+        ),
+    )
+
+
 def _now() -> datetime:
     """当前 UTC 时间，库表存 naive UTC。返回值：naive datetime。"""
     # 去时区与既有库表口径一致
@@ -5222,29 +5255,37 @@ def evidence_gate(
             weak_threshold * SPEC_BEARING_GATE_MIN_RATIO
         )
         vector_floor = degraded_vector_min_score - 0.15
-        return sorted(
-            (
-                item for index, item in enumerate(candidates)
-                if _candidate_spec_confirmed(query, item)
-                and _bearing_gate_allowed(index, item)
-                and (
-                    float(item.get("score") or 0.0)
-                    >= bearing_floor
-                    if use_rerank_score else (
-                        float(item.get("vectorScore") or 0.0)
-                        >= vector_floor
-                        or float(item.get("graphScore") or 0.0)
-                        >= 0.5
+        # 锚定承载段优先：标题锚定已确证问题所指资料
+        # 时，非锚定承载段（实体只在正文偶然出现）不
+        # 凭承载分/字面分压过锚定资料的数值行占配额；
+        # 无锚定时此档恒零、原排序口径不变
+        return [
+            item for _index, item in sorted(
+                (
+                    (index, item)
+                    for index, item in enumerate(candidates)
+                    if _candidate_spec_confirmed(query, item)
+                    and _bearing_gate_allowed(index, item)
+                    and (
+                        float(item.get("score") or 0.0)
+                        >= bearing_floor
+                        if use_rerank_score else (
+                            float(item.get("vectorScore") or 0.0)
+                            >= vector_floor
+                            or float(item.get("graphScore") or 0.0)
+                            >= 0.5
+                        )
                     )
-                )
-            ),
-            key=lambda item: (
-                float(item.get("bearingScore") or 0.0),
-                float(item.get("literalScore") or 0.0),
-                float(item.get("score") or 0.0),
-            ),
-            reverse=True,
-        )
+                ),
+                key=lambda pair: (
+                    1 if _anchored(pair[1], pair[0]) else 0,
+                    float(pair[1].get("bearingScore") or 0.0),
+                    float(pair[1].get("literalScore") or 0.0),
+                    float(pair[1].get("score") or 0.0),
+                ),
+                reverse=True,
+            )
+        ]
 
     def _collect_bearing_merge() -> list[dict]:
         """收集已判 ok 分支合并用的承载确证候选，承载分降序。
@@ -5269,19 +5310,28 @@ def evidence_gate(
         合并后仍过单文档与总配额、数字型号校验继续兜底
         防串答编造。只认共现与实体形态，领域无关。
         """
-        return sorted(
-            (
-                item for index, item in enumerate(candidates)
-                if _candidate_spec_confirmed(query, item)
-                and _bearing_gate_allowed(index, item)
-            ),
-            key=lambda item: (
-                float(item.get("bearingScore") or 0.0),
-                float(item.get("literalScore") or 0.0),
-                float(item.get("score") or 0.0),
-            ),
-            reverse=True,
-        )
+        # 锚定承载段优先合并，理由同
+        # _collect_bearing_admissible：锚定资料数值行
+        # 先过单文档与总配额，非锚定承载段只补位不抢
+        # 位，防实体在多份资料正文出现时别家承载段占
+        # 满命中、锚定答案段被挤出整题拒答
+        return [
+            item for _index, item in sorted(
+                (
+                    (index, item)
+                    for index, item in enumerate(candidates)
+                    if _candidate_spec_confirmed(query, item)
+                    and _bearing_gate_allowed(index, item)
+                ),
+                key=lambda pair: (
+                    1 if _anchored(pair[1], pair[0]) else 0,
+                    float(pair[1].get("bearingScore") or 0.0),
+                    float(pair[1].get("literalScore") or 0.0),
+                    float(pair[1].get("score") or 0.0),
+                ),
+                reverse=True,
+            )
+        ]
 
     def _merge_bearing(
         # 分支原强证据列表
@@ -6462,14 +6512,38 @@ def rerank_document_text(
                 1 for compact, _series, _raw in entities
                 if _entity_in_text(compact, compact_row)
             )
-            numeric_hits = min(
-                6, len(_numeric_literal_tokens(row))
+            # 行内数值 token 表：带单位数值单独计数，
+            # 承载加分只认带单位数值/编号端点与内容
+            # 词共现，裸序号不冒充答案行
+            row_tokens = _numeric_literal_tokens(row)
+            numeric_hits = min(6, len(row_tokens))
+            # 带单位数值个数：单位类非空的 token 数
+            unit_numeric_hits = sum(
+                1 for token in row_tokens
+                if token.get("unit_class")
+            )
+            # 承载行加分：内容词与带单位数值/编号端
+            # 点同行共现即答案承载形态。旧口径行分由
+            # 关键词个数主导（中文 n 元组一词多计），
+            # 只复述指标词的样板行分高于真正写明数
+            # 值的行，摘录预算被样板行占满、数值行被
+            # 截掉，精排弱分且模型看不到数值整题拒答
+            # （测评 tech-01/09/12/13 stage=ok 零引
+            # 用）。关键词贡献封顶四分、承载共现加两
+            # 分，数值行先入摘录；只认共现形态，领域
+            # 无关，换医学/法律表格同法适用
+            bearing_bonus = (
+                2.0
+                if keyword_hits >= 2
+                and (unit_numeric_hits or range_signal)
+                else 0.0
             )
             scored_rows.append((
-                keyword_hits + 2.0 * entity_hits
+                min(keyword_hits, 4) + 2.0 * entity_hits
                 + 0.5 * numeric_hits
                 + 2.0 * range_signal
-                + 0.5 * min(6, english_hits),
+                + 0.5 * min(6, english_hits)
+                + bearing_bonus,
                 row_index, row,
             ))
         if scored_rows:
@@ -6587,10 +6661,21 @@ def rerank_document_text(
             if re.search(r"有哪些|哪些|列出|列举", query or "")
             else 0
         )
+        # 窗口分同表格行口径：关键词贡献封顶、内容
+        # 词与数值/编号端点共现的承载窗口加分，防
+        # 只复述指标词的样板窗口占满四个摘录名额、
+        # 深处数值窗口被挤出（见表格行承载加分）
         window_candidates.append((
-            keyword_hits + 0.5 * numeric_hits
+            min(keyword_hits, 4) + 0.5 * numeric_hits
             + 2.0 * (range_count + endpoint_groups)
-            + 0.5 * min(6, english_hits),
+            + 0.5 * min(6, english_hits)
+            + (
+                2.0
+                if keyword_hits >= 2
+                and (numeric_hits or range_count
+                     or endpoint_groups)
+                else 0.0
+            ),
             point,
         ))
     if not window_candidates:
@@ -6888,6 +6973,73 @@ def _prioritize_neighbor_candidates(
     return selected
 
 
+def _order_hits_with_neighbors(
+    # 证据门槛通过的命中列表，承载段在前
+    hits: list[dict],
+    # 优先入选的邻居列表，含 documentId/sortOrder
+    neighbors: list[dict],
+) -> list[dict]:
+    """邻居紧跟同资料最近命中呈现，领域无关。
+
+    入参：hits 门槛命中、neighbors 入选邻居。返回值：
+    命中与邻居合并列表，每条邻居插入同资料距离最近
+    的命中之后、同命中下按资料内顺序排列；无同资料
+    命中的邻居追加末尾不丢弃。旧口径邻居整段追加在
+    全部命中之后：表头/数值行与命中拆成相邻元素时，
+    真正写明数值的邻居排到第十余条、引用编号靠后，
+    前面十余条样板证据先占模型注意力，数值邻居被
+    稀释整题拒答零引用（测评 tech-01/09/12/13
+    hitCount 十余条）。邻居的语义本就是补齐其命中
+    的表头/数值行，紧跟呈现与引用编号都与资料内
+    结构一致。只认资料标识与顺序号，不看主题。
+    """
+    # 无邻居原样返回命中，不改既有顺序口径
+    if not neighbors:
+        return list(hits)
+    # 每条命中后待插入邻居表，下标与 hits 对齐
+    attached: list[list[dict]] = [[] for _hit in hits]
+    # 无同资料命中的邻居表，末尾追加保不丢证据
+    unattached: list[dict] = []
+    for neighbor in neighbors:
+        # 邻居所属资料标识，空标识不与任何命中配对
+        neighbor_document = str(
+            neighbor.get("documentId") or ""
+        )
+        # 最近命中下标与距离，未找到时下标为负一
+        best_index = -1
+        best_distance: int | None = None
+        for index, hit in enumerate(hits):
+            # 只配同资料命中，异资料邻居不串位呈现
+            if not neighbor_document or str(
+                hit.get("documentId") or ""
+            ) != neighbor_document:
+                continue
+            # 与该命中的资料内顺序距离
+            distance = abs(
+                int(neighbor.get("sortOrder") or 0)
+                - int(hit.get("sortOrder") or 0)
+            )
+            if best_distance is None or distance < best_distance:
+                best_index = index
+                best_distance = distance
+        # 配到命中则挂其后，否则进末尾追加表
+        if best_index < 0:
+            unattached.append(neighbor)
+        else:
+            attached[best_index].append(neighbor)
+    # 合并呈现：命中后紧跟其邻居（资料内顺序），
+    # 无配对邻居最后追加
+    ordered: list[dict] = []
+    for index, hit in enumerate(hits):
+        ordered.append(hit)
+        ordered.extend(sorted(
+            attached[index],
+            key=lambda item: int(item.get("sortOrder") or 0),
+        ))
+    ordered.extend(unattached)
+    return ordered
+
+
 async def _expand_neighbor_hits(
     # 数据库会话
     session: AsyncSession,
@@ -6970,12 +7122,18 @@ async def _expand_neighbor_hits(
             "summaryComplete": document.summary_status == "done",
             "neighbor": True,
         })
-    # 优先入选并封顶：原命中条数加额外上限内补邻居
-    cap = settings.retrieval_final_top_k + NEIGHBOR_EXTRA_CAP
+    # 优先入选并封顶：邻居补入本身不超过额外上限
+    # （见 _neighbor_cap），门槛命中少时不靠邻居把
+    # 证据翻倍稀释承载段；入选邻居紧跟同资料最近
+    # 命中呈现（见 _order_hits_with_neighbors），
+    # 数值行邻居不排到全部命中之后被稀释
     selected = _prioritize_neighbor_candidates(
-        neighbors, hits, query, max(0, cap - len(hits))
+        neighbors, hits, query,
+        _neighbor_cap(
+            len(hits), settings.retrieval_final_top_k
+        ),
     )
-    return list(hits) + selected
+    return _order_hits_with_neighbors(hits, selected)
 
 
 async def search_knowledge(

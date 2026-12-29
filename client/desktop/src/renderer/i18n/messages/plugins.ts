@@ -140,7 +140,6 @@ export default {
       errorVersion: '版本号格式不对，如 1.0.0。',
       // 管理员插件管理（管理页内）
       adminTitle: '插件管理',
-      adminSubtitle: '上架 MCP 连接器与 Skills 技能到市场、上下架与删除；查看全企业个人插件并单独停用；控制个人插件全局开关。',
       adminTabMarket: '市场插件',
       adminTabPersonal: '个人插件清单',
       adminAddMcp: '＋ 上架 MCP',
@@ -316,7 +315,6 @@ export default {
       errorScriptLanguage: 'Choose a script language when a script is provided.',
       errorVersion: 'Invalid version format, e.g. 1.0.0.',
       adminTitle: 'Plugin management',
-      adminSubtitle: 'List MCP connectors and Skills in the marketplace, unlist or delete them, review all personal plugins and disable individual ones, and control the personal plugin switch.',
       adminTabMarket: 'Marketplace plugins',
       adminTabPersonal: 'Personal plugins',
       adminAddMcp: '＋ List MCP',

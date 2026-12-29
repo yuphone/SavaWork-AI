@@ -82,6 +82,8 @@ import {
 import {
   AUDIT_ACTION_OPTIONS,
   auditActionLabelKey,
+  auditTargetRawText,
+  formatAuditTarget,
   defaultStatsDateRange,
   exportStatsCsv,
   getStatsOverview,
@@ -1398,6 +1400,35 @@ async function confirmLowHandle(): Promise<void> {
 // 审计筛选条件：auditUserId 操作人标识（空为全部）；auditAction 动作编码（空为全部）；
 // auditPlatform 来源端（空为全部）；auditFrom/auditTo 时间段起止日期（空为不限）。
 const auditUserId = ref('')
+// 操作人下拉输入筛选：auditOperatorKeyword 输入关键词；auditOperatorOpen 下拉展开标记；
+// 选中后输入框显示操作人姓名，清空输入即恢复全部操作人。
+const auditOperatorKeyword = ref('')
+const auditOperatorOpen = ref(false)
+/**
+ * 操作人候选：按输入关键词模糊过滤姓名或邮箱（复用 userCandidates），
+ * 空关键词全量；返回值：候选员工列表。
+ */
+const auditOperatorCandidates = computed(() => userCandidates(auditOperatorKeyword.value))
+/**
+ * 选中操作人：记标识、输入框回填姓名、收起下拉并按新筛选重查。
+ * 参数 user：选中的员工；传 null 表示全部操作人。无返回值。
+ */
+function pickAuditOperator(user: AdminUser | null): void {
+  auditUserId.value = user?.id ?? ''
+  auditOperatorKeyword.value = user?.name ?? ''
+  auditOperatorOpen.value = false
+  auditFilterChanged()
+}
+/**
+ * 操作人输入变化：展开下拉实时过滤；输入清空时同步取消已选操作人并重查。无返回值。
+ */
+function auditOperatorInput(): void {
+  auditOperatorOpen.value = true
+  if (!auditOperatorKeyword.value.trim() && auditUserId.value) {
+    auditUserId.value = ''
+    auditFilterChanged()
+  }
+}
 const auditAction = ref('')
 const auditPlatform = ref<'' | AdminPlatform>('')
 const auditFrom = ref('')
@@ -1454,18 +1485,25 @@ watch([auditPage, auditPer], () => {
   if (sec.value === 'audit') void loadAuditLogs()
 })
 /**
- * 审计对象展示文案：对象名优先，其次对象类型加标识，再拼补充说明；
- * 都没有时显示「—」，不编造对象。
+ * 审计对象展示文案：经 formatAuditTarget 把英文类型、标识与 key=value 补充说明
+ * 翻译成普通人可读说法（标识与版本号不展示），随界面语言切换。
  * @param log 审计条目。
- * @returns 展示文案，如「报销制度.docx · 可见范围：销售部」。
+ * @returns 展示文案，如「资料解析：基础档，16 页，耗时 30 秒，820 个元素，摘要 0/106」。
  */
 function auditTargetText(log: AuditLog): string {
-  // parts：对象名/类型与补充说明的非空片段，拼成一行展示
-  const parts = [
-    log.targetName || (log.targetType ? `${log.targetType} ${log.targetId ?? ''}`.trim() : ''),
-    log.detail || '',
-  ].filter(Boolean)
-  return parts.length ? parts.join(' · ') : '—'
+  return formatAuditTarget(log, locale.value)
+}
+
+/**
+ * 审计对象原始值悬停文案：人话文案隐藏的标识与 detail 原文放 title 保留，
+ * 便于审计定位；全空时返回 undefined 不挂悬停。
+ * @param log 审计条目。
+ * @returns 原始值文本或 undefined。
+ */
+function auditTargetTitle(log: AuditLog): string | undefined {
+  // raw：对象名、类型加标识与 detail 原文的拼串
+  const raw = auditTargetRawText(log)
+  return raw || undefined
 }
 
 // 以下为应答审计子页面（真实接口）：管理员查看全企业对话，含已删除会话；
@@ -2630,15 +2668,39 @@ async function saveEntSettings(): Promise<void> {
       <button @click="loadLibrary(true)">{{ t('common.retry') }}</button>
       <button @click="libError = ''">{{ t('common.close') }}</button>
     </div>
-    <!-- 资料库工具栏：名称搜索 + 回收站/上传资料入口（回收站视图打开时隐藏） -->
+    <!-- 资料库工具栏：搜索框、状态/分类/可见范围筛选、搜索按钮同一行；
+         回收站/上传资料入口保持右上（回收站视图打开时隐藏） -->
     <div v-if="!recycleOpen" class="libBar">
       <span class="filterRow" style="margin: 0">
+        <!-- 搜索框：按资料名称模糊搜索，回车与搜索按钮同触发 -->
         <input
           v-model="libSearch"
           :placeholder="t('admin.lib.searchPlaceholder')"
           style="width: 260px"
           @keydown.enter="libFilterChanged"
         >
+        <!-- 处理状态筛选下拉 -->
+        <select v-model="libStatus" @change="libFilterChanged">
+          <option value="">{{ t('admin.lib.allStatuses') }}</option>
+          <option value="pending_parse">{{ t('admin.lib.statePendingParse') }}</option>
+          <option value="processing">{{ t('admin.lib.stateProcessing') }}</option>
+          <option value="ready">{{ t('admin.lib.stateReady') }}</option>
+          <option value="failed">{{ t('admin.lib.stateFailed') }}</option>
+        </select>
+        <!-- 分类筛选下拉 -->
+        <select v-model="libCategory" @change="libFilterChanged">
+          <option value="">{{ t('admin.lib.allCategories') }}</option>
+          <option v-for="c in libCategories" :key="c" :value="c">{{ c }}</option>
+        </select>
+        <!-- 可见范围筛选下拉 -->
+        <select v-model="libScope" @change="libFilterChanged">
+          <option value="">{{ t('admin.lib.allScopes') }}</option>
+          <option value="company">{{ visibilityTypeLabel('company') }}</option>
+          <option value="roles">{{ visibilityTypeLabel('roles') }}</option>
+          <option value="users">{{ visibilityTypeLabel('users') }}</option>
+          <option value="admin_only">{{ visibilityTypeLabel('admin_only') }}</option>
+        </select>
+        <!-- 搜索按钮：放在可见范围下拉右边 -->
         <button @click="libFilterChanged">{{ t('common.search') }}</button>
       </span>
       <!-- 入口按钮组：回收站复用 ghostBtn、上传复用 primary，不自创样式 -->
@@ -2646,28 +2708,6 @@ async function saveEntSettings(): Promise<void> {
         <button class="ghostBtn" @click="openRecycleBin">{{ t('admin.lib.recycleBtn') }}</button>
         <button class="primary" @click="openUpload">{{ t('admin.lib.uploadBtn') }}</button>
       </span>
-    </div>
-    <!-- 资料库筛选行：处理状态、分类、可见范围下拉，及权限说明（回收站视图打开时隐藏） -->
-    <div v-if="!recycleOpen" class="filterRow">
-      <select v-model="libStatus" @change="libFilterChanged">
-        <option value="">{{ t('admin.lib.allStatuses') }}</option>
-        <option value="pending_parse">{{ t('admin.lib.statePendingParse') }}</option>
-        <option value="processing">{{ t('admin.lib.stateProcessing') }}</option>
-        <option value="ready">{{ t('admin.lib.stateReady') }}</option>
-        <option value="failed">{{ t('admin.lib.stateFailed') }}</option>
-      </select>
-      <select v-model="libCategory" @change="libFilterChanged">
-        <option value="">{{ t('admin.lib.allCategories') }}</option>
-        <option v-for="c in libCategories" :key="c" :value="c">{{ c }}</option>
-      </select>
-      <select v-model="libScope" @change="libFilterChanged">
-        <option value="">{{ t('admin.lib.allScopes') }}</option>
-        <option value="company">{{ visibilityTypeLabel('company') }}</option>
-        <option value="roles">{{ visibilityTypeLabel('roles') }}</option>
-        <option value="users">{{ visibilityTypeLabel('users') }}</option>
-        <option value="admin_only">{{ visibilityTypeLabel('admin_only') }}</option>
-      </select>
-      <span class="muted">{{ t('admin.lib.scopeHint') }}</span>
     </div>
     <!-- 行内传输进度条：下载/更新版本时显示；有总大小显示百分比，
          无总大小转圈并只报已传输大小，不假造进度 -->
@@ -2916,10 +2956,8 @@ async function saveEntSettings(): Promise<void> {
       <button class="ghostBtn" @click="loadAdminModels">{{ t('common.retry') }}</button>
       <button class="ghostBtn" @click="adminModelsError = ''">{{ t('common.close') }}</button>
     </div>
-    <div class="libBar">
-      <span class="muted" style="font-size: 13px; line-height: 1.6">{{
-        t('admin.models.hint')
-      }}</span>
+    <!-- 企业模型工具栏：不展示整段说明，添加按钮保持右上对齐 -->
+    <div class="libBar" style="justify-content: flex-end">
       <button
         class="primary"
         style="flex: none; margin-left: 16px"
@@ -3408,10 +3446,29 @@ async function saveEntSettings(): Promise<void> {
     </div>
     <!-- 操作记录筛选行：操作人、动作、来源端、时间段与条数统计 -->
     <div class="filterRow">
-      <select v-model="auditUserId" @change="auditFilterChanged">
-        <option value="">{{ t('admin.audit.allOperators') }}</option>
-        <option v-for="u in allUsers" :key="u.id" :value="u.id">{{ u.name }}</option>
-      </select>
+      <!-- 操作人可输入筛选下拉：输入姓名/邮箱关键字实时过滤候选，点选生效 -->
+      <span class="operatorPicker">
+        <input
+          v-model="auditOperatorKeyword"
+          :placeholder="t('admin.audit.allOperators')"
+          @focus="auditOperatorOpen = true"
+          @input="auditOperatorInput"
+          @blur="auditOperatorOpen = false"
+        >
+        <span v-if="auditOperatorOpen" class="operatorMenu">
+          <button type="button" @mousedown.prevent="pickAuditOperator(null)">{{ t('admin.audit.allOperators') }}</button>
+          <button
+            v-for="u in auditOperatorCandidates"
+            :key="u.id"
+            type="button"
+            :class="{ cur: u.id === auditUserId }"
+            @mousedown.prevent="pickAuditOperator(u)"
+          >
+            {{ u.name }}<span class="muted"> {{ u.email }}</span>
+          </button>
+          <span v-if="!auditOperatorCandidates.length" class="muted operatorEmpty">{{ t('admin.audit.empty') }}</span>
+        </span>
+      </span>
       <select v-model="auditAction" @change="auditFilterChanged">
         <option value="">{{ t('admin.audit.allOps') }}</option>
         <option v-for="o in auditActionOptions" :key="o" :value="o">
@@ -3448,7 +3505,7 @@ async function saveEntSettings(): Promise<void> {
           <td>
             <b>{{ auditActionLabel(x.action) }}</b>
           </td>
-          <td>{{ auditTargetText(x) }}</td>
+          <td :title="auditTargetTitle(x)">{{ auditTargetText(x) }}</td>
           <td class="muted">{{ platformLabel(x.platform) }}</td>
         </tr>
         <tr v-if="!auditRows.length && !auditLoading">
@@ -3457,7 +3514,6 @@ async function saveEntSettings(): Promise<void> {
       </tbody>
     </table>
     <Pager v-model:page="auditPage" v-model:per="auditPer" :total="auditTotal" />
-    <p class="muted">{{ t('admin.audit.footer') }}</p>
   </section>
 
   <!-- 应答审计（真实接口） -->
@@ -3539,7 +3595,6 @@ async function saveEntSettings(): Promise<void> {
   <section v-else-if="sec === 'people'" class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.people.title') }}</h2>
-    <p class="muted">{{ t('admin.people.intro') }}</p>
     <!-- 管人持久错误条：加载/操作失败常驻提示（如角色已存在、唯一管理员），不靠几秒 toast -->
     <div v-if="peopleError" class="errorBar" role="alert">
       <span>{{ peopleError }}</span>
@@ -3705,7 +3760,6 @@ async function saveEntSettings(): Promise<void> {
   <section v-else class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.apply.title') }}</h2>
-    <p class="muted">{{ t('admin.apply.intro') }}</p>
     <!-- 审批持久错误条：加载/操作失败常驻提示，成功刷新后清除 -->
     <div v-if="applyError" class="errorBar" role="alert">
       <span>{{ applyError }}</span>
@@ -3728,7 +3782,8 @@ async function saveEntSettings(): Promise<void> {
         <option value="approved">{{ t('admin.apply.statusApproved') }}</option>
         <option value="rejected">{{ t('admin.apply.statusRejected') }}</option>
       </select>
-      <span class="muted">{{ t('admin.totalItems', { count: applyTotal }) }}</span>
+      <!-- 申请条数：0 条不显示，大于 0 才显示 -->
+      <span v-if="applyTotal > 0" class="muted">{{ t('admin.totalItems', { count: applyTotal }) }}</span>
     </div>
     <!-- 权限申请表格：员工、申请查看、类型、理由、时间、状态与审批操作（批准/驳回） -->
     <table class="applyTable">
@@ -3778,7 +3833,6 @@ async function saveEntSettings(): Promise<void> {
 
     <!-- 个人授权：批准产生的授权列表，有效的可撤销，已过期/已撤销只展示状态 -->
     <div class="permTitle" style="padding-left: 0">{{ t('admin.apply.grantsTitle') }}</div>
-    <p class="muted">{{ t('admin.apply.grantsIntro') }}</p>
     <div class="filterRow">
       <select v-model="grantStatus" @change="grantFilterChanged">
         <option value="">{{ t('admin.apply.grantAllStatus') }}</option>
@@ -3786,7 +3840,8 @@ async function saveEntSettings(): Promise<void> {
         <option value="expired">{{ t('admin.apply.grantExpired') }}</option>
         <option value="revoked">{{ t('admin.apply.grantRevoked') }}</option>
       </select>
-      <span class="muted">{{ t('admin.totalItems', { count: grantTotal }) }}</span>
+      <!-- 授权条数：0 条不显示，大于 0 才显示 -->
+      <span v-if="grantTotal > 0" class="muted">{{ t('admin.totalItems', { count: grantTotal }) }}</span>
     </div>
     <table>
       <thead>
@@ -4006,9 +4061,13 @@ async function saveEntSettings(): Promise<void> {
       list="docCategoryOptions"
       :placeholder="t('admin.lib.categoryPlaceholder')"
     >
+    <!-- 可见范围标签：必选红字后跟灰色小字说明，没权限资料不进 AI 上下文 -->
     <p style="margin: 12px 0 8px">
       <b>{{ t('admin.lib.colScope') }}</b>
       <span style="color: #dc2626">{{ t('admin.lib.requiredMark') }}</span>
+      <span class="muted" style="font-size: 12px; margin-left: 6px">{{
+        t('admin.lib.uploadScopeHint')
+      }}</span>
     </p>
     <div class="checkRow">
       <label v-for="o in ['company', 'roles', 'users', 'admin_only'] as const" :key="o">
@@ -4447,6 +4506,14 @@ async function saveEntSettings(): Promise<void> {
 // 统计三表分页：表格下方正常排布、右对齐，不用 fixed，
 // 避免压住表格最后一行；与上方表格、页面底部留间距
 .statsPager { display: flex; justify-content: flex-end; margin-top: 14px; padding-bottom: 24px; }
+/* 操作人可输入筛选下拉：自绘菜单与页面下拉风格一致，选中浅橙底 */
+.operatorPicker { position: relative; display: inline-block; }
+.operatorPicker input { width: 180px; }
+.operatorMenu { position: absolute; left: 0; top: calc(100% + 4px); z-index: 30; min-width: 240px; max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; background: #fff; border: 1px solid #e5e0d8; border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.12); padding: 4px; }
+.operatorMenu button { text-align: left; border: 0; background: transparent; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; }
+.operatorMenu button:hover { background: #faf3ec; }
+.operatorMenu button.cur { background: #fdf0e4; color: var(--sw-accent); font-weight: 700; }
+.operatorEmpty { padding: 8px 10px; font-size: 13px; }
 /* 空状态居中：内容区中心显示无数据提示 */
 .emptyCenter { min-height: 50vh; display: flex; align-items: center; justify-content: center; }
 .permTitle {

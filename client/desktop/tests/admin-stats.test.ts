@@ -7,7 +7,9 @@ import { describe, expect, it } from 'vitest'
 import {
   AUDIT_ACTION_OPTIONS,
   auditActionLabelKey,
+  auditTargetRawText,
   buildAdminQuery,
+  formatAuditTarget,
   defaultStatsDateRange,
   isValidDateRange,
   statsExportFilename,
@@ -88,5 +90,96 @@ describe('buildAdminQuery', () => {
 
   it('无有效参数时返回空串', () => {
     expect(buildAdminQuery({ from: '', to: undefined })).toBe('')
+  })
+})
+
+describe('formatAuditTarget', () => {
+  it('资料重新处理只补摘要，不露英文键', () => {
+    expect(
+      formatAuditTarget(
+        {
+          action: 'knowledge.document_reprocess',
+          targetType: 'document',
+          targetId: 'doc_1',
+          targetName: 'FX3U系列硬件手册.pdf',
+          detail: 'scope=summary',
+        },
+        'zh-CN',
+      ),
+    ).toBe('FX3U系列硬件手册.pdf：只补摘要')
+  })
+
+  it('查看员工对话显示所属员工与消息数，去掉用户标识', () => {
+    expect(
+      formatAuditTarget(
+        {
+          action: 'admin.conversation_view',
+          targetType: 'conversation',
+          targetName: '新任务',
+          detail: 'ownerUserId=usr_1；ownerName=张管理；messageCount=0',
+        },
+        'zh-CN',
+      ),
+    ).toBe('新任务：所属员工：张管理，消息 0 条')
+  })
+
+  it('解析成功显示档位页数耗时元素与摘要进度，去掉标识与版本号', () => {
+    expect(
+      formatAuditTarget(
+        {
+          action: 'knowledge.parse_succeeded',
+          targetType: 'document',
+          targetId: 'doc_1',
+          detail:
+            'taskId=tsk_1；version=1；tier=basic；mineruVersion=4.5.4；pageCount=16；' +
+            'elementCount=820；durationMs=29918；summaryDoneCount=0；summaryTotalCount=106',
+        },
+        'zh-CN',
+      ),
+    ).toBe('资料解析：基础档，16 页，820 个元素，耗时 30 秒，摘要 0/106')
+  })
+
+  it('解析开始的选档原因含分号不截断，尝试次数人话', () => {
+    expect(
+      formatAuditTarget(
+        {
+          action: 'knowledge.parse_started',
+          targetType: 'document',
+          detail:
+            'tier=basic；tierReason=混合版或信号不足 PDF；文字信号偏弱，保守建议 basic 档；attemptCount=2',
+        },
+        'zh-CN',
+      ),
+    ).toBe('资料解析：基础档，选档原因：混合版或信号不足 PDF；文字信号偏弱，保守建议 basic 档，第 2 次尝试')
+  })
+
+  it('无名称无详情时用对象类型人话兜底，不拼标识', () => {
+    expect(
+      formatAuditTarget({ action: 'auth.login', targetType: 'user', targetId: 'usr_1' }, 'zh-CN'),
+    ).toBe('员工账号')
+    expect(formatAuditTarget({ action: 'x' }, 'zh-CN')).toBe('—')
+  })
+
+  it('英文界面给英文说法，未知键原样保留', () => {
+    expect(
+      formatAuditTarget(
+        { action: 'knowledge.document_reprocess', targetName: 'a.pdf', detail: 'scope=both' },
+        'en-US',
+      ),
+    ).toBe('a.pdf: Re-parse and summaries')
+    expect(
+      formatAuditTarget({ action: 'x', targetName: 'a', detail: 'futureKey=1' }, 'zh-CN'),
+    ).toBe('a：futureKey=1')
+  })
+
+  it('原始值悬停保留标识与 detail 原文', () => {
+    expect(
+      auditTargetRawText({
+        action: 'knowledge.parse_succeeded',
+        targetType: 'document',
+        targetId: 'doc_1',
+        detail: 'tier=basic',
+      }),
+    ).toBe('document doc_1 · tier=basic')
   })
 })

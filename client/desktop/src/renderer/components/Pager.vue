@@ -35,6 +35,32 @@ const pages = computed(() => Math.max(1, Math.ceil(props.total / props.per)))
  * 不会互相破坏。
  */
 const visible = computed(() => props.total > 0 && pages.value > 1)
+/**
+ * 页码按钮序列：最多显示 10 个数字页码，超出用省略号折叠
+ * （参考 Element Plus pagination）。总页数不超过 10 全显；
+ * 超过时保留首尾页与当前页邻近页，两侧缺口以 '…' 占位。
+ * 返回值：页码数字与省略号字符串混合数组。
+ */
+const pageItems = computed<(number | string)[]>(() => {
+  // totalPages：总页数；current：当前页，夹在合法区间内防越界
+  const totalPages = pages.value
+  const current = Math.min(Math.max(1, props.page), totalPages)
+  if (totalPages <= 10) return Array.from({ length: totalPages }, (_, i) => i + 1)
+  // windowStart/windowEnd：当前页邻近窗口（共 7 页），贴边时整体平移
+  let windowStart = Math.max(2, current - 3)
+  let windowEnd = Math.min(totalPages - 1, current + 3)
+  if (windowEnd - windowStart < 6) {
+    if (windowStart === 2) windowEnd = Math.min(totalPages - 1, 8)
+    else windowStart = Math.max(2, totalPages - 7)
+  }
+  // items：首尾页固定，窗口与首尾之间有缺口时插入省略号
+  const items: (number | string)[] = [1]
+  if (windowStart > 2) items.push('…')
+  for (let i = windowStart; i <= windowEnd; i += 1) items.push(i)
+  if (windowEnd < totalPages - 1) items.push('…')
+  items.push(totalPages)
+  return items
+})
 </script>
 
 <template>
@@ -49,14 +75,17 @@ const visible = computed(() => props.total > 0 && pages.value > 1)
     <!-- 当前页 / 总页数与翻页按钮；首尾页时对应按钮禁用 -->
     <span class="muted">{{ t('shell.pagerPageInfo', { page, pages }) }}</span>
     <button :disabled="page <= 1" @click="emit('update:page', page - 1)">{{ t('shell.pagerPrev') }}</button>
-    <button
-      v-for="i in pages"
-      :key="i"
-      :class="{ cur: i === page }"
-      @click="emit('update:page', i)"
-    >
-      {{ i }}
-    </button>
+    <!-- 页码按钮：最多 10 个数字，超出以省略号折叠（不可点） -->
+    <template v-for="(item, idx) in pageItems" :key="idx">
+      <span v-if="item === '…'" class="ellipsis">…</span>
+      <button
+        v-else
+        :class="{ cur: item === page }"
+        @click="emit('update:page', item as number)"
+      >
+        {{ item }}
+      </button>
+    </template>
     <button :disabled="page >= pages" @click="emit('update:page', page + 1)">{{ t('shell.pagerNext') }}</button>
   </div>
 </template>
@@ -75,6 +104,11 @@ const visible = computed(() => props.total > 0 && pages.value > 1)
 .pager select {
   padding: 6px 28px 6px 10px;
   height: 36px;
+}
+// 省略号占位：与按钮同高对齐，不可点击
+.pager .ellipsis {
+  padding: 0 2px;
+  color: var(--sw-muted, #888);
 }
 // 当前页码高亮为品牌色
 .pager button.cur {

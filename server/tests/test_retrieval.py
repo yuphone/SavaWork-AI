@@ -2677,6 +2677,148 @@ class SpecBearingRegressionTest(unittest.TestCase):
             "cert", [item["elementId"] for item in kept]
         )
 
+    def test_enumeration_glued_category_two_item_lists(self):
+        """粘连类目拆分与两项专名清单承载确证换入证据。
+
+        测评 hr-09 复现形态：问题「容器与监控相关技能
+        和证书」中修饰与类目粘连成「监控相关技能」整
+        段，旧口径整段作类目、正文永不原样出现，且
+        「容器/监控」已被经历类片段覆盖，技能清单段
+        永不换入；技能/证书段又各只有两项英文专名条
+        目、类目词只写在章节路径，旧枚举承载要求至
+        少三个专名且窗口不看章节，两段承载分恒零、
+        进不了承载合并表，精排弱分时不在强证据与支
+        持池内，类目换入无候选可换，出处只剩经历段、
+        条目全漏。修复后泛词拆分逐段核对、两项专名
+        加类目词（正文或章节）即承载确证、清单段按
+        条目丰富度换入。夹具只用占位专名与通用类目
+        形态，不硬编码条目本身，换领域同法适用。
+        """
+        from app.modules.knowledge.retrieval import (
+            _spec_bearing_details,
+        )
+
+        # 并列类目枚举问题：修饰与类目粘连、两类目并列
+        question = "某人有哪些容器与监控相关技能和证书？"
+        # 技能清单段：类目词只在章节、正文两项专名条目
+        skill_item = {
+            "elementId": "skill", "documentId": "doc-a",
+            "title": "某人简历.docx", "sectionPath": "专业技能",
+            "content": "熟悉 ToolAlpha、ToolBeta 容器编排",
+            "sortOrder": 3, "score": 0.2, "literalScore": 0.4,
+        }
+        # 证书清单段：类目词只在章节、正文两项缩略条目
+        cert_item = {
+            "elementId": "cert", "documentId": "doc-a",
+            "title": "某人简历.docx", "sectionPath": "证书",
+            "content": "CertAlpha、CertBeta",
+            "sortOrder": 30, "score": 0.15, "literalScore": 0.3,
+        }
+        # 两项清单加章节类目词即承载确证，进承载合并表
+        self.assertTrue(_spec_bearing_details(
+            question, skill_item,
+        )["confirmed"])
+        self.assertTrue(_spec_bearing_details(
+            question, cert_item,
+        )["confirmed"])
+        # 无类目词无章节的两项专名不确证，防散文串答
+        bare_item = {
+            "elementId": "bare", "documentId": "doc-a",
+            "title": "某人简历.docx",
+            "content": "ToolAlpha、ToolBeta",
+        }
+        self.assertFalse(_spec_bearing_details(
+            question, bare_item,
+        )["confirmed"])
+        # 单个专名加类目词不算清单，不借枚举通道确证
+        single_item = {
+            "elementId": "single", "documentId": "doc-a",
+            "title": "某人简历.docx",
+            "content": "证书 ToolAlpha",
+        }
+        self.assertFalse(_spec_bearing_details(
+            question, single_item,
+        )["confirmed"])
+        # 经历类片段占满单文档配额：正文覆盖容器与监
+        # 控、但不含技能与证书类目，旧口径技能段不换
+        items = []
+        work_bodies = [
+            "熟悉云上服务器部署、容器化编排和监控告警建设",
+            "搭建监控体系，覆盖主机资源与容器状态",
+            "负责云主机和集群运维，保障服务稳定运行",
+            "搭建发布流水线，实现打包与版本回滚",
+            "处理线上故障，保障业务高可用与告警响应",
+            "编写自动化脚本，配合完成发布与应急",
+        ]
+        for index, body in enumerate(work_bodies):
+            items.append({
+                "elementId": f"work{index}",
+                "documentId": "doc-a",
+                "title": "某人简历.docx", "content": body,
+                "sortOrder": 10 + index,
+                "score": 0.9 - index * 0.05,
+                "literalScore": 0.8,
+            })
+        # 技能与证书清单段排在配额之外，靠类目覆盖换入
+        items.extend([skill_item, cert_item])
+        kept = apply_document_quota(
+            items, 8, 6, query=question,
+        )
+        kept_ids = [item["elementId"] for item in kept]
+        # 两类目清单段都进证据，单文档上限不突破
+        self.assertIn("skill", kept_ids)
+        self.assertIn("cert", kept_ids)
+        self.assertEqual(len(kept), 6)
+        self.assertNotIn("work4", kept_ids)
+        self.assertNotIn("work5", kept_ids)
+
+    def test_enumeration_heading_companion_entry_swap(self):
+        """类目标题与条目拆元素时标题条目陪同换入。
+
+        测评 hr-09 另一形态：类目词只在短标题元素、
+        条目在紧邻下一元素且正文不重复类目词，旧口
+        径只换标题段、证据里仍无条目内容。修复后标
+        题段换入时同资料顺序号加一的条目段陪同换
+        入，标题段受保护不被条目段顶掉，总上限与单
+        文档上限不突破。只认顺序与清单形态，领域无关。
+        """
+        # 并列类目枚举问题，同上一用例问法形态
+        question = "某人有哪些容器与监控相关技能和证书？"
+        # 经历类片段占满单文档配额，不含技能与证书
+        items = []
+        for index in range(6):
+            items.append({
+                "elementId": f"work{index}",
+                "documentId": "doc-a",
+                "title": "某人简历.docx",
+                "content": "容器监控运维经历说明文字",
+                "sortOrder": 10 + index,
+                "score": 0.9 - index * 0.05,
+                "literalScore": 0.8,
+            })
+        # 类目短标题段与紧邻条目段：条目正文无类目词
+        items.append({
+            "elementId": "cert-head", "documentId": "doc-a",
+            "title": "某人简历.docx", "content": "证书",
+            "sortOrder": 30, "score": 0.3, "literalScore": 0.6,
+        })
+        items.append({
+            "elementId": "cert-entry", "documentId": "doc-a",
+            "title": "某人简历.docx",
+            "content": "CertAlpha、CertBeta 两项认证",
+            "sortOrder": 31, "score": 0.1, "literalScore": 0.1,
+        })
+        kept = apply_document_quota(
+            items, 8, 6, query=question,
+        )
+        kept_ids = [item["elementId"] for item in kept]
+        # 标题与条目都进证据，最低优先经历段换出两条
+        self.assertIn("cert-head", kept_ids)
+        self.assertIn("cert-entry", kept_ids)
+        self.assertEqual(len(kept), 6)
+        self.assertNotIn("work4", kept_ids)
+        self.assertNotIn("work5", kept_ids)
+
     def test_threshold_row_and_half_duration_bearing(self):
         """阈值确切行字面分拉开区间行，半数词承载确证。
 
@@ -2995,3 +3137,119 @@ class SpecBearingRegressionTest(unittest.TestCase):
         self.assertFalse(
             _spec_bearing_details(question, ask_only)["confirmed"]
         )
+
+    def test_bearing_focus_coverage_keeps_each_subitem(self):
+        """多子项承载覆盖优先：重复段不挤掉另一子项。
+
+        测评 tech-01/13 形态：diagnostics stage=ok、
+        hitCount 已收敛八条、neighborCount 二条却整题
+        拒答零引用，两题均为多子项数值题。旧口径聚焦
+        按原序保留前六条承载段加同资料支持，同一子项
+        的重复承载段与同资料样板先填满八条，另一子项
+        （或另一资料）的承载段被裁掉，模型只看到一半
+        结论不敢作答；短密表整表未超一千二百字又不摘
+        录聚焦，数十行沾边行叠加八条证据稀释承载行。
+        修复后承载段按问题内容词覆盖贪心首选（各子项
+        先各入选一条）、短密表与纯文本长证据同样聚焦
+        摘录且预算收敛。夹具只用通用系列码与表格形
+        态，逻辑不硬编码型号/数值，领域无关。
+        """
+        # 双子项问题：单相与双相各一承载段，重复单相
+        # 承载段六条加同资料支持两条在前，双相承载段
+        # 在另一资料排最后，旧口径聚焦后双相段被裁掉
+        question = "AB1X高速计数器单相和双相响应频率规格是什么？"
+        hits = [
+            {"elementId": f"dup{index}", "documentId": "d1",
+             "title": "AB1X系列硬件手册.pdf",
+             "content": "高速计数器 单相 60kHz",
+             "specConfirmed": True, "bearingScore": 9.0}
+            for index in range(6)
+        ] + [
+            {"elementId": f"support{index}",
+             "documentId": "d1",
+             "title": "AB1X系列硬件手册.pdf",
+             "content": "项目说明注意事项", "neighbor": True}
+            for index in range(2)
+        ] + [{
+            "elementId": "spec-dual", "documentId": "d2",
+            "title": "AB1X系列编程手册.pdf",
+            "content": "高速计数器 双相 30kHz C251",
+            "specConfirmed": True, "bearingScore": 5.0,
+        }]
+        focused = _focus_bearing_hits(hits, question)
+        focused_ids = [hit["elementId"] for hit in focused]
+        # 聚焦收敛八条且双子项承载段都保留、居前两条
+        self.assertEqual(len(focused), 8)
+        self.assertEqual(focused_ids[:2], ["dup0", "spec-dual"])
+        # 运算速度加应用指令双子项同理：重复速度段不
+        # 挤掉应用指令段，覆盖贪心先各选一条
+        question_speed = (
+            "AB1X系列的运算处理速度是多少？"
+            "应用指令有多少种、多少个？"
+        )
+        speed_hits = [
+            {"elementId": f"speed{index}",
+             "documentId": "d1",
+             "title": "AB1X系列硬件手册.pdf",
+             "content": "运算处理速度 0.065μs",
+             "specConfirmed": True, "bearingScore": 9.0}
+            for index in range(6)
+        ] + [
+            {"elementId": f"note{index}", "documentId": "d1",
+             "title": "AB1X系列硬件手册.pdf",
+             "content": "通用说明注意事项", "neighbor": True}
+            for index in range(2)
+        ] + [{
+            "elementId": "spec-instruction",
+            "documentId": "d2",
+            "title": "AB1X系列编程手册.pdf",
+            "content": "应用指令 219种 498个",
+            "specConfirmed": True, "bearingScore": 5.0,
+        }]
+        speed_ids = [
+            hit["elementId"]
+            for hit in _focus_bearing_hits(
+                speed_hits, question_speed
+            )
+        ]
+        self.assertEqual(
+            speed_ids[:2], ["speed0", "spec-instruction"]
+        )
+        # 短密表摘录聚焦：整表未超一千二百字、十余行
+        # 沾边行在前、承载行在表尾，摘录只剩表头与承
+        # 载行一带，不再整表进上下文稀释
+        rows = [
+            "| 项目 | AB1X系列 | AB1Y系列 |",
+            "| --- | --- | --- |",
+        ] + [
+            f"| 其他项目{index} 规格说明 | {index}ms "
+            f"| {index + 1}ms |"
+            for index in range(10)
+        ] + [
+            "| 高速计数器 | 单相60kHz 双相30kHz "
+            "| 单相10kHz |",
+        ]
+        table = "\n".join(rows)
+        self.assertLess(len(table), 1200)
+        excerpt = evidence_excerpt_text(table, question, 4000)
+        self.assertIn("单相60kHz", excerpt)
+        self.assertIn("双相30kHz", excerpt)
+        self.assertLess(len(excerpt), len(table) // 2)
+        # 纯文本长证据摘录聚焦：逐行文本超聚焦预算时
+        # 按窗口摘录，双子项数值行都入选且长度收敛
+        plain = "\n".join(
+            [
+                f"其他项目{index} 规格说明填充文字 "
+                f"{index}ms 注意事项通用说明文字填充"
+                for index in range(60)
+            ] + [
+                "高速计数器 单相 60kHz",
+                "双相 30kHz",
+            ]
+        )
+        plain_excerpt = evidence_excerpt_text(
+            plain, question, 4000
+        )
+        self.assertIn("60kHz", plain_excerpt)
+        self.assertIn("30kHz", plain_excerpt)
+        self.assertLessEqual(len(plain_excerpt), 2000)

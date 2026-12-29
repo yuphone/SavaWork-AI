@@ -194,6 +194,21 @@ BEARING_FOCUS_MAX_HITS = 8
 # 载段都保留，至多六条，剩余名额给同资料支持/邻居
 # 补表头与标签行，不让承载段把上下文补齐名额占满
 BEARING_FOCUS_MAX_BEARING = 6
+# 证据摘录聚焦行数下限：表格行数达到此值即属密集整
+# 表，数值型问题下即使整表未超精排摘录预算也按行聚
+# 焦。旧口径只认整表超过 1200 字才聚焦，八至三十行
+# 的短密表整表原样进上下文、再叠加八条证据，承载行
+# 被数十行沾边行稀释整题拒答零引用（测评
+# tech-01/13 hitCount 已收敛到八条仍拒答）；行数少
+# 于此值的短表原样呈现不丢行，枚举问法不聚焦
+EVIDENCE_TABLE_FOCUS_MIN_ROWS = 8
+# 证据摘录聚焦预算上限：承载型问题下单条证据摘录至
+# 多此字符数。旧口径单条上限 4000 字、八条证据合计
+# 可达三万字，小模型在样板行中找不到承载行只能拒
+# 答；聚焦摘录只保留表头、高分承载行与相邻行，两千
+# 字足够容纳多子项各一行加表头列义，原文仍在校验池
+# 供数值核对与引用挂出处，不丢证据只收上下文
+EVIDENCE_FOCUS_EXCERPT_MAX_CHARS = 2000
 # 多实体配额每实体保底条数：并列实体问同一指标时每
 # 实体至少保两条确证候选（表头/型号行与数值行常拆成
 # 两个元素，只保一条仍缺数值行）；实体过多、总配额
@@ -4269,8 +4284,11 @@ def apply_document_quota(
     目的最佳候选、换出同资料最低优先且非其他类目唯
     一覆盖者的已选片段，总上限与单文档上限都不突破；
     类目已覆盖、或含类目词的候选只在别家资料时不换，
-    防别家片段串入。只认问法形态、问题内容片段与资
-    料标识，不硬编码类目词，换领域同法适用。
+    防别家片段串入。修饰与类目粘连段先按通用泛词拆
+    分逐段核对，换入优先含条目的清单段，换入段只是
+    短标题时紧邻条目段陪同换入。只认问法形态、问题
+    内容片段与资料标识，不硬编码类目词，换领域同法
+    适用。
     """
     # 总上限非正直接返回空，调用方配置错误时不猜
     if total_limit <= 0:
@@ -4426,12 +4444,21 @@ def apply_document_quota(
         r"有哪些|哪些|列出|列举|包括什么|有什么", query
     ):
         # 类目切分词：通用虚词加枚举问法词，防把疑问
-        # 尾巴拼进类目片段稀释确切匹配
+        # 尾巴拼进类目片段稀释确切匹配；通用泛词（相
+        # 关/情况/内容等）同样作切分点：问题把修饰词
+        # 与类目词粘连成整段（如「监控相关技能」）时
+        # 旧口径整段作类目、正文永不原样出现该整串，
+        # 类目覆盖永不触发、技能清单段被工作经历类片
+        # 段挤出配额（测评 hr-09 漏容器技能条目，出处
+        # 只剩经历段）。泛词切分后修饰与类目各自成段
+        # 逐段核对覆盖，只认通用语言形态、不硬编码类
+        # 目词，换领域同法适用
         category_splitter = re.compile(
             "|".join(
                 re.escape(word)
                 for word in sorted(
                     set(_LITERAL_FUNCTION_WORDS)
+                    | set(_LITERAL_GENERIC_TERMS)
                     | {"分别", "多少", "什么", "怎么", "如何",
                        "哪些", "哪个", "是否", "多久"},
                     key=len, reverse=True,
@@ -4443,7 +4470,11 @@ def apply_document_quota(
             ) + "]"
         )
         # 类目片段表：中文连续串切分后至少两字、非泛
-        # 词、保序去重，至多六段防长问题换入失控
+        # 词、保序去重，至多八段防长问题换入失控；泛
+        # 词拆分后修饰与类目各占一段，上限仍按六段会
+        # 把排在问题末尾的类目（如证书）截掉、该类目
+        # 永不核对覆盖，故放宽到八段，换入仍受总上限
+        # 与单文档上限及唯一覆盖保护约束
         category_segments: list[str] = []
         for run in re.findall(r"[\u4e00-\u9fff]+", query):
             for segment in category_splitter.split(run):
@@ -4453,7 +4484,7 @@ def apply_document_quota(
                     and segment not in category_segments
                 ):
                     category_segments.append(segment)
-        category_segments = category_segments[:6]
+        category_segments = category_segments[:8]
         # 候选正文表：章节、原文与摘要，不含标题。类
         # 目覆盖只认正文，标题含类目词不算该类目已有
         # 片段进证据（标题锚定资料全部片段标题相同）
@@ -4515,8 +4546,16 @@ def apply_document_quota(
                 if title_texts[index]
             }
             # 换入候选：未选、正文含类目词、且同资料
-            # 或同标题者，按承载确证、承载分、字面
-            # 分、精排分优先、原序兜底取最佳一条
+            # 或同标题者，按承载确证、承载分、条目丰
+            # 富度、字面分、精排分优先、原序兜底取最
+            # 佳一条。条目丰富度认正文英文专名个数：
+            # 类目词常只写在章节标题段、条目段靠章节
+            # 路径带类目词进候选，标题段字面分再高也
+            # 不含任何条目，旧口径按字面分选标题段换
+            # 入、证据里只有类目名没有条目内容，模型
+            # 仍答不出该类目条目（测评 hr-09 技能/证
+            # 书段未入证据）；专名多的清单段优先换入，
+            # 只认清单形态、不硬编码条目，领域无关
             incoming = [
                 index for index in range(len(items))
                 if index not in kept_indexes
@@ -4536,6 +4575,14 @@ def apply_document_quota(
                         items[index].get("bearingScore")
                         or 0.0
                     ),
+                    # 条目丰富度：正文英文专名个数封顶
+                    # 四个，清单段压过只有类目词的标题段
+                    min(
+                        4,
+                        len(_english_proper_names(
+                            body_texts[index]
+                        )),
+                    ),
                     float(
                         items[index].get("literalScore")
                         or 0.0
@@ -4547,65 +4594,144 @@ def apply_document_quota(
             )
             # 换入下标：最佳同资料类目候选
             incoming_index = incoming[0]
-            # 换入资料键：单文档上限核对用
-            incoming_document = _document_key(incoming_index)
-            # 换出候选：已选片段按原序倒序（最低优先
-            # 在前），同资料者优先换出保单文档计数不
-            # 变；其他类目唯一覆盖者不换出，防补一个
-            # 类目又丢另一个类目
-            victims = sorted(kept_indexes, reverse=True)
-            victims.sort(
-                key=lambda index: (
-                    0 if _document_key(index)
-                    == incoming_document else 1
+
+            def _swap_in(
+                # 待换入候选下标（类目段或其条目陪同段）
+                swap_index: int,
+                # 受保护下标：陪同换入时刚换入的标题段，
+                # 不作换出候选，防条目段把标题段顶掉、
+                # 证据只剩无类目上下文的条目
+                protect_index: int = -1,
+            ) -> bool:
+                """换入候选并换出最低优先已选片段。
+
+                入参：swap_index 待换入下标。返回值：
+                是否完成换入。换出候选按原序倒序（最
+                低优先在前），同资料者优先换出保单文
+                档计数不变；其他类目唯一覆盖者不换
+                出，防补一个类目又丢另一个类目；换入
+                资料已达单文档上限且换出者不在同一资
+                料时不换，防突破上限（回填轮除外，与
+                既有口径一致）。无合格换出者返回假，
+                原选择一字不动。
+                """
+                # 换入资料键：单文档上限核对用
+                swap_document = _document_key(swap_index)
+                # 换出候选：最低优先在前、同资料优先
+                victims = sorted(
+                    (
+                        index for index in kept_indexes
+                        if index != protect_index
+                    ),
+                    reverse=True,
                 )
-            )
-            # 换出下标：首个合格换出者，无则本类目不换
-            victim_index = -1
-            for index in victims:
-                # 唯一覆盖核对：本片段是其他类目片段
-                # 在已选正文中的唯一覆盖时保留
-                sole_cover = any(
-                    other != segment
-                    and other in body_texts[index]
-                    and not any(
-                        other in body_texts[kept]
-                        for kept in kept_indexes
-                        if kept != index
+                victims.sort(
+                    key=lambda index: (
+                        0 if _document_key(index)
+                        == swap_document else 1
                     )
-                    for other in category_segments
                 )
-                if sole_cover:
-                    continue
-                # 单文档上限核对：换入资料已达上限且换
-                # 出者不在同一资料时换入会破上限，跳过
-                if (
-                    incoming_document
-                    and _document_key(index)
-                    != incoming_document
-                    and counts.get(incoming_document, 0)
-                    >= per_doc
-                    and not backfill
-                ):
-                    continue
-                victim_index = index
-                break
-            if victim_index < 0:
+                # 换出下标：首个合格换出者，无则不换
+                victim_index = -1
+                for index in victims:
+                    # 唯一覆盖核对：本片段是其他类目
+                    # 片段在已选正文中的唯一覆盖时保留
+                    sole_cover = any(
+                        other != segment
+                        and other in body_texts[index]
+                        and not any(
+                            other in body_texts[kept]
+                            for kept in kept_indexes
+                            if kept != index
+                        )
+                        for other in category_segments
+                    )
+                    if sole_cover:
+                        continue
+                    # 单文档上限核对：换入资料已达上
+                    # 限且换出者不在同一资料时换入会
+                    # 破上限，跳过
+                    if (
+                        swap_document
+                        and _document_key(index)
+                        != swap_document
+                        and counts.get(swap_document, 0)
+                        >= per_doc
+                        and not backfill
+                    ):
+                        continue
+                    victim_index = index
+                    break
+                if victim_index < 0:
+                    return False
+                # 执行换入换出并同步单文档计数：总
+                # 数不变，同资料换入换出计数不变，
+                # 异资料同标题换入时两边计数各增减一
+                kept_indexes.discard(victim_index)
+                kept_indexes.add(swap_index)
+                victim_document = _document_key(victim_index)
+                if victim_document:
+                    counts[victim_document] = max(
+                        0, counts.get(victim_document, 0) - 1
+                    )
+                if swap_document:
+                    counts[swap_document] = (
+                        counts.get(swap_document, 0) + 1
+                    )
+                return True
+
+            # 类目段换入：无合格换出者时本类目不换，
+            # 原选择不变，继续核对下一类目
+            if not _swap_in(incoming_index):
                 continue
-            # 执行换入换出并同步单文档计数：总数不变，
-            # 同资料换入换出计数不变，异资料同标题换
-            # 入时两边计数各增减一
-            kept_indexes.discard(victim_index)
-            kept_indexes.add(incoming_index)
-            victim_document = _document_key(victim_index)
-            if victim_document:
-                counts[victim_document] = max(
-                    0, counts.get(victim_document, 0) - 1
+            # 标题段陪同条目换入：换入段正文只是短标
+            # 题（无英文专名条目）时，真正条目常在资
+            # 料内紧邻的下一元素且正文不重复类目词，
+            # 只换标题段证据里仍无条目内容（测评
+            # hr-09 证书标题与条目拆元素、条目段未入
+            # 证据）。同资料顺序号加一的未选元素正文
+            # 够长或含专名条目时陪同换入，换出规则与
+            # 类目段同一口径；条目已在已选、无顺序号
+            # 或下一元素只是短标题时不陪同，不凭空扩
+            # 大证据。只认顺序与清单形态，领域无关
+            incoming_content = str(
+                items[incoming_index].get("content") or ""
+            ).strip()
+            incoming_order = items[incoming_index].get(
+                "sortOrder"
+            )
+            if (
+                len(incoming_content) <= 12
+                and not _english_proper_names(
+                    incoming_content
                 )
-            if incoming_document:
-                counts[incoming_document] = (
-                    counts.get(incoming_document, 0) + 1
-                )
+                and isinstance(incoming_order, int)
+                and _document_key(incoming_index)
+            ):
+                # 陪同候选：同资料紧邻下一元素、未选、
+                # 正文含条目形态者，取原序首个
+                companions = [
+                    index for index in range(len(items))
+                    if index not in kept_indexes
+                    and _document_key(index)
+                    == _document_key(incoming_index)
+                    and items[index].get("sortOrder")
+                    == incoming_order + 1
+                    and (
+                        len(str(
+                            items[index].get("content")
+                            or ""
+                        ).strip()) >= 6
+                        or _english_proper_names(
+                            body_texts[index]
+                        )
+                    )
+                ]
+                if companions:
+                    _swap_in(
+                        companions[0],
+                        protect_index=incoming_index,
+                    )
     # 按原相对顺序返回，排序口径不被覆盖优先打乱
     return [
         item for index, item in enumerate(items)
@@ -4840,7 +4966,9 @@ def _spec_bearing_details(
     if not terms and not entities:
         return empty
     # 候选正文：原文优先、摘要次之，无正文退索引文本；
-    # 章节路径只作归属上下文，不单独计承载分
+    # 章节路径作归属上下文，枚举问法下另作清单上下文
+    # 与条目相邻窗口核对（见下方子句组装），单独章节
+    # 名无条目不确证
     body = " ".join(
         str(item.get(field) or "")
         for field in ("content", "summary")
@@ -4883,6 +5011,18 @@ def _spec_bearing_details(
         for clause in re.split(r"[。；;\n]", body)
         if clause.strip()
     ]
+    # 枚举清单章节上下文：类目词常只写在章节名、条目
+    # 段正文只有条目本身（如章节「证书」下只列两项
+    # 英文缩略条目），旧口径窗口只看正文、内容词零
+    # 命中整段跳过，清单段永不承载确证、被经历类片
+    # 段挤出证据（测评 hr-09 漏两项证书条目）。枚举
+    # 问法下章节路径作首个子句与条目拼相邻窗口核
+    # 对，与表格表头作列义上下文同一道理；章节名单
+    # 独成窗无条目形态不确证，非枚举问法口径不变。
+    # 只认章节结构与清单形态，不硬编码类目，领域无关
+    section_path = str(item.get("sectionPath") or "").strip()
+    if enumeration and section_path:
+        clauses.insert(0, section_path)
     windows: list[tuple[str, bool]] = []
     for index in range(len(clauses)):
         for size in (1, 2, 3):
@@ -5034,9 +5174,16 @@ def _spec_bearing_details(
                 )
             )
         )
-        # 枚举承载：内容词与至少三个英文专名同窗口，
-        # 清单段与只沾字段词的样板段由此区分
-        enum_bearing = bool(enumeration and english_names >= 3)
+        # 枚举承载：内容词与至少两个英文专名同窗口，
+        # 清单段与只沾字段词的样板段由此区分。旧口径
+        # 要求至少三个专名：证书一类清单常只有两项
+        # 条目、技能段也常只列两项工具，两项清单永不
+        # 承载确证、进不了承载合并表，被同资料经历类
+        # 片段挤出最终证据（测评 hr-09 两项证书与容
+        # 器技能条目全漏）；两个专名并列已是清单形态，
+        # 单个专名仍不算，防散文偶然提及一个工具名冒
+        # 充清单段。只认专名并列形态，领域无关
+        enum_bearing = bool(enumeration and english_names >= 2)
         if not numeric_bearing and not enum_bearing:
             continue
         # 完整实体数据行承载：表格上下文窗口含问题完
@@ -5063,7 +5210,12 @@ def _spec_bearing_details(
             + (min(4, english_names) if enum_bearing else 0),
         ) + (1.0 if attributed and entities else 0.0)
         # 确证判定：内容词实质命中（至少两词或长词）、
-        # 答案形态成立、归属确证三者同时满足。编号范
+        # 答案形态成立、归属确证三者同时满足。枚举清
+        # 单例外：单个类目词与至少两项专名同窗口即确
+        # 证——清单段正文常只有类目词加条目、第二个
+        # 内容词无从出现，旧口径要求两词或长词时两项
+        # 证书清单永不确证（测评 hr-09）；归属确证与
+        # 锚定限制仍把关，别家同构清单不串入。编号范
         # 围问法下端点与单个指标词共现即确证，端点本
         # 身区分度高不要求多词覆盖；表格上下文窗口单
         # 个指标词与数值共现同样确证（指标行逐行只写
@@ -5080,6 +5232,7 @@ def _spec_bearing_details(
             attributed
             and (
                 term_hits >= 2 or long_term_hit
+                or (enum_bearing and term_hits >= 1)
                 or (table_context and term_hits >= 1)
                 or (
                     entity_hit and term_hits >= 1
@@ -6559,17 +6712,21 @@ def rerank_document_text(
     # 分不清数值属于哪一列哪一型号
     table_rows = _table_rows(text)
     if len(table_rows) >= 3:
-        # 行分表：(行分, 行序, 行原文)，只收有命中行
-        scored_rows: list[tuple[float, int, str]] = []
+        # 行分表：(行分, 行序, 行原文, 命中关键词集)，
+        # 只收有命中行；关键词集供覆盖优先选行，多子
+        # 项问题各子项行先入选、同子项重复行不占预算
+        scored_rows: list[tuple[float, int, str, frozenset]] = []
         for row_index, row in enumerate(table_rows):
             if row_index == 0 or _is_table_separator_row(row):
                 continue
             lowered_row = row.lower() \
                 .replace("～", "~").replace("〜", "~")
-            keyword_hits = sum(
-                1 for keyword in keywords
+            # 本行命中的不同关键词集合，覆盖优先选行用
+            hit_keywords = frozenset(
+                keyword for keyword in keywords
                 if keyword in lowered_row
             )
+            keyword_hits = len(hit_keywords)
             # 编号端点信号：问编号范围时端点行本身即答
             # 案行，行内可能只有编号与设定值、无问题关
             # 键词，旧口径关键词未命中直接丢弃、精排看
@@ -6627,7 +6784,7 @@ def rerank_document_text(
                 + 2.0 * range_signal
                 + 0.5 * min(6, english_hits)
                 + bearing_bonus,
-                row_index, row,
+                row_index, row, hit_keywords,
             ))
         if scored_rows:
             # 表头预算至多三分之一，剩余给命中行；命中
@@ -6655,7 +6812,8 @@ def rerank_document_text(
             # 释（见 EXCERPT_ROW_MIN_SCORE_RATIO）。枚举
             # 问法清单行多，行数上限放宽两倍保条目完整
             top_row_score = max(
-                score for score, _index, _row in scored_rows
+                score for score, _index, _row, _hits
+                in scored_rows
             )
             row_score_floor = (
                 top_row_score * EXCERPT_ROW_MIN_SCORE_RATIO
@@ -6667,9 +6825,33 @@ def rerank_document_text(
                 ) else 1
             )
             chosen: list[tuple[int, str]] = []
-            for row_score, row_index, row in sorted(
-                scored_rows, key=lambda item: -item[0]
-            ):
+            # 覆盖优先选行序：逐轮挑新增关键词覆盖最多
+            # 的行（同覆盖比行分）。旧口径纯按行分降序，
+            # 同一子项的重复高分行先填满行数与预算，另
+            # 一子项的承载行排在后面被预算截掉，模型只
+            # 看到一半结论不敢作答整题拒答（测评
+            # tech-01/13 均为多子项数值题）；覆盖优先保
+            # 证各子项行先各入选一行，重复行随后补位。
+            # 只认关键词覆盖形态，领域无关
+            ordered_rows: list[tuple[float, int, str]] = []
+            # 已覆盖关键词集合，逐轮贪心更新
+            covered_keywords: set[str] = set()
+            # 待选行表，选一行移一行直至排完
+            pending_rows = list(scored_rows)
+            while pending_rows:
+                # 本轮最佳行：新增覆盖最多、行分最高、
+                # 行序最前者优先，口径确定可复现
+                best_row = max(
+                    pending_rows,
+                    key=lambda item: (
+                        len(item[3] - covered_keywords),
+                        item[0], -item[1],
+                    ),
+                )
+                pending_rows.remove(best_row)
+                covered_keywords.update(best_row[3])
+                ordered_rows.append(best_row[:3])
+            for row_score, row_index, row in ordered_rows:
                 if remaining <= 80:
                     break
                 if row_index in header_indexes:
@@ -6753,9 +6935,11 @@ def rerank_document_text(
                 break
             hit_points.append(start)
             start = lowered.find(keyword, start + len(keyword))
-    # 窗口候选表：(窗口分, 命中点位置)，窗口文本在
-    # 预算分配后按份额截取，评分仍看命中点前后 200 字
-    window_candidates: list[tuple[float, int]] = []
+    # 窗口候选表：(窗口分, 命中点位置, 命中关键词
+    # 集)，窗口文本在预算分配后按份额截取，评分仍看
+    # 命中点前后 200 字；关键词集供覆盖优先选窗，多
+    # 子项各子项窗口先入选、同子项重复窗口不占名额
+    window_candidates: list[tuple[float, int, frozenset]] = []
     seen_starts: set[int] = set()
     for point in hit_points:
         window_start = max(0, point - 200)
@@ -6765,11 +6949,13 @@ def rerank_document_text(
         window_text = text[window_start:point + 200]
         lowered_window = window_text.lower() \
             .replace("～", "~").replace("〜", "~")
-        # 不同关键词命中数：专名与指标共现的窗口优先
-        keyword_hits = sum(
-            1 for keyword in keywords
+        # 不同关键词命中集合：专名与指标共现的窗口优
+        # 先，集合本身供覆盖优先选窗（见下方）
+        hit_keywords = frozenset(
+            keyword for keyword in keywords
             if keyword in lowered_window
         )
+        keyword_hits = len(hit_keywords)
         # 数值密度：带单位数值越多越像规格/金额行，
         # 封顶六个防纯数字表挤掉专名窗口
         numeric_hits = min(
@@ -6801,25 +6987,41 @@ def rerank_document_text(
                      or endpoint_groups)
                 else 0.0
             ),
-            point,
+            point, hit_keywords,
         ))
     if not window_candidates:
         # 无命中窗口退回前段，标题章节前缀保主题信息
         return (prefix + text[:body_budget])[:max_chars]
-    # 按窗口分降序选至多四个不重叠窗口（命中点差超过
-    # 200 字才算不重叠），再按原文顺序排列
-    selected: list[tuple[float, int]] = []
-    for candidate in sorted(
-        window_candidates, key=lambda item: -item[0]
-    ):
-        if len(selected) >= 4:
-            break
+    # 覆盖优先选至多四个不重叠窗口（命中点差超过
+    # 200 字才算不重叠），再按原文顺序排列。旧口径
+    # 纯按窗口分降序，同一子项的重复高分窗口先占满
+    # 四个名额，另一子项的数值窗口被挤出摘录，模型
+    # 只看到一半结论整题拒答（测评 tech-01/13 多子
+    # 项形态）；逐轮挑新增关键词覆盖最多的窗口，各
+    # 子项先各入选一个，重复窗口随后补位。只认关键
+    # 词覆盖形态，不硬编码主题，领域无关
+    selected: list[tuple[float, int, frozenset]] = []
+    # 已覆盖关键词集合，逐轮贪心更新
+    covered_keywords: set[str] = set()
+    # 待选窗口表，选一个移一个直至名额满或排完
+    pending_windows = list(window_candidates)
+    while pending_windows and len(selected) < 4:
+        # 本轮最佳窗口：新增覆盖最多、窗口分最高者
+        best_window = max(
+            pending_windows,
+            key=lambda item: (
+                len(item[2] - covered_keywords), item[0],
+            ),
+        )
+        pending_windows.remove(best_window)
+        # 与已选窗口重叠者丢弃不占名额，继续下一轮
         if any(
-            abs(candidate[1] - chosen[1]) <= 200
+            abs(best_window[1] - chosen[1]) <= 200
             for chosen in selected
         ):
             continue
-        selected.append(candidate)
+        covered_keywords.update(best_window[2])
+        selected.append(best_window)
     # 预算预先分配：前段至多占五分之一（保开头主题），
     # 剩余均分给每个选中窗口并以命中点为中心截取。
     # 旧口径前段 300 字加四个 400 字窗口拼完再整体截
@@ -6832,7 +7034,7 @@ def rerank_document_text(
         // max(1, len(selected)),
     )
     windows = []
-    for _score, point in sorted(
+    for _score, point, _hits in sorted(
         selected, key=lambda item: item[1]
     ):
         start = max(0, point - window_budget // 3)
@@ -6869,31 +7071,59 @@ def evidence_excerpt_text(
     # 空证据原样返回
     if not text:
         return ""
-    # 表格聚焦判定：承载型问法、非枚举、整表超过精
-    # 排摘录预算且确为表格形态时聚焦摘行，预算仍用
-    # 上下文上限，高分行与相邻行不被预算截断
+    # 承载型问法判定：数值/编号/规格类问题才聚焦，
+    # 枚举问法清单条目多不聚焦保条目完整。问法形态
+    # 是确定性状态，不判断资料主题，领域无关
+    bearing_ask = bool(re.search(
+        r"多少|几|多大|多长|多高|多重|多快|多久|何时"
+        r"|上限|下限|范围|编号|分别|规格|参数|是什么",
+        query or "",
+    )) and not re.search(
+        r"有哪些|哪些|列出|列举|包括什么|有什么",
+        query or "",
+    )
+    # 表格聚焦判定：承载型问法且表格行数达到密集整
+    # 表下限即聚焦摘行，不再只认整表超过精排摘录预
+    # 算。旧口径八至三十行的短密表（整表一千字上下）
+    # 原样进上下文、八条证据叠加数十行沾边行，承载
+    # 行被稀释整题拒答零引用（测评 tech-01/13
+    # hitCount 已收敛八条仍拒答）；短表行数不足下限
+    # 原样呈现，摘录预算收至聚焦上限防单条占满上下文
     focus_table = bool(
-        len(text) > RERANK_DOCUMENT_MAX_CHARS
-        and len(_table_rows(text)) >= 3
-        and re.search(
-            r"多少|几|多大|多长|多高|多重|多快|多久|何时"
-            r"|上限|下限|范围|编号|分别|规格|参数|是什么",
-            query or "",
-        )
-        and not re.search(
-            r"有哪些|哪些|列出|列举|包括什么|有什么",
-            query or "",
-        )
+        bearing_ask
+        and len(_table_rows(text))
+        >= EVIDENCE_TABLE_FOCUS_MIN_ROWS
     )
     # 短证据且不聚焦原样进上下文，不摘录不丢行
     if len(text) <= max_chars and not focus_table:
+        # 纯文本长证据同样聚焦：非表格形态（解析产物
+        # 逐行文本）超过聚焦预算时按关键词窗口摘录，
+        # 旧口径四千字以内整段进上下文与短密表同理稀
+        # 释承载行；窗口覆盖优先保多子项各段入选
+        if (
+            bearing_ask
+            and len(text) > EVIDENCE_FOCUS_EXCERPT_MAX_CHARS
+        ):
+            return rerank_document_text(
+                text,
+                max_chars=min(
+                    max_chars, EVIDENCE_FOCUS_EXCERPT_MAX_CHARS
+                ),
+                query=query,
+            )
         return text
-    # 超长或聚焦证据按问题摘录，标题章节由调用方拼接
+    # 超长或聚焦证据按问题摘录，标题章节由调用方拼
+    # 接；聚焦摘录预算收至上限，超长非聚焦证据仍用
+    # 调用方上限不改变原口径
     return rerank_document_text(
-        text, max_chars=max_chars, query=query,
+        text,
+        max_chars=(
+            min(max_chars, EVIDENCE_FOCUS_EXCERPT_MAX_CHARS)
+            if focus_table else max_chars
+        ),
+        query=query,
         focus_table=focus_table,
     )
-
 
 def rerank_batches(
     # 候选命中字典列表
@@ -7199,30 +7429,31 @@ def _focus_bearing_hits(
     """已有承载确证时聚焦最终证据，防样板证据稀释。
 
     入参：hits 最终证据、query 问题。返回值：聚焦后
-    证据列表，保持原相对顺序（引用编号与呈现一致）。
+    证据列表，承载段居首（引用编号与呈现一致）。
     机制：问题非枚举问法且命中中存在规格承载确证段
     （内容词与带单位数值/编号端点共现且归属确证，见
     _spec_bearing_details）时，最终证据收敛到
-    BEARING_FOCUS_MAX_HITS 条：承载段优先保留（至多
-    BEARING_FOCUS_MAX_BEARING 条，多子项/多实体各子
-    项承载段都留），其次同资料支持片段与邻居（补表
-    头/标签行），最后其他资料命中补位。旧口径门槛命
-    中六至九条再加六条邻居共十二至十五条进上下文、
-    每条摘录数千字，承载行即使居首也被十余条样板证
-    据稀释，小模型两次拒答整题零引用（测评
-    tech-01/09/12/13 diagnostics stage=ok、hitCount
-    12~15）。聚焦只决定已判 ok 后进上下文的条数与优
-    先序，不改变证据门槛、拒答与数字校验口径；枚举
-    问法需多条目不聚焦，无承载确证或条数已在上限内
-    原样返回。只认承载形态与资料标识，领域无关。
+    BEARING_FOCUS_MAX_HITS 条：先按问题内容词覆盖贪
+    心选承载段（多子项/多实体各子项承载段先各入选一
+    条，同子项重复承载段不占名额，至多
+    BEARING_FOCUS_MAX_BEARING 条），其次同资料支持
+    片段与邻居（补表头/标签行），再剩余承载段，最后
+    其他资料命中补位；条数已在上限内同样按此序呈现，
+    承载段居首不被样板证据埋没。旧口径按原序保留前
+    六条承载段加同资料支持：同一子项的重复承载段与
+    同资料样板先填满八条，另一子项（或另一资料）的
+    承载段被裁掉，模型只看到一半结论不敢作答整题拒
+    答零引用（测评 tech-01/13 diagnostics stage=ok、
+    hitCount 已收敛八条仍拒答，均为多子项数值题）。
+    聚焦只决定已判 ok 后进上下文的条数与优先序，不
+    改变证据门槛、拒答与数字校验口径；枚举问法需多
+    条目不聚焦，无承载确证原样返回。覆盖词从问题自
+    动抽取，不硬编码型号/数值/主题，领域无关。
     """
     # 枚举问法清单条目多，聚焦会砍条目，原样返回
     if re.search(
         r"有哪些|哪些|列出|列举|包括什么|有什么", query or ""
     ):
-        return list(hits)
-    # 条数已在聚焦上限内不裁剪，原口径不变
-    if len(hits) <= BEARING_FOCUS_MAX_HITS:
         return list(hits)
     # 承载确证命中下标：随候选下传标记优先，缺失时
     # 按问题现算，兄弟系列冲突在确证判定内排除
@@ -7234,38 +7465,116 @@ def _focus_bearing_hits(
     # 无承载确证不聚焦：普通问答证据条数口径不变
     if not bearing_indexes:
         return list(hits)
-    # 保留的承载段：原序在前者优先（门槛已按锚定与
-    # 承载分排序），至多上限条数防占满补齐名额
-    kept_bearing = set(
-        bearing_indexes[:BEARING_FOCUS_MAX_BEARING]
+    # 覆盖词表：问题内容词（剔问法泛词）加强实体原
+    # 文，多子项靠内容词区分、并列实体靠实体原文区
+    # 分；只认问题自动抽取信号，不看资料主题
+    entities, content_terms, _numeric = _literal_query_parts(
+        query
     )
-    # 承载段所属资料集合：同资料支持与邻居次优先，
-    # 表头/标签行与承载行同资料补齐列义与归属
-    bearing_documents = {
-        str(hits[index].get("documentId") or "")
-        for index in kept_bearing
-        if hits[index].get("documentId")
+    coverage_terms = {
+        term for term in content_terms
+        if len(term) >= 2 and term not in _SPEC_ASK_TERMS
+    } | {
+        raw.lower() for _compact, _series, raw in entities
+        if raw
     }
 
-    def _tier(
-        # 命中下标，优先档判定用
+    def _covered_terms(
+        # 命中下标，覆盖词判定用
         index: int,
-    ) -> int:
-        """算命中聚焦优先档：承载零、同资料一、其他二。"""
-        if index in kept_bearing:
-            return 0
-        if str(
-            hits[index].get("documentId") or ""
-        ) in bearing_documents:
-            return 1
-        return 2
+    ) -> set[str]:
+        """算命中覆盖的问题词集。入参下标，出参词集。"""
+        # 命中全文小写：标题、章节、正文与摘要合并，
+        # 承载段指标词常只在章节或标题中出现
+        hit = hits[index]
+        haystack = " ".join(
+            str(hit.get(field) or "")
+            for field in (
+                "title", "sectionPath", "content", "summary",
+            )
+        ).lower()
+        return {
+            term for term in coverage_terms if term in haystack
+        }
 
-    # 按优先档与原序选入上限条数，再按原相对顺序
-    # 返回，引用编号与模型看到的证据顺序一致
-    selected = sorted(
-        range(len(hits)), key=lambda index: (_tier(index), index)
-    )[:BEARING_FOCUS_MAX_HITS]
-    return [hits[index] for index in sorted(selected)]
+    # 承载段覆盖词预计算，贪心选段逐轮复用不重算
+    bearing_coverage = {
+        index: _covered_terms(index)
+        for index in bearing_indexes
+    }
+    # 贪心选承载段：逐轮挑新增覆盖最多者（同覆盖比
+    # 承载分、字面分、原序），覆盖不再增长即停，重复
+    # 承载段留待补位不占首选名额；至多上限条数防占
+    # 满同资料补齐名额
+    greedy_bearing: list[int] = []
+    # 已覆盖问题词集合，逐轮贪心更新
+    covered: set[str] = set()
+    # 待选承载段下标表，选一条移一条
+    pending_bearing = list(bearing_indexes)
+    while (
+        pending_bearing
+        and len(greedy_bearing) < BEARING_FOCUS_MAX_BEARING
+    ):
+        # 本轮最佳承载段：新增覆盖、承载分、字面分
+        # 依次优先，原序靠前者最后 tie-break
+        best_index = max(
+            pending_bearing,
+            key=lambda index: (
+                len(bearing_coverage[index] - covered),
+                float(hits[index].get("bearingScore") or 0.0),
+                float(hits[index].get("literalScore") or 0.0),
+                -index,
+            ),
+        )
+        # 新增覆盖为零且已有首选：剩余承载段均为同子
+        # 项重复段，不再首选占名额，留待支持段之后补
+        if greedy_bearing and not (
+            bearing_coverage[best_index] - covered
+        ):
+            break
+        pending_bearing.remove(best_index)
+        greedy_bearing.append(best_index)
+        covered.update(bearing_coverage[best_index])
+    # 首选承载段所属资料集合：同资料支持与邻居次优
+    # 先，表头/标签行与承载行同资料补齐列义与归属
+    bearing_documents = {
+        str(hits[index].get("documentId") or "")
+        for index in greedy_bearing
+        if hits[index].get("documentId")
+    }
+    # 已首选下标集合，分档组装时去重用
+    greedy_set = set(greedy_bearing)
+    # 同资料支持/邻居：非首选承载、属首选承载资料者
+    # 按原序，表头与标签行紧随承载段呈现
+    same_document = [
+        index for index in range(len(hits))
+        if index not in greedy_set
+        and index not in bearing_indexes
+        and str(hits[index].get("documentId") or "")
+        in bearing_documents
+    ]
+    # 剩余承载段：同子项重复段与超上限承载段按覆盖
+    # 贪心余序补位，仍排在无关样板证据之前
+    remaining_bearing = [
+        index for index in pending_bearing
+    ]
+    # 其他命中：别家样板证据最后补位，不挤承载段
+    others = [
+        index for index in range(len(hits))
+        if index not in greedy_set
+        and index not in same_document
+        and index not in remaining_bearing
+    ]
+    # 按档组装并收敛到上限条数：承载首选、同资料补
+    # 齐、剩余承载、其他补位，引用编号与呈现一致
+    ordered = (
+        greedy_bearing + same_document
+        + remaining_bearing + others
+    )
+    return [
+        hits[index]
+        for index in ordered[:BEARING_FOCUS_MAX_HITS]
+    ]
 
 
 async def _expand_neighbor_hits(

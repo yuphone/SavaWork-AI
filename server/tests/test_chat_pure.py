@@ -951,6 +951,7 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_CLAIM_UNIT_BASE", "_compact_claim_entity",
             "_entities_overlap", "_entity_conflicts",
             "_html_table_grid_rows",
+            "_identifier_ranges_in_text",
             "_evidence_row_sentences",
             "_claim_model_tokens", "_claim_numbers",
             "_claim_value_equal", "_parse_evidence_tables",
@@ -2823,6 +2824,150 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
             KnowledgeClaimTableTest.service_text,
         )
         self.assertIn("没有提及|未提及", KnowledgeClaimTableTest.service_text)
+
+    def test_header_range_column_and_enumeration_group(
+        self,
+    ) -> None:
+        """表头行、逐列区间与枚举同组全档补齐回归。
+
+        测评 tech-02 出处只有多行表头型号表、回答只
+        剩子表头行无数值绑定；tech-12 多列规格表区
+        间末端点与计数粘连、整行共用首锚点，只补宽
+        区间加乱码区间；tech-14 规格行五档速率只答
+        两档、补齐被术语表成分与同表计数挤占。型号
+        为测试假数据，结构与报告证据一致，逻辑只认
+        表头/列结构、区间算术与枚举链形态，领域无关。
+        """
+        # 确定性补齐、抽取兜底与骨架剥离函数
+        suffix = self.ns["_deterministic_completion_suffix"]
+        extract = self.ns["_extractive_evidence_answer"]
+        strip_skeleton = self.ns["_strip_skeleton_lines"]
+        # tech-02 形态：多行表头型号表抽取不交付子
+        # 表头行，相邻相等数值两列都保留；表头行本
+        # 身剥离后为空，不作实质结论交付
+        model_table = (
+            "手册\n第1页\n"
+            "<table><tr><td colspan=\"3\">输入输出点数</td>"
+            "<td rowspan=\"2\">型号</td>"
+            "<td rowspan=\"2\">输出形式(连接形状:端子排)</td>"
+            "<td colspan=\"2\">CE</td>"
+            "<td rowspan=\"2\">ULcUL</td>"
+            "<td rowspan=\"2\">船级社</td></tr>"
+            "<tr><td>合计点数</td><td>输入点数</td>"
+            "<td>输出点数</td><td>EMC</td><td>LVD</td></tr>"
+            "<tr><td colspan=\"5\">AC电源/AC100V输入专用型</td>"
+            "<td></td><td></td><td></td><td></td></tr>"
+            "<tr><td>32</td><td>16</td><td>16</td>"
+            "<td>AB12-32MR/UA1</td><td>继电器</td>"
+            "<td>○</td><td>○</td><td>○</td><td>*1</td></tr>"
+            "</table>"
+        )
+        relay_question = (
+            "AB12系列输入、输出继电器各多少点？"
+            "系统最大输入输出合计多少点？"
+        )
+        extracted = extract(relay_question, [model_table])
+        self.assertNotIn("合计点数 输入点数", extracted)
+        self.assertIn("32 16 16", extracted)
+        self.assertEqual(
+            strip_skeleton(
+                "- 合计点数 输入点数 输出点数 型号 "
+                "输出形式(连接形状:端子排) EMC LVD "
+                "ULcUL 船级社[7]"
+            ),
+            "",
+        )
+        # 无表头数据行：分块切掉表头的继电器行首行
+        # 本身是数据，确证点数与系统合计一并补齐
+        relay_suffix = suffix(
+            relay_question,
+            "基本单元合计32点。",
+            [
+                model_table,
+                "手册\n第2页\n"
+                "| 输入继电器 | X000～X367 | 248 |\n"
+                "| 输出继电器 | Y000～Y367 | 248 |",
+                "手册\n第3页\n| 项目 | 规格 |\n"
+                "| 输入输出点数 | 最大256"
+                "（输入输出合计） |",
+            ],
+        )
+        self.assertIn("248点", relay_suffix)
+        self.assertIn("256点", relay_suffix)
+        # tech-12 形态：逐列锚点补两列区间，粘连计
+        # 数拆分不产乱码，别列与子区间不并列补入；
+        # 补齐后再算后缀为空，不二次补乱码区间
+        range_question = (
+            "AB1G的100ms定时器和10ms定时器编号范围"
+            "分别是什么？"
+        )
+        range_evidence = [
+            "手册\n第1页\n"
+            "| 100ms型0.1~3276.7秒 | 10ms型0.01~327.67秒 "
+            "| 1ms累计型*40.001~32.767秒 "
+            "| 100ms累计型*40.1~3276.7秒 |\n"
+            "| T0~T199200点----子程序程序用T192~T199 "
+            "| T200~T24546点 | T246~T2494点执行中断保持用 "
+            "| T250~T2556点保持用 |",
+            "手册\n第2页\n| 操作数种类 | 内容 | 数据类型 |\n"
+            "| S | 使用的定时器编号[T0～T199(100ms定时器)] "
+            "| BIN16位 |",
+        ]
+        range_answer = "- **T0~T62**- **T32~T62**[1]"
+        range_suffix = suffix(
+            range_question, range_answer, range_evidence,
+        )
+        self.assertIn("T0～T199", range_suffix)
+        self.assertIn("T200～T245", range_suffix)
+        self.assertNotIn("T19920", range_suffix)
+        self.assertNotIn("T246", range_suffix)
+        self.assertNotIn("T250", range_suffix)
+        self.assertEqual(
+            suffix(
+                range_question,
+                range_answer + range_suffix,
+                range_evidence,
+            ),
+            "",
+        )
+        # tech-14 形态：五档速率同组全补，别型号同
+        # 值绑定与术语表残表成分不挤占、不进清单，
+        # 散文站数说明计数不借同量纲锚定挤占名额
+        speed_question = (
+            "AB12-16CCL-M作为主站支持哪些传输速度？"
+            "最多连接多少站？"
+        )
+        speed_suffix = suffix(
+            speed_question,
+            "支持的传输速度有625kbps和156kbps两种。"
+            "最多可以连接8个远程设备站。",
+            [
+                "手册\n第3页\n| 项目 | 规格 |\n"
+                "| 传送速度 | 可选择(用旋转拨码开关)"
+                "156kbps, 625kbps, 2.5Mbps, 5Mbps, "
+                "和 10Mbps |\n"
+                "| 最大电缆总长度 | 最大 1200 m |\n"
+                "| 最多可连接的模块数 | 远程站:最多 7 个"
+                "(每个站占用 32 点)。远程设备站:最多 "
+                "8 个。a:占用 1 个站 b:占用 2 个站 "
+                "c:占用 3 个站 d:占用 4 个站 |",
+                "手册\n第4页\n"
+                "AB99-16CCL-M传输速度5Mbps、10Mbps。",
+                "手册\n第5页\n<table><tbody>"
+                "<tr><td>输入输出扩展设备</td>"
+                "<td>AB12系列输入输出扩展单元、"
+                "AB12NC系列输入输出扩展模块和"
+                "电源适配器、专用电源的总称</td></tr>"
+                "<tr><td>CC-Link/LT主站</td>"
+                "<td>AB12UC-32MT-LT的总称</td></tr>",
+            ],
+        )
+        for expected in ("2.5Mbps", "5Mbps", "10Mbps"):
+            self.assertIn(expected, speed_suffix)
+        self.assertNotIn("电源适配器", speed_suffix)
+        self.assertNotIn("AB12NC", speed_suffix)
+        self.assertNotIn("1个", speed_suffix)
+
 
 
 if __name__ == "__main__":

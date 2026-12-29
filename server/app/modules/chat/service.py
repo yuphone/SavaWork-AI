@@ -493,6 +493,90 @@ def _claim_value_equal(
     )
 
 
+def _identifier_ranges_in_text(
+    # 待抽编号区间的原文，行句或单元格文本
+    text: str,
+) -> list[tuple[str, str]]:
+    """抽同前缀编号区间，拆开与计数粘连的末端点。
+
+    入参：text 原文。返回值：(低端点, 高端点) 列表，
+    端点为字母前缀加数字原文。解析产物常把区间末端
+    点与紧随的计数粘连成一串数字（区间后直接跟总
+    数与计数单位、中间无分隔符），旧口径端点数字
+    定长截取把计数前几位吞进端点，补齐出不存在的
+    编号（测评 tech-12 乱码区间根源）。此处整串取
+    数字后按算术拆分：候选高端点与低端点之差加一
+    恰等于剩余计数、且其后正是计数单位时，剩余部
+    分是计数不是端点数字；拆不出确证等式时整串保
+    留不猜。只认编号区间与计数算术形态，不看编号
+    体系含义，换领域同法适用。
+    """
+    # 区间收集，保原文顺序
+    ranges: list[tuple[str, str]] = []
+    for match in re.finditer(
+        r"([A-Za-z]{1,4})(\d{1,6})\s*"
+        r"(?:~|～|-|—|至)\s*"
+        r"([A-Za-z]{1,4})(\d{1,10})",
+        text or "",
+    ):
+        # 两端字母前缀须一致，异前缀不是同一编号区间
+        if match.group(1).lower() != match.group(3).lower():
+            continue
+        # 低端点数字原文与高端点整串数字
+        low_digits = match.group(2)
+        high_digits = match.group(4)
+        # 区间后紧跟的字符，判计数单位粘连形态用
+        following = (text or "")[
+            match.end():match.end() + 1
+        ]
+        if following in "点个项条份台人元次步站" \
+                and len(high_digits) >= 2:
+            # 逐个切分点试算术等式：计数等于区间
+            # 含端点个数时切分确证，首个成立即取
+            for cut in range(1, len(high_digits)):
+                # 候选高端点数字与剩余计数数字
+                candidate = high_digits[:cut]
+                count_digits = high_digits[cut:]
+                if count_digits.startswith("0"):
+                    continue
+                if int(candidate) >= int(low_digits) and \
+                        int(count_digits) == \
+                        int(candidate) - int(low_digits) + 1:
+                    high_digits = candidate
+                    break
+        ranges.append((
+            match.group(1) + low_digits,
+            match.group(3) + high_digits,
+        ))
+    # 同格子区间不单独成候选：主区间格内常附子用
+    # 途子区间（子程序用一段），主区间已答时子区
+    # 间被当漏答再补一遍（tech-12）；同前缀且被
+    # 另一区间完全包含的只留最宽主区间
+    def _endpoint_number(
+        # 编号端点原文，字母前缀加数字
+        endpoint: str,
+    ) -> int:
+        """取端点数字。入参 endpoint，出参整数。"""
+        return int(re.search(r"\d+$", endpoint).group())
+
+    return [
+        item for item in ranges
+        if not any(
+            other is not item
+            and re.match(r"[A-Za-z]+", other[0]).group()
+            .lower()
+            == re.match(r"[A-Za-z]+", item[0]).group()
+            .lower()
+            and _endpoint_number(other[0])
+            <= _endpoint_number(item[0])
+            and _endpoint_number(item[1])
+            <= _endpoint_number(other[1])
+            and other != item
+            for other in ranges
+        )
+    ]
+
+
 def _html_table_grid_rows(
     # HTML 表格内部 HTML，<table> 标签之间的内容
     table_html: str,
@@ -628,6 +712,8 @@ def _evidence_row_sentences(
     pipe_previous: list[str] = []
     # Markdown 表头行文本，数据行上下文用
     pipe_header = ""
+    # Markdown 表已见行数，子表头只认第二行
+    pipe_row_count = 0
     for raw_line in stashed.splitlines():
         # 当前行去首尾空白
         line = (raw_line or "").strip()
@@ -648,6 +734,25 @@ def _evidence_row_sentences(
                     )
                 ) if grid else ""
             )
+            # 多行表头：首行之后、首个数据行之前的
+            # 短格无数值行是子表头（如合计/输入/输出
+            # 点数分列行），旧口径只认首行表头，子表
+            # 头行不进上下文、靠类目词高重叠被当结论
+            # 抽取交付，回答只剩表头无数值绑定（测评
+            # tech-02）。子表头并入表上下文供数据行绑
+            # 定列名，抽取时上下文行过滤随之排除它；
+            # 只认首三行内至少三格短格的无数值行形态
+            subheader_texts: list[str] = []
+            for grid_row in grid[1:3]:
+                # 本行非空单元格与去重后行文本
+                cells = [cell for cell in grid_row if cell]
+                row_text = " ".join(dict.fromkeys(cells))
+                if (
+                    len(cells) >= 3
+                    and all(len(cell) <= 20 for cell in cells)
+                    and not _claim_numbers(row_text)
+                ):
+                    subheader_texts.append(row_text)
             # 类别行：无数值短行（输出形式 继电器一类）
             # 是整表区分维度，同构表靠它区分绑定
             tag_texts: list[str] = []
@@ -671,6 +776,7 @@ def _evidence_row_sentences(
             table_context = " ".join(
                 part for part in (
                     " ".join(label_context), header_text,
+                    " ".join(subheader_texts),
                     " ".join(tag_texts),
                 ) if part
             )
@@ -678,8 +784,16 @@ def _evidence_row_sentences(
                 # 行句：去重连续重复格（跨列重复）后拼接
                 row_cells: list[str] = []
                 for cell in grid_row:
+                    # 相邻重复格去重只针对跨列标签重复：
+                    # 相邻两列数值恰好相等（如输入输出
+                    # 同为十六）是两个独立数值，去重会
+                    # 丢一列绑定（tech-02 数据行只剩一
+                    # 个数值）；纯数值格相邻相等照常保留
                     if cell and (
                         not row_cells or row_cells[-1] != cell
+                        or re.fullmatch(
+                            r"\d+(?:\.\d+)?", cell
+                        )
                     ):
                         row_cells.append(cell)
                 if row_cells:
@@ -691,6 +805,7 @@ def _evidence_row_sentences(
             label_context = []
             pipe_previous = []
             pipe_header = ""
+            pipe_row_count = 0
             continue
         # Markdown 表行：空格继承上方同列标签（跨行
         # 标签在 Markdown 产物中常写成空格）
@@ -730,8 +845,25 @@ def _evidence_row_sentences(
                         cell for cell in filled if cell
                     ),
                 ))
-                if not pipe_header:
+                # 表行计数推进：首行表头、第二行子表头
+                pipe_row_count += 1
+                if pipe_row_count == 1:
                     pipe_header = " ".join(
+                        cell for cell in filled if cell
+                    )
+                elif pipe_row_count == 2 and len([
+                    cell for cell in filled if cell
+                ]) >= 3 and all(
+                    len(cell) <= 20 for cell in filled if cell
+                ) and not _claim_numbers(" ".join(filled)):
+                    # 竖线表子表头行并入表头上下文：首
+                    # 行表头后紧跟的短格无数值行是分列
+                    # 子表头，不并入则它靠类目词被当结
+                    # 论抽取、数据行又缺列名绑定（测评
+                    # tech-02 竖线形态）；并入后抽取上
+                    # 下文过滤排除子表头行本身，数据行
+                    # 相关性带全部分列名
+                    pipe_header = pipe_header + " " + " ".join(
                         cell for cell in filled if cell
                     )
                 pipe_previous = filled
@@ -739,6 +871,7 @@ def _evidence_row_sentences(
         # 表外行出现即 Markdown 表结束，表头上下文释放
         pipe_previous = []
         pipe_header = ""
+        pipe_row_count = 0
         # 页码定位行原样保留，调用方按定位行跳过
         if re.fullmatch(r"第[^页]{0,6}页", line):
             sentences.append(("", line))
@@ -864,6 +997,8 @@ def _parse_evidence_tables(
             continue
         # 表格块：自当前行向下连续同列数行
         block: list[list[str]] = [cells]
+        # 本块是否见分隔行：分隔行确证首行是表头
+        has_separator = False
         cursor = index + 1
         while cursor < len(lines):
             # 下一行分列结果
@@ -872,6 +1007,7 @@ def _parse_evidence_tables(
                 break
             if _is_separator_row(next_cells):
                 # 分隔行跳过不入数据，表头仍为块首行
+                has_separator = True
                 cursor += 1
                 continue
             if len(next_cells) != len(cells):
@@ -891,10 +1027,26 @@ def _parse_evidence_tables(
                 elif above:
                     break
                 back -= 1
+            # 无分隔行且首行含纯数值格或编号区间格
+            # 时首行本身是数据行：分块切掉表头后首
+            # 行常是类目加区间加裸数值（如继电器行
+            # 区间加二百四十八），旧口径一律当表头，
+            # 该行数值永不进事实池、所问值无从绑定
+            # 补齐（测评 tech-02）。表头行含数值锚
+            # 点类目（如一百毫秒型）但无纯数值格与
+            # 区间格，仍认表头不误伤
+            first_is_data = not has_separator and any(
+                re.fullmatch(r"\d+(?:\.\d+)?", cell)
+                or _identifier_ranges_in_text(cell)
+                for cell in block[0]
+            )
             tables.append({
                 "caption": " ".join(reversed(caption_lines)),
-                "header": block[0],
-                "rows": block[1:],
+                "header": (
+                    [""] * len(block[0])
+                    if first_is_data else block[0]
+                ),
+                "rows": block if first_is_data else block[1:],
             })
             index = cursor
         else:
@@ -1611,6 +1763,40 @@ def _substantive_lines(
         # 拒答句不承载子项结论，句中实体型号数字不算作答
         if re.search(_REFUSAL_LINE_PATTERN, stripped):
             continue
+        # 扁平表头行不承载结论：四个以上短标签词
+        # 空格连排、无数值无区间无中文数量，是表格
+        # 表头/子表头被压成一行，旧口径实质字符够
+        # 长即认实质行，挽救后只剩表头也交付、回答
+        # 无任何数值绑定（测评 tech-02 只剩表头行）。
+        # 带英文专名清单的行标签词占比低不受影响
+        # 去引用编号后分词，编号粘在末标签不干扰判定
+        header_chunks = re.sub(
+            r"\[\d+\]", "", bare
+        ).split()
+        if len(header_chunks) >= 4 and not _claim_numbers(
+            bare
+        ) and not _identifier_ranges_in_text(bare) \
+                and not _has_chinese_quantity(bare):
+            # 短标签词：短中文词或短英文缩略；另须
+            # 至少三个中文标签词，英文专名清单行中
+            # 文词只有一个、不被误剥成表头
+            label_chunks = [
+                chunk for chunk in header_chunks
+                if len(chunk) <= 8 and (
+                    re.search(r"[\u4e00-\u9fff]", chunk)
+                    or re.fullmatch(r"[A-Za-z]{2,6}", chunk)
+                )
+            ]
+            chinese_label_chunks = [
+                chunk for chunk in label_chunks
+                if re.search(r"[\u4e00-\u9fff]", chunk)
+            ]
+            if len(label_chunks) >= 4 and len(
+                chinese_label_chunks
+            ) >= 3 and len(
+                label_chunks
+            ) >= len(header_chunks) - 1:
+                continue
         # 覆盖套话句无数值结论时不计入；与数值结论同句
         # 时保留整句，防合法结论被套话尾巴连带误剥
         if re.search(_META_LINE_PATTERN, stripped) and not (
@@ -2607,8 +2793,17 @@ def _evidence_enumeration_groups(
             # 成组门槛：三项以上直接成组；带标签两项
             # 成组（标签确证同组类目），无标签两项不
             # 成组防散文并列短语误报漏项
-            if len(items) >= 3 or (
-                len(items) == 2 and line_label
+            # 定义行不作成清单组：总称/是指一类定义
+            # 句的顿号成分是被定义概念的构成说明，
+            # 不是问题所问枚举条目；旧口径把术语表
+            # 定义行成分当清单漏项补进回答（测评
+            # tech-14 证据清单混入术语成分）
+            if (
+                len(items) >= 3 or (
+                    len(items) == 2 and line_label
+                )
+            ) and not re.search(
+                r"的总称|是指|称为|定义为", body
             ):
                 groups.append((items, 1, line_label))
             # 逐行条目：行首专名后跟冒号或中文说明，
@@ -2790,9 +2985,20 @@ def _missing_english_enumeration_items(
                 r"<table\b[^>]*>.*?</table>", " ", block,
                 flags=re.I | re.S,
             )
+            # 分块截断的残表同样剥掉：无闭合标签的
+            # 表格碎片与含行格标签的行不是散文，旧
+            # 口径整表剥离只认闭合表，残表内术语与
+            # 型号碎片被当专名清单补齐（tech-14）
+            block = re.sub(
+                r"<table\b.*$", " ", block,
+                flags=re.I | re.S,
+            )
             block = "\n".join(
                 line for line in block.splitlines()
                 if not line.strip().startswith("|")
+                and not re.search(
+                    r"</?t(?:able|r|d|h)\b", line, re.I
+                )
             )
             if not block.strip():
                 continue
@@ -2996,8 +3202,15 @@ def _missing_identifier_ranges(
     同一子问题锚点下多个候选区间只取相关性最高者：
     操作数表宽区间与规格表确切区间并存时，后者行
     标签与表头与问题更贴合，宽区间不再并列交付。
-    只认编号区间形态，不看编号体系含义，换领域同
-    法适用。
+    表格逐格判定优先：多列规格表每列一个子问题锚
+    点、数据行每格一个区间，行句压平后整行共用首
+    个锚点，旧口径只补第一列区间、其余列被同锚点
+    抑制，且区间末端点与计数粘连被定长截取成乱码
+    编号（测评 tech-12 只补宽区间加乱码区间、所问
+    第二列区间整列漏答）。逐格以同列表头与行标签
+    定锚点，压平行含多锚点多区间时不判、交逐格结
+    果。只认编号区间与表格列结构，不看编号体系含
+    义，换领域同法适用。
     """
     # 问题未问编号不判编号区间
     if "编号" not in (question_text or ""):
@@ -3025,29 +3238,93 @@ def _missing_identifier_ranges(
     answer_compact = _compact_claim_entity(
         "\n".join(_substantive_lines(content))
     )
-    # 候选区间收集：(相关性重叠, 证据顺序, 锚点, 区间)
-    candidates: list[tuple[int, int, str, str]] = []
+    # 候选区间收集：(排名分, 证据顺序, 锚点, 区间,
+    # 是否已答)；已答候选也入列占锚点，防同锚点
+    # 次优列区间在主区间已答后被当漏答补入
+    candidates: list[tuple[int, int, str, str, bool]] = []
     # 证据顺序计数，排名同分保原文顺序
     order = 0
+    # 表格逐格候选先行：同列表头定子问题锚点，列
+    # 对齐确证排名高于压平行句，同锚点只取逐格结果
+    for text in evidence_texts or []:
+        for table in _parse_evidence_tables(text):
+            for row in table["rows"]:
+                for column, cell in enumerate(row):
+                    # 本格编号区间，粘连计数已拆分
+                    cell_ranges = _identifier_ranges_in_text(
+                        cell
+                    )
+                    if not cell_ranges:
+                        continue
+                    order += 1
+                    # 同列表头格与行首标签，锚点判定用
+                    header_cell = (
+                        table["header"][column]
+                        if column < len(table["header"])
+                        else ""
+                    )
+                    # 锚点文本不含表题：资料标题常罗列
+                    # 多个系列名，含问题实体不等于本格
+                    # 归属该实体，含表题会让别列区间全
+                    # 部误判相关（tech-12 别列区间多补）
+                    anchor_text = " ".join((
+                        header_cell,
+                        row[0] if row else "", cell,
+                    ))
+                    anchor_compact = _compact_claim_entity(
+                        anchor_text
+                    )
+                    # 本格命中的子问题锚点：表头/行标签
+                    # /本格原文含问题数值锚点才归属该
+                    # 子问题，别列锚点不串到本格
+                    anchor = next((
+                        raw for raw in question_anchors
+                        if _compact_claim_entity(raw)
+                        in anchor_compact
+                    ), "")
+                    overlap = len(
+                        question_keywords
+                        & _sentence_keywords(anchor_text)
+                    )
+                    if overlap < 2 and not anchor and not any(
+                        entity in anchor_compact
+                        for entity in question_entities
+                    ):
+                        continue
+                    # 表头锚点贴合度：表头除锚点外剩余
+                    # 文本越少越是该子问题确切列，带限
+                    # 定词的同锚点列（如累计型）排其后
+                    header_compact = _compact_claim_entity(
+                        header_cell
+                    )
+                    anchor_extra = (
+                        len(header_compact)
+                        - len(_compact_claim_entity(anchor))
+                        if anchor and _compact_claim_entity(
+                            anchor
+                        ) in header_compact else 40
+                    )
+                    specificity = max(
+                        0, 12 - anchor_extra // 4
+                    )
+                    for low, high in cell_ranges:
+                        candidates.append((
+                            overlap + 3 + specificity,
+                            order, anchor,
+                            f"{low}～{high}",
+                            _compact_claim_entity(low)
+                            in answer_compact
+                            and _compact_claim_entity(high)
+                            in answer_compact,
+                        ))
     for text in evidence_texts or []:
         for context, sentence in _evidence_row_sentences(
             text
         ):
             order += 1
-            # 编号区间候选：同字母前缀两端点
-            ranges = [
-                (match.group(1), match.group(2))
-                for match in re.finditer(
-                    r"([A-Za-z]{1,4}\d{1,5})\s*"
-                    r"(?:~|～|-|—|至)\s*"
-                    r"([A-Za-z]{1,4}\d{1,5})",
-                    sentence,
-                )
-                if re.match(r"[A-Za-z]+", match.group(1))
-                .group().lower()
-                == re.match(r"[A-Za-z]+", match.group(2))
-                .group().lower()
-            ]
+            # 编号区间候选：同前缀两端点，粘连计数
+            # 已按算术拆分，不再定长截取成乱码端点
+            ranges = _identifier_ranges_in_text(sentence)
             if not ranges:
                 continue
             # 相关性全文：上下文加行句，标题/表头词
@@ -3063,42 +3340,51 @@ def _missing_identifier_ranges(
             # 本行命中的子问题锚点：数值锚点原文或
             # 点名型号出现在全文中
             full_compact = _compact_claim_entity(full_text)
-            anchor = next((
+            # 压平行多锚点多区间不判：列对齐已丢，
+            # 整行共用首锚点会抑制其余列区间、还会
+            # 把别列区间误归首子问题；逐格候选已按
+            # 同列表头定锚，此处跳过防重复与误归
+            matched_anchors = [
                 raw for raw in question_anchors
                 if _compact_claim_entity(raw) in full_compact
-            ), "")
+            ]
+            if len(ranges) >= 2 and len(
+                matched_anchors
+            ) >= 2:
+                continue
+            anchor = matched_anchors[0] if matched_anchors else ""
             if overlap < 2 and not anchor and not any(
                 entity in full_compact
                 for entity in question_entities
             ):
                 continue
             for low, high in ranges:
-                # 任一端点未进回答即区间未答全
-                if (
+                # 已答区间同样入列占锚点，口径同逐格
+                candidates.append((
+                    overlap, order, anchor,
+                    f"{low}～{high}",
                     _compact_claim_entity(low)
-                    not in answer_compact
-                    or _compact_claim_entity(high)
-                    not in answer_compact
-                ):
-                    candidates.append((
-                        overlap, order, anchor,
-                        f"{low}～{high}",
-                    ))
+                    in answer_compact
+                    and _compact_claim_entity(high)
+                    in answer_compact,
+                ))
     # 按相关性降序、证据顺序升序选区间：同一锚点
     # 只取最高相关者，宽区间与确切区间不并列；无
     # 锚点区间逐个保留去重，至多六项
     missing: list[str] = []
     # 已选锚点集合，同锚点后续候选跳过
     used_anchors: set[str] = set()
-    for _overlap, _order, anchor, label in sorted(
+    for _score, _order, anchor, label, covered in sorted(
         candidates, key=lambda item: (-item[0], item[1])
     ):
-        if label in missing:
-            continue
         if anchor and anchor in used_anchors:
             continue
         if anchor:
             used_anchors.add(anchor)
+        # 已答区间只占锚点不补入：同锚点次优列
+        # 区间不再在主区间已答后冒充漏答补齐
+        if covered or label in missing:
+            continue
         missing.append(label)
         if len(missing) >= 6:
             break
@@ -3623,6 +3909,77 @@ def _missing_salient_numeric_claims(
                 and question_keywords
                 & _sentence_keywords(label_prefix)
             )
+            # 枚举同组锚定：同句同量纲至少三档且回
+            # 答已覆盖同组至少一档时，整组是同一枚
+            # 举清单确证，漏档与已答档同源。旧口径
+            # 逐档独立排名与绑定过滤，漏档被别表同
+            # 值绑定误杀、被沾边数值挤出补齐名额，
+            # 全档证据只补回一档（测评 tech-14 五
+            # 档只答两档加补一档）。同组漏档排名置
+            # 前且不因别处同值绑定被过滤，领域无关
+            # 同组链判定：同量纲值须以枚举分隔符紧
+            # 邻连写成链（逗号/顿号/斜杠/连接词），
+            # 散文长句中散布的同量纲计数（占用几个
+            # 站逐项说明）不是枚举清单，不借已答同
+            # 量纲值锚定整句（tech-14 站数说明计数
+            # 挤占速率档位名额根源）
+            dimension_claims = [
+                item for item in sentence_claims
+                if item.get("unit")
+                and _CLAIM_UNIT_BASE.get(
+                    str(item["unit"]).lower(), ("", 0)
+                )[0] == _CLAIM_UNIT_BASE.get(
+                    str(claim["unit"]).lower(), ("", 0)
+                )[0]
+            ]
+            # 含本值的枚举链：向前后扩展分隔符紧邻值
+            chain_claims = [claim]
+            claim_index = next((
+                index for index, item in enumerate(
+                    dimension_claims
+                )
+                if item["start"] == claim["start"]
+            ), -1)
+            for step in (-1, 1):
+                # 沿链方向游标，逐个并入紧邻同组值
+                cursor = claim_index
+                while 0 <= cursor + step < len(
+                    dimension_claims
+                ):
+                    # 相邻两值之间的原文间隔
+                    left_item = dimension_claims[
+                        min(cursor, cursor + step)
+                    ]
+                    right_item = dimension_claims[
+                        max(cursor, cursor + step)
+                    ]
+                    gap_text = sentence[
+                        left_item.get(
+                            "end",
+                            left_item["start"]
+                            + len(left_item["raw"]),
+                        ):right_item["start"]
+                    ]
+                    if not re.fullmatch(
+                        r"[\s,，、/／;；和及与或]*",
+                        gap_text,
+                    ):
+                        break
+                    cursor += step
+                    chain_claims.append(
+                        dimension_claims[cursor]
+                    )
+            group_anchored = bool(
+                re.search(
+                    r"哪些|列出|列举|规格|范围",
+                    question_text or "",
+                )
+                and len(chain_claims) >= 3
+                and any(
+                    _covered_by_answer(item)
+                    for item in chain_claims
+                )
+            )
             # 相关性三路：同短语高重叠；分句标签高重
             # 叠（问法词形不同但标签贴合）；点名实体
             # 命中且分句重叠至少两词（标签被斜杠断词
@@ -3648,6 +4005,9 @@ def _missing_salient_numeric_claims(
                 # 逗号枚举续值路线：续值继承句首标签
                 # 相关性，判定口径见上方续值计算注释
                 or enumeration_continuation
+                # 枚举同组锚定路线：已答同组档位确证
+                # 本句清单与问题对应，漏档直接放行
+                or group_anchored
                 # 枚举首档路线：枚举问法下同句同量纲至
                 # 少三档、分句标签与问题至少两词重叠时
                 # 放行。首档分句带完整标签、残余中文超
@@ -3720,11 +4080,17 @@ def _missing_salient_numeric_claims(
                 segment_models, question_entities
             ):
                 continue
-            if _bound_only_elsewhere(claim):
+            # 同组锚定漏档不因别处同值绑定过滤：同
+            # 值在别型号表出现不否定本句清单归属，
+            # 已答同组档位已确证本句是所问清单
+            if _bound_only_elsewhere(claim) \
+                    and not group_anchored:
                 continue
             # 错类别表数值不补：同构表另一类别取值
-            # 的数值与正确值并列即绑定错误
-            if _wrong_category_table(claim):
+            # 的数值与正确值并列即绑定错误；同组锚
+            # 定漏档与已答档同句同源，不按错表过滤
+            if _wrong_category_table(claim) \
+                    and not group_anchored:
                 continue
             # 所问单位过滤：全部子问题都明问多少某单
             # 位时，非所问量纲数值不是答案子项
@@ -3793,6 +4159,11 @@ def _missing_salient_numeric_claims(
                 max(indicator_overlaps)
                 if indicator_overlaps else segment_overlap
             )
+            # 同组锚定漏档排名置前：整组清单漏档优
+            # 先于沾边单值补齐，防补齐名额被电缆长
+            # 度一类同表数值占满、枚举尾档被截断
+            if group_anchored:
+                indicator_overlap += 10
             # 排名键：确证绑定问题实体最先，其次所问
             # 单位、逐格指标重叠、分句重叠、同短语、
             # 全文重叠；同构错表行分句重叠低于所问类
@@ -4248,9 +4619,20 @@ def _extractive_evidence_answer(
                         str(claim.get("unit") or "").lower()
                         in asked_units
                         for claim in claims
-                    ) and not any(
-                        unit_word in context_text
-                        for unit_word in asked_units
+                    ) and not (
+                        # 表头单位只救裸数值行：行内已
+                        # 有带单位数值且量纲与所问无关
+                        # 时，上下文类目词含所问单位字
+                        # 不放行（类别行电压值靠点数表
+                        # 头混进点数问题抽取，tech-02）
+                        any(
+                            not claim.get("unit")
+                            for claim in claims
+                        )
+                        and any(
+                            unit_word in context_text
+                            for unit_word in asked_units
+                        )
                     ):
                 continue
             # 中文数词数量密度：散文时限句无阿拉伯数值
@@ -4265,6 +4647,26 @@ def _extractive_evidence_answer(
                     and unit_compact and any(
                         unit_compact in context_compact
                         for context_compact in context_compacts
+                    ):
+                continue
+            # 全子问题都问数值时无数值行不作候选：
+            # 表头/子表头行类目词重叠再高也不承载
+            # 数值结论，抽取交付即只剩表头无绑定
+            # （测评 tech-02）；含非数值子问题时散
+            # 文结论行照常按高重叠门槛判定
+            if asked_units and not claims \
+                    and not has_range \
+                    and not has_chinese_quantity \
+                    and all(
+                        re.search(
+                            r"(?:多少|几)\s*("
+                            + _CLAIM_UNIT_PATTERN + r")",
+                            subquestion,
+                        )
+                        for subquestion in re.split(
+                            r"[？?；;]", question_text or ""
+                        )
+                        if subquestion.strip()
                     ):
                 continue
             # 无数值无编号无中文数量的片段只在高重叠时

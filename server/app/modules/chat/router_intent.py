@@ -343,7 +343,10 @@ def route_intent(
         # 容差在千问在线向量下误杀：immediate=0.490、
         # negated=0.453 差 0.037 被抑制，技能没进编排
         # （2026-12-29 千问Max 实测）
-        if negated_label in label_set and negated_score >= positive_score:
+        # 知识否定须明显胜出：报销问题 negated=0.555、
+        # internal=0.514 差 0.041 曾误抑制查资料
+        margin = 0.05 if route == "knowledge" else 0.0
+        if negated_label in label_set and negated_score >= positive_score + margin:
             suppressed_routes.add(route)
             label_set.discard(positive_label)
             reasons.append(f"semantic_{negated_label}_suppresses_{route}")
@@ -538,6 +541,8 @@ def route_intent(
         and "attachment_reference" in label_set
         and semantic_scores.get("attachment_reference", 0.0)
         >= max(tool_action_score, immediate_tool_score)
+        and semantic_scores.get("attachment_reference", 0.0)
+        > semantic_scores.get("internal_reference", 0.0)
     ):
         return RouteDecision(
             primary="attachment",

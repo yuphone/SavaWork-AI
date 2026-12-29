@@ -992,6 +992,15 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             # 重复退化清理、裸枚举单位继承与矛盾否定
             "_strip_repeated_loops",
             "_enumeration_unit_claims",
+            # 最大/合计绑定与补召回助手
+            "_enumeration_subject",
+            "_enumeration_subqueries",
+            "_extremum_total_subqueries",
+            "_extremum_claim_unit",
+            "_extremum_bound_claims",
+            "_extremum_answer_claims",
+            "_extremum_total_gaps",
+            "_extremum_unbound_claims",
             "_claim_negated_in_sentence",
             "_strip_contradicted_negations",
             "_strip_skeleton_lines",
@@ -1308,13 +1317,13 @@ class KnowledgeClaimTableTest(unittest.TestCase):
 
     def test_generation_wiring_uses_expanded_and_regen(self) -> None:
         """生成流程接线：展开校验、错配合并、骨架重生成。"""
-        # 合并校验十一处调用加定义共十二次出现：首答、
+        # 合并校验十二处调用加定义共十三次出现：首答、
         # 重答、挽救复核、强证据抽取兜底、挽救后抽取
         # 兜底、重生成、重生成挽救复核、完整性重答、
         # 常开补齐基线复核、常开补齐复核、抽取补齐复核
         self.assertEqual(
             KnowledgeClaimTableTest.service_text.count("_knowledge_claim_invalids("),
-            12,
+            13,
         )
         # 挽救走展开证据且骨架挽救不直接交付
         self.assertIn(
@@ -2967,6 +2976,181 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
         self.assertNotIn("电源适配器", speed_suffix)
         self.assertNotIn("AB12NC", speed_suffix)
         self.assertNotIn("1个", speed_suffix)
+
+    def test_extremum_total_submodule_value_blocked(self) -> None:
+        """最大/合计不得用子模块小值冒充，领域无关。
+
+        测评 tech-02：问输入/输出各多少点、系统最大
+        合计多少点，期望 248/248/256，回答 4/4/8 点，
+        出处片段无 248/256。根源是最大/合计行未进证
+        据、模型拿明示不计入合计的子模块小值相加凑
+        答，数值池校验只判数值出现过便放行。此处锁
+        三道防线：极值子查询补召回规格行、证据无绑
+        定时缺口重生成明示暂无、排除子句与小值冒充
+        进数值校验拦截；答对绑定值与分类上限不误伤。
+        型号为测试假数据，逻辑不认领域主题词。
+        """
+        # 问题与串答回答：子模块小值相加冒充系统合计
+        question = (
+            "AB12系列输入、输出继电器各多少点？"
+            "系统最大输入输出合计多少点？"
+        )
+        wrong_answer = (
+            "子问题1：AB12系列输入[2]\n"
+            "- 输入点数：4点（不计算在可编程控制器的"
+            "输入输出合计点数内。）[1]\n出处：[1]\n"
+            "子问题2：输出继电器各多少点[3]\n"
+            "- 输出继电器：4点[3]\n出处：[1]\n"
+            "子问题3：系统最大输入输出合计多少点[1]\n"
+            "- 系统最大输入输出合计：8点[1]\n出处：[1]"
+        )
+        # 补召回子查询：逐子问题聚焦最大/合计行，
+        # 含顿号拆出的输入分项片段
+        subqueries = self.ns["_extremum_total_subqueries"](
+            question
+        )
+        self.assertEqual(len(subqueries), 3)
+        self.assertTrue(any(
+            "输入" in subquery and "最大" in subquery
+            for subquery in subqueries
+        ))
+        self.assertTrue(any(
+            "合计" in subquery for subquery in subqueries
+        ))
+        # 非最大/合计问法不额外补召回
+        self.assertEqual(
+            self.ns["_extremum_total_subqueries"](
+                "AB12输入点数多少点？"
+            ),
+            [],
+        )
+        # 证据无最大/合计绑定行：缺口点名排除值与无
+        # 绑定合计，校验层拦截 4 点与 8 点不直接交付
+        evidence_unbound = [
+            "手册\n第1页\n高速输入4点。输出继电器4点。"
+            "扩展单元128点。"
+        ]
+        gaps_unbound = self.ns["_extremum_total_gaps"](
+            question, wrong_answer, evidence_unbound,
+        )
+        self.assertTrue(any(
+            "不计入合计" in gap and "4点" in gap
+            for gap in gaps_unbound
+        ))
+        self.assertTrue(any(
+            "无最大/上限/合计绑定数值" in gap
+            and "8点" in gap and "暂无对应数值" in gap
+            for gap in gaps_unbound
+        ))
+        self.assertEqual(
+            self.ns["_extremum_unbound_claims"](
+                question, wrong_answer, evidence_unbound,
+            ),
+            ["4点", "8点"],
+        )
+        # 完整性缺口同口径报出，重答指令明示不得冒充
+        all_gaps = self.ns["_answer_completeness_gaps"](
+            question, wrong_answer, evidence_unbound,
+        )
+        self.assertTrue(any(
+            "无最大/上限/合计绑定数值" in gap
+            for gap in all_gaps
+        ))
+        self.assertIn(
+            "不得用子模块/分项",
+            self.ns["_completeness_instruction"](
+                question, gaps_unbound,
+            ),
+        )
+        # 证据有绑定行：绑定值只认最大256行，分项
+        # 248 行不因上下文继承误认绑定；错答缺口点
+        # 名 256 点，答对 248/248/256 不报缺口不拦截
+        evidence_bound = [
+            "手册\n第2页\n"
+            "| 输入输出点数 | 最大256（输入输出合计） |\n"
+            "| 输入继电器 | X000～X367 | 248 |\n"
+            "| 输出继电器 | Y000～Y367 | 248 |",
+            "手册\n第1页\n高速输入4点"
+            "（不计算在合计点数内）。",
+        ]
+        self.assertEqual(
+            [
+                bound["raw"]
+                for bound in self.ns["_extremum_bound_claims"](
+                    question, evidence_bound,
+                )
+            ],
+            ["256点"],
+        )
+        gaps_bound = self.ns["_extremum_total_gaps"](
+            question, wrong_answer, evidence_bound,
+        )
+        self.assertTrue(any(
+            "256点" in gap and "8点" in gap
+            for gap in gaps_bound
+        ))
+        good_answer = (
+            "AB12输入继电器248点，输出继电器248点，"
+            "系统最大输入输出合计256点。"
+        )
+        self.assertEqual(
+            self.ns["_extremum_total_gaps"](
+                question, good_answer, evidence_bound,
+            ),
+            [],
+        )
+        self.assertEqual(
+            self.ns["_extremum_unbound_claims"](
+                question, good_answer, evidence_bound,
+            ),
+            [],
+        )
+        # 大于绑定最大值冒充同样拦截
+        self.assertEqual(
+            self.ns["_extremum_unbound_claims"](
+                question,
+                "系统最大输入输出合计512点。",
+                evidence_bound,
+            ),
+            ["512点"],
+        )
+        # 分类上限不误伤：问最多多少站、证据分类最
+        # 多 7 个与 8 个，答分类上限 7 个不进校验层
+        # 拦截，答最大 8 个不报缺口（计数单位互认）
+        station_question = "AB12作为主站最多连接多少站？"
+        station_evidence = [
+            "手册\n第1页\n远程I/O站：最多7个。"
+            "远程设备站：最多8个。"
+        ]
+        self.assertEqual(
+            self.ns["_extremum_unbound_claims"](
+                station_question,
+                "远程I/O站最多7个。",
+                station_evidence,
+            ),
+            [],
+        )
+        self.assertEqual(
+            self.ns["_extremum_total_gaps"](
+                station_question,
+                "最多连接8个远程设备站。",
+                station_evidence,
+            ),
+            [],
+        )
+        # 接线核对：补召回与校验层确已接入主流程，
+        # 防纯函数写好却无人调用的假修复
+        self.assertIn(
+            "_extremum_total_subqueries(",
+            KnowledgeClaimTableTest.service_text,
+        )
+        self.assertIn(
+            "_extremum_unbound_claims(\n"
+            "        question_text, content, evidence_texts\n"
+            "    )",
+            KnowledgeClaimTableTest.service_text,
+        )
+
 
 
 

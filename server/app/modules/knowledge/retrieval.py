@@ -1031,6 +1031,31 @@ def _chinese_number_value(
 # 单位按大小写区分量纲：大写 K/M/G 为容量，小写 m 为
 # 米、g 为克，避免同一字母跨量纲误配。新领域资料出现
 # 新单位时只往本表加别名，不改校验逻辑。
+# 单位 Unicode 变体归一表：逐字等长替换，位置与原文
+# 对齐。解析产物与模型写法常混用微符号 µ（U+00B5）
+# 与希腊字母 μ（U+03BC）、欧姆符号 Ω（U+2126）与
+# 希腊大写 Ω、全角字母与半角字母：旧口径只认希腊
+# 字母写法，证据写 µs 时数值只剩裸数 0.065，回答写
+# 0.065μs/微秒按时间量纲换算后与裸数对不上，整句
+# 被判无依据剥离、多声明同句时整答挽救为空走拒答
+# （测评 tech-01 stage=ok、hitCount 8 却零引用）。
+# 只归一同一符号的兼容变体，不改数值与量纲，换任
+# 何资料领域同法适用
+_UNIT_VARIANT_TRANSLATION = {
+    # 微符号与数学斜体 mu 归一为希腊小写 mu
+    ord("µ"): "μ", ord("𝜇"): "μ",
+    # 欧姆符号归一为希腊大写 Omega
+    ord("Ω"): "Ω",
+    # 全角英文字母归一为半角，单位写法差异不误拦
+    **{
+        ord(chr(0xFF21 + offset)): chr(0x41 + offset)
+        for offset in range(26)
+    },
+    **{
+        ord(chr(0xFF41 + offset)): chr(0x61 + offset)
+        for offset in range(26)
+    },
+}
 _UNIT_EQUIVALENTS: dict[str, tuple[str, float, float | None]] = {
     # 容量，基准单位字节
     "b": ("capacity", 1, None), "byte": ("capacity", 1, None),
@@ -1123,7 +1148,7 @@ _UNIT_PATTERN = (
     r"|毫米|厘米|千米|公里|毫克|千克|公斤|毫秒|分钟|小时"
     r"|千瓦|千欧|欧姆|赫兹|微秒|毫安|瓦|伏|安|米|克|吨|秒|%"
     r"|KiB|MiB|GiB|TiB|Kbytes|Kbyte|Mbytes|Mbyte|Gbytes|Gbyte|KB|MB|GB|TB|bytes|byte|mm|cm|km"
-    r"|kHz|MHz|Hz|kVA|VA|kW|mV|kV|mA|kΩ|MΩ|Ω|μs|us|ns"
+    r"|kHz|MHz|Hz|kVA|VA|kW|mV|kV|mA|kΩ|MΩ|Ω|kΩ|MΩ|Ω|μs|µs|us|ns"
     r"|Gbps|Mbps|kbps|bps"
     r"|mg|kg|ms|min|sec|hr|[KMG]|[BbtshgmWVA])(?![A-Za-z])"
 )
@@ -1143,10 +1168,12 @@ def _extract_numeric_claims(
     抽；无单位数字是裸声明，带单位数字必须连单位一起
     与证据核对，128M字节不得靠裸数字 128 命中 128KB。
     """
-    # 全角数字与小数点、百分号转半角，统一抽取口径
+    # 全角数字与小数点、百分号转半角，单位 Unicode
+    # 变体（µs/Ω/全角字母）同口径归一，逐字等长替
+    # 换位置不变，证据与回答写法不同不误判无依据
     normalized = text.translate(str.maketrans(
         "０１２３４５６７８９．％", "0123456789.%"
-    ))
+    )).translate(_UNIT_VARIANT_TRANSLATION)
     # 声明收集，按出现顺序
     claims: list[dict] = []
     # 阿拉伯数字加可选单位：千分位写法优先整体匹配
@@ -1192,7 +1219,12 @@ def _unit_entry(
     """
     if not unit:
         return None
-    compact = unit.replace(" ", "")
+    # 单位原文先归一 Unicode 变体（µs 与 μs、Ω 与
+    # Ω、全角字母与半角），再查等价表，写法差异不
+    # 把同一单位判成未知单位丢量纲
+    compact = unit.replace(" ", "").translate(
+        _UNIT_VARIANT_TRANSLATION
+    )
     if compact in _UNIT_EQUIVALENTS:
         return _UNIT_EQUIVALENTS[compact]
     return _UNIT_EQUIVALENTS.get(compact.lower())
@@ -2101,7 +2133,14 @@ def salvage_grounded_answer(
     问题。返回值：只保留逐句校验通过句子的文本，无可
     保留句子返回空串。规格表式回答常一句合法一句越界，
     全弃会把有资料的问题答成不知道；逐句挽救后由调用
-    方明示部分内容已省略，出处只挂保留部分。
+    方明示部分内容已省略，出处只挂保留部分。整句校验
+    未通过时再逐子句挽救：多子项结论常写在同一句里
+    以逗号/顿号并列（如速度与指令种数个数同句），旧
+    口径一处声明无依据整句全弃、其余有依据子项一并
+    丢失，挽救为空整答走拒答零引用（测评 tech-01
+    stage=ok、hitCount 8 仍拒答）；子句须含数值/型
+    号声明或引用且逐子句校验通过才保留，无数值散文
+    子句不借挽救保留，防未核对结论混入。
     """
     # 按句末标点切分并保留标点，逐句校验
     # 列表式回答常一行一条无句末标点，换行也切分挽救
@@ -2120,14 +2159,52 @@ def salvage_grounded_answer(
             or text.endswith((":", "："))
             or part.strip().startswith("#")
         )
-    # 保留句收集：校验通过且不是骨架行
-    kept = [
-        part.strip() for part in parts
-        if part.strip() and not _is_skeleton(part)
-        and not validate_answer_claims(
+    # 保留片段收集：整句校验通过直接保留；整句未通
+    # 过时逐子句挽救有依据子项，不整句全弃
+    kept: list[str] = []
+    for part in parts:
+        # 空片段与骨架行不保留，口径同上
+        if not part.strip() or _is_skeleton(part):
+            continue
+        # 整句校验通过：原样保留，标点与引用不动
+        if not validate_answer_claims(
             part, evidence_texts, question_text
-        )
-    ]
+        ):
+            kept.append(part.strip())
+            continue
+        # 子句切分：逗号、顿号、冒号并列的多子项结
+        # 论逐子句核对，保留子句去尾部分隔符后重组
+        clauses = [
+            clause.strip().rstrip("，、：:。；;")
+            for clause in re.split(r"(?<=[，、：:])", part)
+        ]
+        # 可保留子句：含数值/型号声明或引用、非骨架、
+        # 且逐子句校验通过；无数值散文子句不保留，
+        # 防未核对的定性结论借数值子句混入挽救结果
+        kept_clauses = [
+            clause for clause in clauses
+            if len(clause) >= 3
+            and not _is_skeleton(clause)
+            and re.search(r"\d|\[\d+\]", clause)
+            and not validate_answer_claims(
+                clause, evidence_texts, question_text
+            )
+        ]
+        if not kept_clauses:
+            continue
+        # 引用保全：原句引用常挂在句末被剥子句上，
+        # 保留子句无引用时把原句首个引用补到末子句，
+        # 出处仍挂原句所引片段不凭空新增引用
+        if not any(
+            re.search(r"\[\d+\]", clause)
+            for clause in kept_clauses
+        ):
+            citation = re.search(r"\[\d+\]", part)
+            if citation:
+                kept_clauses[-1] += citation.group()
+        # 子句重组为一句：分号连接、句号收尾，调用
+        # 方明示部分省略后可读性与出处口径不变
+        kept.append("；".join(kept_clauses) + "。")
     return "".join(kept)
 
 
@@ -2597,7 +2674,7 @@ def _numeric_literal_tokens(
     # translate 逐字等长替换，位置与原文对齐
     normalized = (text or "").translate(str.maketrans(
         "０１２３４５６７８９．％", "0123456789.%"
-    ))
+    )).translate(_UNIT_VARIANT_TRANSLATION)
     # 遮蔽型号串与 ISO 日期/时刻：等长空格保位置，
     # 型号内数字（1211C 的 1211）与日期拆分数字
     # （2024-01-30 的 01/30）不作数值 token

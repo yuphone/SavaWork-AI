@@ -460,6 +460,68 @@ class RetrievalPureTest(unittest.TestCase):
                 validate_answer_claims(answer, evidence, "多少？")
             )
 
+    def test_unit_variant_and_clause_salvage_tech01(self):
+        """单位变体归一与多声明同句逐子句挽救。
+
+        测评 tech-01 形态：stage=ok、hitCount 8 却零
+        引用整题拒答。断点不在召回与证据门槛，而在生
+        成后校验挽救：证据单位写微符号 µs、回答写希
+        腊字母 μs/微秒时旧校验量纲对不上整句判无依
+        据；速度与指令种数个数多声明写在同一句时一
+        处无依据整句全弃、挽救为空走拒答。修复后单
+        位 Unicode 变体同量纲核对，整句未通过逐子句
+        保留有依据子项，量级错误子句仍被剥离。夹具
+        只用通用系列码与单位形态，领域无关。
+        """
+        # 问题与证据：证据速度单位用微符号写法、电阻
+        # 用欧姆符号写法，与回答希腊字母写法不同源
+        question = (
+            "AB1X系列的运算处理速度是多少？"
+            "应用指令有多少种、多少个？"
+        )
+        evidence = [
+            "AB1X系列硬件篇 第3页 运算处理速度 "
+            "基本指令 0.065µs/指令 应用指令 "
+            "219种 498个 电阻 10kΩ",
+        ]
+        # 回答用希腊字母 μs 与微秒写法：同量纲放行，
+        # 不因单位符号变体整句判无依据
+        for answer in (
+            "AB1X系列运算处理速度为0.065μs，"
+            "应用指令219种、498个[1]。",
+            "运算处理速度0.065微秒，"
+            "应用指令219种、498个[1]。",
+            "电阻10kΩ，应用指令219种[1]。",
+        ):
+            self.assertEqual(
+                validate_answer_claims(
+                    answer, evidence, question
+                ),
+                [],
+            )
+        # 多声明同句一处编造：逐子句挽救保留速度与
+        # 种数个数子项、剥离编造子句，引用不丢失，
+        # 整答不因一句越界全弃走拒答
+        salvaged = salvage_grounded_answer(
+            "AB1X系列运算处理速度为0.065μs，"
+            "应用指令219种、498个，"
+            "另有999个扩展指令[1]。",
+            evidence, question,
+        )
+        self.assertIn("0.065μs", salvaged)
+        self.assertIn("219种", salvaged)
+        self.assertIn("498个", salvaged)
+        self.assertIn("[1]", salvaged)
+        self.assertNotIn("999", salvaged)
+        # 量级错误子句仍剥离：999μs 无依据不借子句
+        # 挽救保留，有依据子句保留且引用保全
+        salvaged = salvage_grounded_answer(
+            "电阻10kΩ，运算处理速度999μs[1]。",
+            evidence, question,
+        )
+        self.assertIn("10kΩ", salvaged)
+        self.assertNotIn("999", salvaged)
+
     def test_validate_claims_scoped_to_question_entity(self):
         """问题点名型号时依据只认含该型号片段，防跨文档串答。"""
         # 实测教训（2026-12-28）：问 S7-1200 工作存储器，

@@ -2763,6 +2763,531 @@ def _enumeration_subqueries(
     return subqueries
 
 
+def _extremum_total_subqueries(
+    # 用户问题原文，问最大/合计数值时才拆子查询
+    question_text: str,
+) -> list[str]:
+    """把最大/合计问法拆成聚焦检索子查询，领域无关。
+
+    入参：question_text 问题。返回值：子查询列表，
+    最多三条；非最大/合计数值问法返回空列表。整句
+    一次检索时子模块、接线注意事项一类小数值片段
+    与问题词面重叠更高，规格表最大/合计行反而未进
+    证据，模型只能拿子模块小值凑答（测评 tech-02
+    出处片段无 248/256，答成 4/4/8 点）。此处逐子
+    问题去掉疑问词、补回问题实体、并缀通用极值词
+    （最大/合计/上限，只认问法形态不认领域主题词）
+    逐个补召回，让最大/合计行本身进证据；换工业/
+    医学/法律资料同法适用。
+    """
+    # 问题原文，空问题不补召回
+    question = question_text or ""
+    # 只认最大/合计数值问法：极值或合计词与多少/几
+    # 同现才拆，普通枚举与定性问题不额外补召回
+    if not re.search(r"最大|最多|上限|合计|总计", question):
+        return []
+    if not re.search(r"多少|几", question):
+        return []
+    # 问题点名实体原文，子问题缺实体时拼回限定同源
+    question_entities = [
+        token
+        for _start, _end, token in _claim_model_tokens(question)
+    ]
+    # 子查询收集，保序去重
+    subqueries: list[str] = []
+    for part in _split_subquestions(question):
+        # 逐子问题拆：含极值/合计词的子问题与分项
+        # 子问题都拆（输入、输出各多少点一类分项上
+        # 限同样要召回规格行，顿号拆出的无疑问词分
+        # 项片段也不漏，不拿子模块小值凑）
+        # 清洗子问题：去疑问词与标点，留实体与指标词
+        cleaned = re.sub(
+            r"多少|分别|各|是|的|吗|呢", "", part,
+        )
+        cleaned = re.sub(
+            r"[、，,；;？?。：:]", " ", cleaned,
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) < 3:
+            continue
+        # 实体前缀：子问题本身缺实体时拼回，防召回
+        # 别系列/别主体的最大行串进证据
+        prefix = " ".join(
+            entity for entity in question_entities
+            if entity not in cleaned
+        )
+        # 单条子查询：实体加指标词加通用极值词，极值
+        # 词已在清洗文本中时不重复缀
+        subquery = " ".join(
+            piece for piece in (
+                prefix, cleaned, "最大 合计 上限",
+            ) if piece
+        )
+        if subquery not in subqueries:
+            subqueries.append(subquery)
+        # 最多三条封顶补召回耗时
+        if len(subqueries) >= 3:
+            break
+    return subqueries
+
+
+def _extremum_claim_unit(
+    # 数值声明单位小写别名，无单位为 None
+    claim_unit: str | None,
+    # 问题所问单位集合
+    asked_units: set,
+) -> str | None:
+    """归一极值数值单位，计数单位互认，领域无关。
+
+    入参：claim_unit 数值单位、asked_units 所问单位
+    集合。返回值：归一单位或 None（量纲无关不收）。
+    问多少站、证据答最多 8 个一类计数口径差异常见，
+    点/个/种/站/台/次/人同属计数单位互认并归一到
+    所问计数单位；其余量纲须与所问单位字面一致，
+    防电压/长度等沾边数值混进最大/合计绑定池。
+    """
+    if claim_unit is None:
+        return None
+    # 计数单位集合：同属计数口径互认
+    count_units = {"点", "个", "种", "站", "台", "次", "人"}
+    # 所问计数单位，归一目标
+    asked_count = asked_units & count_units
+    if claim_unit in count_units and asked_count:
+        return sorted(asked_count)[0]
+    if not asked_units or claim_unit in asked_units:
+        return claim_unit
+    return None
+
+
+def _extremum_bound_claims(
+    # 用户问题原文，所问单位与极值问法判定用
+    question_text: str,
+    # 证据原文列表，未展开的原始出处文本
+    evidence_texts: list[str],
+) -> list[dict]:
+    """抽证据中与最大/合计标签同行绑定的数值，领域无关。
+
+    入参：question_text 问题、evidence_texts 证据。
+    返回值：绑定数值声明列表，每项含 raw 原文、
+    value 数值、unit 单位。只认行句或其表头/类别
+    上下文含最大/最多/上限/合计/总计、且数值单位
+    与问题所问单位一致（表头标单位的裸数值按上下
+    文单位字继承）的行；明示不计算/不计入/不包括
+    的排除子句数值不算绑定（测评 tech-02 高速输入
+    4 点明示不计算在合计内，却被当合计子项）。只
+    认极值问法词形与量纲，不硬编码领域指标，换领
+    域同法适用。
+    """
+    # 问题所问单位集合：多少点/几站问法中的单位
+    asked_units = {
+        unit.lower()
+        for unit in re.findall(
+            r"(?:多少|几)\s*(" + _CLAIM_UNIT_PATTERN + r")",
+            question_text or "",
+        )
+    }
+    # 绑定数值收集，按单位加数值去重保序
+    bound_claims: list[dict] = []
+    # 已登记绑定键集合，去重判定用
+    seen_keys: set = set()
+    for text in evidence_texts or []:
+        # 证据行句：表头/类别作上下文，数值与标签同句
+        for context, sentence in _evidence_row_sentences(text):
+            # 行句加上下文：极值标签常只在表头或行首格；
+            # 但上下文含数值时是上一数据行被继承为标
+            # 签（如最大256行作下行上下文），其极值词
+            # 不给下行数值绑定，防分项行误认绑定行
+            combined = (
+                context + " " + sentence if context else sentence
+            )
+            # 极值标签判定文本：行句本身加无数值表头上下文
+            label_text = sentence + (
+                " " + context
+                if context and not _claim_numbers(context)
+                else ""
+            )
+            if not re.search(
+                r"最大|最多|上限|合计|总计", label_text
+            ):
+                continue
+            # 排除子句行不算绑定：不计算在合计内一类
+            # 数值明示被排除在合计之外，不是合计结论
+            if re.search(
+                r"不计算|不计入|不包括|未包括|不含|除外",
+                sentence,
+            ):
+                continue
+            for claim in _claim_numbers(sentence):
+                # 数值单位小写归一，裸数值为 None；计数
+                # 单位互认归一，量纲无关数值不收
+                raw_unit = (
+                    str(claim.get("unit")).lower()
+                    if claim.get("unit") else None
+                )
+                claim_unit = _extremum_claim_unit(
+                    raw_unit, asked_units,
+                )
+                if claim_unit is None:
+                    # 裸数值继承上下文单位：行标签或表头
+                    # 含所问单位字（点数/合计点一类）时
+                    # 按该单位登记，量纲无关的裸数值不收
+                    inherited_unit = next(
+                        (
+                            unit for unit in asked_units
+                            if unit in combined
+                        ),
+                        None,
+                    )
+                    if raw_unit is not None \
+                            or inherited_unit is None:
+                        continue
+                    claim_unit = inherited_unit
+                # 绑定去重键：单位加数值
+                bound_key = (claim_unit, claim["value"])
+                if bound_key in seen_keys:
+                    continue
+                seen_keys.add(bound_key)
+                # 展示原文：裸数值补回继承单位供缺口点名
+                display_raw = claim["raw"] if claim.get(
+                    "unit"
+                ) else claim["raw"] + claim_unit
+                bound_claims.append({
+                    "raw": display_raw,
+                    "value": claim["value"],
+                    "unit": claim_unit,
+                })
+    return bound_claims
+
+
+def _extremum_answer_claims(
+    # 用户问题原文，所问单位判定用
+    question_text: str,
+    # 模型回答正文，实质行判定用
+    content: str,
+) -> tuple[list[dict], list[dict]]:
+    """抽回答中的最大/合计结论数值与排除子句数值。
+
+    入参：question_text 问题、content 回答。返回值：
+    (最大/合计结论数值列表, 排除子句数值列表)，每
+    项含 raw 原文、value 数值、unit 单位。只看实质
+    行：子问题复述行不算结论；结论行须含最大/最
+    多/上限/合计/总计且数值单位与问题所问一致；
+    明示不计算/不计入/不包括的行数值单列，调用方
+    据此判子模块排除值冒充子项结论。领域无关。
+    """
+    # 问题所问单位集合：多少点/几站问法中的单位
+    asked_units = {
+        unit.lower()
+        for unit in re.findall(
+            r"(?:多少|几)\s*(" + _CLAIM_UNIT_PATTERN + r")",
+            question_text or "",
+        )
+    }
+    # 最大/合计结论数值收集
+    extremum_claims: list[dict] = []
+    # 排除子句数值收集：明示不计入合计却被写进回答
+    excluded_claims: list[dict] = []
+    for line in _substantive_lines(content):
+        # 去引用编号后的行文本，数值抽取不被编号干扰
+        bare_line = re.sub(r"\[\d+\]", "", line)
+        # 逐分句判读：一行挤分项与合计多条结论时，
+        # 只认含极值/合计词分句内的数值是最大/合计
+        # 结论，分项数值不误认极值结论
+        for segment in re.split(r"[，、；;。]", bare_line):
+            # 本分句数值声明，只认所问单位（无所问单
+            # 位时认全部带单位数值，裸数值不作判定）
+            segment_claims = [
+                # 归一计数单位后的声明副本，比对口径一致
+                {
+                    **claim,
+                    "unit": _extremum_claim_unit(
+                        str(claim["unit"]).lower(),
+                        asked_units,
+                    ),
+                }
+                for claim in _claim_numbers(segment)
+                if claim.get("unit") and _extremum_claim_unit(
+                    str(claim["unit"]).lower(), asked_units,
+                )
+            ]
+            if not segment_claims:
+                continue
+            # 排除子句分句：数值明示不计入合计，单列
+            if re.search(
+                r"不计算|不计入|不包括|未包括|不含|除外",
+                segment,
+            ):
+                excluded_claims.extend(segment_claims)
+                continue
+            # 最大/合计结论分句：极值或合计词与数值同句
+            if re.search(
+                r"最大|最多|上限|合计|总计", segment
+            ):
+                extremum_claims.extend(segment_claims)
+    return extremum_claims, excluded_claims
+
+
+def _extremum_total_gaps(
+    # 用户问题原文
+    question_text: str,
+    # 模型回答正文，校验已通过的候选回答
+    content: str,
+    # 证据原文列表，未展开的原始出处文本
+    evidence_texts: list[str],
+) -> list[str]:
+    """核对最大/合计数值绑定，返回缺口清单，领域无关。
+
+    入参：question_text 问题、content 回答、
+    evidence_texts 证据。返回值：缺口描述列表，空
+    表示未发现确证缺口。三种形态：回答把明示不计
+    入合计的排除数值当子项结论；证据有最大/合计
+    绑定数值而回答的最大/合计值小于绑定最大值
+    （或大于绑定最大值冒充）、或整答未给出绑定最
+    大值；证据无任何最大/合计绑定数值而回答仍给
+    出最大/上限结论（子模块小值相加冒充系统最大
+    合计，测评 tech-02 答 4/4/8 点、证据片段无
+    248/256）。缺口只触发带清单重生成：重答须取
+    绑定行数值，或明示该子项暂无对应数值，不得用
+    子模块/分项小值凑答。纯合计问法证据无绑定时
+    不报，分项相加得合计是合法口径不误伤。
+    """
+    # 问题原文，非最大/合计问法直接放行
+    question = question_text or ""
+    if not re.search(r"最大|最多|上限|合计|总计", question):
+        return []
+    # 缺口收集，保序去重
+    gaps: list[str] = []
+
+    def _add_gap(
+        # 缺口描述文本
+        gap: str,
+    ) -> None:
+        """追加缺口并去重。入参描述，出参无。"""
+        if gap and gap not in gaps:
+            gaps.append(gap)
+
+    # 回答最大/合计结论数值与排除子句数值
+    extremum_claims, excluded_claims = _extremum_answer_claims(
+        question, content,
+    )
+    # 排除子句数值当结论：明示不计入合计的数值不
+    # 是所问子项，逐项报缺口要求撤下或改明示暂无
+    for claim in excluded_claims:
+        _add_gap(
+            "回答把明示不计入合计/被排除的数值"
+            + claim["raw"]
+            + "当作子项结论，该数值不是所问最大/合计"
+            "子项，须撤下并改取证据最大/合计绑定行数值，"
+            "证据无绑定数值时明示该子项暂无对应数值"
+        )
+    # 证据最大/合计绑定数值，按单位取绑定最大值
+    bound_claims = _extremum_bound_claims(
+        question, evidence_texts,
+    )
+    # 各单位绑定最大值声明，缺口点名候选值用
+    bound_max_by_unit: dict[str, dict] = {}
+    for bound in bound_claims:
+        # 当前单位已登记的绑定最大值
+        current_max = bound_max_by_unit.get(bound["unit"])
+        if current_max is None \
+                or bound["value"] > current_max["value"]:
+            bound_max_by_unit[bound["unit"]] = bound
+    if bound_claims:
+        # 回答最大/合计值按单位取最大值与绑定最大值
+        # 比对：同答分项上限与系统合计时只比最大的
+        # 那个结论，分项小值不误报；最大结论小于绑
+        # 定最大值是子模块小值冒充、大于绑定最大值
+        # 是无绑定冒充，两者都报缺口点名候选；最大
+        # 结论本身是绑定池内的分类上限时不报，漏给
+        # 绑定最大值由下方缺口单独点名
+        # 各单位回答最大结论声明
+        answer_max_by_unit: dict[str, dict] = {}
+        for claim in extremum_claims:
+            # 本数值单位小写归一
+            claim_unit = str(
+                claim.get("unit") or ""
+            ).lower()
+            # 当前单位已登记回答最大结论
+            current_answer = answer_max_by_unit.get(
+                claim_unit
+            )
+            if current_answer is None \
+                    or claim["value"] > current_answer["value"]:
+                answer_max_by_unit[claim_unit] = claim
+        for claim_unit, claim in answer_max_by_unit.items():
+            # 本数值单位的绑定最大值声明
+            bound_max = bound_max_by_unit.get(claim_unit)
+            if bound_max is None:
+                continue
+            # 本单位全部绑定数值集合，分类上限豁免用
+            bound_values = {
+                bound["value"] for bound in bound_claims
+                if bound["unit"] == claim_unit
+            }
+            if claim["value"] != bound_max["value"] \
+                    and claim["value"] not in bound_values:
+                _add_gap(
+                    "最大/合计数值未取证据绑定行数值："
+                    "证据最大/合计绑定数值包括"
+                    + "、".join(
+                        bound["raw"] for bound in bound_claims
+                    )
+                    + "，回答写" + claim["raw"]
+                    + "，须逐项核对绑定行取最大/合计值，"
+                    "不得用子模块/分项小值冒充系统最大/合计"
+                )
+        # 整答未给出绑定最大值：分项答了、最大/合计
+        # 子项漏答或用小值带过，报缺口点名绑定值
+        # 问题所问单位集合，回答数值归一比对用
+        asked_units = {
+            unit.lower()
+            for unit in re.findall(
+                r"(?:多少|几)\s*("
+                + _CLAIM_UNIT_PATTERN + r")",
+                question,
+            )
+        }
+        if bound_max_by_unit and not any(
+            any(
+                claim["value"] == bound_max["value"]
+                and _extremum_claim_unit(
+                    str(claim.get("unit") or "").lower()
+                    or None,
+                    asked_units,
+                ) == bound_max["unit"]
+                for bound_max in bound_max_by_unit.values()
+            )
+            for claim in _claim_numbers(content or "")
+            if claim.get("unit")
+        ):
+            _add_gap(
+                "回答未给出证据最大/合计绑定数值："
+                + "、".join(
+                    bound_max["raw"]
+                    for bound_max in bound_max_by_unit.values()
+                )
+                + "，须补齐最大/合计子项并核对分项是否"
+                "同为绑定行数值，不得用子模块小值带过"
+            )
+    elif extremum_claims and re.search(
+        r"最大|最多|上限", question
+    ):
+        # 证据无最大/合计绑定数值却给出最大结论：
+        # 数值只能来自子模块/分项片段相加或串答，
+        # 报缺口要求明示暂无，不得冒充系统最大值；
+        # 补召回已在检索层先行，此处是最后防线
+        _add_gap(
+            "证据中无最大/上限/合计绑定数值，回答的"
+            + "、".join(
+                claim["raw"] for claim in extremum_claims
+            )
+            + "无确证绑定，须明示该子项在当前证据中"
+            "暂无对应数值，不得用子模块/分项数值相加"
+            "或串答冒充系统最大/合计"
+        )
+    return gaps
+
+
+def _extremum_unbound_claims(
+    # 用户问题原文
+    question_text: str,
+    # 模型回答正文
+    content: str,
+    # 证据原文列表，未展开的原始出处文本
+    evidence_texts: list[str],
+) -> list[str]:
+    """找确证无绑定的最大/合计声明标签，领域无关。
+
+    入参：question_text 问题、content 回答、
+    evidence_texts 证据。返回值：无绑定声明原文列
+    表，空表示未发现。只认确证形态进数值校验层
+    （触发重答/挽救，不直接交付）：明示不计入合计
+    的排除数值被当结论；证据无最大/合计绑定数值、
+    且同单位证据数值池另有更大数值时回答仍给小值
+    最大结论（小值冒充最大值确证）；回答最大/合计
+    值大于证据绑定最大值（无绑定冒充）。绑定池内
+    的较小分类最大值（如某类最多 7 个、另类最多
+    8 个）不在此处拦截，交完整性缺口重答核对，防
+    误剥合法分类上限。换领域同法适用。
+    """
+    # 问题原文，非最大/合计问法直接放行
+    question = question_text or ""
+    if not re.search(r"最大|最多|上限|合计|总计", question):
+        return []
+    # 无绑定声明标签收集，保序去重
+    invalid_labels: list[str] = []
+
+    def _add_label(
+        # 声明原文标签
+        label: str,
+    ) -> None:
+        """追加标签并去重。入参标签，出参无。"""
+        if label and label not in invalid_labels:
+            invalid_labels.append(label)
+
+    # 回答最大/合计结论数值与排除子句数值
+    extremum_claims, excluded_claims = _extremum_answer_claims(
+        question, content,
+    )
+    # 排除子句数值当结论确证无绑定，逐项拦截
+    for claim in excluded_claims:
+        _add_label(claim["raw"])
+    # 证据最大/合计绑定数值与各单位绑定最大值
+    bound_claims = _extremum_bound_claims(
+        question, evidence_texts,
+    )
+    # 各单位绑定最大值数值，冒充判定用
+    bound_max_value: dict[str, float] = {}
+    for bound in bound_claims:
+        # 当前单位已登记绑定最大值
+        current_value = bound_max_value.get(bound["unit"])
+        if current_value is None or bound["value"] > current_value:
+            bound_max_value[bound["unit"]] = bound["value"]
+    # 问题所问单位集合，数值池归一口径与绑定一致
+    asked_units = {
+        unit.lower()
+        for unit in re.findall(
+            r"(?:多少|几)\s*(" + _CLAIM_UNIT_PATTERN + r")",
+            question,
+        )
+    }
+    # 同单位证据数值池最大值：无绑定时判小值冒充用
+    pool_max_value: dict[str, float] = {}
+    for text in evidence_texts or []:
+        for claim in _claim_numbers(text):
+            if not claim.get("unit"):
+                continue
+            # 数值单位归一：计数互认，量纲无关不进池
+            claim_unit = _extremum_claim_unit(
+                str(claim["unit"]).lower(), asked_units,
+            )
+            if claim_unit is None:
+                continue
+            # 当前单位已登记池最大值
+            current_pool = pool_max_value.get(claim_unit)
+            if current_pool is None \
+                    or claim["value"] > current_pool:
+                pool_max_value[claim_unit] = claim["value"]
+    for claim in extremum_claims:
+        # 本数值单位小写归一
+        claim_unit = str(claim.get("unit") or "").lower()
+        # 本单位绑定最大值，无绑定为 None
+        bound_value = bound_max_value.get(claim_unit)
+        if bound_value is not None:
+            # 大于绑定最大值：证据确证上限被突破冒充
+            if claim["value"] > bound_value:
+                _add_label(claim["raw"])
+        elif re.search(r"最大|最多|上限", question):
+            # 无绑定且同单位池另有更大数值：小值冒充
+            # 最大值确证；池最大值即本值时可能是分项
+            # 合法推导，只交完整性缺口不硬拦截
+            pool_value = pool_max_value.get(claim_unit)
+            if pool_value is not None \
+                    and claim["value"] < pool_value:
+                _add_label(claim["raw"])
+    return invalid_labels
+
+
 def _merge_same_document_hits(
     # 已有命中列表，合并结果以其为底保序
     existing_hits: list[dict],
@@ -5792,6 +6317,14 @@ def _answer_completeness_gaps(
         question_text, content, evidence_texts
     ):
         _add_gap(binding_gap)
+    # 最大/合计绑定缺口：子模块小值冒充系统最大/合
+    # 计、排除子句数值当结论、证据无绑定却给最大结
+    # 论时逐项报缺口（tech-02 答 4/4/8 点、证据片段
+    # 无 248/256），重答取绑定行或明示暂无
+    for extremum_gap in _extremum_total_gaps(
+        question_text, content, evidence_texts
+    ):
+        _add_gap(extremum_gap)
     # 表格同行列对齐缺口：问题问的字段与表头列名对应
     # 时，目标行该列单元格必须进回答。模型读表常列错
     # 位（把经办列值安到审核列，admin10 漏审核列值）或
@@ -6133,6 +6666,11 @@ def _completeness_instruction(
         "作答，不得只给总量或公共部分；"
         "问合计/总计时须写明合计数值，不得只给分项"
         "让读者自行相加；"
+        "问最大/最多/上限/合计时须取证据中与最大/"
+        "合计标签同行绑定的数值，不得用子模块/分项"
+        "小值相加或串答冒充系统最大/合计，明示不计"
+        "入合计的数值不得当子项结论，证据无绑定数"
+        "值时明示该子项暂无对应数值；"
         "同型号多张同构表数值不同时，按问题所问类别"
         "（输出形式、站的类型等类别行）选表，不得混"
         "用另一类别表的数值；"
@@ -6199,6 +6737,8 @@ def _knowledge_claim_invalids(
         content, evidence_texts, question_text
     ) + _wrong_fragment_claims(
         content, evidence_texts, question_text
+    ) + _extremum_unbound_claims(
+        question_text, content, evidence_texts
     ):
         if label not in invalid:
             invalid.append(label)
@@ -9391,8 +9931,25 @@ async def _run_generation(
                 # 上下文、不进模型上下文，校验口径不变；
                 # 子查询失败不拖垮原检索，领域无关
                 # 枚举类目子查询列表，单类目为空不补召回
-                enumeration_subqueries = \
-                    _enumeration_subqueries(context["content"])
+                # 极值/合计子查询排在枚举子查询之前：
+                # 最大/合计行是数值确证行，补召回名额
+                # 先给它，防枚举段填满六条挤掉规格行
+                enumeration_subqueries = [
+                    subquery
+                    for subquery in (
+                        _extremum_total_subqueries(
+                            context["content"]
+                        )
+                        + _enumeration_subqueries(
+                            context["content"]
+                        )
+                    )
+                    if subquery
+                ]
+                # 子查询保序去重，同一查询不重复检索
+                enumeration_subqueries = list(
+                    dict.fromkeys(enumeration_subqueries)
+                )
                 if enumeration_subqueries and retrieval.get(
                     "status"
                 ) in ("ok", "weak", "none"):

@@ -3344,14 +3344,33 @@ async def decide_pending_confirmation(
             call.updated_at = _now()
             await session.commit()
             raise
-        # 结果文本含产物下载路径
-        lines = [outcome.stdout.strip()] if outcome.stdout.strip() else []
+        # 结果文本：stdout 若是含 categories/values 的 JSON
+        # 摘要，格式化为表格，不把原始 JSON 倾倒给用户
+        lines: list[str] = []
+        stdout_text = outcome.stdout.strip()
+        summary_data = None
+        if stdout_text.startswith("{"):
+            try:
+                parsed = json.loads(stdout_text)
+                if isinstance(parsed, dict) and parsed.get("categories"):
+                    summary_data = parsed
+            except ValueError:
+                summary_data = None
+        if summary_data:
+            cats = summary_data.get("categories") or []
+            vals = summary_data.get("values") or []
+            lines.append("| 分类 | 数值 |")
+            lines.append("| --- | ---: |")
+            for cat, val in zip(cats, vals):
+                lines.append(f"| {cat} | {val:,.2f} |" if isinstance(val, (int, float)) else f"| {cat} | {val} |")
+        elif stdout_text:
+            lines.append(stdout_text[:2000])
         if outcome.ok:
             lines.append("技能脚本已在沙箱执行完成。")
             for artifact in artifacts:
                 lines.append(
-                    f"产物《{artifact.name}》下载："
-                    f"/api/v1/plugins/artifacts/{artifact.id}/download"
+                    f"- 产物 [{artifact.name}]"
+                    f"(/api/v1/plugins/artifacts/{artifact.id}/download)"
                 )
             if outcome.artifact_notice:
                 lines.append(outcome.artifact_notice)

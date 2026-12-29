@@ -174,6 +174,14 @@ if category_column and value_column:
         if category is not None and str(category).strip() not in ("合计", "总计") and value is not None:
             categories.append(str(category))
             values.append(value)
+# 同名分类求和聚合：明细表逐行画会出几百根柱，
+# 按分类汇总后才是对比图（2026-12-29 实测）
+if categories:
+    merged = {}
+    for c, v in zip(categories, values):
+        merged[c] = merged.get(c, 0.0) + v
+    categories = list(merged.keys())
+    values = list(merged.values())
 # 按数值降序：用户常要求从高到低，饼图顺序不影响占比
 if categories and str(params.get("chartType") or "bar") != "pie":
     paired = sorted(zip(categories, values), key=lambda x: -x[1])
@@ -240,7 +248,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.0.2",
+        "skillVersion": "1.0.3",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -261,7 +269,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.0.2",
+        "skillVersion": "1.0.3",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

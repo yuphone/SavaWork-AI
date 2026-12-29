@@ -58,6 +58,7 @@ from app.modules.knowledge.retrieval import (
     cited_source_hits,
     correct_knowledge_refusal,
     ensure_answer_citations,
+    evidence_excerpt_text,
     knowledge_refusal_correction_needed,
     qualify_numeric_claims,
     salvage_grounded_answer,
@@ -299,6 +300,12 @@ def _claim_model_tokens(
             continue
         if not any(char.isalpha() for char in token):
             continue
+        # 单位每计数写法排除：2A/1点中的 A/1 不是型号，
+        # 旧口径遮蔽后 2A 只剩裸数值、合法数值被剥离
+        if re.fullmatch(
+            r"(?:\d+(?:\.\d+)?)?[A-Za-z]{1,3}/\d+", token
+        ):
+            continue
         # 数值加单位词形排除：数字开头且尾部是单位别名
         numeric_unit = re.fullmatch(r"\d+(?:\.\d+)?(.+)", token)
         # 单字母容量缩写（16k步的 k）同样是数值不是型号
@@ -448,12 +455,21 @@ def _parse_evidence_tables(
                     line.strip() for line in before.splitlines()
                     if line.strip()
                 ][-2:]
+                # 合并单元格展平后数据行常比表头多一格
+                # （rowspan 行标签加子标签加数值三格、
+                # 表头只有项目/规格两格），旧口径按列数
+                # 一致过滤把最大负载/响应时间等关键行整
+                # 行丢弃，事实池缺所问数值。保留至少两
+                # 格的数据行，表头补空至最宽行列数对齐
+                width = max(len(row) for row in html_rows)
                 tables.append({
                     "caption": " ".join(caption_lines),
-                    "header": html_rows[0],
+                    "header": html_rows[0] + [""] * (
+                        width - len(html_rows[0])
+                    ),
                     "rows": [
                         row for row in html_rows[1:]
-                        if len(row) == len(html_rows[0])
+                        if len(row) >= 2
                     ],
                 })
         return tables
@@ -566,6 +582,28 @@ def _table_cell_facts(
         caption_model_text = _claim_model_tokens(
             table["caption"]
         )[0][2]
+    # 表格类别标签：无数值、短文本的类别行（如输出
+    # 形式=继电器/晶闸管、站的类型=远程设备站）是整
+    # 表的区分维度，同型号多张同构表只靠它区分；旧
+    # 口径事实指标只有行标签加表头，继电器表与晶闸
+    # 管表的最大负载事实指标完全相同，错表数值无法
+    # 判错配。标签拼进指标，问题谈到该类别时对应表
+    # 事实命中分更高、错表数值判借用。只认无数值短
+    # 行形态，不看类别词本身，领域无关
+    table_tags: list[str] = []
+    for tag_row in table["rows"]:
+        # 类别行：至少两格、无数值声明、整行短文本
+        tag_text = " ".join(
+            cell for cell in tag_row if cell.strip()
+        ).strip()
+        if (
+            len(tag_row) >= 2
+            and 0 < len(tag_text) <= 20
+            and all(len(cell.strip()) <= 12 for cell in tag_row)
+            and not _claim_numbers(tag_text)
+            and tag_text not in table_tags
+        ):
+            table_tags.append(tag_text)
     # 事实收集
     facts: list[dict] = []
     for row in table["rows"]:
@@ -602,9 +640,10 @@ def _table_cell_facts(
             if len(caption_models) == 1:
                 models |= caption_models
                 model_texts.append(caption_model_text)
-            # 指标文本：行标签与表头格去掉型号串后拼接，
-            # 回答句谈同一指标时靠它命中，不靠主题词表
-            indicator_parts: list[str] = []
+            # 指标文本：行标签、表头格与表格类别标签拼
+            # 接（型号串去掉），回答句与问题谈同一指标/
+            # 类别时靠它命中，不靠主题词表
+            indicator_parts: list[str] = list(table_tags)
             for part in (row[0] if row else "", header_cell):
                 # 去型号串后的指标片段
                 cleaned_part = part
@@ -654,6 +693,14 @@ def _table_cell_facts(
                         dict.fromkeys(model_texts)
                     ),
                     "indicator": " ".join(indicator_parts),
+                    # 行指标：不含表格类别标签，供错配判
+                    # 定分句评分。标签同表各事实相同，计
+                    # 入分句分会让无关行靠标签词与所问行
+                    # 同分、再被问题分选错层
+                    "row_indicator": " ".join(
+                        part for part in indicator_parts
+                        if part not in table_tags
+                    ),
                     "value": claim["value"],
                     # 继承单位保留原文大小写，W 与 w 量纲
                     # 判定在比对时归一，展开文本不改写
@@ -881,16 +928,46 @@ def _misattributed_numeric_claims(
                 )
 
             # 本型号事实的最高指标命中分，无命中不确证；
-            # 分句无指标命中时回落整句再算一遍
+            # 评分范围含问题原文：类别维度（继电器/
+            # 晶闸管一类）常只写在问题与表内类别行、
+            # 回答句本身不复述，只看回答句时同型号多
+            # 张同构表事实同分、错表数值判不出借用；
+            # 问题谈的类别给对应表事实加分，最高层即
+            # 问题所指表。分句无指标命中时回落整句
+            # 指标分二元组：分句命中为主、问题命中只作
+            # 类别 tie-break。多指标问题（驱动电源与
+            # 占用点数）若问题分与分句分等权相加，另一
+            # 指标事实靠问题词反超、合法数值被误判借用
+            def _scoped_score(
+                # 表格事实字典
+                fact: dict,
+                # 分句文本
+                segment_text: str,
+            ) -> tuple[int, int]:
+                """算事实指标的 (分句命中, 问题命中) 二元组。
+
+                分句分只看行指标（不含同表共同类别标签），
+                问题分看完整指标含类别标签作类别 tie-break。
+                """
+                row_fact = dict(fact)
+                row_fact["indicator"] = fact.get(
+                    "row_indicator", fact["indicator"]
+                )
+                return (
+                    _indicator_score(row_fact, segment_text),
+                    _indicator_score(fact, question_text or ""),
+                )
+
             own_scored = [
-                (fact, _indicator_score(fact)) for fact in facts
+                (fact, _scoped_score(fact, segment))
+                for fact in facts
                 if paired_model in fact["models"]
             ]
             if own_scored and max(
                 score for _fact, score in own_scored
-            ) == 0:
+            ) == (0, 0):
                 own_scored = [
-                    (fact, _indicator_score(fact, sentence))
+                    (fact, _scoped_score(fact, sentence))
                     for fact in facts
                     if paired_model in fact["models"]
                 ]
@@ -898,9 +975,14 @@ def _misattributed_numeric_claims(
                 segment = sentence
             # 最高命中分，零分表示句中未谈表格指标
             best_score = max(
-                (score for _fact, score in own_scored), default=0
+                (score for _fact, score in own_scored),
+                default=(0, 0),
             )
-            if best_score == 0:
+            # 分句命中为零不判错配：问题分只作类别
+            # tie-break，单靠问题词选层会把另一指标的
+            # 合法数值误判借用（占用点数句被驱动电源
+            # 事实层拦截）
+            if best_score[0] == 0:
                 continue
             # 本型号本指标确证事实：只取最高命中分一层
             own_facts = [
@@ -924,11 +1006,13 @@ def _misattributed_numeric_claims(
                     (
                         fact["models"]
                         and paired_model not in fact["models"]
-                        and _indicator_score(fact, segment) >= best_score
+                        and _scoped_score(fact, segment)
+                        >= best_score
                     )
                     or (
                         paired_model in fact["models"]
-                        and _indicator_score(fact, segment) < best_score
+                        and _scoped_score(fact, segment)
+                        < best_score
                     )
                 )
             )
@@ -1717,9 +1801,179 @@ def _answer_completeness_gaps(
                     not in answer_compact
                 ]
                 if covered and missing:
+                    # 缺口逐项拆分：旧口径全部漏项挤一条
+                    # 缺口，重答补入大半只剩一项时缺口条数
+                    # 不变、被判未改善而弃用，漏项原样交付
+                    # （hr10 漏 Milvus）；逐项成缺口后补入
+                    # 多少缺口就少多少，接受判定可量化
+                    for missing_item in missing[:12]:
+                        _add_gap(
+                            "证据清单条目未列全，待核对补入："
+                            + missing_item
+                            + "（专名原样列出，不得用类别"
+                            "泛称替代）"
+                        )
+    # 表格同行列对齐缺口：问题问的字段与表头列名对应
+    # 时，目标行该列单元格必须进回答。模型读表常列错
+    # 位（把经办列值安到审核列，admin10 漏审核列值）或
+    # 只答部分列，数值校验只判数值归属、非数值单元格
+    # 无人核对。此处只认表头字面与问题对应、行首格与
+    # 问题高重叠的目标行，缺口点名列名与正确单元格，
+    # 重答按列对齐；表头/行匹配不确定时不报，防误报
+    # 问题中文二元组集合，行首格重叠判定用
+    question_bigrams = {
+        run[pos:pos + 2]
+        for run in re.findall(
+            r"[\u4e00-\u9fff]+", question_text or ""
+        )
+        for pos in range(len(run) - 1)
+    }
+    # 问题数值集合，目标行数值条件匹配用
+    question_values = {
+        claim["value"]
+        for claim in _claim_numbers(question_text or "")
+    }
+    for text in evidence_texts or []:
+        for table in _parse_evidence_tables(text):
+            # 表头格列表与数据行列表
+            header = table.get("header") or []
+            rows = table.get("rows") or []
+            if len(header) < 3 or not rows:
+                continue
+            # 问题问到的表头列：列名整词在问题中，或列
+            # 名与问题最长公共子串至少两字且占列名一半
+            # （批准权限对问题批准），只认字面对应
+            asked_columns: list[tuple[int, str]] = []
+            for column_index, header_cell in enumerate(header):
+                # 列名去空白与单位括号后判读
+                header_name = re.sub(
+                    r"[\s（(].*$", "", header_cell or ""
+                ).strip()
+                if len(header_name) < 2:
+                    continue
+                # 列名与问题的最长公共子串长度
+                common = 0
+                for start in range(len(header_name)):
+                    for end in range(
+                        start + 2, len(header_name) + 1
+                    ):
+                        if header_name[start:end] in (
+                            question_text or ""
+                        ):
+                            common = max(common, end - start)
+                if common >= 2 and common * 2 >= len(
+                    header_name
+                ):
+                    asked_columns.append(
+                        (column_index, header_name)
+                    )
+            # 至少问到两列才判列对齐，单列问题交显著
+            # 声明覆盖，防规格表误报拖进无谓重答
+            if len(asked_columns) < 2:
+                continue
+            # 目标行：行首格与问题二元组重叠最高、且
+            # 问题数值在行内确证者；重叠不足不判
+            best_row: list[str] | None = None
+            best_overlap = 0
+            for row in rows:
+                if len(row) != len(header):
+                    continue
+                # 行首格中文二元组与问题重叠数
+                first_bigrams = {
+                    run[pos:pos + 2]
+                    for run in re.findall(
+                        r"[\u4e00-\u9fff]+", row[0] or ""
+                    )
+                    for pos in range(len(run) - 1)
+                }
+                overlap = len(
+                    question_bigrams & first_bigrams
+                )
+                # 行内数值与问题数值交集，条件行确证
+                row_values = {
+                    claim["value"]
+                    for claim in _claim_numbers(
+                        " ".join(row)
+                    )
+                }
+                if question_values & row_values:
+                    overlap += 2
+                if overlap > best_overlap:
+                    best_overlap = overlap
+                    best_row = row
+            if best_row is None or best_overlap < 4:
+                continue
+            for column_index, header_name in asked_columns:
+                # 目标行该列单元格原文
+                cell = (best_row[column_index] or "").strip()
+                if len(cell) < 2:
+                    continue
+                # 单元格或其顿号分段全部进回答才算对齐
+                cell_parts = [
+                    part.strip()
+                    for part in re.split(r"[、，,；;]", cell)
+                    if len(part.strip()) >= 2
+                ]
+                if _compact_claim_entity(cell) in answer_compact:
+                    continue
+                if cell_parts and all(
+                    _compact_claim_entity(part)
+                    in answer_compact
+                    for part in cell_parts
+                ):
+                    continue
+                _add_gap(
+                    f"表格同行列未对齐：{best_row[0]}行"
+                    f"{header_name}列为「{cell}」，回答未"
+                    "写明该列值，须按表头逐列对齐重答，"
+                    "不得把其他列的值安到本列"
+                )
+    # 数值区间同句条款缺口：问题给出数值区间时，证据
+    # 中两端点同句的条款就是该区间的结论句，回答须体
+    # 现其结论。模型常被相邻相似行/别条款带偏（fin14
+    # 区间审批取了行政采购行、漏区间条款结论），数值
+    # 本身真实、池校验放行。此处只在区间条款结论词
+    # （条款中问题未提及的三字以上中文串）一个都没进
+    # 回答时报缺口并引用条款原文供重答核对，领域无关
+    for low_text, high_text in re.findall(
+        r"(\d+(?:\.\d+)?)\s*(?:到|至|—|-|~|～)"
+        r"\s*(\d+(?:\.\d+)?)",
+        question_text or "",
+    ):
+        # 区间两端点数值
+        endpoints = {float(low_text), float(high_text)}
+        for text in evidence_texts or []:
+            for clause in re.split(r"[。；;\n]", text or ""):
+                # 表格行交列对齐判定，散文条款才走此处
+                clause = clause.strip()
+                if not clause or clause.startswith("|"):
+                    continue
+                # 条款数值集合须同时含两端点
+                clause_values = {
+                    claim["value"]
+                    for claim in _claim_numbers(clause)
+                }
+                if not endpoints <= clause_values:
+                    continue
+                # 条款结论词：问题未提及的三字中文子串，
+                # 任一进回答即认为条款结论已体现
+                conclusion_words = [
+                    run[pos:pos + 3]
+                    for run in re.findall(
+                        r"[\u4e00-\u9fff]{3,}", clause
+                    )
+                    for pos in range(len(run) - 2)
+                    if run[pos:pos + 3]
+                    not in (question_text or "")
+                ]
+                if conclusion_words and not any(
+                    word in substantive_text
+                    for word in conclusion_words
+                ):
                     _add_gap(
-                        "证据清单条目未列全，待核对补入："
-                        + "、".join(missing[:12])
+                        "数值区间同句条款结论未进回答，"
+                        "待逐项核对该条款："
+                        + clause[:80]
                     )
     # 高重叠证据句显著声明覆盖：证据句与问题关键词
     # 重叠足够高时，其数值/编号未进回答疑似漏答
@@ -1730,40 +1984,83 @@ def _answer_completeness_gaps(
     # 回答数值声明，只数实质行数值，标题复述行中的
     # 型号数字不算已覆盖子项数值
     answer_claims = _claim_numbers(substantive_text)
-    # 显著缺失声明收集，保序限量
-    salient_missing: list[str] = []
+    # 显著缺失声明收集：(与问题重叠数, 声明原文)，
+    # 后按重叠降序限量，问题所问行数值优先进缺口
+    salient_missing: list[tuple[int, str]] = []
     # 同池已覆盖显著声明计数
     salient_covered = 0
     for text in evidence_texts or []:
-        for sentence in re.split(r"[。；;\n]", text or ""):
-            # 证据句与问题关键词重叠数
+        # HTML 表按行拆句：整表旧口径是一整句，缺失
+        # 清单被表前部无关数值（点数/型号行）填满，
+        # 所问行数值（最大负载/驱动电源）排在限量
+        # 之外，缺口指令列错重点重答补不回。行拆后
+        # 每行单独算与问题重叠，去标签保数值原文
+        row_text = re.sub(
+            r"</tr\s*>", "\n", text or "", flags=re.I
+        )
+        row_text = re.sub(r"<[^>]+>", " ", row_text)
+        for sentence in re.split(r"[。；;\n]", row_text):
+            # 证据句与问题关键词重叠数：问题含中文关键
+            # 词时只数中文二元组重叠，英文型号碎片
+            # （fx/mr/es）重叠不算高相关，防修订记录等
+            # 含型号串的无关行把噪声数值塞进缺口清单
+            chinese_keywords = {
+                word for word in question_keywords
+                if re.search(r"[\u4e00-\u9fff]", word)
+            }
             overlap = len(
-                question_keywords
+                (chinese_keywords or question_keywords)
                 & _sentence_keywords(sentence)
             )
             if overlap < 3:
                 continue
             for claim in _claim_numbers(sentence):
+                # 日期与小裸数值不作显著缺失：修订记录
+                # 年份、章节号、脚注号与问题无关，塞满
+                # 缺口清单稀释所问行数值；带单位数值与
+                # 较大裸数值（合计点数一类）保留
+                if re.fullmatch(r"\d{4}年", claim["raw"]) or (
+                    claim["unit"] is None and claim["value"] < 20
+                ):
+                    continue
                 if any(
                     _claim_value_equal(claim, answered)
                     for answered in answer_claims
                 ):
                     salient_covered += 1
-                elif claim["raw"] not in salient_missing:
-                    salient_missing.append(claim["raw"])
+                elif claim["raw"] not in {
+                    raw for _overlap, raw in salient_missing
+                }:
+                    salient_missing.append((overlap, claim["raw"]))
             for _s, _e, token in _claim_model_tokens(sentence):
                 if _compact_claim_entity(token) in answer_compact:
                     salient_covered += 1
-                elif token not in salient_missing:
-                    salient_missing.append(token)
+                elif token not in {
+                    raw for _overlap, raw in salient_missing
+                }:
+                    salient_missing.append((overlap, token))
     if salient_missing and (
         salient_covered > 0 or partial_refusal
         or len(subquestions) >= 2
+        # 高重叠行带单位数值未进回答：单子问题只答
+        # 一半（如只答占用点数漏驱动电源）时同池无
+        # 已覆盖声明、也不算部分拒答，旧条件不触发
+        # 缺口重答。带单位数值是确证子项候选，触发
+        # 重答核对，误报只多一次重答不改交付口径
+        or any(
+            overlap >= 3
+            and re.search(r"[A-Za-z%Ω]|点|个|站|步|种", raw)
+            for overlap, raw in salient_missing
+        )
     ):
         _add_gap(
             "与问题高相关证据中的数值/编号未进回答，"
             "待逐项核对是否为子问题答案："
-            + "、".join(salient_missing[:8])
+            + "、".join(
+                raw for _overlap, raw in sorted(
+                    salient_missing, key=lambda item: -item[0]
+                )[:8]
+            )
         )
     # 多子问题回答过短：子问题两项以上而回答不足
     # 120 字，疑似只答一部分或答非所问，触发带
@@ -1821,11 +2118,22 @@ def _completeness_instruction(
         "不得用其他实体、其他类别片段的数值凑答；"
         "每点、每行、每类、合计等限定范围逐项对应"
         "作答，不得只给总量或公共部分；"
+        "问合计/总计时须写明合计数值，不得只给分项"
+        "让读者自行相加；"
+        "同型号多张同构表数值不同时，按问题所问类别"
+        "（输出形式、站的类型等类别行）选表，不得混"
+        "用另一类别表的数值；"
         "每个点名实体单独一行、实体与数值同行写明，"
         "不得把一个实体的数值复制给另一个实体，不同"
         "实体数值相同时须分别核对各自证据同行数值；"
         "数值用阿拉伯数字照抄证据，不要改写成中文数字，"
-        "英文专名条目原样保留不要泛称替代；"
+        "英文专名条目原样保留不要泛称替代，清单条目逐项"
+        "列出具体名称、不得只写类别泛称；"
+        "证据是表格时先按问题条件定位目标行、再按表头"
+        "逐列对齐取值，审核/批准/时限等字段各取本列"
+        "单元格，不得把相邻列的值错位安到本字段；"
+        "问题给出数值区间时优先采用两端点同句的条款"
+        "结论，不得用相邻相似行或其他区间的结论替代；"
         "严禁使用【待确认】等占位符充当结论；"
         "证据确未覆盖某个子项时，只写明该子项在当前"
         "证据中暂无对应数值或条目，其余子项照常回答，"
@@ -4947,7 +5255,14 @@ async def _run_generation(
                             f"[{index}] 《{hit['title']}》"
                             f"第{hit.get('page') or '-'}页 "
                             f"{hit.get('sectionPath') or ''}\n"
-                            + (hit.get("content") or hit.get("summary") or "")[:4000]
+                            # 超长证据按问题摘行进上下文：
+                            # 只截头部会把整表深处规格行
+                            # 截掉，模型看不到所问行
+                            + evidence_excerpt_text(
+                                hit.get("content")
+                                or hit.get("summary") or "",
+                                context["content"], 4000,
+                            )
                         )
                     knowledge_text = "\n\n".join(knowledge_parts)
                 elif evidence_level == "strong":

@@ -5,16 +5,24 @@
 ……信息”未被识别、数值与单位间空格（tech-10 回答
 “32 W”对期望“32W”）未命中；并锁定 tech-05/tech-08
 期望要点与手册原文一致，答错数值（3.3kΩ、8A）仍判
-未命中，不靠改期望迁就错误回答。
+未命中，不靠改期望迁就错误回答。另覆盖 2026-12-29
+两轮测评第 51 题后令牌过期整批 401 的容错回归：
+401 自动重登、连接错误退避重试、失败原因写入报告。
 """
 
 # importlib.util：按文件路径加载 scripts/eval_qa.py，
 # 脚本不在包内，不能直接 import
 import importlib.util
+# io：构造假 HTTPError 的错误正文流
+import io
 # json：解析题集 questions.jsonl，核对修正后的期望引用文件名
 import json
+# os：给 create_client 注入假环境变量凭据
+import os
 # unittest：标准库测试框架
 import unittest
+# unittest.mock：假 urlopen 与假环境变量，不发真实请求
+from unittest import mock
 # pathlib.Path：定位服务端根目录与脚本文件
 from pathlib import Path
 
@@ -444,6 +452,487 @@ class EvalJudgeTest(unittest.TestCase):
              "route": {"primary": "knowledge"}, "sources": [],
              "confirmation": None, "error": None})
         self.assertTrue(verdict_refuse["refused"])
+
+
+
+class _FakeResponse:
+    """假 HTTP 响应：模拟 urlopen 返回的上下文管理器。
+
+    字段：
+    - _body：响应正文字节，read 时返回。
+    - _lines：SSE 行字节列表，迭代时逐行返回。
+    说明：只实现脚本用到的 read 与迭代，不发真实请求。
+    """
+
+    def __init__(
+        self,
+        # body：响应正文字节，JSON 接口用
+        body: bytes = b"",
+        # lines：SSE 行字节列表，流式接口用
+        lines: list | None = None,
+    ) -> None:
+        """初始化假响应。
+
+        入参：body 正文字节、lines SSE 行列表。
+        返回值：无。
+        """
+        # _body：响应正文字节
+        self._body = body
+        # _lines：SSE 行字节列表
+        self._lines = lines or []
+
+    def __enter__(self) -> "_FakeResponse":
+        """进入 with 块返回自身。入参：无。返回值：自身。"""
+        return self
+
+    def __exit__(self, *args) -> bool:
+        """退出 with 块不吞异常。入参：异常三元组。返回值：False。"""
+        return False
+
+    def read(self) -> bytes:
+        """读响应正文。入参：无。返回值：正文字节。"""
+        return self._body
+
+    def __iter__(self):
+        """逐行迭代 SSE 行。入参：无。返回值：行字节迭代器。"""
+        return iter(self._lines)
+
+
+def _json_response(payload: dict) -> _FakeResponse:
+    """把字典做成假 JSON 响应。
+
+    入参：payload 响应字典。返回值：假响应对象。
+    """
+    return _FakeResponse(
+        body=json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    )
+
+
+def _http_error(code: int, detail: str = "", headers=None):
+    """构造假 HTTPError，模拟服务端返回错误状态码。
+
+    入参：code 状态码、detail 错误正文、
+    headers 响应头字典（如 Retry-After）。
+    返回值：urllib.error.HTTPError 实例。
+    说明：正文用 BytesIO，脚本读 detail 的路径与真实一致。
+    """
+    return eval_qa.error.HTTPError(
+        "http://test.invalid/api/v1/x",
+        code,
+        "fake",
+        headers or {},
+        io.BytesIO(detail.encode("utf-8")),
+    )
+
+
+class EvalClientRetryTest(unittest.TestCase):
+    """测评客户端容错回归：401 自动重登、连接退避重试、失败原因。
+
+    复刻 2026-12-29 两轮测评第 51 题后整批 401：
+    access 令牌 30 分钟过期，旧版只登录一次不续命。
+    全部用假 urlopen，不发真实请求；等待用假 sleep 记录，
+    不真等退避秒数。
+    """
+
+    def _client(self, **overrides):
+        """建测试客户端：假等待记录退避秒数。
+
+        入参：overrides 覆盖 ApiClient 构造参数。
+        返回值：(客户端, 退避等待秒数记录列表)。
+        """
+        # sleeps：假等待记录的秒数列表，断言退避档位用
+        sleeps: list = []
+        # kwargs：默认构造参数，令牌用假值
+        kwargs = {
+            "refresh_token": "refresh-old",
+            "email": "eval@example.com",
+            "password": "fake-password",
+            "sleep": sleeps.append,
+        }
+        kwargs.update(overrides)
+        # client：被测客户端，基址用假地址不真连
+        client = eval_qa.ApiClient(
+            "http://test.invalid/api/v1", "access-old", **kwargs
+        )
+        return client, sleeps
+
+    def test_401_refreshes_token_and_retries_request(self) -> None:
+        """401 后刷新令牌并重发原请求，轮换新 refresh 存好。"""
+        # client/sleeps：被测客户端与退避记录
+        client, sleeps = self._client()
+        # calls：记录每次请求的路径与 Authorization 头
+        calls: list = []
+
+        def fake_urlopen(req, timeout=None):
+            """假 urlopen：旧令牌 401，刷新后新令牌成功。
+
+            入参：req 请求对象、timeout 超时。
+            返回值：假响应；旧令牌抛 401。
+            """
+            # path：请求路径尾段，区分接口用
+            path = req.full_url.replace("http://test.invalid/api/v1", "")
+            calls.append((path, req.get_header("Authorization")))
+            if path == "/auth/refresh":
+                return _json_response({
+                    "accessToken": "access-new",
+                    "refreshToken": "refresh-new",
+                    "expiresIn": 1800,
+                })
+            if req.get_header("Authorization") == "Bearer access-old":
+                raise _http_error(
+                    401, '{"code":"unauthorized",'
+                         '"message":"未登录或登录已过期"}'
+                )
+            return _json_response({"id": "conv_1"})
+
+        with mock.patch.object(
+            eval_qa.request, "urlopen", fake_urlopen
+        ):
+            # result：401 自动重登后重发成功的响应
+            result = client.post_json("/conversations", {"kind": "chat"})
+        self.assertEqual(result, {"id": "conv_1"})
+        # 请求顺序：建会话 401 → 刷新 → 带新令牌重发建会话
+        self.assertEqual(
+            [path for path, _ in calls],
+            ["/conversations", "/auth/refresh", "/conversations"],
+        )
+        self.assertEqual(calls[-1][1], "Bearer access-new")
+        # 轮换后的新 refresh 必须存好，旧值再用会被全吊销
+        self.assertEqual(client.refresh_token, "refresh-new")
+        self.assertEqual(client.reauth_count, 1)
+        # 401 重登不算连接退避，不应等待
+        self.assertEqual(sleeps, [])
+
+    def test_401_without_credentials_reports_failure_reason(self) -> None:
+        """只给 access 令牌过期时，失败原因写明补哪组变量。"""
+        # client：无 refresh、无邮箱密码的客户端
+        client, _ = self._client(
+            refresh_token="", email="", password=""
+        )
+        # calls：请求次数，无法重登时只应尝试一次
+        calls: list = []
+
+        def fake_urlopen(req, timeout=None):
+            """假 urlopen：恒 401。入参：req、timeout。返回值：无，恒抛。"""
+            calls.append(req.full_url)
+            raise _http_error(401, "未登录或登录已过期")
+
+        with mock.patch.object(
+            eval_qa.request, "urlopen", fake_urlopen
+        ):
+            with self.assertRaises(eval_qa.ApiRequestError) as ctx:
+                client.post_json("/conversations", {"kind": "chat"})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertIn("登录已过期（401）", ctx.exception.failure_reason)
+        self.assertIn(
+            "SAVAWORK_REFRESH_TOKEN", ctx.exception.failure_reason
+        )
+        self.assertIn(
+            "SAVAWORK_PASSWORD", ctx.exception.failure_reason
+        )
+
+    def test_connection_error_retries_with_backoff(self) -> None:
+        """连接错误按 2/5 秒退避重试，恢复后成功。"""
+        client, sleeps = self._client()
+        # attempts：已尝试次数，前两次连接失败
+        attempts = {"count": 0}
+
+        def fake_urlopen(req, timeout=None):
+            """假 urlopen：前两次连接拒绝，第三次成功。
+
+            入参：req 请求对象、timeout 超时。
+            返回值：第三次返回假 JSON 响应。
+            """
+            attempts["count"] += 1
+            if attempts["count"] < 3:
+                raise eval_qa.error.URLError("Connection refused")
+            return _json_response({"items": []})
+
+        with mock.patch.object(
+            eval_qa.request, "urlopen", fake_urlopen
+        ):
+            result = client.get_json("/models")
+        self.assertEqual(result, {"items": []})
+        self.assertEqual(attempts["count"], 3)
+        # 退避档位：第一次失败等 2 秒，第二次等 5 秒
+        self.assertEqual(sleeps, [2.0, 5.0])
+        self.assertEqual(client.retry_count, 2)
+
+    def test_connection_error_exhausted_reports_attempts(self) -> None:
+        """连接一直不通时重试耗尽，失败原因写明尝试次数。"""
+        client, sleeps = self._client()
+
+        def fake_urlopen(req, timeout=None):
+            """假 urlopen：恒连接拒绝。入参：req、timeout。返回值：无，恒抛。"""
+            raise eval_qa.error.URLError("Connection refused")
+
+        with mock.patch.object(
+            eval_qa.request, "urlopen", fake_urlopen
+        ):
+            with self.assertRaises(eval_qa.ApiRequestError) as ctx:
+                client.post_json("/conversations", {"kind": "chat"})
+        # 首次加三次退避重试共尝试 4 次
+        self.assertEqual(sleeps, [2.0, 5.0, 10.0])
+        self.assertIsNone(ctx.exception.status)
+        self.assertIn("共尝试 4 次", ctx.exception.failure_reason)
+        self.assertIn("连接主服务失败", ctx.exception.failure_reason)
+
+    def test_refresh_connection_error_falls_back_to_password(self) -> None:
+        """刷新连接失败绝不重放旧 refresh，改走密码重登。
+
+        刷新请求可能已在服务端完成轮换只是响应丢失，
+        重发旧令牌会被判定泄露全吊销；必须只发一次。
+        """
+        client, _ = self._client()
+        # paths：请求路径顺序记录
+        paths: list = []
+
+        def fake_urlopen(req, timeout=None):
+            """假 urlopen：建会话旧令牌 401、刷新断线、密码登录成功。
+
+            入参：req 请求对象、timeout 超时。
+            返回值：按路径返回假响应或抛错。
+            """
+            path = req.full_url.replace("http://test.invalid/api/v1", "")
+            paths.append(path)
+            if path == "/auth/refresh":
+                raise eval_qa.error.URLError("Connection reset")
+            if path == "/auth/login":
+                return _json_response({
+                    "accessToken": "access-login",
+                    "refreshToken": "refresh-login",
+                    "expiresIn": 1800,
+                })
+            if req.get_header("Authorization") == "Bearer access-old":
+                raise _http_error(401, "未登录或登录已过期")
+            return _json_response({"id": "conv_2"})
+
+        with mock.patch.object(
+            eval_qa.request, "urlopen", fake_urlopen
+        ):
+            result = client.post_json("/conversations", {"kind": "chat"})
+        self.assertEqual(result, {"id": "conv_2"})
+        # 刷新只发一次，随后密码登录，再重发建会话
+        self.assertEqual(
+            paths,
+            ["/conversations", "/auth/refresh",
+             "/auth/login", "/conversations"],
+        )
+        self.assertEqual(client.refresh_token, "refresh-login")
+        self.assertEqual(client.reauth_count, 1)
+
+    def test_429_retries_after_retry_after(self) -> None:
+        """429 限流按 Retry-After 等待后重试成功。"""
+        client, sleeps = self._client()
+        # attempts：已尝试次数，第一次被限流
+        attempts = {"count": 0}
+
+        def fake_urlopen(req, timeout=None):
+            """假 urlopen：第一次 429 带 Retry-After，第二次成功。
+
+            入参：req 请求对象、timeout 超时。
+            返回值：第二次返回假 JSON 响应。
+            """
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise _http_error(
+                    429, "rate_limited", headers={"Retry-After": "3"}
+                )
+            return _json_response({"items": []})
+
+        with mock.patch.object(
+            eval_qa.request, "urlopen", fake_urlopen
+        ):
+            result = client.get_json("/models")
+        self.assertEqual(result, {"items": []})
+        # 等待听服务端的 3 秒，不用默认退避 2 秒
+        self.assertEqual(sleeps, [3.0])
+        self.assertEqual(client.retry_count, 1)
+
+    def test_proactive_refresh_before_expiry(self) -> None:
+        """令牌临近到期时先主动刷新，再发原请求。"""
+        # client：access 只剩 60 秒有效期，进提前刷新窗口
+        client, _ = self._client(expires_in=60)
+        # paths：请求路径顺序，刷新应在建会话之前
+        paths: list = []
+
+        def fake_urlopen(req, timeout=None):
+            """假 urlopen：刷新与建会话都成功，记录顺序。
+
+            入参：req 请求对象、timeout 超时。
+            返回值：按路径返回假响应。
+            """
+            path = req.full_url.replace("http://test.invalid/api/v1", "")
+            paths.append(path)
+            if path == "/auth/refresh":
+                return _json_response({
+                    "accessToken": "access-new",
+                    "refreshToken": "refresh-new",
+                    "expiresIn": 1800,
+                })
+            # 建会话必须已带新令牌
+            self.assertEqual(
+                req.get_header("Authorization"), "Bearer access-new"
+            )
+            return _json_response({"id": "conv_3"})
+
+        with mock.patch.object(
+            eval_qa.request, "urlopen", fake_urlopen
+        ):
+            result = client.post_json("/conversations", {"kind": "chat"})
+        self.assertEqual(result, {"id": "conv_3"})
+        self.assertEqual(paths, ["/auth/refresh", "/conversations"])
+        self.assertEqual(client.reauth_count, 1)
+
+    def test_ask_stream_401_reauthenticates(self) -> None:
+        """订阅 SSE 时 401 自动重登后重新订阅，回答完整拿到。"""
+        client, _ = self._client()
+        # stream_attempts：订阅尝试次数，第一次 401
+        stream_attempts = {"count": 0}
+
+        def fake_urlopen(req, timeout=None):
+            """假 urlopen：建会话/发消息成功，订阅先 401 后成功。
+
+            入参：req 请求对象、timeout 超时。
+            返回值：按路径返回假响应或 SSE 行。
+            """
+            path = req.full_url.replace("http://test.invalid/api/v1", "")
+            if path == "/conversations":
+                return _json_response({"id": "conv_4"})
+            if path.endswith("/messages"):
+                return _json_response({"assistantMessageId": "msg_4"})
+            if path == "/auth/refresh":
+                return _json_response({
+                    "accessToken": "access-new",
+                    "refreshToken": "refresh-new",
+                    "expiresIn": 1800,
+                })
+            if path.endswith("/stream"):
+                stream_attempts["count"] += 1
+                if stream_attempts["count"] == 1:
+                    raise _http_error(401, "未登录或登录已过期")
+                # completed 事件带最终消息形态
+                event = {
+                    "type": "completed",
+                    "message": {
+                        "content": "前台负责访客登记。",
+                        "status": "completed",
+                        "route": {"primary": "knowledge"},
+                        "sources": [],
+                    },
+                }
+                line = (
+                    "data: " + json.dumps(event, ensure_ascii=False)
+                    + "\n"
+                ).encode("utf-8")
+                return _FakeResponse(lines=[line])
+            raise AssertionError(f"未预期路径 {path}")
+
+        with mock.patch.object(
+            eval_qa.request, "urlopen", fake_urlopen
+        ):
+            # result：本题采集结果，应无错误且记一次重登
+            result = client.ask(
+                {"id": "admin-12", "question": "前台负责哪些事项？"},
+                "mdl_test",
+                60,
+            )
+        self.assertIsNone(result["error"])
+        self.assertIsNone(result["failureReason"])
+        self.assertEqual(result["answer"], "前台负责访客登记。")
+        self.assertEqual(result["reauthCount"], 1)
+        self.assertEqual(stream_attempts["count"], 2)
+
+    def test_create_client_keeps_reauth_credentials(self) -> None:
+        """环境变量给双令牌加邮箱密码时，凭据全带进客户端。
+
+        只给 access 令牌是 2026-12-29 整批 401 的根源；
+        create_client 必须把 refresh 与邮箱密码一并保留，
+        过期时才有得续命。给齐凭据时不应发登录请求。
+        """
+        # env：假环境变量，双令牌加邮箱密码
+        env = {
+            "SAVAWORK_ACCESS_TOKEN": "access-env",
+            "SAVAWORK_REFRESH_TOKEN": "refresh-env",
+            "SAVAWORK_EMAIL": "eval@example.com",
+            "SAVAWORK_PASSWORD": "fake-password",
+        }
+
+        def fake_urlopen(req, timeout=None):
+            """假 urlopen：给齐凭据时不应被调用。
+
+            入参：req 请求对象、timeout 超时。返回值：无，恒抛。
+            """
+            raise AssertionError("给齐凭据时不应发登录请求")
+
+        with mock.patch.dict(os.environ, env, clear=False):
+            with mock.patch.object(
+                eval_qa.request, "urlopen", fake_urlopen
+            ):
+                # client：按环境变量建的客户端
+                client = eval_qa.create_client(
+                    "http://test.invalid/api/v1",
+                    sleep=lambda seconds: None,
+                )
+        self.assertEqual(client.access_token, "access-env")
+        self.assertEqual(client.refresh_token, "refresh-env")
+        self.assertEqual(client.email, "eval@example.com")
+        self.assertEqual(client.password, "fake-password")
+
+    def test_markdown_report_shows_failure_reason(self) -> None:
+        """报告汇总表、头部与详情都写失败原因。
+
+        复刻 2026-12-29 报告 admin-12 起路线为空耗时 0、
+        汇总表看不出原因的问题。
+        """
+        # reason：模拟令牌过期重登失败的人话原因
+        reason = (
+            "登录已过期（401）且自动重登失败："
+            "未提供 SAVAWORK_REFRESH_TOKEN"
+        )
+        # report：最小报告字典，一题接口错误
+        report = {
+            "generatedAt": "2026-12-29T22:12:13+08:00",
+            "baseUrl": "http://127.0.0.1:8000/api/v1",
+            "modelId": "mdl_test",
+            "questionsFile": "eval/questions.jsonl",
+            "summary": {
+                "total": 1, "passed": 0, "failed": 1, "errors": 1,
+                "errorReasons": {reason: 1},
+                "reauthCount": 0, "retryCount": 0,
+            },
+            "items": [{
+                "id": "admin-12",
+                "question": "前台负责哪些事项？",
+                "elapsedSeconds": 0.0,
+                "result": {
+                    "answer": "", "route": None, "sources": [],
+                    "confirmation": None, "status": None,
+                    "error": "POST /conversations 返回 401：未登录或登录已过期",
+                    "failureReason": reason,
+                    "retryCount": 0, "reauthCount": 0,
+                    "eventCount": 0,
+                },
+                "judgement": {
+                    "passed": False, "pointHitRate": 0.0,
+                    "sourceTitles": [], "refused": False,
+                    "actualRoute": None, "expectedRoute": "knowledge",
+                    "hitPoints": [], "missedPoints": ["访客登记"],
+                    "missedSources": [], "sourceHitMode": "none",
+                    "sourceSnippetHit": False,
+                    "expectRefusal": False, "partialOmission": False,
+                },
+            }],
+        }
+        # markdown：渲染后的报告文本
+        markdown = eval_qa.render_markdown(report)
+        # 头部错误原因分布、汇总表失败原因列、详情失败原因行
+        self.assertIn(f"接口错误原因（1 题）：{reason}", markdown)
+        self.assertIn("| 失败原因 |", markdown)
+        self.assertIn(reason, markdown)
+        self.assertIn("- 失败原因：", markdown)
+        self.assertIn("自动重登 0 次", markdown)
 
 
 if __name__ == "__main__":

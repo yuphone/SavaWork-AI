@@ -9,9 +9,26 @@
 
 环境变量（凭据只走环境变量，绝不写死在脚本或题集里）：
 - SAVAWORK_BASE_URL：主服务接口基址，默认 http://127.0.0.1:8000/api/v1。
-- SAVAWORK_EMAIL / SAVAWORK_PASSWORD：登录邮箱与密码，二选一方式之一。
-- SAVAWORK_ACCESS_TOKEN：已有 access 令牌，与邮箱密码二选一，优先用它。
+- SAVAWORK_EMAIL / SAVAWORK_PASSWORD：登录邮箱与密码，长测评推荐
+  用它：access 令牌只有 30 分钟有效期，60 题通常跑 30 分钟以上，
+  脚本靠 refresh 令牌提前刷新、401 自动重登续命，刷新失败还能
+  用邮箱密码重新登录。
+- SAVAWORK_ACCESS_TOKEN / SAVAWORK_REFRESH_TOKEN：已有双令牌，
+  过期靠 refresh 刷新续命；只给 access 不给 refresh、也不给
+  邮箱密码时，过期后无法自动重登，剩余题目会整批 401，
+  失败原因会写进报告说明补哪组变量。
 - SAVAWORK_MODEL_ID：指定对话模型标识；不设则自动取企业默认 chat 模型。
+
+容错口径：
+- 401 登录过期：自动重登（先刷新令牌、再邮箱密码登录）后
+  重发原请求一次；发消息带 clientRequestId 幂等键，重发不重复。
+- 连接错误、429 限流、502/503/504：退避 2/5/10 秒重试，
+  429 带 Retry-After 时按服务端要求等待（封顶 60 秒）；
+  刷新令牌请求连接失败绝不重发同一 refresh 令牌，
+  防轮换重放触发服务端全吊销，改走密码重登。
+- 每题失败原因写入报告 failureReason（汇总表、逐题详情与
+  JSON 都有），并记本题重试次数与自动重登次数，
+  路线为空、耗时为 0 时能直接看出是过期、限流还是连接问题。
 
 题集格式：JSONL，每行一题，默认题集 eval/questions.jsonl
 （真实资料 60 题），字段见 eval/questions.example.jsonl：
@@ -616,29 +633,330 @@ def _judge_whole_answer_refusal(
     return True, True, omission_note_removed
 
 
+# 连接类错误重试退避秒数：依次等待 2、5、10 秒后重试，
+# 加首次尝试共最多尝试 4 次；主服务重启、网络抖动这类
+# 瞬时故障等一等通常就恢复，不必整批测评作废
+CONNECTION_RETRY_BACKOFF_SECONDS = (2.0, 5.0, 10.0)
+# 可重试的 HTTP 状态码：429 限流、502/503/504 网关或
+# 服务暂时不可用；其余 4xx 是请求本身的问题，重试无用，
+# 500 多为服务端确定性错误，同样不重试以免掩盖问题
+RETRYABLE_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+# 令牌提前刷新窗口秒数：access 令牌有效期 30 分钟
+# （服务端 access_token_expire_minutes=30），到期前
+# 2 分钟就主动刷新，避免一题问到一半令牌过期；
+# 主动刷新失败还有 401 后自动重登兜底
+TOKEN_REFRESH_AHEAD_SECONDS = 120.0
+# 429 响应 Retry-After 等待上限秒数：服务端给的等待
+# 再长也封顶，避免单题把整批测评拖住太久
+RETRY_AFTER_MAX_SECONDS = 60.0
+
+
+class ApiRequestError(RuntimeError):
+    """接口请求失败：带状态码与失败原因，供报告如实记录。
+
+    字段：
+    - status：HTTP 状态码；连接类错误没有响应，记 None。
+    - path：失败的接口路径，如 /conversations。
+    - failure_reason：人话失败原因，如“登录已过期（401）
+      且自动重登失败：……”，写入报告的 failureReason，
+      让看报告的人不用猜路线为空、耗时为 0 是怎么回事。
+    说明：继承 RuntimeError，旧代码按 RuntimeError 捕获
+    的行为不变；异常消息保持“POST /conversations 返回
+    401：……”原格式，历史报告口径一致。
+    """
+
+    def __init__(
+        self,
+        # message：异常消息，含方法、路径、状态码与响应摘要
+        message: str,
+        # status：HTTP 状态码，连接类错误为 None
+        status: int | None = None,
+        # path：失败的接口路径
+        path: str = "",
+        # failure_reason：人话失败原因，写入报告
+        failure_reason: str = "",
+    ) -> None:
+        """初始化接口请求失败异常。
+
+        入参：message 异常消息、status HTTP 状态码、
+        path 接口路径、failure_reason 人话失败原因。
+        返回值：无。
+        """
+        super().__init__(message)
+        # status：HTTP 状态码，连接类错误为 None
+        self.status = status
+        # path：失败的接口路径
+        self.path = path
+        # failure_reason：人话失败原因，未给时用消息本身兜底，
+        # 保证报告里 failureReason 永远有内容可看
+        self.failure_reason = failure_reason or message
+
+
+def _session_from_response(data: dict, source: str) -> dict:
+    """从登录/刷新响应里提取双令牌会话。
+
+    入参：data 登录或刷新接口的响应字典，
+    source 来源说明（“登录”或“刷新令牌”），报错定位用。
+    返回值：含 accessToken、refreshToken、expiresIn 的字典；
+    refreshToken/expiresIn 缺失时分别记空字符串与 None。
+    异常：响应没有 accessToken 时抛 ApiRequestError。
+    说明：字段名兼容 accessToken 与 access_token 两种写法；
+    令牌只进进程内存，不打印、不写报告。
+    """
+    # access：响应里的 access 令牌，两种字段名都认
+    access = data.get("accessToken") or data.get("access_token") or ""
+    if not access:
+        raise ApiRequestError(
+            f"{source}响应没有 accessToken，请检查账号状态",
+            failure_reason=f"{source}失败：响应没有 accessToken",
+        )
+    # refresh：响应里的 refresh 令牌，轮换后必须存新值，
+    # 旧 refresh 再用会被服务端判定泄露并全吊销
+    refresh = data.get("refreshToken") or data.get("refresh_token") or ""
+    # expires_in：access 有效秒数，服务端现为 1800（30 分钟），
+    # 用来算提前刷新时刻；不是正数时记 None，只靠 401 兜底
+    expires_in = data.get("expiresIn") or data.get("expires_in")
+    if not isinstance(expires_in, (int, float)) or expires_in <= 0:
+        expires_in = None
+    return {
+        "accessToken": access,
+        "refreshToken": refresh,
+        "expiresIn": expires_in,
+    }
+
+
+def _post_auth(
+    # base_url：接口基址
+    base_url: str,
+    # path：鉴权接口路径，/auth/login 或 /auth/refresh
+    path: str,
+    # payload：请求体字典，含凭据，只进请求体不打印
+    payload: dict,
+    # source：来源说明（“登录”或“刷新令牌”），报错定位用
+    source: str,
+    # retry_connection：连接类错误是否退避重试；
+    # 登录可重试，刷新绝不可重试（见下方说明）
+    retry_connection: bool,
+    # sleep：等待函数，默认 time.sleep，测试注入假等待
+    sleep=time.sleep,
+    # backoff：退避秒数序列，测试可注入短序列
+    backoff: tuple = CONNECTION_RETRY_BACKOFF_SECONDS,
+) -> dict:
+    """发鉴权请求（登录/刷新）并返回双令牌会话。
+
+    入参：base_url 接口基址、path 鉴权路径、payload 请求体、
+    source 来源说明、retry_connection 连接错误是否重试、
+    sleep 等待函数、backoff 退避秒数序列。
+    返回值：_session_from_response 提取的会话字典。
+    异常：HTTP 错误或连接错误重试耗尽抛 ApiRequestError，
+    带人话失败原因。
+    说明：刷新请求连接失败时绝不重发同一 refresh 令牌——
+    请求可能已到达服务端并完成轮换，只是响应丢了，
+    重发旧令牌会被服务端判定令牌泄露、吊销全部设备；
+    此时应改走邮箱密码重新登录（见 ApiClient 重登逻辑）。
+    登录请求没有轮换问题，连接错误与 502/503/504 可
+    退避重试；429 登录锁定不重试，避免越锁越久。
+    """
+    # attempt：已失败的尝试次数，从 0 起，
+    # 小于 len(backoff) 时还能再重试一次
+    attempt = 0
+    while True:
+        # req：鉴权请求对象，凭据只进请求体
+        req = request.Request(
+            base_url.rstrip("/") + path,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-Client-Platform": "desktop",
+            },
+            method="POST",
+        )
+        try:
+            with request.urlopen(req, timeout=30) as resp:
+                # data：鉴权响应字典，含双令牌与有效秒数
+                data = json.loads(resp.read().decode("utf-8"))
+            return _session_from_response(data, source)
+        except error.HTTPError as exc:
+            # detail：错误响应摘要，截断防报告过长
+            detail = exc.read().decode("utf-8", "replace")[:300]
+            # 网关类瞬时错误且允许重试时退避再试；
+            # 401/403/429 是凭据或锁定问题，重试无用直接报
+            if (
+                retry_connection
+                and exc.code in (502, 503, 504)
+                and attempt < len(backoff)
+            ):
+                sleep(backoff[attempt])
+                attempt += 1
+                continue
+            raise ApiRequestError(
+                f"{source}失败 {exc.code}：{detail}",
+                status=exc.code,
+                path=path,
+                failure_reason=f"{source}失败（HTTP {exc.code}）：{detail}",
+            ) from exc
+        except (error.URLError, ConnectionError, TimeoutError) as exc:
+            # 连接类错误：允许重试且还有次数时退避再试
+            if retry_connection and attempt < len(backoff):
+                sleep(backoff[attempt])
+                attempt += 1
+                continue
+            # attempts_done：实际尝试总次数，失败原因里写明
+            attempts_done = attempt + 1
+            raise ApiRequestError(
+                f"{source}连接失败（已尝试 {attempts_done} 次）：{exc}",
+                path=path,
+                failure_reason=(
+                    f"{source}连接失败，已尝试 {attempts_done} 次"
+                    f"仍无法连接主服务：{exc}"
+                ),
+            ) from exc
+
+
+def login_with_password(
+    # base_url：接口基址
+    base_url: str,
+    # email：登录邮箱，只从环境变量读
+    email: str,
+    # password：登录密码，只从环境变量读，不打印不写报告
+    password: str,
+    # sleep：等待函数，测试注入假等待
+    sleep=time.sleep,
+    # backoff：退避秒数序列
+    backoff: tuple = CONNECTION_RETRY_BACKOFF_SECONDS,
+) -> dict:
+    """邮箱密码登录，返回双令牌会话。
+
+    入参：base_url 接口基址、email 邮箱、password 密码、
+    sleep 等待函数、backoff 退避秒数序列。
+    返回值：含 accessToken、refreshToken、expiresIn 的字典。
+    异常：登录失败抛 ApiRequestError。
+    说明：deviceName 标记测评脚本，便于设备列表识别；
+    连接错误退避重试（登录无轮换重放风险）。
+    """
+    return _post_auth(
+        base_url,
+        "/auth/login",
+        {"email": email, "password": password, "deviceName": "测评脚本"},
+        source="登录",
+        retry_connection=True,
+        sleep=sleep,
+        backoff=backoff,
+    )
+
+
+def refresh_session(
+    # base_url：接口基址
+    base_url: str,
+    # refresh_token：当前 refresh 令牌，轮换后即作废
+    refresh_token: str,
+    # sleep：等待函数，测试注入假等待
+    sleep=time.sleep,
+    # backoff：退避秒数序列（刷新不重试，实际用不到）
+    backoff: tuple = CONNECTION_RETRY_BACKOFF_SECONDS,
+) -> dict:
+    """用 refresh 令牌换新双令牌会话。
+
+    入参：base_url 接口基址、refresh_token 当前 refresh 令牌、
+    sleep 等待函数、backoff 退避秒数序列。
+    返回值：含新 accessToken、新 refreshToken、expiresIn 的字典。
+    异常：刷新失败抛 ApiRequestError。
+    说明：连接失败绝不重发同一 refresh 令牌（轮换重放会
+    触发服务端全吊销），失败后由调用方改走密码重登。
+    """
+    return _post_auth(
+        base_url,
+        "/auth/refresh",
+        {"refreshToken": refresh_token},
+        source="刷新令牌",
+        retry_connection=False,
+        sleep=sleep,
+        backoff=backoff,
+    )
+
+
 class ApiClient:
     """主服务接口客户端：登录、取默认模型、建会话、发消息、读 SSE。
 
-    入参：base_url 接口基址、access_token 登录令牌。
+    入参：base_url 接口基址、access_token 登录令牌，
+    其余为自动重登与重试配置（见 __init__）。
     说明：所有请求带 X-Client-Platform: desktop 与 Bearer 令牌，
-    与桌面端同一口径；令牌只存进程内存，不打印、不写报告。
+    与桌面端同一口径；令牌与密码只存进程内存，不打印、
+    不写报告。access 令牌有效期只有 30 分钟，60 题测评
+    通常跑 30 分钟以上，所以必须能自动续命：到期前主动
+    刷新，请求撞上 401 时自动重登后重发原请求一次；
+    连接错误与 429/502/503/504 退避重试。2026-12-29
+    两轮测评都在第 51 题后（累计正好 1800 秒）因令牌
+    过期整批 401，就是旧版只登录一次、不续命所致。
     """
 
-    def __init__(self, base_url: str, access_token: str) -> None:
+    def __init__(
+        self,
+        # base_url：接口基址，如 http://127.0.0.1:8000/api/v1
+        base_url: str,
+        # access_token：当前 access 令牌，只进请求头
+        access_token: str,
+        # refresh_token：当前 refresh 令牌，可为空；
+        # 有它时 401 先刷新换新双令牌，不必输密码
+        refresh_token: str = "",
+        # email：登录邮箱，可为空；refresh 不可用时
+        # 用邮箱密码重新登录兜底
+        email: str = "",
+        # password：登录密码，可为空，只存内存不打印
+        password: str = "",
+        # expires_in：access 有效秒数，可为 None（环境变量
+        # 直给令牌时不知道剩余有效期，只靠 401 兜底）
+        expires_in: float | None = None,
+        # sleep：等待函数，默认 time.sleep，测试注入假等待
+        sleep=time.sleep,
+        # backoff：连接错误退避秒数序列
+        backoff: tuple = CONNECTION_RETRY_BACKOFF_SECONDS,
+    ) -> None:
         """初始化客户端。
 
-        入参：base_url 接口基址（去尾斜杠）、access_token 登录令牌。
+        入参：base_url 接口基址（去尾斜杠）、access_token
+        登录令牌、refresh_token 刷新令牌、email/password
+        重登兜底凭据、expires_in access 有效秒数、
+        sleep 等待函数、backoff 退避秒数序列。
         返回值：无。
         """
         # base_url：接口基址，如 http://127.0.0.1:8000/api/v1
         self.base_url = base_url.rstrip("/")
         # access_token：登录令牌，只进请求头
         self.access_token = access_token
+        # refresh_token：刷新令牌，轮换后存新值；
+        # 刷新失败后清空，绝不重放旧令牌
+        self.refresh_token = refresh_token
+        # email/password：重登兜底凭据，只存内存
+        self.email = email
+        self.password = password
+        # token_expires_at：access 到期时刻（monotonic 时钟），
+        # 不知道有效期时为 None，不做主动刷新
+        self.token_expires_at = (
+            time.monotonic() + expires_in if expires_in else None
+        )
+        # sleep：等待函数，重试退避时调用
+        self.sleep = sleep
+        # backoff：退避秒数序列，总尝试次数为其长度加一
+        self.backoff = tuple(backoff)
+        # reauth_count：本进程已自动重登成功次数，报告定位用
+        self.reauth_count = 0
+        # retry_count：本进程已退避重试次数，报告定位用
+        self.retry_count = 0
+        # last_reauth_error：最近一次自动重登失败原因，
+        # 401 且重登失败时拼进失败原因写报告
+        self.last_reauth_error = ""
+        # _proactive_attempted_for：已主动刷新过的到期时刻，
+        # 同一令牌主动刷新失败后不反复试，避免登录锁定；
+        # 令牌换新后到期时刻变化，自然重新允许主动刷新
+        self._proactive_attempted_for: float | None = None
 
     def _headers(self) -> dict[str, str]:
         """组装请求头。
 
         入参：无。返回值：含令牌与来源端的请求头字典。
+        说明：每次请求现组装，自动重登换了令牌后
+        重发的请求自然带新令牌。
         """
         return {
             "Authorization": f"Bearer {self.access_token}",
@@ -646,44 +964,262 @@ class ApiClient:
             "Content-Type": "application/json",
         }
 
+    def _apply_session(self, session: dict) -> None:
+        """把新会话的双令牌与到期时刻存进客户端。
+
+        入参：session 登录/刷新返回的会话字典。
+        返回值：无。
+        说明：refresh 令牌轮换后必须存新值，旧值再用
+        会被服务端判定泄露并全吊销；响应没带新 refresh
+        时清空旧值，宁可改走密码重登也不重放。
+        """
+        # access_token：新 access 令牌
+        self.access_token = session["accessToken"]
+        # refresh_token：新 refresh 令牌，缺失记空字符串
+        self.refresh_token = session.get("refreshToken") or ""
+        # expires_in：新 access 有效秒数，可能为 None
+        expires_in = session.get("expiresIn")
+        # token_expires_at：新到期时刻，不知道有效期记 None
+        self.token_expires_at = (
+            time.monotonic() + expires_in if expires_in else None
+        )
+
+    def _reauthenticate(self) -> bool:
+        """自动重登：先刷新令牌，刷新不可用再邮箱密码登录。
+
+        入参：无。返回值：True 重登成功、令牌已换新；
+        False 没有可用凭据或重登失败，原因记在
+        last_reauth_error。
+        说明：刷新请求只发一次，失败（无论 401 还是连接
+        错误）都清空 refresh 令牌绝不重放——连接错误时
+        请求可能已在服务端完成轮换，重放旧令牌会触发
+        全吊销。密码登录可退避重试连接错误。两者都不可用
+        时如实记录原因，报告里写明该补什么环境变量。
+        """
+        # errors：各重登方式的失败原因，汇总后记一处
+        errors: list[str] = []
+        if self.refresh_token:
+            # current_refresh：本次要用的 refresh 令牌，
+            # 先取走并清空，无论成败都不再重放它
+            current_refresh = self.refresh_token
+            self.refresh_token = ""
+            try:
+                # session：刷新换来的新双令牌会话
+                session = refresh_session(
+                    self.base_url, current_refresh,
+                    sleep=self.sleep, backoff=self.backoff,
+                )
+            except ApiRequestError as exc:
+                errors.append(exc.failure_reason)
+            else:
+                self._apply_session(session)
+                self.reauth_count += 1
+                self.last_reauth_error = ""
+                return True
+        if self.email and self.password:
+            try:
+                # session：密码重新登录得到的新会话
+                session = login_with_password(
+                    self.base_url, self.email, self.password,
+                    sleep=self.sleep, backoff=self.backoff,
+                )
+            except ApiRequestError as exc:
+                errors.append(exc.failure_reason)
+            else:
+                self._apply_session(session)
+                self.reauth_count += 1
+                self.last_reauth_error = ""
+                return True
+        if not errors:
+            # 没有任何重登凭据：只给了 access 令牌且已过期，
+            # 明确告诉使用者补哪组环境变量才能自动重登
+            errors.append(
+                "未提供 SAVAWORK_REFRESH_TOKEN，"
+                "也未提供 SAVAWORK_EMAIL 与 SAVAWORK_PASSWORD，"
+                "无法自动重登"
+            )
+        self.last_reauth_error = "；".join(errors)
+        return False
+
+    def _ensure_token_fresh(self) -> None:
+        """到期前主动刷新令牌，避免问到一半过期。
+
+        入参：无。返回值：无。
+        说明：知道到期时刻且距到期不足
+        TOKEN_REFRESH_AHEAD_SECONDS 时主动重登一次；
+        同一令牌只主动试一次，失败不拦当前请求——
+        令牌可能还没真过期，请求撞上 401 时还有
+        自动重登兜底，失败原因也会写进报告。
+        """
+        if self.token_expires_at is None:
+            return
+        if time.monotonic() < self.token_expires_at - TOKEN_REFRESH_AHEAD_SECONDS:
+            return
+        if self._proactive_attempted_for == self.token_expires_at:
+            return
+        # 先记下已试过的到期时刻，防止失败后每题都重试登录
+        self._proactive_attempted_for = self.token_expires_at
+        self._reauthenticate()
+
+    def _retry_wait_seconds(
+        self,
+        # exc：HTTP 错误异常，429 时读 Retry-After 头
+        exc: error.HTTPError,
+        # attempt：已失败的尝试次数，选退避档位用
+        attempt: int,
+    ) -> float:
+        """算本次重试等待秒数：优先听服务端的 Retry-After。
+
+        入参：exc HTTP 错误异常、attempt 已失败尝试次数。
+        返回值：等待秒数，封顶 RETRY_AFTER_MAX_SECONDS。
+        说明：429 带 Retry-After 时按服务端要求等；
+        没带或不是数字时用退避序列对应档位。
+        """
+        # retry_after：服务端要求的等待秒数原文
+        retry_after = ""
+        if exc.headers is not None:
+            retry_after = exc.headers.get("Retry-After", "") or ""
+        try:
+            # wait：解析出的等待秒数，封顶防拖住整批
+            wait = float(retry_after)
+        except (TypeError, ValueError):
+            wait = self.backoff[attempt]
+        return min(max(wait, 0.0), RETRY_AFTER_MAX_SECONDS)
+
+    def _request_json(
+        self,
+        # method：HTTP 方法，GET 或 POST
+        method: str,
+        # path：接口路径，如 /conversations
+        path: str,
+        # payload：请求体字典，GET 时为 None；
+        # 重试与重登重发时原样重发，含 clientRequestId
+        # 幂等键，发消息重试不会重复创建回答
+        payload: dict | None,
+        # timeout：单次请求等待上限秒数
+        timeout: float = 60,
+    ) -> dict:
+        """发 JSON 请求：401 自动重登、连接错误退避重试。
+
+        入参：method HTTP 方法、path 接口路径、
+        payload 请求体字典（GET 为 None）、timeout 超时秒数。
+        返回值：响应 JSON 字典。
+        异常：重试与重登都救不回来时抛 ApiRequestError，
+        带状态码与人话失败原因供报告记录。
+        说明：401 只自动重登一次后重发原请求，再 401
+        说明新令牌也无效，如实报错不死循环；连接错误与
+        429/502/503/504 按退避序列重试，总尝试次数为
+        退避档位加一。重发 payload 不变，发消息的
+        clientRequestId 幂等键保证不重复创建。
+        """
+        self._ensure_token_fresh()
+        # attempt：已失败的连接/限流尝试次数
+        attempt = 0
+        # reauthed：本请求是否已自动重登过，只重登一次
+        reauthed = False
+        while True:
+            # req：urllib 请求对象，每次尝试现组装，
+            # 保证带的是最新令牌
+            req = request.Request(
+                self.base_url + path,
+                data=(
+                    json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    if payload is not None else None
+                ),
+                headers=self._headers(),
+                method=method,
+            )
+            try:
+                with request.urlopen(req, timeout=timeout) as resp:
+                    # body：响应正文文本
+                    body = resp.read().decode("utf-8")
+                return json.loads(body) if body else {}
+            except error.HTTPError as exc:
+                # detail：错误响应摘要，截断防报告过长
+                detail = exc.read().decode("utf-8", "replace")[:500]
+                if exc.code == 401 and not reauthed:
+                    # 令牌过期：自动重登一次后重发原请求
+                    reauthed = True
+                    if self._reauthenticate():
+                        continue
+                    raise ApiRequestError(
+                        f"{method} {path} 返回 401：{detail}",
+                        status=401,
+                        path=path,
+                        failure_reason=(
+                            "登录已过期（401）且自动重登失败："
+                            f"{self.last_reauth_error}"
+                        ),
+                    ) from exc
+                if exc.code in RETRYABLE_HTTP_STATUSES and attempt < len(self.backoff):
+                    # 限流或网关瞬时错误：退避后重试
+                    self.sleep(self._retry_wait_seconds(exc, attempt))
+                    self.retry_count += 1
+                    attempt += 1
+                    continue
+                # reason：按状态码分类的人话失败原因
+                if exc.code == 401:
+                    reason = (
+                        "自动重登后仍返回 401，新令牌仍无效："
+                        f"{detail}"
+                    )
+                elif exc.code == 429:
+                    reason = (
+                        f"接口限流（429），退避重试 {attempt} 次"
+                        f"后仍被限流：{detail}"
+                    )
+                elif exc.code >= 500:
+                    reason = f"服务端错误（HTTP {exc.code}）：{detail}"
+                else:
+                    reason = f"接口返回 HTTP {exc.code}：{detail}"
+                raise ApiRequestError(
+                    f"{method} {path} 返回 {exc.code}：{detail}",
+                    status=exc.code,
+                    path=path,
+                    failure_reason=reason,
+                ) from exc
+            except (error.URLError, ConnectionError, TimeoutError) as exc:
+                if attempt < len(self.backoff):
+                    # 连接类错误：退避后重试同一请求
+                    self.sleep(self.backoff[attempt])
+                    self.retry_count += 1
+                    attempt += 1
+                    continue
+                # attempts_done：实际尝试总次数
+                attempts_done = attempt + 1
+                raise ApiRequestError(
+                    f"{method} {path} 连接失败"
+                    f"（已尝试 {attempts_done} 次）：{exc}",
+                    path=path,
+                    failure_reason=(
+                        f"连接主服务失败，退避重试后共尝试 "
+                        f"{attempts_done} 次仍不通：{exc}"
+                    ),
+                ) from exc
+            except json.JSONDecodeError as exc:
+                raise ApiRequestError(
+                    f"{method} {path} 响应不是合法 JSON：{exc}",
+                    path=path,
+                    failure_reason=f"接口响应不是合法 JSON：{exc}",
+                ) from exc
+
     def post_json(self, path: str, payload: dict) -> dict:
         """POST JSON 并解析 JSON 响应。
 
         入参：path 接口路径、payload 请求体字典。
         返回值：响应 JSON 字典。
-        异常：HTTP 错误抛 RuntimeError，带状态码与响应摘要供报告记录。
+        异常：失败抛 ApiRequestError，带失败原因供报告记录；
+        401 自动重登、连接错误退避重试见 _request_json。
         """
-        # req：urllib 请求对象，请求体为 UTF-8 JSON
-        req = request.Request(
-            self.base_url + path,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=self._headers(),
-            method="POST",
-        )
-        try:
-            with request.urlopen(req, timeout=60) as resp:
-                # body：响应正文文本
-                body = resp.read().decode("utf-8")
-                return json.loads(body) if body else {}
-        except error.HTTPError as exc:
-            # detail：错误响应摘要，截断防报告过长
-            detail = exc.read().decode("utf-8", "replace")[:500]
-            raise RuntimeError(f"POST {path} 返回 {exc.code}：{detail}") from exc
+        return self._request_json("POST", path, payload)
 
     def get_json(self, path: str) -> dict:
         """GET 并解析 JSON 响应。
 
         入参：path 接口路径。返回值：响应 JSON 字典。
-        异常：HTTP 错误抛 RuntimeError。
+        异常：失败抛 ApiRequestError，带失败原因供报告记录。
         """
-        # req：urllib GET 请求对象
-        req = request.Request(self.base_url + path, headers=self._headers())
-        try:
-            with request.urlopen(req, timeout=60) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:500]
-            raise RuntimeError(f"GET {path} 返回 {exc.code}：{detail}") from exc
+        return self._request_json("GET", path, None)
 
     def default_chat_model_id(self) -> str:
         """取企业默认对话模型标识。
@@ -707,16 +1243,176 @@ class ApiClient:
                 return model["id"]
         return chats[0]["id"]
 
+    def _stream_answer(
+        self,
+        # message_id：回答消息标识，订阅 SSE 以此定位
+        message_id: str,
+        # timeout：单题 SSE 等待上限秒数
+        timeout: float,
+        # result：本体的原始采集结果，边读边填
+        result: dict,
+    ) -> None:
+        """订阅 SSE 读回答到完成，断线退避重连、401 自动重登。
+
+        入参：message_id 回答消息标识、timeout 等待上限秒数、
+        result 原始采集结果字典（原地填充）。
+        返回值：无，结果写进 result。
+        异常：重连与重登都救不回来时抛 ApiRequestError，
+        由 ask 把失败原因写进 result 不丢已建会话信息。
+        说明：SSE 事件按 StreamEventOut 解析，
+        completed/error 的 message 为最终形态，delta 拼接
+        兜底，sources/route/confirmation 逐事件更新。
+        断线重连时清空已拼回答等服务端重放快照，避免
+        delta 重复拼接；总等待不超过 timeout 加退避时间。
+        """
+        # path：SSE 订阅路径，报错定位用
+        path = f"/messages/{message_id}/stream"
+        # deadline：SSE 等待截止时刻，超时记错误不无限等；
+        # 退避等待不计入，断线重试后顺延对应秒数
+        deadline = time.monotonic() + timeout
+        # attempt：已失败的连接尝试次数
+        attempt = 0
+        # reauthed：本订阅是否已自动重登过，只重登一次
+        reauthed = False
+        while True:
+            # req：SSE 订阅请求，每次重连现组装带最新令牌
+            req = request.Request(
+                self.base_url + path,
+                headers=self._headers(),
+            )
+            try:
+                with request.urlopen(req, timeout=timeout + 30) as resp:
+                    for raw_line in resp:
+                        if time.monotonic() > deadline:
+                            result["error"] = (
+                                f"SSE 等待超过 {timeout:.0f} 秒未完成"
+                            )
+                            result["failureReason"] = (
+                                f"回答生成超时：SSE 等待超过 "
+                                f"{timeout:.0f} 秒未完成"
+                            )
+                            return
+                        # line：SSE 单行文本，只处理 data: 行
+                        line = raw_line.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        # event：解析后的 SSE 事件字典
+                        try:
+                            event = json.loads(line[len("data:"):].strip())
+                        except json.JSONDecodeError:
+                            continue
+                        result["eventCount"] += 1
+                        if event.get("route"):
+                            result["route"] = event["route"]
+                        if event.get("sources"):
+                            result["sources"] = event["sources"]
+                        if event.get("confirmation"):
+                            result["confirmation"] = event["confirmation"]
+                        if event.get("type") == "delta" and event.get("text"):
+                            result["answer"] += event["text"]
+                        if event.get("snapshotText"):
+                            result["answer"] = event["snapshotText"]
+                        # message：completed/error 带的最终消息形态，最可信
+                        message = event.get("message")
+                        if message:
+                            result["answer"] = message.get(
+                                "content", result["answer"]
+                            )
+                            result["status"] = message.get("status")
+                            if message.get("route"):
+                                result["route"] = message["route"]
+                            if message.get("sources"):
+                                result["sources"] = message["sources"]
+                            if message.get("confirmation"):
+                                result["confirmation"] = message["confirmation"]
+                        if event.get("type") in ("completed", "error"):
+                            if event.get("type") == "error":
+                                result["error"] = (
+                                    event.get("errorMessage")
+                                    or event.get("code")
+                                    or "回答生成失败"
+                                )
+                                result["failureReason"] = (
+                                    f"回答生成失败：{result['error']}"
+                                )
+                            return
+                # 流正常结束却没收到 completed/error：
+                # 服务端可能提前关流，按连接中断处理可重连，
+                # 重连后服务端重放快照或最终消息
+                raise ConnectionError("SSE 流提前结束，未收到完成事件")
+            except error.HTTPError as exc:
+                # detail：错误响应摘要，截断防报告过长
+                detail = exc.read().decode("utf-8", "replace")[:500]
+                if exc.code == 401 and not reauthed:
+                    # 订阅时令牌已过期：自动重登后重新订阅
+                    reauthed = True
+                    if self._reauthenticate():
+                        continue
+                    raise ApiRequestError(
+                        f"GET {path} 返回 401：{detail}",
+                        status=401,
+                        path=path,
+                        failure_reason=(
+                            "登录已过期（401）且自动重登失败："
+                            f"{self.last_reauth_error}"
+                        ),
+                    ) from exc
+                if exc.code in RETRYABLE_HTTP_STATUSES and attempt < len(self.backoff):
+                    # wait：本次退避等待秒数，截止时刻顺延
+                    wait = self._retry_wait_seconds(exc, attempt)
+                    self.sleep(wait)
+                    deadline += wait
+                    self.retry_count += 1
+                    attempt += 1
+                    # 清空已拼回答，等重连后服务端重放
+                    result["answer"] = ""
+                    continue
+                raise ApiRequestError(
+                    f"GET {path} 返回 {exc.code}：{detail}",
+                    status=exc.code,
+                    path=path,
+                    failure_reason=f"订阅回答流失败（HTTP {exc.code}）：{detail}",
+                ) from exc
+            except (error.URLError, ConnectionError, TimeoutError) as exc:
+                if attempt < len(self.backoff):
+                    # wait：本次退避等待秒数，截止时刻顺延
+                    wait = self.backoff[attempt]
+                    self.sleep(wait)
+                    deadline += wait
+                    self.retry_count += 1
+                    attempt += 1
+                    # 清空已拼回答，避免重连重放 delta 后重复拼接；
+                    # 路由与引用保留，重连事件会覆盖更新
+                    result["answer"] = ""
+                    continue
+                # attempts_done：实际尝试总次数
+                attempts_done = attempt + 1
+                raise ApiRequestError(
+                    f"GET {path} 连接失败"
+                    f"（已尝试 {attempts_done} 次）：{exc}",
+                    path=path,
+                    failure_reason=(
+                        f"订阅回答流连接失败，退避重试后共尝试 "
+                        f"{attempts_done} 次仍不通：{exc}"
+                    ),
+                ) from exc
+
     def ask(self, question: dict, model_id: str, timeout: float) -> dict:
         """问一题：新建会话、发送、读 SSE 到完成。
 
         入参：question 题集一行、model_id 对话模型标识、
         timeout 单题 SSE 等待上限秒数。
-        返回值：含回答、路由、引用、确认、状态、事件计数的字典。
-        说明：每题独立新会话，避免上下文串题；SSE 事件按
-        StreamEventOut 解析，completed/error 的 message 为最终形态，
-        delta 拼接兜底，sources/route/confirmation 逐事件更新。
+        返回值：含回答、路由、引用、确认、状态、事件计数、
+        失败原因、本题重试与自动重登次数的字典。
+        说明：每题独立新会话，避免上下文串题。建会话与
+        发消息失败抛 ApiRequestError 由调用方记失败原因；
+        订阅流失败则把失败原因写进结果返回，不丢已建的
+        会话与消息标识，方便报告定位。
         """
+        # retry_start/reauth_start：本题开始时的累计计数，
+        # 本题次数等于结束时累计减开始时累计
+        retry_start = self.retry_count
+        reauth_start = self.reauth_count
         # kind：会话类型，工具与定时类题用 task
         kind = question.get("kind", "chat")
         # conversation：新建会话响应
@@ -726,7 +1422,9 @@ class ApiClient:
         )
         # conversation_id：本体会话标识
         conversation_id = conversation["id"]
-        # sent：发送响应，含 assistantMessageId
+        # sent：发送响应，含 assistantMessageId；
+        # clientRequestId 是幂等键，连接重试原样重发
+        # 不会重复创建回答
         sent = self.post_json(
             f"/conversations/{conversation_id}/messages",
             {
@@ -738,7 +1436,9 @@ class ApiClient:
         )
         # message_id：回答消息标识，订阅 SSE 以此定位
         message_id = sent["assistantMessageId"]
-        # result：本体的原始采集结果，判定在 judge 里做
+        # result：本体的原始采集结果，判定在 judge 里做；
+        # failureReason 失败原因、retryCount 本题重试次数、
+        # reauthCount 本题自动重登次数，一并写报告
         result: dict = {
             "conversationId": conversation_id,
             "messageId": message_id,
@@ -748,59 +1448,102 @@ class ApiClient:
             "confirmation": None,
             "status": None,
             "error": None,
+            "failureReason": None,
+            "retryCount": 0,
+            "reauthCount": 0,
             "eventCount": 0,
         }
-        # req：SSE 订阅请求
-        req = request.Request(
-            f"{self.base_url}/messages/{message_id}/stream",
-            headers=self._headers(),
-        )
-        # deadline：SSE 等待截止时刻，超时记错误不无限等
-        deadline = time.monotonic() + timeout
-        with request.urlopen(req, timeout=timeout + 30) as resp:
-            for raw_line in resp:
-                if time.monotonic() > deadline:
-                    result["error"] = f"SSE 等待超过 {timeout:.0f} 秒未完成"
-                    break
-                # line：SSE 单行文本，只处理 data: 行
-                line = raw_line.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                # event：解析后的 SSE 事件字典
-                try:
-                    event = json.loads(line[len("data:"):].strip())
-                except json.JSONDecodeError:
-                    continue
-                result["eventCount"] += 1
-                if event.get("route"):
-                    result["route"] = event["route"]
-                if event.get("sources"):
-                    result["sources"] = event["sources"]
-                if event.get("confirmation"):
-                    result["confirmation"] = event["confirmation"]
-                if event.get("type") == "delta" and event.get("text"):
-                    result["answer"] += event["text"]
-                if event.get("snapshotText"):
-                    result["answer"] = event["snapshotText"]
-                # message：completed/error 带的最终消息形态，最可信
-                message = event.get("message")
-                if message:
-                    result["answer"] = message.get("content", result["answer"])
-                    result["status"] = message.get("status")
-                    if message.get("route"):
-                        result["route"] = message["route"]
-                    if message.get("sources"):
-                        result["sources"] = message["sources"]
-                    if message.get("confirmation"):
-                        result["confirmation"] = message["confirmation"]
-                if event.get("type") in ("completed", "error"):
-                    if event.get("type") == "error":
-                        result["error"] = (
-                            event.get("errorMessage") or event.get("code")
-                            or "回答生成失败"
-                        )
-                    break
+        try:
+            self._stream_answer(message_id, timeout, result)
+        except ApiRequestError as exc:
+            # 订阅失败：失败原因写进结果，会话信息保留
+            result["error"] = str(exc)
+            result["failureReason"] = exc.failure_reason
+        # 本题重试与自动重登次数：累计差值
+        result["retryCount"] = self.retry_count - retry_start
+        result["reauthCount"] = self.reauth_count - reauth_start
         return result
+
+
+def create_client(
+    # base_url：接口基址
+    base_url: str,
+    # sleep：等待函数，测试注入假等待
+    sleep=time.sleep,
+    # backoff：退避秒数序列
+    backoff: tuple = CONNECTION_RETRY_BACKOFF_SECONDS,
+) -> ApiClient:
+    """按环境变量凭据建客户端，带自动重登所需的全部凭据。
+
+    入参：base_url 接口基址、sleep 等待函数、
+    backoff 退避秒数序列。
+    返回值：可自动重登与退避重试的 ApiClient。
+    异常：没给任何凭据或首次登录失败抛 SystemExit 并说明填法。
+    说明：凭据组合与优先级——
+    - SAVAWORK_EMAIL + SAVAWORK_PASSWORD：推荐长测评用，
+      令牌过期可刷新、刷新失败还能密码重登；
+    - SAVAWORK_ACCESS_TOKEN + SAVAWORK_REFRESH_TOKEN：
+      过期靠刷新续命；
+    - 只给 SAVAWORK_ACCESS_TOKEN：过期后无法自动重登，
+      30 分钟后整批 401，失败原因会写明补哪组变量；
+    - 只给 SAVAWORK_REFRESH_TOKEN：先刷新换 access 再测。
+    密码与令牌只从环境变量读，不写死、不打印、不进报告。
+    """
+    # access_token：环境变量直给的 access 令牌
+    access_token = os.environ.get("SAVAWORK_ACCESS_TOKEN", "").strip()
+    # refresh_token：环境变量直给的 refresh 令牌
+    refresh_token = os.environ.get("SAVAWORK_REFRESH_TOKEN", "").strip()
+    # email/password：环境变量登录凭据，自动重登兜底也用它
+    email = os.environ.get("SAVAWORK_EMAIL", "").strip()
+    password = os.environ.get("SAVAWORK_PASSWORD", "")
+    # expires_in：access 有效秒数，环境变量直给令牌时未知
+    expires_in = None
+    if not access_token and refresh_token:
+        # 只给 refresh：先刷新换 access，轮换后的新
+        # refresh 存进客户端继续续命
+        try:
+            # session：刷新得到的会话
+            session = refresh_session(
+                base_url, refresh_token, sleep=sleep, backoff=backoff
+            )
+        except ApiRequestError as exc:
+            raise SystemExit(
+                f"用 SAVAWORK_REFRESH_TOKEN 刷新失败：{exc}；"
+                "请改用 SAVAWORK_EMAIL 与 SAVAWORK_PASSWORD 登录"
+            ) from exc
+        access_token = session["accessToken"]
+        refresh_token = session.get("refreshToken") or ""
+        expires_in = session.get("expiresIn")
+    if not access_token:
+        if not email or not password:
+            raise SystemExit(
+                "未给凭据：请设置 SAVAWORK_EMAIL 与 "
+                "SAVAWORK_PASSWORD（推荐，长测评可自动重登），"
+                "或 SAVAWORK_ACCESS_TOKEN 与 "
+                "SAVAWORK_REFRESH_TOKEN 后重试"
+            )
+        try:
+            # session：邮箱密码登录得到的会话，
+            # 双令牌与有效秒数都存进客户端续命用
+            session = login_with_password(
+                base_url, email, password, sleep=sleep, backoff=backoff
+            )
+        except ApiRequestError as exc:
+            raise SystemExit(str(exc)) from exc
+        access_token = session["accessToken"]
+        # 登录返回的 refresh 优先于环境变量里可能已轮换的旧值
+        refresh_token = session.get("refreshToken") or refresh_token
+        expires_in = session.get("expiresIn")
+    return ApiClient(
+        base_url,
+        access_token,
+        refresh_token=refresh_token,
+        email=email,
+        password=password,
+        expires_in=expires_in,
+        sleep=sleep,
+        backoff=backoff,
+    )
 
 
 def login(base_url: str) -> str:
@@ -808,45 +1551,11 @@ def login(base_url: str) -> str:
 
     入参：base_url 接口基址。返回值：access 令牌。
     异常：两种凭据都没给或登录失败抛 SystemExit 并说明填法。
-    说明：密码只从环境变量读，不写死、不打印、不进报告。
+    说明：保留旧入口兼容已有调用；新代码请用 create_client，
+    它把 refresh 令牌与重登凭据一并带上，长测评过期能续命，
+    只拿 access 令牌跑 30 分钟以上必然整批 401。
     """
-    # token：环境变量直给的 access 令牌
-    token = os.environ.get("SAVAWORK_ACCESS_TOKEN", "").strip()
-    if token:
-        return token
-    # email/password：环境变量登录凭据
-    email = os.environ.get("SAVAWORK_EMAIL", "").strip()
-    password = os.environ.get("SAVAWORK_PASSWORD", "")
-    if not email or not password:
-        raise SystemExit(
-            "未给凭据：请设置 SAVAWORK_ACCESS_TOKEN，"
-            "或 SAVAWORK_EMAIL 与 SAVAWORK_PASSWORD 后重试"
-        )
-    # req：登录请求，deviceName 标记测评脚本便于设备列表识别
-    req = request.Request(
-        base_url.rstrip("/") + "/auth/login",
-        data=json.dumps(
-            {"email": email, "password": password, "deviceName": "测评脚本"},
-            ensure_ascii=False,
-        ).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "X-Client-Platform": "desktop",
-        },
-        method="POST",
-    )
-    try:
-        with request.urlopen(req, timeout=30) as resp:
-            # data：登录响应，含 accessToken
-            data = json.loads(resp.read().decode("utf-8"))
-    except error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:300]
-        raise SystemExit(f"登录失败 {exc.code}：{detail}") from exc
-    # access：登录返回的 access 令牌，字段名兼容两种写法
-    access = data.get("accessToken") or data.get("access_token") or ""
-    if not access:
-        raise SystemExit("登录响应没有 accessToken，请检查账号状态")
-    return access
+    return create_client(base_url).access_token
 
 
 def load_questions(path: Path) -> list[dict]:
@@ -1047,12 +1756,31 @@ def judge(question: dict, result: dict) -> dict:
     }
 
 
+def _failure_reason_of(item: dict) -> str:
+    """取单题失败原因：优先 failureReason，旧结果用 error 兜底。
+
+    入参：item 报告里的一题，含 result 与 judgement。
+    返回值：人话失败原因；无错误时返回空字符串。
+    说明：2026-12-29 旧报告只有 error 原文、汇总表看不到
+    原因，路线为空耗时 0 还要翻详情才知道是 401；
+    现在 failureReason 进汇总表与详情，这里统一取法，
+    兼容没有 failureReason 字段的旧结果字典。
+    """
+    # result：本题原始采集结果
+    result = item.get("result") or {}
+    # reason：人话失败原因，缺失时用错误原文兜底
+    reason = result.get("failureReason") or result.get("error") or ""
+    return str(reason)
+
+
 def render_markdown(report: dict) -> str:
     """把测评报告渲染成 Markdown。
 
     入参：report 完整报告字典。返回值：Markdown 文本。
     说明：先汇总表后逐题详情，回答原文完整保留，
-    失败题排前面方便先看问题。
+    失败题排前面方便先看问题。接口错误题在汇总表与
+    详情都写明失败原因，并汇总错误原因分布，
+    路线为空、耗时为 0 时不用翻 JSON 猜是过期还是断线。
     """
     # summary：汇总计数
     summary = report["summary"]
@@ -1066,9 +1794,16 @@ def render_markdown(report: dict) -> str:
         f"- 题集：{report['questionsFile']}",
         f"- 结果：共 {summary['total']} 题，通过 {summary['passed']}，"
         f"未通过 {summary['failed']}，接口错误 {summary['errors']}",
+    ]
+    # error_reasons：接口错误原因到题数的分布，
+    # 整批同因失败（如令牌过期）一眼能看出来
+    error_reasons = summary.get("errorReasons") or {}
+    for reason, count in error_reasons.items():
+        lines.append(f"- 接口错误原因（{count} 题）：{reason}")
+    lines += [
         "",
-        "| 题号 | 结果 | 路线 | 要点命中 | 引用 | 拒答 | 耗时秒 | 问题 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| 题号 | 结果 | 路线 | 要点命中 | 引用 | 拒答 | 耗时秒 | 失败原因 | 问题 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for item in report["items"]:
         # verdict：单题判定
@@ -1080,11 +1815,19 @@ def render_markdown(report: dict) -> str:
             f"{verdict['pointHitRate']:.0%}"
             if verdict["pointHitRate"] is not None else "-"
         )
+        # reason：单题失败原因，汇总表里截断展示，
+        # 竖线与换行转义防撑破表格；全文在逐题详情
+        reason = _failure_reason_of(item)
+        reason_cell = (
+            reason.replace("|", "｜").replace("\n", " ")[:80]
+            if reason else "-"
+        )
         lines.append(
             f"| {item['id']} | {mark} | {verdict['actualRoute'] or '-'} "
             f"| {rate} | {len(verdict['sourceTitles'])} 条 "
             f"| {'是' if verdict['refused'] else '否'} "
-            f"| {item['elapsedSeconds']:.1f} | {item['question']} |"
+            f"| {item['elapsedSeconds']:.1f} | {reason_cell} "
+            f"| {item['question']} |"
         )
     lines += ["", "## 逐题详情（未通过在前）", ""]
     # ordered：未通过排前面的逐题列表
@@ -1101,6 +1844,11 @@ def render_markdown(report: dict) -> str:
             f"- 耗时：{item['elapsedSeconds']:.1f} 秒，"
             f"状态：{item['result'].get('status') or '-'}，"
             f"错误：{item['result'].get('error') or '无'}",
+            # 失败原因行：人话原因加本题重试与自动重登次数，
+            # 过期/限流/连接问题直接定位，不用猜
+            f"- 失败原因：{_failure_reason_of(item) or '无'}"
+            f"（本题退避重试 {item['result'].get('retryCount', 0)} 次，"
+            f"自动重登 {item['result'].get('reauthCount', 0)} 次）",
             f"- 要点命中：{verdict['hitPoints']}；未命中：{verdict['missedPoints']}",
             # 引用行同时标明命中方式：片段命中时标题未命中
             # 仍如实列出，避免把片段命中误读为文件名对上了
@@ -1129,6 +1877,9 @@ def main() -> int:
 
     入参：无（命令行参数见 --help）。
     返回值：进程退出码，0 全部通过、1 有未通过题、2 配置错误。
+    说明：客户端带 refresh 令牌与重登凭据，测评跑过
+    30 分钟令牌过期时自动重登续命；单题失败不中断整批，
+    失败原因、重试与重登次数都写进报告。
     """
     # parser：命令行参数解析器
     parser = argparse.ArgumentParser(description="随应AI批量问答测评")
@@ -1162,8 +1913,9 @@ def main() -> int:
     questions = load_questions(questions_path)
     if args.limit > 0:
         questions = questions[: args.limit]
-    # client：接口客户端
-    client = ApiClient(base_url, login(base_url))
+    # client：接口客户端，带双令牌与重登凭据，
+    # 长测评令牌过期自动重登，不再整批 401
+    client = create_client(base_url)
     # model_id：指定模型或企业默认对话模型
     model_id = (
         os.environ.get("SAVAWORK_MODEL_ID", "").strip()
@@ -1175,14 +1927,28 @@ def main() -> int:
     for index, question in enumerate(questions, start=1):
         # started：本题开始时刻
         started = time.monotonic()
+        # retry_start/reauth_start：本题开始时的累计计数，
+        # 建会话阶段失败时也能算出本题重试与重登次数
+        retry_start = client.retry_count
+        reauth_start = client.reauth_count
         try:
             # result：本题原始采集结果
             result = client.ask(question, model_id, args.timeout)
         except Exception as exc:  # 单题失败不中断整批，记错误继续
+            # failure_reason：人话失败原因，接口错误自带，
+            # 未预期异常写明类型与消息，报告里不留空白
+            failure_reason = (
+                exc.failure_reason
+                if isinstance(exc, ApiRequestError)
+                else f"未预期异常（{type(exc).__name__}）：{exc}"
+            )
             result = {
                 "answer": "", "route": None, "sources": [],
                 "confirmation": None, "status": None,
-                "error": str(exc), "eventCount": 0,
+                "error": str(exc), "failureReason": failure_reason,
+                "retryCount": client.retry_count - retry_start,
+                "reauthCount": client.reauth_count - reauth_start,
+                "eventCount": 0,
             }
         # elapsed：本题耗时秒数
         elapsed = time.monotonic() - started
@@ -1195,11 +1961,26 @@ def main() -> int:
             "result": result,
             "judgement": verdict,
         })
+        # reason_suffix：本题失败时控制台也打失败原因，
+        # 跑测评时当场就能看到是过期、限流还是连接问题
+        reason_suffix = (
+            f" 失败原因={result['failureReason']}"
+            if result.get("failureReason") else ""
+        )
         print(
             f"[{index}/{len(questions)}] {question['id']} "
             f"{'通过' if verdict['passed'] else '未通过'} "
             f"路线={verdict['actualRoute'] or '-'} 耗时={elapsed:.1f}s"
+            f"{reason_suffix}"
         )
+    # error_reasons：接口错误原因分布，整批同因失败时
+    # 报告头部直接写明，如 9 题同为令牌过期重登失败
+    error_reasons: dict[str, int] = {}
+    for item in items:
+        if item["result"].get("error"):
+            # reason：本题失败原因
+            reason = _failure_reason_of(item)
+            error_reasons[reason] = error_reasons.get(reason, 0) + 1
     # report：完整报告字典，Markdown 与 JSON 共用
     report = {
         "generatedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -1211,6 +1992,12 @@ def main() -> int:
             "passed": sum(1 for i in items if i["judgement"]["passed"]),
             "failed": sum(1 for i in items if not i["judgement"]["passed"]),
             "errors": sum(1 for i in items if i["result"].get("error")),
+            # errorReasons：接口错误原因到题数的分布
+            "errorReasons": error_reasons,
+            # reauthCount/retryCount：整批自动重登与退避重试总次数，
+            # 续命是否生效、连接是否抖动，报告里有据可查
+            "reauthCount": client.reauth_count,
+            "retryCount": client.retry_count,
         },
         "items": items,
     }

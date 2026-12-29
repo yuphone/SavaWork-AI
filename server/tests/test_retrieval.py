@@ -16,6 +16,7 @@ from app.modules.knowledge.retrieval import (
     correct_knowledge_refusal,
     ensure_answer_citations,
     element_index_text,
+    evidence_excerpt_text,
     evidence_gate,
     fuse_rankings,
     literal_match_scores,
@@ -849,9 +850,9 @@ class RetrievalPureTest(unittest.TestCase):
         scores = literal_match_scores(question, probe)
         self.assertEqual(scores["full"], 1.0)
         # 系列段标题命中按位置与稀有度折算（0.35 层级
-        # 乘稀有度系数）加主题词宽度覆盖补分，合计约
-        # 0.60，仍明显低于正文完整型号确证
-        self.assertAlmostEqual(scores["series"], 0.60, places=2)
+        # 乘稀有度系数）加主题词宽度正文覆盖补分，合计
+        # 约 0.64，仍明显低于正文完整型号确证
+        self.assertAlmostEqual(scores["series"], 0.64, places=2)
         self.assertEqual(scores["none"], 0.0)
         # 纯虚词问题无字面信号全零，不冒充语义相关性；
         # 中文主题问题靠专名/主题词元命中（测评修复口
@@ -1328,6 +1329,67 @@ class RetrievalPureTest(unittest.TestCase):
             [hit["elementId"] for hit in hits], ["target"]
         )
 
+    def test_title_anchor_yields_to_numeric_clause(self):
+        """标题锚定让位：锚定资料只有样板段时用数值条款。
+
+        测评 fin02：问题主题词在住宿标准资料标题中确
+        证、证据被限定在该资料，但其片段只有术语与职
+        责样板段、无数值标准，数值条款在别家资料管理
+        标准中。修复后锚定资料无答案承载段、别家强证
+        据有问题词与数值同句条款时不限定锚定资料，数
+        值条款片段居命中首位。主题词只在测试夹具。
+        """
+        # 数值型问题：问各档标准与上浮比例
+        question = (
+            "差旅住宿标准一线、二线和其他地区分别是多少，"
+            "总监及以上如何上浮？"
+        )
+        candidates = [
+            {"elementId": "duty", "documentId": "admin",
+             "title": "行政部_住宿标准与协议酒店名录管理.md",
+             "content": (
+                 "第五条 岗位与职责分工：行政经理负责"
+                 "服务标准制定与供应商考核。"
+             ), "score": 0.80},
+            {"elementId": "term", "documentId": "admin",
+             "title": "行政部_住宿标准与协议酒店名录管理.md",
+             "content": (
+                 "第四条 术语 差旅住宿标准与协议酒店名录"
+                 "管理：指按本制度规定的标准开展管理活动。"
+             ), "score": 0.70},
+            {"elementId": "clause", "documentId": "fin",
+             "title": "财务部_差旅补助报销处理规定.md",
+             "content": (
+                 "第六条 管理标准：差旅住宿：一线城市不"
+                 "超过400元/晚，二线不超过300元/晚，其他"
+                 "地区不超过250元/晚，总监及以上上浮50%。"
+             ), "score": 0.60},
+            {"elementId": "noise", "documentId": "misc",
+             "title": "行政部_会议室管理办法.md",
+             "content": "会议室预订提前一天申请。",
+             "score": 0.50},
+        ]
+        status, hits, level, _top = evidence_gate(
+            candidates, True, 0.30, 0.10, 0.60, 8,
+            query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        # 数值条款进命中且居首，不被标题样板段限定排除
+        self.assertEqual(hits[0]["elementId"], "clause")
+        # 配额前排序：承载段优先于无数值样板段
+        ranked = sort_candidates_for_quota(
+            [dict(item, score=0.01) for item in candidates],
+            question,
+        )
+        self.assertLess(
+            [item["elementId"] for item in ranked].index(
+                "clause"
+            ),
+            [item["elementId"] for item in ranked].index(
+                "term"
+            ),
+        )
+
     def test_rerank_window_density_prefers_spec_row(self):
         """精排窗口按密度选：深处数值规格行不被通用词挤掉。
 
@@ -1575,3 +1637,114 @@ class GraphPureTest(unittest.TestCase):
               "bm25Score": 0.0, "graphScore": 0.8}], 0.45,
         )
         self.assertEqual(len(kept), 1)
+
+
+class TechEvalRegressionTest(unittest.TestCase):
+    """技术题测评回归：串档、碎片占位、深行截断。
+
+    假数据用通用系列码形态，逻辑只认标识符与表格
+    形态，换资料领域同法适用。
+    """
+
+    def test_query_variants_per_entity_and_numeric(self):
+        """并列实体逐个聚焦、省略型号展开、数值限定保留。"""
+        # 对比提问：每个系列单独一路，防第二系列被稀释
+        variants = query_variants(
+            "AB1X与AB1Y的程序容量初始值分别是多少步？"
+        )
+        self.assertTrue(any(
+            variant.startswith("AB1X ") for variant in variants
+        ))
+        self.assertTrue(any(
+            variant.startswith("AB1Y ") for variant in variants
+        ))
+        # 省略型号展开为完整压紧串进聚焦路
+        variants = query_variants("AB1X-14M、40M的宽度分别是多少？")
+        self.assertTrue(any("ab1x40m" in v for v in variants))
+        # 数值限定进聚焦路，不被中文片段挤掉
+        variants = query_variants(
+            "AB1X的100ms定时器编号范围是什么？"
+        )
+        self.assertTrue(any(
+            "100ms" in variant and "定时器" in variant
+            for variant in variants[1:]
+        ))
+
+    def test_sibling_series_and_title_junk_demoted(self):
+        """别家系列同构表与标题碎片不与本家规格表同档。"""
+        question = "AB1X基本单元的输入阻抗是多少？"
+        candidates = [
+            {"elementId": "wrong", "documentId": "dy",
+             "title": "AB1Y系列手册.pdf",
+             "content": "输入阻抗 基本单元 3.3kΩ",
+             "text": "输入阻抗 基本单元 3.3kΩ"},
+            {"elementId": "right", "documentId": "dx",
+             "title": "AB1X系列手册.pdf",
+             "content": "输入阻抗 基本单元 3.9kΩ",
+             "text": "输入阻抗 基本单元 3.9kΩ"},
+            {"elementId": "junk", "documentId": "dw",
+             "title": "AB1X系列输入接线注意事项.pdf",
+             "content": "Source input wiring",
+             "text": "Source input wiring"},
+        ]
+        scores = literal_match_scores(question, candidates)
+        # 本家规格行最高，别家降权、标题碎片封顶
+        self.assertGreater(scores["right"], scores["wrong"])
+        self.assertLessEqual(scores["junk"], 0.45)
+        # 对比提问同时点名两系列，别家不降权串档判定
+        compare_scores = literal_match_scores(
+            "AB1X与AB1Y的输入阻抗分别是多少？", candidates
+        )
+        self.assertGreater(compare_scores["wrong"], scores["wrong"])
+
+    def test_anchored_literal_admission(self):
+        """锚定资料精排弱分但字面确证时不回落别家强片段。"""
+        question = "AB1X-14M的宽度和重量分别是多少？"
+        candidates = [
+            {"elementId": "a", "documentId": "dx",
+             "title": "AB1X系列手册.pdf",
+             "content": "AB1X-14M 宽度 90mm 重量 0.50kg",
+             "score": 0.05, "literalScore": 0.8,
+             "vectorScore": 0.4},
+            {"elementId": "b", "documentId": "do",
+             "title": "其他手册.pdf", "content": "宽度 重量",
+             "score": 0.9, "literalScore": 0.2,
+             "vectorScore": 0.8},
+        ] + [
+            {"elementId": f"o{i}", "documentId": f"do{i}",
+             "title": f"资料{i}.pdf", "content": "无关",
+             "score": 0.01, "literalScore": 0.0,
+             "vectorScore": 0.1}
+            for i in range(10)
+        ]
+        status, hits, level, _top = evidence_gate(
+            candidates, True, 0.30, 0.10, 0.60, 12,
+            query=question,
+        )
+        self.assertEqual((status, level), ("ok", "strong"))
+        self.assertEqual(
+            [hit["documentId"] for hit in hits], ["dx"]
+        )
+
+    def test_evidence_excerpt_keeps_deep_table_row(self):
+        """超长整表进上下文摘录保留深处所问行与表头。"""
+        rows = [
+            "<table><tr><td>合计</td><td>型号</td>"
+            "<td>输出形式</td></tr>"
+        ]
+        for index in range(80):
+            rows.append(
+                f"<tr><td>{index}</td><td>AB1X-{index}M</td>"
+                "<td>继电器</td></tr>"
+            )
+        rows.append(
+            "<tr><td>128</td><td>AB1X-128MT/ESS</td>"
+            "<td>晶体管(源型)</td></tr></table>"
+        )
+        excerpt = evidence_excerpt_text(
+            "".join(rows),
+            "AB1X-128MT/ESS的输出形式是什么？", 4000,
+        )
+        self.assertLessEqual(len(excerpt), 4000)
+        self.assertIn("AB1X-128MT/ESS", excerpt)
+        self.assertIn("输出形式", excerpt)

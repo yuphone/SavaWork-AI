@@ -962,6 +962,12 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_split_subquestions",
             "_answer_completeness_gaps",
             "_completeness_instruction",
+            # 完整性/骨架判定依赖的实质行与模式常量
+            "_substantive_lines", "_placeholder_count",
+            "_PARTIAL_NOTE_PATTERN", "_PLACEHOLDER_PATTERN",
+            "_REFUSAL_LINE_PATTERN", "_META_LINE_PATTERN",
+            "_NON_CONCLUSION_PATTERN", "_CANONICAL_REFUSAL",
+            "_PARTIAL_ANSWER_NOTE",
         }
         # 源码语法树顶层节点筛选
         nodes = []
@@ -1141,10 +1147,13 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             ["Python、LangChain / LlamaIndex、RAG 检索增强、"
              "Chroma / Milvus 向量库、FastAPI、MySQL / Redis"],
         )
+        # 漏项逐项成缺口：补入一项缺口少一条，重答
+        # 改善可量化，不因条数不变被弃用（hr10）
+        self.assertTrue(any("Milvus" in gap for gap in rag_gaps))
         self.assertTrue(any(
-            "Milvus" in gap and "FastAPI" in gap
-            for gap in rag_gaps
+            "FastAPI" in gap for gap in rag_gaps
         ))
+        self.assertGreaterEqual(len(rag_gaps), 2)
         # 称未明确但证据有数值：触发逐子问题复核
         fin_gaps = gaps(
             "重复报销查重由哪个岗位负责，初审时限是多少？",
@@ -1172,6 +1181,46 @@ class KnowledgeClaimTableTest(unittest.TestCase):
              "审批通过后2个工作日内支付。"],
         )
         self.assertTrue(any("过短" in gap for gap in short_gaps))
+        # 表格列错位：审核列值漏答、经办列值安到审核
+        # 列，缺口点名审核列正确单元格（admin10）
+        table_gaps = gaps(
+            "500元以上行政采购的审核、批准和办理时限"
+            "分别是什么？",
+            "审核：使用部门；批准：采购部招采、财务"
+            "付款；办理时限：3个工作日内。",
+            ["| 事项类别 | 经办 | 审核 | 批准权限 | "
+             "办理时限 |\n"
+             "| 常规领用、用车、会议室预订 | 使用人申请 "
+             "| 行政主管派单 | 行政主管批准 | 当日办结 |\n"
+             "| 500元以上行政采购或对外服务 | 使用部门 "
+             "| 行政经理 | 采购部招采、财务付款 | "
+             "3个工作日内 |"],
+        )
+        self.assertTrue(any(
+            "审核" in gap and "行政经理" in gap
+            for gap in table_gaps
+        ))
+        # 数值区间条款：区间结论未进回答、取了相邻行
+        # 结论，缺口引用两端点同句条款（fin14）
+        range_gaps = gaps(
+            "单笔500到3000元由谁审批，几个工作日内"
+            "办结？",
+            "审核：行政经理；办理时限：3个工作日内。",
+            ["报销审批档位：单笔500元及以下部门负责"
+             "人签字；500—3000元加分管副总审批；"
+             "3000—10000元加总经理审批。"],
+        )
+        self.assertTrue(any(
+            "分管副总" in gap for gap in range_gaps
+        ))
+        # 区间结论已答时不报区间缺口
+        self.assertFalse(any(
+            "数值区间" in gap for gap in gaps(
+                "单笔500到3000元由谁审批？",
+                "单笔500到3000元加分管副总审批。",
+                ["500—3000元加分管副总审批。"],
+            )
+        ))
         # 完整回答无缺口不触发无谓重答
         self.assertEqual(gaps(
             "AB12宽度是多少？",
@@ -1308,6 +1357,88 @@ class ToolRouteWiringTest(unittest.TestCase):
             ),
             3,
         )
+
+
+class TechEvalClaimRegressionTest(unittest.TestCase):
+    """技术题测评回归：同构表串值、单位每计数、漏项缺口。
+
+    复用 KnowledgeClaimTableTest 的纯逻辑提取口径，
+    假数据为通用型号与类别行，逻辑领域无关。
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """借用表格校验测试的助手命名空间。"""
+        KnowledgeClaimTableTest.setUpClass()
+        cls.ns = KnowledgeClaimTableTest.ns
+
+    def test_category_table_misattribution(self) -> None:
+        """同型号两类同构表混用另一类数值判错配。"""
+        # 两张同构表只靠输出形式类别行区分，数值行
+        # 为合并单元格展平的三格行
+        evidence = [
+            "手册\n第3页\n\n"
+            "<table><tr><td>项目</td><td>规格</td></tr>"
+            "<tr><td>输出形式</td><td>继电器</td></tr>"
+            "<tr><td>最大负载</td><td>电阻负载</td>"
+            "<td>2A/1点</td></tr>"
+            "<tr><td>响应时间</td><td>OFF→ON</td>"
+            "<td>约10ms</td></tr></table>",
+            "手册\n第4页\n\n"
+            "<table><tr><td>项目</td><td>规格</td></tr>"
+            "<tr><td>输出形式</td><td>晶闸管</td></tr>"
+            "<tr><td>最大负载</td><td>电阻负载</td>"
+            "<td>0.3A/1点</td></tr>"
+            "<tr><td>响应时间</td><td>OFF→ON</td>"
+            "<td>1ms以下</td></tr></table>",
+        ]
+        # 标题型号归属：证据首行带系列码作表题归属
+        evidence = [
+            text.replace("手册", "AB1X手册", 1)
+            for text in evidence
+        ]
+        invalid = self.ns["_misattributed_numeric_claims"](
+            "电阻负载：0.3A/1点，响应时间1ms以下。",
+            evidence,
+            "AB1X继电器输出的最大负载和响应时间规格是什么？",
+        )
+        self.assertTrue(invalid)
+        # 本类数值不误拦
+        valid = self.ns["_misattributed_numeric_claims"](
+            "电阻负载：2A/1点，响应时间约10ms。",
+            evidence,
+            "AB1X继电器输出的最大负载和响应时间规格是什么？",
+        )
+        self.assertEqual(valid, [])
+
+    def test_unit_per_count_claim_extraction(self) -> None:
+        """2A/1点抽为 2A 与 1点，不把 A/1 当型号遮蔽。"""
+        claims = self.ns["_claim_numbers"]("最大负载 2A/1点")
+        self.assertEqual(
+            [(claim["value"], claim["unit"]) for claim in claims],
+            [(2.0, "a"), (1.0, "点")],
+        )
+
+    def test_completeness_gap_lists_missing_row_values(
+        self,
+    ) -> None:
+        """只答一半时缺口清单列出所问行带单位数值。"""
+        evidence = [
+            "手册\n第5页\n\n"
+            "<table><tr><td>项目</td><td>AB12的规格</td></tr>"
+            "<tr><td>驱动电源</td>"
+            "<td>24VDC,50mA(外部供电)</td></tr>"
+            "<tr><td>远程点数</td>"
+            "<td>每站32个输入点和32个输出点</td></tr></table>"
+        ]
+        gaps = self.ns["_answer_completeness_gaps"](
+            "AB12的驱动电源和占用点数是多少？",
+            "每站32个输入点和32个输出点。",
+            evidence,
+        )
+        self.assertTrue(any(
+            "24VDC" in gap and "50mA" in gap for gap in gaps
+        ))
 
 
 if __name__ == "__main__":

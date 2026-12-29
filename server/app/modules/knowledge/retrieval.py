@@ -218,7 +218,7 @@ def query_variants(
     # 聚焦路让向量与 BM25 同时按专名加指标召回，防模
     # 板同构资料的通用字段片段挤满候选。片段只按通用
     # 虚词切分自动抽取，不含领域词表
-    entities, _terms, _numeric = _literal_query_parts(query)
+    entities, _terms, numeric_tokens = _literal_query_parts(query)
     # 聚焦路切分词：通用虚词加疑问副词，防把疑问尾巴
     # 拼进聚焦查询稀释专名权重
     focus_splitter = re.compile(
@@ -248,9 +248,20 @@ def query_variants(
             sorted(segments, key=lambda item: -len(item[1]))[:5]
         )
     ]
-    # 聚焦查询：实体原文在前、内容片段随后，保序去重
+    # 实体展示形：完整型号用原文，省略型号展开实体
+    # 原文只是尾缀（如 40M），须用展开压紧串（如
+    # fx3g40m）才能命中规格表完整型号行；数值 token
+    # 原文（100ms/10ms 一类规格限定）同样进聚焦路，
+    # 旧口径只拼中文片段，定时器/频率类限定被丢掉，
+    # 同系列多张规格表靠通用词同分竞争串档
+    entity_parts = [
+        raw if _compact_entity(raw) == compact else compact
+        for compact, _series, raw in entities
+    ]
+    numeric_parts = [str(token["raw"]) for token in numeric_tokens]
+    # 聚焦查询：实体原文在前、数值限定与内容片段随后
     focused_parts: list[str] = []
-    for part in [raw for _c, _s, raw in entities] + focused_segments:
+    for part in entity_parts + numeric_parts + focused_segments:
         if part and part not in focused_parts:
             focused_parts.append(part)
     focused_query = " ".join(focused_parts)
@@ -264,6 +275,22 @@ def query_variants(
         ))
     ):
         variants.append(focused_query)
+    # 逐实体聚焦路：并列点名多个实体问同一指标时，
+    # 合并聚焦路里各实体互相稀释，某一实体的规格表
+    # （如对比提问中第二个系列的容量表）召不进候选、
+    # 回答把第一个实体的数值复制给第二个。每个实体
+    # 单独加指标片段各跑一路召回，融合后配额覆盖
+    # 优先再保证各实体片段都进精排；至多四个实体
+    # 防长问题召回调用失控，只认实体形态领域无关
+    if len(entity_parts) >= 2 and focused_segments:
+        for entity_part in entity_parts[:4]:
+            entity_query = " ".join(
+                [entity_part] + numeric_parts + focused_segments
+            )
+            if entity_query.lower() not in {
+                item.strip().lower() for item in variants
+            }:
+                variants.append(entity_query)
     return variants
 
 
@@ -1315,6 +1342,15 @@ def _specific_model_tokens(
         and any(char.isdigit() for char in match.group())
         and any(char.isalpha() for char in match.group())
         and not _is_numeric_unit_token(match.group())
+        # 单位每计数写法（2A/1点中的 A/1、5mA/2路中的
+        # A/2）不是型号：旧口径把 A/1 当型号遮蔽，2A
+        # 只剩裸数值 2，回答写 2A 反被判无依据剥离。
+        # 首段为一至三字母、次段纯数字的斜杠串按单位
+        # 每计数排除，型号斜杠后缀含字母不受影响
+        and not re.fullmatch(
+            r"(?:\d+(?:\.\d+)?)?[A-Za-z]{1,3}/\d+",
+            match.group(),
+        )
     ]
 
 
@@ -2817,6 +2853,96 @@ def _title_anchor_document_ids(
     return boost_ids, restrict_ids
 
 
+# 兄弟系列冲突降权系数：问题点名系列码（如 fx3u）而
+# 候选标题/章节只有同族兄弟系列码（如 fx3g）、正文
+# 也无问题系列码时，字面分乘此系数。系列码形态为
+# 字母加数字加字母尾缀，同前缀同数字不同尾缀即同族
+# 不同系列；别家系列规格表与本家同构、主题词全同，
+# 只靠主题覆盖会与本家同档甚至反超串答。降权不剔除：
+# 对比提问同时点名两系列时两边都不冲突，候选正文含
+# 问题系列码（对比表）同样不冲突。只认标识符形态，
+# 换工业/医学/法律资料同法适用，不硬编码系列名
+SIBLING_SERIES_LITERAL_FACTOR = 0.35
+# 兄弟系列冲突精排保留比例：精排模型看标题章节本应
+# 区分系列，但小模型对同构规格表常给别家高分；冲突
+# 候选精排分乘此比例再加字面加成，本家弱分片段仍有
+# 机会进证据，别家强分不直接占满最终命中串答
+SIBLING_SERIES_RERANK_FACTOR = 0.60
+# 系列码形态正则：字母前缀加数字加字母尾缀
+_SERIES_CODE_PATTERN = re.compile(r"^([a-z]{1,6})(\d+)([a-z]{1,3})$")
+
+
+def _sibling_series_conflict(
+    # 问题强实体列表，(压紧串, 系列段, 原文)
+    entities: list[tuple[str, str, str]],
+    # 候选命中字典，含 title/sectionPath/content/summary
+    candidate: dict,
+) -> bool:
+    """判候选是否与问题系列码同族冲突（别家系列资料）。
+
+    入参：entities 问题强实体、candidate 候选。返回值：
+    问题含系列码、候选标题/章节含同族兄弟系列码、且
+    候选标题/章节/正文均无任一问题系列码时 True。
+    问题同时点名兄弟系列（对比提问）时该系列码本身
+    在问题集合内，不判冲突；候选正文含问题系列码
+    （对比表/兼容说明）不判冲突。只认标识符形态，
+    不看资料主题，领域无关。
+    """
+    # 问题系列码集合：实体压紧串与系列段中符合形态者
+    query_codes = {
+        code for compact, series, _raw in entities
+        for code in (compact, series)
+        if code and _SERIES_CODE_PATTERN.match(code)
+    }
+    if not query_codes:
+        return False
+    # 候选标题与章节文本：系列归属通常写在这里
+    heading_text = " ".join(
+        str(candidate.get(field) or "")
+        for field in ("title", "sectionPath")
+    )
+    heading_compact = _compact_entity(heading_text)
+    # 标题/章节已含问题系列码：本家资料不冲突
+    if any(
+        _entity_in_text(code, heading_compact)
+        for code in query_codes
+    ):
+        return False
+    # 标题/章节系列码集合：型号串中符合系列码形态者
+    heading_codes = {
+        _compact_entity(token)
+        for _start, _end, token in _specific_model_tokens(
+            heading_text
+        )
+        if _SERIES_CODE_PATTERN.match(_compact_entity(token))
+    }
+    # 同族兄弟判定：前缀与数字相同、尾缀不同
+    has_sibling = False
+    for heading_code in heading_codes:
+        heading_match = _SERIES_CODE_PATTERN.match(heading_code)
+        for query_code in query_codes:
+            query_match = _SERIES_CODE_PATTERN.match(query_code)
+            if (
+                heading_match.group(1) == query_match.group(1)
+                and heading_match.group(2) == query_match.group(2)
+                and heading_match.group(3) != query_match.group(3)
+            ):
+                has_sibling = True
+    if not has_sibling:
+        return False
+    # 正文含问题系列码（对比/兼容表）不冲突：正文口径
+    # 与字面分一致，章节原文摘要、无原文退索引文本
+    body_text = " ".join(
+        str(candidate.get(field) or "")
+        for field in ("sectionPath", "content", "summary")
+    ).strip() or str(candidate.get("text") or "")
+    body_compact = _compact_entity(body_text)
+    return not any(
+        _entity_in_text(code, body_compact)
+        for code in query_codes
+    )
+
+
 def literal_match_scores(
     # 用户问题原文，实体与词元从问题自动抽取不靠领域词表
     query: str,
@@ -2899,7 +3025,14 @@ def literal_match_scores(
         title_haystacks.append(
             _compact_entity(str(item.get("title") or ""))
         )
-        candidate_numerics.append(_numeric_literal_tokens(raw_text))
+        # 数值 token 只抽正文：标题中的型号数字/页码
+        # 不冒充正文数值命中，标题信号由标题分单独计
+        candidate_numerics.append(_numeric_literal_tokens(
+            " ".join(
+                str(item.get(field) or "")
+                for field in ("sectionPath", "content", "summary")
+            ).strip() or str(item.get("text") or "")
+        ))
         document_keys.append(
             _candidate_document_key(item, index)
         )
@@ -2940,8 +3073,13 @@ def literal_match_scores(
     # 同资料多片段标题相同只计一次
     title_term_weights: dict[str, float] = {}
     for term, base_weight in content_terms.items():
+        # 正文覆盖按正文命中计数：旧口径用含标题与索引
+        # 文本的全文，标题沾边、正文为空的短片段（接线
+        # 图注、标题行）靠标题词拿满覆盖分，与规格表同
+        # 档竞争甚至占满最终命中；标题词只进标题分，
+        # 正文覆盖只认章节/原文/摘要
         hit_fragments = sum(
-            1 for haystack in haystacks if term in haystack
+            1 for haystack in body_haystacks if term in haystack
         )
         # 无人命中的词元（问题措辞、跨词边界 n 元组）
         # 不进正文覆盖分母：旧口径按最高 IDF 计入，确
@@ -3007,7 +3145,9 @@ def literal_match_scores(
     # 逐候选先算三路分量，标题是否激活需看全部候选
     # 标题命中情况，合成在第二遍统一做；分量含强实
     # 体分、内容补分系数、正文覆盖分与标题重叠分
-    components: list[tuple[float, float, float, float]] = []
+    # 分量含强实体分、内容补分系数、正文覆盖、标题
+    # 重叠与正文实体确证标记（封顶判定用）
+    components: list[tuple[float, float, float, float, bool]] = []
     for index, item in enumerate(candidates):
         element_id = str(item.get("elementId") or index)
         haystack = haystacks[index]
@@ -3069,7 +3209,7 @@ def literal_match_scores(
         if content_total > 0:
             matched = sum(
                 weight for term, weight in term_weights.items()
-                if term in haystack
+                if term in body_haystacks[index]
             )
             matched += sum(
                 weight * _numeric_token_match(
@@ -3093,6 +3233,7 @@ def literal_match_scores(
         components.append((
             strong_score, combined_factor,
             content_score, title_score,
+            combined_factor >= 1.0,
         ))
     # 标题信号是否激活：任一候选标题命中主题词才参与
     # 合成；全部未命中（如人名问题标题只是档案名）时
@@ -3100,7 +3241,7 @@ def literal_match_scores(
     # 加成，退化为纯正文覆盖不打折
     title_active = title_total > 0 and any(
         title_score > 0
-        for _strong, _factor, _content, title_score
+        for _strong, _factor, _content, title_score, _body_hit
         in components
     )
     # 第二遍合成总分并回填
@@ -3108,7 +3249,7 @@ def literal_match_scores(
         element_id = str(item.get("elementId") or index)
         (
             strong_score, combined_factor,
-            content_score, title_score,
+            content_score, title_score, body_entity_hit,
         ) = components[index]
         # 内容合成：正文覆盖为主、标题重叠强化双重计权
         if title_active:
@@ -3134,14 +3275,35 @@ def literal_match_scores(
         # 证，不因标题未锚定被压）
         if anchor_boost_ids:
             if document_keys[index] in anchor_boost_ids:
-                score = max(
-                    score,
-                    TITLE_ANCHOR_LITERAL_FLOOR
-                    + (1.0 - TITLE_ANCHOR_LITERAL_FLOOR)
-                    * combined,
-                )
+                # 锚定保底只给正文有实质覆盖的片段：锚定
+                # 只证明资料对题，标题沾边正文为空的短
+                # 片段（图注/标题行）正文覆盖近零也保底
+                # 到 0.55 以上会占满配额与最终命中，把同
+                # 资料规格表挤出；正文覆盖不足百分之八不保底
+                if content_score >= 0.08:
+                    score = max(
+                        score,
+                        TITLE_ANCHOR_LITERAL_FLOOR
+                        + (1.0 - TITLE_ANCHOR_LITERAL_FLOOR)
+                        * combined,
+                    )
             elif combined_factor < 1.0:
                 score *= NON_ANCHOR_LITERAL_FACTOR
+        # 标题沾边封顶：正文既无实体确证、正文覆盖又
+        # 不足两成的片段（图注/标题行/接线示意短块）
+        # 只靠标题实体与标题词拿分，封顶 0.45 不与规
+        # 格表同档占配额与最终命中；正文有实体或指标
+        # 覆盖的字段行/规格行不受影响
+        if not body_entity_hit and content_score < 0.20 and not (
+            document_keys[index] in anchor_boost_ids
+            and content_score >= 0.08
+        ):
+            score = min(score, 0.45)
+        # 兄弟系列冲突降权：别家系列同构规格表主题词
+        # 全同、字面分与本家同档，降权后配额/预过滤/
+        # 精排加成都排在本家之后，防串答别家数值
+        if _sibling_series_conflict(entities, item):
+            score *= SIBLING_SERIES_LITERAL_FACTOR
         scores[element_id] = min(1.0, max(0.0, score))
     return scores
 
@@ -3183,14 +3345,51 @@ def sort_candidates_for_quota(
         copied["titleAnchor"] = (
             _candidate_document_key(item, index) in anchor_ids
         )
+        # 答案承载分随候选下传：数值型问题真正写明数值
+        # 条款的片段配额前优先，防标题样板段挤出数值段
+        copied["bearingScore"] = _answer_bearing_score(
+            query, item
+        )
         ranked.append(copied)
-    # 锚定资料优先，其后字面分分档降序（每 0.05 一
-    # 档），档内按融合分降序（稳定排序保原序），微小
-    # 字面差不打乱召回序；单文档配额随后截取，锚定资
-    # 料最多占配额上限、其余资料仍有机会进精排
+    # 锚定让位判定：锚定资料自身无承载段、别家有承
+    # 载段时承载档排在锚定档之前，与证据门槛让位同
+    # 口径；锚定资料有承载段时仍锚定优先，防同构模
+    # 板串档。旧排序锚定恒在承载之前，让位场景数值
+    # 条款仍排在样板段之后、配额截取时被挤出
+    anchored_bearing = max(
+        (
+            float(item.get("bearingScore") or 0.0)
+            for item in ranked if item.get("titleAnchor")
+        ),
+        default=0.0,
+    )
+    bearing_first = anchored_bearing < 3 and any(
+        float(item.get("bearingScore") or 0.0) >= 3
+        for item in ranked if not item.get("titleAnchor")
+    )
+    # 锚定资料优先（让位时承载段优先），其后字面分
+    # 分档降序（每 0.05 一档），档内按融合分降序
+    # （稳定排序保原序），微小字面差不打乱召回序；
+    # 单文档配额随后截取，锚定资料最多占配额上限、
+    # 其余资料仍有机会进精排
     ranked.sort(
         key=lambda item: (
-            1 if item.get("titleAnchor") else 0,
+            # 让位时承载档在前，否则锚定档在前：两档
+            # 权重互换实现，档内口径不变
+            (
+                1 if float(
+                    item.get("bearingScore") or 0.0
+                ) >= 3 else 0
+            ) if bearing_first else (
+                1 if item.get("titleAnchor") else 0
+            ),
+            (
+                1 if item.get("titleAnchor") else 0
+            ) if bearing_first else (
+                1 if float(
+                    item.get("bearingScore") or 0.0
+                ) >= 3 else 0
+            ),
             int(float(item.get("literalScore") or 0.0) * 20),
             float(item.get("score") or 0.0),
         ),
@@ -3235,6 +3434,12 @@ def apply_literal_rerank_bonus(
         # 原精排分留档，加成后分封顶 1.0 与阈值同量纲
         raw_score = float(copied.get("score") or 0.0)
         copied["rerankScore"] = raw_score
+        # 兄弟系列冲突候选精排分先打折再加成：别家
+        # 同构规格表精排强分不直接占满证据，本家弱分
+        # 片段靠字面加成仍可进门槛，防整答串别家数值
+        entities = _literal_query_parts(query)[0]
+        if _sibling_series_conflict(entities, copied):
+            raw_score *= SIBLING_SERIES_RERANK_FACTOR
         copied["score"] = min(
             1.0, raw_score + LITERAL_RERANK_BONUS * literal_score
         )
@@ -3623,6 +3828,82 @@ def _select_hits_with_quota(
     )
 
 
+
+def _answer_bearing_score(
+    # 用户问题原文，判数值型问法与内容词元
+    query: str,
+    # 候选命中字典，含 content/summary/sectionPath 正文
+    item: dict,
+) -> float:
+    """算候选正文对数值型问题的答案承载分，领域无关。
+
+    入参：query 问题、item 候选。返回值：承载分，零表示
+    正文无「问题内容词与数值同句共现」的条款。问题问
+    多少/几/多久等数值结论时，只沾标题主题词的样板段
+    （术语定义、岗位职责等无数值段落）不应压过真正写
+    明数值标准的条款段：标题锚定资料若只有样板段、别
+    家资料条款同句写明问题词与数值，锚定限定须让位
+    （测评 fin02 住宿标准标题资料只有术语/职责段，数值
+    标准在别家资料管理标准条款中）。只看正文不看标题，
+    防标题主题词冒充答案承载；内容词从问题自动抽取，
+    不硬编码任何领域词，换资料领域同法适用。非数值型
+    问题恒返回零，不改变原排序与门槛口径。
+    """
+    # 非数值型问法不启用承载分：问法形态是确定性状态，
+    # 不判断问题主题、不决定资料相关性，只决定是否核对
+    # 正文有无数值条款
+    if not re.search(r"多少|几|多久|何时|上限|下限", query or ""):
+        return 0.0
+    # 问题内容词元：中文主题 n 元组与英文词，太短的
+    # 二元组套话也保留但须与数值同句才计分
+    _entities, content_terms, _numeric = _literal_query_parts(
+        query
+    )
+    # 内容词集合：至少两字，单字词共现无区分度
+    terms = {
+        term for term in content_terms if len(term) >= 2
+    }
+    if not terms:
+        return 0.0
+    # 候选正文：原文优先、摘要次之，章节路径只作主题
+    # 上下文不单独计分；无正文时退索引文本兜底
+    body = " ".join(
+        str(item.get(field) or "")
+        for field in ("content", "summary")
+    ).strip() or str(item.get("text") or "")
+    if not body:
+        return 0.0
+    # 最高条款承载分：逐句逐行核对内容词与数值共现
+    best = 0.0
+    for clause in re.split(r"[。；;\n]", body):
+        # 本条款命中的不同内容词数
+        term_hits = sum(1 for term in terms if term in clause)
+        if not term_hits:
+            continue
+        # 本条款数值 token 数，封顶防纯数字行刷分；条
+        # 款序数（第四条/第五条）是结构编号不是答案数
+        # 值，样板段靠序数冒充承载必须排除
+        numeric_hits = min(
+            4,
+            sum(
+                1
+                for token in _numeric_literal_tokens(clause)
+                if token.get("unit_class")
+                not in ("条", "章", "节", "款")
+                and not (
+                    int(token.get("start") or 0) > 0
+                    and clause[
+                        int(token.get("start") or 0) - 1
+                    ] == "第"
+                )
+            ),
+        )
+        if numeric_hits:
+            # 承载分：内容词覆盖为主、数值个数为辅
+            best = max(best, term_hits + numeric_hits)
+    return best
+
+
 def evidence_gate(
     # 候选命中字典列表，精排后 score 为相关性分
     candidates: list[dict],
@@ -3700,16 +3981,49 @@ def evidence_gate(
                 item for index, item in enumerate(candidates)
                 if _anchored(item, index)
             ]
+            # 锚定准入认字面确证：标题锚定资料内正文
+            # 字面分达到 0.5 的片段（型号/指标行确证）
+            # 即使精排弱分也准入。旧口径只认精排弱阈
+            # 值，锚定资料全部弱分时整支跳过、回落到
+            # 非锚定强片段，别家同构表串答或整答拒答
             anchored_admissible = [
                 item for item in anchored_items
                 if float(item.get("score") or 0.0)
                 >= weak_threshold
+                or float(item.get("literalScore") or 0.0) >= 0.5
             ]
-            if anchored_admissible:
+            # 锚定让位：锚定资料只有无数值样板段、别家
+            # 强证据有问题词与数值同句的条款段时，不限定
+            # 在锚定资料内，退回通用门槛让数值条款进上下
+            # 文（fin02）；锚定资料自身有承载段时不让位，
+            # 防模板串档的原口径不变
+            anchored_bearing = max(
+                (
+                    _answer_bearing_score(query, item)
+                    for item in anchored_items
+                ),
+                default=0.0,
+            )
+            outside_bearing = max(
+                (
+                    _answer_bearing_score(query, item)
+                    for index, item in enumerate(candidates)
+                    if not _anchored(item, index)
+                    and float(item.get("score") or 0.0)
+                    >= relevance_threshold
+                ),
+                default=0.0,
+            )
+            if anchored_admissible and not (
+                anchored_bearing < 3 <= outside_bearing
+            ):
                 anchored_strong = [
                     item for item in anchored_items
                     if float(item.get("score") or 0.0)
                     >= relevance_threshold
+                    or float(
+                        item.get("literalScore") or 0.0
+                    ) >= 0.5
                 ] or anchored_admissible
                 # 支持下限：锚定资料内放宽，补齐字段行
                 anchored_floor = max(
@@ -3757,6 +4071,17 @@ def evidence_gate(
                 <= float(item.get("score") or 0.0)
                 < relevance_threshold
             ]
+            # 数值型问题承载段优先：强证据内真正写明数值
+            # 条款的片段排前先进上下文配额，无数值样板段
+            # 不占最终命中名额；非数值型承载分恒零、原序
+            # 不变，稳定排序保精排相对序
+            strong = sorted(
+                strong,
+                key=lambda item: _answer_bearing_score(
+                    query, item
+                ),
+                reverse=True,
+            )
             hits = _select_hits_with_quota(
                 strong, support, final_top_k, per_document_limit,
                 query=query,
@@ -3804,8 +4129,35 @@ def evidence_gate(
             if float(item.get("vectorScore") or 0.0)
             >= degraded_vector_min_score - 0.20
             or float(item.get("graphScore") or 0.0) >= 0.5
+            # 降级口径同认字面确证，理由见精排分支
+            or float(item.get("literalScore") or 0.0) >= 0.5
         ]
-        if anchored_admissible:
+        # 精排降级同样认锚定让位：锚定资料无数值承载
+        # 段、别家强证据有承载段时不限定锚定资料
+        anchored_bearing = max(
+            (
+                _answer_bearing_score(query, item)
+                for item in anchored_items
+            ),
+            default=0.0,
+        )
+        outside_bearing = max(
+            (
+                _answer_bearing_score(query, item)
+                for index, item in enumerate(candidates)
+                if not _anchored(item, index)
+                and (
+                    float(item.get("vectorScore") or 0.0)
+                    >= degraded_vector_min_score
+                    or float(item.get("graphScore") or 0.0)
+                    >= 0.5
+                )
+            ),
+            default=0.0,
+        )
+        if anchored_admissible and not (
+            anchored_bearing < 3 <= outside_bearing
+        ):
             anchored_support = sorted(
                 (
                     item for item in anchored_items
@@ -4720,6 +5072,35 @@ def rerank_document_text(
         windows.append(text[start:start + window_budget])
     excerpt = text[:head_budget] + " … " + " … ".join(windows)
     return (prefix + excerpt[:body_budget])[:max_chars]
+
+
+def evidence_excerpt_text(
+    # 证据原文，可能为超长整表
+    text: str,
+    # 用户问题原文，摘录按问题关键词定位行/窗口
+    query: str = "",
+    # 送模型的最大字符数
+    max_chars: int = 4000,
+) -> str:
+    """组装进模型上下文的证据摘录，超长按问题摘行。
+
+    入参：text 证据原文、query 问题、max_chars 上限。
+    返回值：不超上限的摘录文本。旧口径证据只截头部
+    4000 字，整表深处规格行（型号表后段行、驱动电
+    源行）被截掉，模型看不到所问行只能拒答或串行；
+    校验池却含全文，完整性缺口重答也补不回。摘录复
+    用精排摘录口径：表格取表头加关键词命中行、非表
+    格取命中窗口，预算放大到上下文口径；短证据原样
+    返回。摘录是原文子集，数值校验仍按全文证据池，
+    不引入新数字。只认表格/关键词形态，领域无关。
+    """
+    # 短证据原样进上下文，不摘录不丢行
+    if not text or len(text) <= max_chars:
+        return text or ""
+    # 超长证据按问题摘录，标题章节由调用方另行拼接
+    return rerank_document_text(
+        text, max_chars=max_chars, query=query
+    )
 
 
 def rerank_batches(

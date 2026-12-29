@@ -136,8 +136,14 @@ async function hydrateArtifacts(): Promise<void> {
   await nextTick()
   const root = msgsEl.value
   if (!root) return
-  root.querySelectorAll<HTMLImageElement>('img[src^="/api/v1/plugins/artifacts/"]').forEach((img) => {
-    const path = img.getAttribute('src') || ''
+  root.querySelectorAll<HTMLImageElement>('img').forEach((img) => {
+    let path = img.getAttribute('src') || ''
+    // markdown 渲染可能改写 src，按 alt 文件名找产物链接兜底
+    if (!path.includes('/plugins/artifacts/')) {
+      const link = Array.from(root.querySelectorAll<HTMLAnchorElement>('a[href*="/plugins/artifacts/"]')).find((a) => a.textContent?.trim() === img.alt)
+      path = link?.getAttribute('href') || ''
+    }
+    if (!path.includes('/plugins/artifacts/')) return
     if (!path || img.dataset.hydrated) return
     img.dataset.hydrated = '1'
     void apiFetchBlob(path.replace(/^\/api\/v1/, '')).then((blob) => { const reader = new FileReader(); reader.onload = () => { img.src = String(reader.result || ''); img.style.maxWidth = '100%' }; reader.readAsDataURL(blob) }).catch(() => { delete img.dataset.hydrated })

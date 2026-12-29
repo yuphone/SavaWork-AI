@@ -3275,7 +3275,7 @@ async def _graph_search(
         )
         return hits, False
     except Exception:
-        logger.warning("图路召回失败，透明降级双路")
+        logger.warning("图路召回失败，透明降级双路", exc_info=True)
         return [], True
 
 

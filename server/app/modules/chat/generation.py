@@ -413,6 +413,8 @@ async def collect_tool_calls(
     messages: list[dict],
     # OpenAI tools 定义列表
     tools: list[dict],
+    # 工具选择策略：auto 自选，required 必须调用
+    tool_choice: str = "auto",
 ) -> ToolCallTurn:
     """非流式调用模型做工具选择，原生 tool calling。
 
@@ -437,7 +439,7 @@ async def collect_tool_calls(
     payload["stream"] = False
     payload.pop("stream_options", None)
     payload["tools"] = tools
-    payload["tool_choice"] = "auto"
+    payload["tool_choice"] = tool_choice
     # 超时设置
     timeout = httpx.Timeout(
         connect=connect_timeout, read=total_timeout,
@@ -554,6 +556,20 @@ def parse_json_tool_selection(
     try:
         parsed = json.loads(cleaned[start:end + 1])
     except ValueError:
+        # 模型 JSON 常因 answer 内未转义引号/换行不合法，
+        # 原样返回会把 {"tool": null...} 泄漏给用户；
+        # 提取 answer 字段后正文，剥掉 JSON 外壳
+        marker = cleaned.find('"answer"')
+        if marker >= 0:
+            colon = cleaned.find(":", marker)
+            quote = cleaned.find('"', colon + 1) if colon >= 0 else -1
+            if quote >= 0:
+                body = cleaned[quote + 1:].rstrip()
+                if body.endswith("}"):
+                    body = body[:-1].rstrip()
+                if body.endswith('"'):
+                    body = body[:-1]
+                return ToolCallTurn(text=body.replace("\\n", "\n"))
         return ToolCallTurn(text=text or "")
     if not isinstance(parsed, dict):
         return ToolCallTurn(text=text or "")

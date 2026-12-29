@@ -173,6 +173,18 @@ async def _semantic_skill_matches(
         score = dot / norm if norm else 0.0
         if score >= threshold:
             scored.append((plugin, score))
+    # 匹配分数日志：技能没触发时靠分数定性，不记问题正文
+    logger.info(
+        "plugin skill semantic scores threshold=%.3f scores=%s",
+        threshold,
+        " ".join(
+            f"{plugin.name}={score:.3f}"
+            for plugin, score in sorted(
+                [(skills[i], (sum(a*b for a,b in zip(query, vectors[1+i])) / (math.sqrt(sum(a*a for a in query))*math.sqrt(sum(b*b for b in vectors[1+i]))) if vectors[1+i] else 0.0)) for i in range(len(skills))],
+                key=lambda x: -x[1],
+            )
+        ),
+    )
     # 分数降序取前 3
     scored.sort(key=lambda item: item[1], reverse=True)
     return scored[:3]
@@ -392,9 +404,17 @@ async def run_tool_orchestration(
         session, skill_trigger_text, skill_plugins
     )
     # 点名触发：问题含技能名是确定性用户选择
+    # 点名含技能别名：用户说「Excel 图表技能」而技能名为
+    # 「Excel 批量处理与图表」时也是明确选择，别名在技能包声明
     named = [
         plugin for plugin in skill_plugins
-        if plugin.name and plugin.name in skill_trigger_text
+        if plugin.name and (
+            plugin.name in skill_trigger_text
+            or any(
+                alias and alias in skill_trigger_text
+                for alias in (plugin.skill_package or {}).get("aliases") or []
+            )
+        )
     ]
     # 注入技能说明集合去重
     inject_plugins = []
@@ -435,6 +455,25 @@ async def run_tool_orchestration(
         tool_rules += (
             "\n以下技能与本次任务相关，请按其方法完成：\n" + skill_text
         )
+    # 带脚本技能已注入且有附件：任务就是运行脚本处理附件，
+    # 只保留该技能 run 工具并强制调用。小模型自选时常回
+    # tool=null 给操作讲解冒充完成（2026-12-29 Excel 实测）
+    forced_run_names = {
+        name for name, entry in entries.items()
+        if entry.kind == "skill_run" and entry.plugin_id in seen_ids
+    }
+    force_tool = bool(forced_run_names and attachment_files)
+    if force_tool:
+        tool_defs = [
+            item for item in tool_defs
+            if item["function"]["name"] in forced_run_names
+        ]
+        tool_rules += (
+            "本次必须调用技能脚本工具处理附件，不许只给操作"
+            "步骤或示例。入参按技能说明填：sheet 工作表名、"
+            "categoryColumn 分类列名、valueColumn 数值列名、"
+            "chartType 图表类型、title 标题。"
+        )
     messages.append({"role": "system", "content": tool_rules})
     # 编排轮次封顶
     max_rounds = max(1, get_settings().plugin_tool_max_rounds)
@@ -471,12 +510,16 @@ async def run_tool_orchestration(
         # 模型选工具一轮
         if json_fallback:
             turn = await _json_fallback_turn(
-                model, validated_url, api_key, messages, tool_defs
+                model, validated_url, api_key, messages, tool_defs,
+                must_tool=force_tool and _round == 0,
             )
         else:
             try:
                 turn = await collect_tool_calls(
-                    model, validated_url, api_key, messages, tool_defs
+                    model, validated_url, api_key, messages, tool_defs,
+                    tool_choice=(
+                        "required" if force_tool and _round == 0 else "auto"
+                    ),
                 )
             except ModelCallError as error:
                 # 不支持原生工具调用回落结构化 JSON
@@ -484,7 +527,8 @@ async def run_tool_orchestration(
                     raise
                 json_fallback = True
                 turn = await _json_fallback_turn(
-                    model, validated_url, api_key, messages, tool_defs
+                    model, validated_url, api_key, messages, tool_defs,
+                    must_tool=force_tool and _round == 0,
                 )
         # 用量合并
         if turn.usage:
@@ -685,6 +729,8 @@ async def _json_fallback_turn(
     messages: list[dict],
     # 工具定义
     tool_defs: list[dict],
+    # 必须调用工具，不许 tool=null 直接回答
+    must_tool: bool = False,
 ):
     """结构化 JSON 选工具回落一轮。
 
@@ -706,9 +752,13 @@ async def _json_fallback_turn(
             "可用工具如下：\n" + catalog + "\n"
             "如需调用工具，只输出 JSON："
             '{"tool": "工具名", "arguments": {...}}；'
-            "无需工具直接回答时只输出 JSON："
-            '{"tool": null, "answer": "最终回答"}。'
-            "不要输出 JSON 以外的内容。"
+            + (
+                "本次必须调用工具，不许 tool=null。"
+                if must_tool else
+                "无需工具直接回答时只输出 JSON："
+                '{"tool": null, "answer": "最终回答"}。'
+            )
+            + "不要输出 JSON 以外的内容。"
         ),
     }]
     # 收集模型文本并解析

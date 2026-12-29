@@ -261,10 +261,11 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.0.1",
+        "skillVersion": "1.0.2",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",
+            "aliases": ["Excel 图表技能", "Excel图表技能", "图表技能"],
             "files": {"scripts/excel_chart.py": EXCEL_CHART_SCRIPT},
             "allowNetwork": False,
             "triggerExamples": [

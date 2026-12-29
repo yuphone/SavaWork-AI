@@ -528,9 +528,13 @@ def route_intent(
     # 词，资料类问题不会误入此分支。
     # 自动化执行无人在场上传附件：附件引用误判不进等待
     # 上传分支，按工具/普通路线执行预设指令
+    # 附件分数须不低于工具分数才等待上传：本地建文件类
+    # 请求 tool=0.692、attachment=0.525，附件只是主题接近
     if (
         not has_attachment and not automation_execution
         and "attachment_reference" in label_set
+        and semantic_scores.get("attachment_reference", 0.0)
+        >= max(tool_action_score, immediate_tool_score)
     ):
         return RouteDecision(
             primary="attachment",

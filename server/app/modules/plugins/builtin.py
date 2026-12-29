@@ -192,6 +192,25 @@ def _cell_number(cell, values_sheet):
                     if isinstance(v, (int, float)):
                         total += float(v)
             return total
+    # SUMPRODUCT 月份公式：=SUMPRODUCT((MONTH(表!$A$2:$A$217)=7)*表!$I$2:$I$217)
+    if isinstance(cell.value, str) and "SUMPRODUCT" in cell.value.upper() and "MONTH" in cell.value.upper():
+        match = _re.search(r"MONTH\(([^!]+)!\$?([A-Z]+)\$?(\d+):\$?[A-Z]+\$?(\d+)\)=(\d+)\)\*([^!]+)!\$?([A-Z]+)", cell.value, _re.IGNORECASE)
+        if match:
+            src = workbook[match.group(1)]
+            date_col = _col_idx(match.group(2).upper())
+            sum_col = _col_idx(match.group(7).upper())
+            month = int(match.group(5))
+            total = 0.0
+            for r in range(int(match.group(3)), int(match.group(4)) + 1):
+                d = src.cell(row=r, column=date_col).value
+                m = getattr(d, "month", None)
+                if m is None and isinstance(d, str) and len(d) >= 7:
+                    try: m = int(d[5:7])
+                    except Exception: m = None
+                if m == month:
+                    v = src.cell(row=r, column=sum_col).value
+                    if isinstance(v, (int, float)): total += float(v)
+            return total
     return None
 
 if category_column and value_column:
@@ -232,7 +251,7 @@ elif "雷达" in _title_text:
     _chart_type = "radar"
 elif "条形" in _title_text:
     _chart_type = "hbar"
-if categories and _chart_type != "pie":
+if categories and _chart_type not in ("pie", "line"):
     paired = sorted(zip(categories, values), key=lambda x: -x[1])
     categories = [x[0] for x in paired]
     values = [x[1] for x in paired]
@@ -322,7 +341,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.1.0",
+        "skillVersion": "1.1.1",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -343,7 +362,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.1.0",
+        "skillVersion": "1.1.1",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

@@ -8,6 +8,8 @@
 defineProps<{
   /** 面板标题；不传则不渲染标题行，内容完全由插槽决定 */
   title?: string
+  /** 面板宽度（像素）；不传默认 480，长表单可传更大值 */
+  width?: number
 }>()
 const emit = defineEmits<{
   /** 用户点击遮罩空白处（面板外）时发出，无参数 */
@@ -19,7 +21,7 @@ const emit = defineEmits<{
   <!-- 遮罩层：.self 修饰符保证只有点中遮罩本身才关闭，点面板内部不误关 -->
   <div class="mask" @click.self="emit('close')">
     <!-- 面板：标题（可选）+ 插槽内容 -->
-    <div class="panel">
+    <div class="panel" :style="width ? { width: `${width}px` } : undefined">
       <h3 v-if="title">{{ title }}</h3>
       <slot />
     </div>

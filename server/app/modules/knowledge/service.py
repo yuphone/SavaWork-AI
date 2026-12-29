@@ -1807,19 +1807,29 @@ async def get_document_parse_status(
             )
         )
         version = result.scalars().first()
-    # 当前版本最近一条 parse 任务，尝试次数与起止时间取它
+    # 当前版本最近一条 parse 任务，尝试次数与起止时间取它；
+    # 只查出参需要的三列并 LIMIT 1，绝不带 result_manifest 大 JSON
+    # 与 error_message 大文本进排序，避免 MySQL Out of sort memory
     task = None
     if version is not None:
         result = await session.execute(
-            select(IngestionTask)
+            select(
+                # 尝试次数
+                IngestionTask.attempt_count,
+                # 开始执行时间
+                IngestionTask.started_at,
+                # 执行完成时间
+                IngestionTask.finished_at,
+            )
             .where(
                 IngestionTask.document_version_id == version.id,
                 IngestionTask.task_type == "parse",
                 IngestionTask.deleted_at.is_(None),
             )
             .order_by(IngestionTask.created_at.desc())
+            .limit(1)
         )
-        task = result.scalars().first()
+        task = result.first()
     # 组装进度出参
     return DocumentParseStatusOut(
         documentId=document.id,

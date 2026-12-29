@@ -945,12 +945,11 @@ async function onExportConversation(): Promise<void> {
           </div>
         </div>
       </div>
-      <!-- 任务状态条：服务端任务状态与当前阶段，不冒充工具交付 -->
+      <!-- 任务状态条：一行展示动态状态与五步执行流程，不冒充工具交付 -->
       <div v-if="chat.mode === 'task'" class="taskBar">
-        <b>{{ t('chat.taskMode') }}</b> · {{ t('chat.statusLabel') }}
-        <span style="color: #1d4ed8">{{ taskStatusLabel() }}</span>
+        {{ t('chat.statusLabel') }}<span style="color: #1d4ed8">{{ taskStatusLabel() }}</span>
         <template v-if="chat.progressLabel"> · {{ chat.progressLabel }}</template>
-        <div class="steps">{{ t('chat.taskSteps') }}</div>
+        <span class="steps">{{ t('chat.taskSteps') }}</span>
       </div>
       <ChatInput ref="inputRef" />
     </div>
@@ -1414,8 +1413,9 @@ async function onExportConversation(): Promise<void> {
   border-radius: 12px;
   padding: 12px 16px;
   font-size: 13px;
+  /* 执行步骤与状态同行展示，左侧留间隔区分两段文案 */
   .steps {
-    margin-top: 8px;
+    margin-left: 12px;
     color: #374151;
   }
 }

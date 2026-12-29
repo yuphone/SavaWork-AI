@@ -4,7 +4,7 @@
 // 管人、权限审批已接权限域真实接口（lib/api/permissions），企业资料库已接知识库域
 // 真实接口（lib/api/knowledge），企业模型与企业设置已接模型/设置域真实接口
 // （lib/api/models），用量统计/CSV 导出、低分复盘、操作审计已接管理统计域
-// 真实接口（lib/api/admin）；员工对话仍是演示数据。
+// 真实接口（lib/api/admin），含应答审计员工对话列表与详情。
 // 初始子页面由路由 query.sec 决定，便于从其它入口直达（如直达资料库）。
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -82,15 +82,21 @@ import {
 import {
   AUDIT_ACTION_OPTIONS,
   auditActionLabelKey,
+  auditTargetRawText,
+  formatAuditTarget,
   defaultStatsDateRange,
   exportStatsCsv,
   getStatsOverview,
   handleLowScoreMessage,
   isValidDateRange,
+  getAdminConversation,
+  listAdminConversations,
   listAuditLogs,
   listLowScoreMessages,
   listStatsByUser,
   statsExportFilename,
+  type AdminConversation,
+  type AdminMessage,
   type AdminPlatform,
   type AuditLog,
   type LowScoreMessage,
@@ -109,7 +115,7 @@ import {
   summaryBadge,
 } from '@/lib/documentStatus'
 
-// 演示数据 store：toast 等共享状态与动作（各管理子页面已接真实接口，员工对话除外）。
+// 共享 store：toast 等共享状态与动作（各管理子页面已接真实接口）。
 const demo = useDemoStore()
 // 登录态 store：待审批角标数与刷新（侧栏/管理首页共用同一计数）。
 const auth = useAuthStore()
@@ -137,6 +143,7 @@ function show(s: string): void {
   if (s === 'stats') void loadStats()
   if (s === 'low') void loadLowScores()
   if (s === 'audit') void loadAuditLogs()
+  if (s === 'emp') void loadEmpConvs()
   if (s === 'models') void loadAdminModels()
   if (s === 'entSettings') void loadEntSettings()
   if (s === 'people') void loadPeople()
@@ -151,6 +158,7 @@ watch(locale, () => {
   if (sec.value === 'stats') void loadStats()
   if (sec.value === 'low') void loadLowScores()
   if (sec.value === 'audit') void loadAuditLogs()
+  if (sec.value === 'emp') void loadEmpConvs()
   if (sec.value === 'lib') void loadLibrary()
   if (sec.value === 'models') void loadAdminModels()
   // 企业设置表单有未保存改动时不重拉覆盖（loadEntSettings 内按脏标记判断）
@@ -168,6 +176,7 @@ onMounted(() => {
   if (sec.value === 'stats') void loadStats()
   if (sec.value === 'low') void loadLowScores()
   if (sec.value === 'audit') void loadAuditLogs()
+  if (sec.value === 'emp') void loadEmpConvs()
   if (sec.value === 'lib') void loadLibrary(true)
   if (sec.value === 'models') void loadAdminModels()
   if (sec.value === 'entSettings') void loadEntSettings()
@@ -221,8 +230,8 @@ function targetTypeLabel(type: AccessTargetType): string {
 // 员工对话类型的展示名：「聊天/任务」取词，其余原样展示。
 // 参数 kind：对话类型数据值；返回值：展示文案。
 function convKindLabel(kind: string): string {
-  if (kind === '聊天') return t('admin.emp.kindChat')
-  if (kind === '任务') return t('admin.emp.kindTask')
+  if (kind === 'chat') return t('admin.emp.kindChat')
+  if (kind === 'task') return t('admin.emp.kindTask')
   return kind
 }
 // 授权有效期的展示名：契约四档 7 天/30 天/90 天/长期。
@@ -1160,6 +1169,17 @@ const statsUserPer = ref(10)
 const statsLoading = ref(false)
 const statsExporting = ref(false)
 const statsError = ref('')
+// 明细选项卡：model 按模型 / daily 按天趋势 / user 按员工，默认按模型。
+const statsTab = ref<'model' | 'daily' | 'user'>('model')
+// 按模型/按天前端分页：页码与每页条数（默认 10），总页数<=1 不显示控件。
+const statsModelPage = ref(1)
+const statsModelPer = ref(10)
+const statsDailyPage = ref(1)
+const statsDailyPer = ref(10)
+/** 按模型当前页切片。 */
+const statsModelRows = computed(() => (statsOverview.value?.byModel ?? []).slice((statsModelPage.value - 1) * statsModelPer.value, statsModelPage.value * statsModelPer.value))
+/** 按天当前页切片。 */
+const statsDailyRows = computed(() => (statsOverview.value?.daily ?? []).slice((statsDailyPage.value - 1) * statsDailyPer.value, statsDailyPage.value * statsDailyPer.value))
 /**
  * 数字展示格式：按当前语言加千分位（如 1,286），无值时显示「—」不编造 0。
  * @param value 要展示的数字，可为 null/undefined（无数据）。
@@ -1380,6 +1400,35 @@ async function confirmLowHandle(): Promise<void> {
 // 审计筛选条件：auditUserId 操作人标识（空为全部）；auditAction 动作编码（空为全部）；
 // auditPlatform 来源端（空为全部）；auditFrom/auditTo 时间段起止日期（空为不限）。
 const auditUserId = ref('')
+// 操作人下拉输入筛选：auditOperatorKeyword 输入关键词；auditOperatorOpen 下拉展开标记；
+// 选中后输入框显示操作人姓名，清空输入即恢复全部操作人。
+const auditOperatorKeyword = ref('')
+const auditOperatorOpen = ref(false)
+/**
+ * 操作人候选：按输入关键词模糊过滤姓名或邮箱（复用 userCandidates），
+ * 空关键词全量；返回值：候选员工列表。
+ */
+const auditOperatorCandidates = computed(() => userCandidates(auditOperatorKeyword.value))
+/**
+ * 选中操作人：记标识、输入框回填姓名、收起下拉并按新筛选重查。
+ * 参数 user：选中的员工；传 null 表示全部操作人。无返回值。
+ */
+function pickAuditOperator(user: AdminUser | null): void {
+  auditUserId.value = user?.id ?? ''
+  auditOperatorKeyword.value = user?.name ?? ''
+  auditOperatorOpen.value = false
+  auditFilterChanged()
+}
+/**
+ * 操作人输入变化：展开下拉实时过滤；输入清空时同步取消已选操作人并重查。无返回值。
+ */
+function auditOperatorInput(): void {
+  auditOperatorOpen.value = true
+  if (!auditOperatorKeyword.value.trim() && auditUserId.value) {
+    auditUserId.value = ''
+    auditFilterChanged()
+  }
+}
 const auditAction = ref('')
 const auditPlatform = ref<'' | AdminPlatform>('')
 const auditFrom = ref('')
@@ -1436,112 +1485,102 @@ watch([auditPage, auditPer], () => {
   if (sec.value === 'audit') void loadAuditLogs()
 })
 /**
- * 审计对象展示文案：对象名优先，其次对象类型加标识，再拼补充说明；
- * 都没有时显示「—」，不编造对象。
+ * 审计对象展示文案：经 formatAuditTarget 把英文类型、标识与 key=value 补充说明
+ * 翻译成普通人可读说法（标识与版本号不展示），随界面语言切换。
  * @param log 审计条目。
- * @returns 展示文案，如「报销制度.docx · 可见范围：销售部」。
+ * @returns 展示文案，如「资料解析：基础档，16 页，耗时 30 秒，820 个元素，摘要 0/106」。
  */
 function auditTargetText(log: AuditLog): string {
-  // parts：对象名/类型与补充说明的非空片段，拼成一行展示
-  const parts = [
-    log.targetName || (log.targetType ? `${log.targetType} ${log.targetId ?? ''}`.trim() : ''),
-    log.detail || '',
-  ].filter(Boolean)
-  return parts.length ? parts.join(' · ') : '—'
+  return formatAuditTarget(log, locale.value)
 }
 
-// 以下为员工对话子页面：管理员可查看所有员工对话（办公场景），列表筛选后点开看详情。
-/* ---------- 员工对话 ---------- */
-// 员工对话筛选条件：empName 员工姓名关键词；empFrom/empTo 时间段起止日期（YYYY-MM-DD，空为不限）。
+/**
+ * 审计对象原始值悬停文案：人话文案隐藏的标识与 detail 原文放 title 保留，
+ * 便于审计定位；全空时返回 undefined 不挂悬停。
+ * @param log 审计条目。
+ * @returns 原始值文本或 undefined。
+ */
+function auditTargetTitle(log: AuditLog): string | undefined {
+  // raw：对象名、类型加标识与 detail 原文的拼串
+  const raw = auditTargetRawText(log)
+  return raw || undefined
+}
+
+// 以下为应答审计子页面（真实接口）：管理员查看全企业对话，含已删除会话；
+// 打开详情服务端记审计 admin.conversation_view。失败走持久错误条，不静默空列表。
+/* ---------- 应答审计 ---------- */
+// 筛选条件：empName 关键词（标题/员工姓名/邮箱）；empFrom/empTo 日期段（空为不限）。
 const empName = ref('')
 const empFrom = ref('')
 const empTo = ref('')
-// 员工对话目录（演示数据）：每条含 who 员工、title 对话标题（点开详情的查找键）、kind 类型（聊天/任务）、
-// time 最后消息时间（展示用）、date 日期（时间段筛选比较用）。
-const empConvs = [
-  {
-    who: '张伟',
-    title: '报销流程咨询',
-    kind: '聊天',
-    time: '2026-12-24 14:32:08',
-    date: '2026-12-24',
-  },
-  {
-    who: '李娜',
-    title: '年假怎么申请',
-    kind: '聊天',
-    time: '2026-12-24 11:05:41',
-    date: '2026-12-24',
-  },
-  {
-    who: '王强',
-    title: '上季度销售汇总',
-    kind: '任务',
-    time: '2026-12-23 16:20:35',
-    date: '2026-12-23',
-  },
-  {
-    who: '张伟',
-    title: '公司创始人是谁',
-    kind: '聊天',
-    time: '2026-12-23 10:08:12',
-    date: '2026-12-23',
-  },
-]
-// 计算属性：按员工与时间段过滤后的对话列表，表格直接渲染它。
-const empList = computed(() =>
-  empConvs.filter(
-    (r) =>
-      (!empName.value.trim() || r.who.includes(empName.value.trim())) &&
-      (!empFrom.value || r.date >= empFrom.value) &&
-      (!empTo.value || r.date <= empTo.value),
-  ),
-)
-// 对话详情的员工姓名与对话标题：分开保存，详情页标题在模板里按当前语言组装。
+// 列表与分页：empRows 本页会话、empTotal 总数、empPage/empPer 分页（默认每页 10）。
+const empRows = ref<AdminConversation[]>([])
+const empTotal = ref(0)
+const empPage = ref(1)
+const empPer = ref(10)
+// 加载标记与持久错误文案：失败常驻错误条，不静默装作无数据。
+const empLoading = ref(false)
+const empError = ref('')
+/** 拉应答审计会话本页：带关键词、日期与分页调接口；日期不合法时提示不发请求。 */
+async function loadEmpConvs(): Promise<void> {
+  if (!isValidDateRange(empFrom.value, empTo.value)) {
+    empError.value = t('admin.stats.dateInvalid')
+    return
+  }
+  empLoading.value = true
+  try {
+    // result：本页会话与总数
+    const result = await listAdminConversations({
+      keyword: empName.value.trim() || undefined,
+      from: empFrom.value || undefined,
+      to: empTo.value || undefined,
+      page: empPage.value,
+      pageSize: empPer.value,
+    })
+    empRows.value = result.items
+    empTotal.value = result.total
+    empError.value = ''
+  } catch (err) {
+    empError.value = apiErrorMessage(err, t)
+  } finally {
+    empLoading.value = false
+  }
+}
+/** 筛选变化：回第一页并拉取，已在第一页时直接拉。 */
+function empFilterChanged(): void {
+  if (empPage.value !== 1) empPage.value = 1
+  else void loadEmpConvs()
+}
+// 分页变化重新拉本页（仅在应答审计子页面时）。
+watch([empPage, empPer], () => {
+  if (sec.value === 'emp') void loadEmpConvs()
+})
+// 详情状态：empConvWho 员工姓名、empConvName 标题、empMsgs 消息、加载与错误标记。
 const empConvWho = ref('')
 const empConvName = ref('')
-// 对话详情的消息列表：每条为 [发送者, 内容] 元组，发送者为「随应AI」时靠左、为员工时靠右渲染。
-const empMsgs = ref<Array<[string, string]>>([])
-// 打开某员工的对话详情：按标题查演示对话内容填入 empMsgs 并切到详情子页面，未收录的标题给占位对话。
-// 参数 who：员工姓名；title：对话标题。无返回值。
-function openEmpConv(who: string, title: string): void {
-  empConvWho.value = who
-  empConvName.value = title
-  // 演示对话内容表：以对话标题为键、[发送者, 内容] 列表为值；正式版应按对话 id 向服务端拉取消息。
-  const demoMap: Record<string, Array<[string, string]>> = {
-    报销流程咨询: [
-      [who, '公司报销流程是什么？单笔超过 5000 元怎么办？'],
-      [
-        '随应AI',
-        '报销流程：1）填写报销单并附发票；2）直属领导审批；3）财务复核；4）每月 15 日统一打款。单笔超过 5000 元需部门负责人加签。（出处：《报销制度.docx》第 2 页）',
-      ],
-      [who, '那发票丢了能报吗？'],
-      ['随应AI', '制度里没有写发票丢失的处理办法，我不能编造。建议问财务同事确认。'],
-    ],
-    年假怎么申请: [
-      [who, '年假怎么申请？需要提前多久？'],
-      [
-        '随应AI',
-        '年假在 OA 系统提交申请，直属领导审批；连续休 3 天以上提前一周。您今年还剩 6 天。（出处：《考勤制度.docx》第 4 页）',
-      ],
-    ],
-    上季度销售汇总: [
-      [who, '帮我把上季度的销售数据整理成汇总表。'],
-      ['随应AI', '任务完成 ✅ 交付物：上季度销售汇总.xlsx、汇报要点.md。总销售额环比 +12%。'],
-    ],
-    公司创始人是谁: [
-      [who, '我们公司的创始人是谁？'],
-      [
-        '随应AI',
-        '创始人是王建国先生，2015 年创办公司，现任董事长。（出处：《公司简介.pdf》第 1 页）',
-      ],
-    ],
-  }
-  empMsgs.value = demoMap[title] ?? [
-    [who, title],
-    ['随应AI', '（演示对话）'],
-  ]
+const empMsgs = ref<AdminMessage[]>([])
+const empConvLoading = ref(false)
+const empConvError = ref('')
+/**
+ * 打开对话详情：按会话 id 拉真实消息（服务端记查看审计）并切详情页。
+ * @param row 会话条目。
+ */
+async function openEmpConv(row: AdminConversation): Promise<void> {
+  empConvWho.value = row.owner.name
+  empConvName.value = row.title
+  empMsgs.value = []
+  empConvError.value = ''
   show('empConv')
+  empConvLoading.value = true
+  try {
+    // detail：会话与消息列表
+    const detail = await getAdminConversation(row.id)
+    empMsgs.value = detail.items
+  } catch (err) {
+    empConvError.value = apiErrorMessage(err, t)
+  } finally {
+    empConvLoading.value = false
+  }
 }
 
 // 以下为管人子页面（真实接口）：部门角色增删改与成员整体替换、员工建号/编辑/停用恢复。
@@ -2629,15 +2668,39 @@ async function saveEntSettings(): Promise<void> {
       <button @click="loadLibrary(true)">{{ t('common.retry') }}</button>
       <button @click="libError = ''">{{ t('common.close') }}</button>
     </div>
-    <!-- 资料库工具栏：名称搜索 + 回收站/上传资料入口（回收站视图打开时隐藏） -->
+    <!-- 资料库工具栏：搜索框、状态/分类/可见范围筛选、搜索按钮同一行；
+         回收站/上传资料入口保持右上（回收站视图打开时隐藏） -->
     <div v-if="!recycleOpen" class="libBar">
       <span class="filterRow" style="margin: 0">
+        <!-- 搜索框：按资料名称模糊搜索，回车与搜索按钮同触发 -->
         <input
           v-model="libSearch"
           :placeholder="t('admin.lib.searchPlaceholder')"
           style="width: 260px"
           @keydown.enter="libFilterChanged"
         >
+        <!-- 处理状态筛选下拉 -->
+        <select v-model="libStatus" @change="libFilterChanged">
+          <option value="">{{ t('admin.lib.allStatuses') }}</option>
+          <option value="pending_parse">{{ t('admin.lib.statePendingParse') }}</option>
+          <option value="processing">{{ t('admin.lib.stateProcessing') }}</option>
+          <option value="ready">{{ t('admin.lib.stateReady') }}</option>
+          <option value="failed">{{ t('admin.lib.stateFailed') }}</option>
+        </select>
+        <!-- 分类筛选下拉 -->
+        <select v-model="libCategory" @change="libFilterChanged">
+          <option value="">{{ t('admin.lib.allCategories') }}</option>
+          <option v-for="c in libCategories" :key="c" :value="c">{{ c }}</option>
+        </select>
+        <!-- 可见范围筛选下拉 -->
+        <select v-model="libScope" @change="libFilterChanged">
+          <option value="">{{ t('admin.lib.allScopes') }}</option>
+          <option value="company">{{ visibilityTypeLabel('company') }}</option>
+          <option value="roles">{{ visibilityTypeLabel('roles') }}</option>
+          <option value="users">{{ visibilityTypeLabel('users') }}</option>
+          <option value="admin_only">{{ visibilityTypeLabel('admin_only') }}</option>
+        </select>
+        <!-- 搜索按钮：放在可见范围下拉右边 -->
         <button @click="libFilterChanged">{{ t('common.search') }}</button>
       </span>
       <!-- 入口按钮组：回收站复用 ghostBtn、上传复用 primary，不自创样式 -->
@@ -2645,28 +2708,6 @@ async function saveEntSettings(): Promise<void> {
         <button class="ghostBtn" @click="openRecycleBin">{{ t('admin.lib.recycleBtn') }}</button>
         <button class="primary" @click="openUpload">{{ t('admin.lib.uploadBtn') }}</button>
       </span>
-    </div>
-    <!-- 资料库筛选行：处理状态、分类、可见范围下拉，及权限说明（回收站视图打开时隐藏） -->
-    <div v-if="!recycleOpen" class="filterRow">
-      <select v-model="libStatus" @change="libFilterChanged">
-        <option value="">{{ t('admin.lib.allStatuses') }}</option>
-        <option value="pending_parse">{{ t('admin.lib.statePendingParse') }}</option>
-        <option value="processing">{{ t('admin.lib.stateProcessing') }}</option>
-        <option value="ready">{{ t('admin.lib.stateReady') }}</option>
-        <option value="failed">{{ t('admin.lib.stateFailed') }}</option>
-      </select>
-      <select v-model="libCategory" @change="libFilterChanged">
-        <option value="">{{ t('admin.lib.allCategories') }}</option>
-        <option v-for="c in libCategories" :key="c" :value="c">{{ c }}</option>
-      </select>
-      <select v-model="libScope" @change="libFilterChanged">
-        <option value="">{{ t('admin.lib.allScopes') }}</option>
-        <option value="company">{{ visibilityTypeLabel('company') }}</option>
-        <option value="roles">{{ visibilityTypeLabel('roles') }}</option>
-        <option value="users">{{ visibilityTypeLabel('users') }}</option>
-        <option value="admin_only">{{ visibilityTypeLabel('admin_only') }}</option>
-      </select>
-      <span class="muted">{{ t('admin.lib.scopeHint') }}</span>
     </div>
     <!-- 行内传输进度条：下载/更新版本时显示；有总大小显示百分比，
          无总大小转圈并只报已传输大小，不假造进度 -->
@@ -2915,10 +2956,8 @@ async function saveEntSettings(): Promise<void> {
       <button class="ghostBtn" @click="loadAdminModels">{{ t('common.retry') }}</button>
       <button class="ghostBtn" @click="adminModelsError = ''">{{ t('common.close') }}</button>
     </div>
-    <div class="libBar">
-      <span class="muted" style="font-size: 13px; line-height: 1.6">{{
-        t('admin.models.hint')
-      }}</span>
+    <!-- 企业模型工具栏：不展示整段说明，添加按钮保持右上对齐 -->
+    <div class="libBar" style="justify-content: flex-end">
       <button
         class="primary"
         style="flex: none; margin-left: 16px"
@@ -3218,25 +3257,22 @@ async function saveEntSettings(): Promise<void> {
         <b>{{ fmtNum(statsOverview.lowScoreCount) }}</b>
       </div>
     </div>
-    <!-- 按来源端拆分表 -->
+    <!-- 按来源端三卡片：桌面/网页/手机消息数，复用总览卡片样式 -->
     <div v-if="statsOverview" class="permTitle">{{ t('admin.stats.byPlatformTitle') }}</div>
-    <table v-if="statsOverview">
-      <thead>
-        <tr>
-          <th>{{ t('admin.stats.colPlatform') }}</th>
-          <th>{{ t('admin.stats.colMessages') }}</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="row in statsOverview.byPlatform" :key="row.platform">
-          <td>{{ platformLabel(row.platform) }}</td>
-          <td>{{ fmtNum(row.messageCount) }}</td>
-        </tr>
-      </tbody>
-    </table>
-    <!-- 按模型拆分表 -->
-    <div v-if="statsOverview" class="permTitle">{{ t('admin.stats.byModelTitle') }}</div>
-    <table v-if="statsOverview">
+    <div v-if="statsOverview" class="statsCards platformCards">
+      <div v-for="row in statsOverview.byPlatform" :key="row.platform" class="statsCard">
+        <div class="muted">{{ platformLabel(row.platform) }}</div>
+        <b>{{ fmtNum(row.messageCount) }}</b>
+      </div>
+    </div>
+    <!-- 明细选项卡：按模型/按天趋势/按员工切换，复用 ghostBtn 页签样式 -->
+    <div class="statsTabs" role="tablist">
+      <button class="ghostBtn tabBtn" :class="{ tabOn: statsTab === 'model' }" role="tab" @click="statsTab = 'model'">{{ t('admin.stats.byModelTitle') }}</button>
+      <button class="ghostBtn tabBtn" :class="{ tabOn: statsTab === 'daily' }" role="tab" @click="statsTab = 'daily'">{{ t('admin.stats.dailyTitle') }}</button>
+      <button class="ghostBtn tabBtn" :class="{ tabOn: statsTab === 'user' }" role="tab" @click="statsTab = 'user'">{{ t('admin.stats.byUserTitle') }}</button>
+    </div>
+    <!-- 按模型拆分表（选项卡） -->
+    <table v-if="statsOverview && statsTab === 'model'">
       <thead>
         <tr>
           <th>{{ t('admin.stats.colModel') }}</th>
@@ -3245,7 +3281,7 @@ async function saveEntSettings(): Promise<void> {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in statsOverview.byModel" :key="row.modelId">
+        <tr v-for="row in statsModelRows" :key="row.modelId">
           <td>
             <b>{{ row.modelName }}</b>
           </td>
@@ -3257,9 +3293,10 @@ async function saveEntSettings(): Promise<void> {
         </tr>
       </tbody>
     </table>
-    <!-- 按天趋势表 -->
-    <div v-if="statsOverview" class="permTitle">{{ t('admin.stats.dailyTitle') }}</div>
-    <table v-if="statsOverview">
+    <!-- 按模型分页：总页数>1 才显示，固定右下 -->
+    <div v-if="statsOverview && statsTab === 'model' && statsOverview.byModel.length > statsModelPer" class="statsPager"><Pager v-model:page="statsModelPage" v-model:per="statsModelPer" :total="statsOverview.byModel.length" /></div>
+    <!-- 按天趋势表（选项卡） -->
+    <table v-if="statsOverview && statsTab === 'daily'">
       <thead>
         <tr>
           <th>{{ t('admin.stats.colDate') }}</th>
@@ -3268,7 +3305,7 @@ async function saveEntSettings(): Promise<void> {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in statsOverview.daily" :key="row.date">
+        <tr v-for="row in statsDailyRows" :key="row.date">
           <td>{{ row.date }}</td>
           <td>{{ fmtNum(row.messageCount) }}</td>
           <td>{{ fmtNum(row.activeUsers) }}</td>
@@ -3278,8 +3315,10 @@ async function saveEntSettings(): Promise<void> {
         </tr>
       </tbody>
     </table>
-    <!-- 按员工统计：排序下拉、分页表（员工、会话、消息、Token、平均评分、最近活跃） -->
-    <div class="permTitle">{{ t('admin.stats.byUserTitle') }}</div>
+    <!-- 按天分页：总页数>1 才显示，固定右下 -->
+    <div v-if="statsOverview && statsTab === 'daily' && statsOverview.daily.length > statsDailyPer" class="statsPager"><Pager v-model:page="statsDailyPage" v-model:per="statsDailyPer" :total="statsOverview.daily.length" /></div>
+    <!-- 按员工统计（选项卡）：排序下拉、分页表 -->
+    <template v-if="statsTab === 'user'">
     <div class="filterRow">
       <label class="muted">{{ t('admin.stats.sortLabel') }}</label>
       <select v-model="statsSort" @change="statsFilterChanged">
@@ -3319,7 +3358,9 @@ async function saveEntSettings(): Promise<void> {
         </tr>
       </tbody>
     </table>
-    <Pager v-model:page="statsUserPage" v-model:per="statsUserPer" :total="statsUserTotal" />
+    <!-- 按员工分页：总页数>1 才显示，表格下方右对齐 -->
+    <div v-if="statsUserTotal > statsUserPer" class="statsPager"><Pager v-model:page="statsUserPage" v-model:per="statsUserPer" :total="statsUserTotal" /></div>
+    </template>
   </section>
 
   <!-- 低分回答复盘（真实接口） -->
@@ -3389,8 +3430,8 @@ async function saveEntSettings(): Promise<void> {
         </tr>
       </tbody>
     </table>
-    <Pager v-model:page="lowPage" v-model:per="lowPer" :total="lowTotal" />
-    <p class="muted">{{ t('admin.low.footer') }}</p>
+    <!-- 低分分页：总页数大于 1 才显示，表格下方右对齐不压行 -->
+    <div v-if="lowTotal > lowPer" class="statsPager"><Pager v-model:page="lowPage" v-model:per="lowPer" :total="lowTotal" /></div>
   </section>
 
   <!-- 操作记录（真实接口审计） -->
@@ -3405,10 +3446,29 @@ async function saveEntSettings(): Promise<void> {
     </div>
     <!-- 操作记录筛选行：操作人、动作、来源端、时间段与条数统计 -->
     <div class="filterRow">
-      <select v-model="auditUserId" @change="auditFilterChanged">
-        <option value="">{{ t('admin.audit.allOperators') }}</option>
-        <option v-for="u in allUsers" :key="u.id" :value="u.id">{{ u.name }}</option>
-      </select>
+      <!-- 操作人可输入筛选下拉：输入姓名/邮箱关键字实时过滤候选，点选生效 -->
+      <span class="operatorPicker">
+        <input
+          v-model="auditOperatorKeyword"
+          :placeholder="t('admin.audit.allOperators')"
+          @focus="auditOperatorOpen = true"
+          @input="auditOperatorInput"
+          @blur="auditOperatorOpen = false"
+        >
+        <span v-if="auditOperatorOpen" class="operatorMenu">
+          <button type="button" @mousedown.prevent="pickAuditOperator(null)">{{ t('admin.audit.allOperators') }}</button>
+          <button
+            v-for="u in auditOperatorCandidates"
+            :key="u.id"
+            type="button"
+            :class="{ cur: u.id === auditUserId }"
+            @mousedown.prevent="pickAuditOperator(u)"
+          >
+            {{ u.name }}<span class="muted"> {{ u.email }}</span>
+          </button>
+          <span v-if="!auditOperatorCandidates.length" class="muted operatorEmpty">{{ t('admin.audit.empty') }}</span>
+        </span>
+      </span>
       <select v-model="auditAction" @change="auditFilterChanged">
         <option value="">{{ t('admin.audit.allOps') }}</option>
         <option v-for="o in auditActionOptions" :key="o" :value="o">
@@ -3445,7 +3505,7 @@ async function saveEntSettings(): Promise<void> {
           <td>
             <b>{{ auditActionLabel(x.action) }}</b>
           </td>
-          <td>{{ auditTargetText(x) }}</td>
+          <td :title="auditTargetTitle(x)">{{ auditTargetText(x) }}</td>
           <td class="muted">{{ platformLabel(x.platform) }}</td>
         </tr>
         <tr v-if="!auditRows.length && !auditLoading">
@@ -3454,58 +3514,78 @@ async function saveEntSettings(): Promise<void> {
       </tbody>
     </table>
     <Pager v-model:page="auditPage" v-model:per="auditPer" :total="auditTotal" />
-    <p class="muted">{{ t('admin.audit.footer') }}</p>
   </section>
 
-  <!-- 员工对话 -->
+  <!-- 应答审计（真实接口） -->
   <section v-else-if="sec === 'emp'" class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.emp.title') }}</h2>
-    <!-- 员工对话筛选行：员工、时间段与条数统计 -->
+    <!-- 持久错误条：加载失败常驻提示，不静默空列表 -->
+    <div v-if="empError" class="errorBar" role="alert">
+      <span>{{ empError }}</span>
+      <button @click="loadEmpConvs">{{ t('common.retry') }}</button>
+      <button @click="empError = ''">{{ t('common.close') }}</button>
+    </div>
+    <!-- 筛选行：关键词、时间段、查询与条数统计 -->
     <div class="filterRow">
       <input
         v-model="empName"
         :placeholder="t('admin.searchEmployeePlaceholder')"
         style="width: 200px"
+        @keydown.enter="empFilterChanged"
       >
       <label class="muted">{{ t('admin.dateRange') }}</label>
       <input v-model="empFrom" type="date"><span class="muted">{{ t('admin.dateTo') }}</span><input v-model="empTo" type="date">
-      <span class="muted">{{ t('admin.totalItems', { count: empList.length }) }}</span>
+      <button class="ghostBtn" @click="empFilterChanged">{{ t('admin.emp.query') }}</button>
+      <span v-if="empTotal > 0" class="muted">{{ t('admin.totalItems', { count: empTotal }) }}</span>
+      <span v-if="empLoading" class="muted">{{ t('admin.emp.loading') }}</span>
     </div>
-    <!-- 员工对话列表表格：员工、对话标题、类型、最后消息时间与查看入口 -->
-    <table>
+    <!-- 对话列表：员工、标题、类型、消息数、最后消息时间与查看入口 -->
+    <table v-if="empRows.length">
       <thead>
         <tr>
           <th>{{ t('admin.colEmployee') }}</th>
           <th>{{ t('admin.emp.colConvTitle') }}</th>
           <th>{{ t('admin.colType') }}</th>
+          <th>{{ t('admin.emp.colMsgCount') }}</th>
           <th>{{ t('admin.emp.colLastTime') }}</th>
           <th style="text-align: right">{{ t('admin.colAction') }}</th>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="r in empList" :key="r.who + r.title">
-          <td>{{ r.who }}</td>
-          <td>{{ r.title }}</td>
+        <tr v-for="r in empRows" :key="r.id">
+          <td>{{ r.owner.name }}</td>
+          <td>{{ r.title }}<span v-if="r.deleted" class="muted">（{{ t('admin.emp.deleted') }}）</span></td>
           <td>{{ convKindLabel(r.kind) }}</td>
-          <td>{{ r.time }}</td>
+          <td>{{ r.messageCount }}</td>
+          <td class="muted" style="white-space: nowrap">{{ formatDateTime(r.lastMessageAt || r.updatedAt) }}</td>
           <td style="text-align: right">
-            <button @click="openEmpConv(r.who, r.title)">{{ t('admin.view') }}</button>
+            <button @click="openEmpConv(r)">{{ t('admin.view') }}</button>
           </td>
         </tr>
       </tbody>
     </table>
+    <!-- 空状态居中：无数据且不在加载时显示 -->
+    <div v-else-if="!empLoading" class="emptyCenter muted">{{ t('admin.emp.empty') }}</div>
+    <!-- 分页：总页数大于 1 才显示，表格下方右对齐不压行 -->
+    <div v-if="empTotal > empPer" class="statsPager"><Pager v-model:page="empPage" v-model:per="empPer" :total="empTotal" /></div>
   </section>
   <section v-else-if="sec === 'empConv'" class="page">
     <button class="backBtn" :title="t('admin.emp.backToList')" @click="show('emp')">‹</button>
     <h2>{{ t('admin.emp.convTitle', { who: empConvWho, title: empConvName }) }}</h2>
+    <div v-if="empConvError" class="errorBar" role="alert">
+      <span>{{ empConvError }}</span>
+      <button @click="empConvError = ''">{{ t('common.close') }}</button>
+    </div>
+    <div v-if="empConvLoading" class="emptyCenter muted">{{ t('admin.emp.loading') }}</div>
+    <div v-else-if="!empMsgs.length && !empConvError" class="emptyCenter muted">{{ t('admin.emp.emptyMsgs') }}</div>
     <!-- 对话详情消息流：员工消息靠右、随应AI 回复靠左 -->
-    <div style="max-width: 760px">
-      <div v-for="(msg, i) in empMsgs" :key="i" class="msg" :class="{ me: msg[0] !== '随应AI' }">
-        <div class="mav">{{ avatarChar(msg[0]!) }}</div>
+    <div v-else style="max-width: 760px">
+      <div v-for="msg in empMsgs" :key="msg.id" class="msg" :class="{ me: msg.role === 'user' }">
+        <div class="mav">{{ avatarChar(msg.role === 'assistant' ? '随应AI' : empConvWho) }}</div>
         <div class="msgCol">
-          <div class="who">{{ senderLabel(msg[0]!) }}</div>
-          <div class="body">{{ msg[1] }}</div>
+          <div class="who">{{ msg.role === 'assistant' ? senderLabel('随应AI') : empConvWho }} · {{ formatDateTime(msg.createdAt) }}</div>
+          <div class="body">{{ msg.content }}</div>
         </div>
       </div>
     </div>
@@ -3515,7 +3595,6 @@ async function saveEntSettings(): Promise<void> {
   <section v-else-if="sec === 'people'" class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.people.title') }}</h2>
-    <p class="muted">{{ t('admin.people.intro') }}</p>
     <!-- 管人持久错误条：加载/操作失败常驻提示（如角色已存在、唯一管理员），不靠几秒 toast -->
     <div v-if="peopleError" class="errorBar" role="alert">
       <span>{{ peopleError }}</span>
@@ -3681,7 +3760,6 @@ async function saveEntSettings(): Promise<void> {
   <section v-else class="page">
     <button class="backBtn" :title="t('admin.backToAdmin')" @click="show('home')">‹</button>
     <h2>{{ t('admin.apply.title') }}</h2>
-    <p class="muted">{{ t('admin.apply.intro') }}</p>
     <!-- 审批持久错误条：加载/操作失败常驻提示，成功刷新后清除 -->
     <div v-if="applyError" class="errorBar" role="alert">
       <span>{{ applyError }}</span>
@@ -3704,7 +3782,8 @@ async function saveEntSettings(): Promise<void> {
         <option value="approved">{{ t('admin.apply.statusApproved') }}</option>
         <option value="rejected">{{ t('admin.apply.statusRejected') }}</option>
       </select>
-      <span class="muted">{{ t('admin.totalItems', { count: applyTotal }) }}</span>
+      <!-- 申请条数：0 条不显示，大于 0 才显示 -->
+      <span v-if="applyTotal > 0" class="muted">{{ t('admin.totalItems', { count: applyTotal }) }}</span>
     </div>
     <!-- 权限申请表格：员工、申请查看、类型、理由、时间、状态与审批操作（批准/驳回） -->
     <table class="applyTable">
@@ -3754,7 +3833,6 @@ async function saveEntSettings(): Promise<void> {
 
     <!-- 个人授权：批准产生的授权列表，有效的可撤销，已过期/已撤销只展示状态 -->
     <div class="permTitle" style="padding-left: 0">{{ t('admin.apply.grantsTitle') }}</div>
-    <p class="muted">{{ t('admin.apply.grantsIntro') }}</p>
     <div class="filterRow">
       <select v-model="grantStatus" @change="grantFilterChanged">
         <option value="">{{ t('admin.apply.grantAllStatus') }}</option>
@@ -3762,7 +3840,8 @@ async function saveEntSettings(): Promise<void> {
         <option value="expired">{{ t('admin.apply.grantExpired') }}</option>
         <option value="revoked">{{ t('admin.apply.grantRevoked') }}</option>
       </select>
-      <span class="muted">{{ t('admin.totalItems', { count: grantTotal }) }}</span>
+      <!-- 授权条数：0 条不显示，大于 0 才显示 -->
+      <span v-if="grantTotal > 0" class="muted">{{ t('admin.totalItems', { count: grantTotal }) }}</span>
     </div>
     <table>
       <thead>
@@ -3982,9 +4061,13 @@ async function saveEntSettings(): Promise<void> {
       list="docCategoryOptions"
       :placeholder="t('admin.lib.categoryPlaceholder')"
     >
+    <!-- 可见范围标签：必选红字后跟灰色小字说明，没权限资料不进 AI 上下文 -->
     <p style="margin: 12px 0 8px">
       <b>{{ t('admin.lib.colScope') }}</b>
       <span style="color: #dc2626">{{ t('admin.lib.requiredMark') }}</span>
+      <span class="muted" style="font-size: 12px; margin-left: 6px">{{
+        t('admin.lib.uploadScopeHint')
+      }}</span>
     </p>
     <div class="checkRow">
       <label v-for="o in ['company', 'roles', 'users', 'admin_only'] as const" :key="o">
@@ -4415,6 +4498,24 @@ async function saveEntSettings(): Promise<void> {
   // 窄窗口折行堆叠时与下方按钮留间距
   margin-bottom: 4px;
 }
+// 来源端三卡片：固定三列
+.platformCards { grid-template-columns: repeat(3, 1fr); }
+// 明细选项卡行与选中态：浅橙底橙边，与其他页页签一致
+.statsTabs { display: flex; gap: 10px; margin: 26px 0 12px; }
+.statsTabs .tabOn { background: var(--sw-selected); border-color: var(--sw-accent); color: var(--sw-text); font-weight: 600; }
+// 统计三表分页：表格下方正常排布、右对齐，不用 fixed，
+// 避免压住表格最后一行；与上方表格、页面底部留间距
+.statsPager { display: flex; justify-content: flex-end; margin-top: 14px; padding-bottom: 24px; }
+/* 操作人可输入筛选下拉：自绘菜单与页面下拉风格一致，选中浅橙底 */
+.operatorPicker { position: relative; display: inline-block; }
+.operatorPicker input { width: 180px; }
+.operatorMenu { position: absolute; left: 0; top: calc(100% + 4px); z-index: 30; min-width: 240px; max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; background: #fff; border: 1px solid #e5e0d8; border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.12); padding: 4px; }
+.operatorMenu button { text-align: left; border: 0; background: transparent; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; }
+.operatorMenu button:hover { background: #faf3ec; }
+.operatorMenu button.cur { background: #fdf0e4; color: var(--sw-accent); font-weight: 700; }
+.operatorEmpty { padding: 8px 10px; font-size: 13px; }
+/* 空状态居中：内容区中心显示无数据提示 */
+.emptyCenter { min-height: 50vh; display: flex; align-items: center; justify-content: center; }
 .permTitle {
   font-weight: 700;
   color: #374151;

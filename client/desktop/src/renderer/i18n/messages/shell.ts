@@ -34,7 +34,7 @@ export default {
       // 左侧主菜单导航项
       navNewChat: '新建任务 / 聊天',
       navPlugins: '插件 / 连接器 / 技能',
-      navAutomation: '自动化定时任务',
+      navAutomation: '定时任务',
       navApplications: '我的申请',
       navNotifications: '通知',
       navAdmin: '管理',
@@ -109,7 +109,7 @@ export default {
       // Left main-menu navigation items
       navNewChat: 'New task / Chat',
       navPlugins: 'Plugins / Connectors / Skills',
-      navAutomation: 'Scheduled automation',
+      navAutomation: 'Scheduled tasks',
       navApplications: 'My applications',
       navNotifications: 'Notifications',
       navAdmin: 'Admin',

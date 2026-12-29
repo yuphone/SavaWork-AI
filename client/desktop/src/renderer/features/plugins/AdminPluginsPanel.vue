@@ -489,8 +489,6 @@ async function saveForm(): Promise<void> {
 <template>
   <!-- 管理员插件管理面板：全局开关、两页签列表与上架/编辑弹窗 -->
   <div>
-    <p class="muted">{{ t('plugins.adminSubtitle') }}</p>
-
     <!-- 个人插件全局开关：关闭立即停用已有个人插件、重开恢复 -->
     <div class="switchRow">
       <div>

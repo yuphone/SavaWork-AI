@@ -67,6 +67,8 @@ td .primary, td button { white-space: nowrap; }
 .badgeOff { background: #f3f4f6; color: var(--sw-muted); padding: 2px 10px; border-radius: 99px; font-size: 12px; }
 .flab { display: block; font-size: 13px; color: var(--sw-muted); margin: 14px 0 6px; }
 .filterRow { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+/* 弹窗底部按钮行：关闭/取消/保存统一靠右下角，全站弹窗共用 */
+.modalBtns { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; flex-wrap: wrap; }
 .reasonCell { max-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 ::-webkit-scrollbar { width: 8px; height: 8px; }

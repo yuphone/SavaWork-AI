@@ -11,7 +11,6 @@ export default {
     // 我的申请页：标题、说明、表头、空状态与申请状态标签
     applications: {
       title: '我的申请',
-      subtitle: '我提交的权限申请及审批进度；批准后在有效期内可查看对应资料。',
       colTarget: '申请查看',
       colReason: '申请理由',
       colTime: '申请时间',
@@ -25,13 +24,12 @@ export default {
       statusRejected: '已驳回',
       statusRevoked: '已撤销',
       statusRejectedReason: '已驳回：{reason}',
-      allStatus: '全部状态',
+      allStatus: '全部',
       loading: '加载中…',
     },
     // 自动化定时任务页：标题、说明、表头、启停状态、新建弹框与 toast
     automation: {
-      title: '自动化定时任务',
-      subtitle: '到设定的时间自动执行，结果推送到聊天里，并发系统通知。',
+      title: '定时任务',
       colTask: '任务',
       colTime: '时间',
       colStatus: '状态',
@@ -159,8 +157,6 @@ export default {
     // 我的申请页
     applications: {
       title: 'My applications',
-      subtitle:
-        'Access requests you submitted and their approval progress; once approved, you can view the material while access is valid.',
       colTarget: 'Requested access',
       colReason: 'Reason',
       colTime: 'Requested at',
@@ -174,14 +170,12 @@ export default {
       statusRejected: 'Rejected',
       statusRevoked: 'Revoked',
       statusRejectedReason: 'Rejected: {reason}',
-      allStatus: 'All statuses',
+      allStatus: 'All',
       loading: 'Loading…',
     },
     // 自动化定时任务页
     automation: {
-      title: 'Scheduled automation',
-      subtitle:
-        'Runs automatically at the set time; results are pushed to chat with a system notification.',
+      title: 'Scheduled tasks',
       colTask: 'Task',
       colTime: 'Schedule',
       colStatus: 'Status',

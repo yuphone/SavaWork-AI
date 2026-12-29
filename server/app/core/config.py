@@ -113,8 +113,23 @@ class Settings(BaseSettings):
     chat_model_connect_timeout_seconds: float = 10.0
     # 模型流式调用首字超时秒数，超过判定模型超时
     chat_model_first_token_timeout_seconds: float = 60.0
-    # 模型流式调用总时长上限秒数
+    # 模型流式调用总时长上限秒数（单次调用上限；单条
+    # 消息多次调用叠加另受下方整条生成总预算约束）
     chat_model_total_timeout_seconds: float = 300.0
+    # 单条消息生成链路总时限秒数：检索、摘要、首答与
+    # 全部重生成共享同一预算，超时降级明示并落终态，
+    # 不让 SSE 无限等待；默认 270 秒，留出终态落库与
+    # 事件下发时间，附件同步解析等慢路径同受此约束，
+    # 企业确需更长等待时在服务器 .env 调大此项
+    chat_generation_total_timeout_seconds: float = 270.0
+    # 单次可选重生成（强证据纠正、校验重答、骨架重
+    # 生成、完整性重答）模型调用上限秒数，实际取本项
+    # 与整条生成剩余预算的较小值
+    chat_model_regeneration_timeout_seconds: float = 90.0
+    # 单条消息可选重生成模型调用次数上限：纠正、校验、
+    # 骨架、完整性四类合计封顶，超限改走确定性补齐、
+    # 抽取兜底或明示拒答，不再叠加模型调用耗时
+    chat_regeneration_max_calls: int = 3
     # SSE 事件短期保留秒数，供断线重连重放
     chat_event_retention_seconds: int = 3600
     # SSE 心跳间隔秒数，注释行不占用业务事件序号

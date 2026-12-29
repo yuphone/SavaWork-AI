@@ -195,12 +195,16 @@ async def stream_model(
     messages: list[dict],
     # 是否真实启用深度思考
     deep_thinking: bool,
+    # 本次调用可用秒数（单条消息总预算剩余），None 时
+    # 只受配置单次总时长约束；传入时取两者较小值
+    timeout_seconds: float | None = None,
 ) -> AsyncIterator[StreamChunk]:
     """流式调用 OpenAI 兼容模型并逐增量产出。
 
     入参：model 模型行、validated_base_url 复检地址、
     api_key Key 明文或 None、messages 消息、deep_thinking
-    深度思考。产出：StreamChunk 增量序列。
+    深度思考、timeout_seconds 本次调用可用秒数或 None。
+    产出：StreamChunk 增量序列。
     异常：超时、连接失败与供应商错误抛 ModelCallError，
     只给错误码与人话，不透传原始响应。停止由调用方取消
     本异步生成器实现，httpx 连接随取消关闭。
@@ -211,10 +215,14 @@ async def stream_model(
     connect_timeout = max(1, settings.chat_model_connect_timeout_seconds)
     # 首字超时秒数
     first_token_timeout = max(1, settings.chat_model_first_token_timeout_seconds)
-    # 总时长上限秒数
-    total_timeout = max(
-        first_token_timeout, settings.chat_model_total_timeout_seconds
-    )
+    # 总时长上限秒数：配置单次上限与调用方传入的整条
+    # 生成剩余预算取较小值，多次调用叠加不突破总预算
+    total_timeout = max(0.1, settings.chat_model_total_timeout_seconds)
+    if timeout_seconds is not None:
+        total_timeout = min(total_timeout, max(0.1, timeout_seconds))
+    # 首字超时不得超过本次总时长，避免预算已收紧时首
+    # 字等待仍按旧上限拖长整条链路
+    first_token_timeout = min(first_token_timeout, total_timeout)
     # 完整对话接口地址，与连通测试同一拼接规则
     url = model_chat_completions_url(validated_base_url)
     # 请求头：JSON 固定，有 Key 才带 Bearer
@@ -280,9 +288,14 @@ async def stream_model(
                             "模型生成超时，请重新生成或切换模型。",
                             retryable=True,
                         )
-                    # 本行等待上限：首字前用首字超时，之后用总时长剩余
+                    # 本行等待上限：首字前用首字剩余（空行与
+                    # 心跳行不重置首字计时，防供应商持续发空
+                    # 行把首字等待无限续期），之后用总时长剩余
                     wait_seconds = (
-                        first_token_timeout
+                        min(
+                            first_token_timeout - elapsed,
+                            total_timeout - elapsed,
+                        )
                         if not received_first
                         else total_timeout - elapsed
                     )
@@ -344,11 +357,15 @@ async def collect_model_text(
     api_key: str | None,
     # OpenAI 兼容消息列表
     messages: list[dict],
+    # 本次调用可用秒数（单条消息总预算剩余），None 时
+    # 只受配置单次总时长约束
+    timeout_seconds: float | None = None,
 ) -> tuple[str, dict | None]:
     """非流式收集模型完整文本，供上下文摘要生成。
 
     入参：model 模型行、validated_base_url 地址、api_key
-    Key、messages 消息。返回值：(完整文本, 供应商用量或 None)。
+    Key、messages 消息、timeout_seconds 本次可用秒数或
+    None。返回值：(完整文本, 供应商用量或 None)。
     异常：同 stream_model 抛 ModelCallError。
     """
     # 文本片段列表
@@ -357,7 +374,8 @@ async def collect_model_text(
     usage: dict | None = None
     # 复用流式调用收集，避免第二套协议解析
     async for chunk in stream_model(
-        model, validated_base_url, api_key, messages, deep_thinking=False
+        model, validated_base_url, api_key, messages,
+        deep_thinking=False, timeout_seconds=timeout_seconds,
     ):
         # 正文片段收集
         if chunk.text:
@@ -415,6 +433,9 @@ async def collect_tool_calls(
     tools: list[dict],
     # 工具选择策略：auto 自选，required 必须调用
     tool_choice: str = "auto",
+    # 本次调用可用秒数（单条消息总预算剩余），None 时
+    # 只受配置单次总时长约束
+    timeout_seconds: float | None = None,
 ) -> ToolCallTurn:
     """非流式调用模型做工具选择，原生 tool calling。
 
@@ -427,7 +448,10 @@ async def collect_tool_calls(
     # 全局配置与超时
     settings = get_settings()
     connect_timeout = max(1, settings.chat_model_connect_timeout_seconds)
-    total_timeout = max(1, settings.chat_model_total_timeout_seconds)
+    # 总时长取配置单次上限与整条生成剩余预算较小值
+    total_timeout = max(0.1, settings.chat_model_total_timeout_seconds)
+    if timeout_seconds is not None:
+        total_timeout = min(total_timeout, max(0.1, timeout_seconds))
     # 对话接口地址
     url = model_chat_completions_url(validated_base_url)
     # 请求头

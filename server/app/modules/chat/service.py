@@ -3110,21 +3110,41 @@ def _missing_salient_numeric_claims(
     # 与问题同短语且高重叠行句中的中文数词加时间
     # 单位原文，照抄补齐不改写，领域无关
     answer_text = "\n".join(_substantive_lines(content))
+    # 回答四字短语集合：回答同源锚定判定用。回答取自
+    # 相邻表格行改写时限（半日响应、当日办结）而漏掉
+    # 散文条款的完整中文时限（半个工作日）时，散文句
+    # 与问题无四字同短语、关键词重叠也低（常规行政需
+    # 求半个工作日响应对行政主管多久受理），旧口径双
+    # 门槛把确切时限句挡在补齐外（测评 admin-05）。
+    # 散文句与回答共享至少一个四字短语（当日办结）说
+    # 明回答与该句同源，句中未答中文时限即漏项；仍须
+    # 与问题至少一词重叠防无关同源句硬塞，领域无关
+    answer_phrases = {
+        run[pos:pos + 4]
+        for run in re.findall(
+            r"[\u4e00-\u9fff]{4,}", answer_text
+        )
+        for pos in range(len(run) - 3)
+    }
     for context, sentence in evidence_sentences:
         # 相关性全文与重叠，口径与数值候选一致
         full_text = (
             context + " " + sentence if context else sentence
         )
-        if not any(
-            phrase in full_text
-            for phrase in question_phrases
-        ):
-            continue
         overlap = len(
             question_keywords
             & _sentence_keywords(full_text)
         )
-        if overlap < 3:
+        # 同短语高重叠直达，或回答同源锚定加至少一词
+        # 重叠，两路任一成立才补中文时限
+        phrase_route = any(
+            phrase in full_text
+            for phrase in question_phrases
+        ) and overlap >= 3
+        answer_route = overlap >= 1 and any(
+            phrase in sentence for phrase in answer_phrases
+        )
+        if not (phrase_route or answer_route):
             continue
         for match in re.finditer(
             r"(?:半|一|两|二|三|四|五|六|七|八|九|十)"
@@ -3209,6 +3229,62 @@ def _deterministic_completion_suffix(
 
 
 
+def _has_chinese_quantity(
+    # 待核对的证据行句原文
+    text: str,
+) -> bool:
+    """判行句是否含中文数词数量（时限/计数）。
+
+    入参：text 行句。返回值：含半/一/两等中文数词加
+    时间或计数单位为 True。中文数词不进阿拉伯数值抽
+    取，散文时限句（行政主管在半个工作日内受理）旧
+    口径被当无数值套话行，抽取候选门槛与分数都不认
+    其结论密度（测评 admin-05）。只认数词加单位的通
+    用数量形态，不含领域词，换资料领域同法适用。
+    """
+    return bool(re.search(
+        r"(?:半|一|两|二|三|四|五|六|七|八|九|十)"
+        r"(?:个)?(?:工作日|天|日|小时|分钟|周|个月"
+        r"|年|次|步|点|站|项|条|份|台|人|元)",
+        text or "",
+    ))
+
+
+def _longest_common_substring_len(
+    # 问题压紧形态，短串作动态规划行
+    left: str,
+    # 证据行句加上下文压紧形态
+    right: str,
+) -> int:
+    """算两串最长公共子串长度，行标签确证判定用。
+
+    入参：left 问题压紧串、right 行句压紧串。返回值：
+    最长公共子串字符数。问题整段行标签（五百元以上
+    行政采购）完整出现在证据行中是行归属确证，关键
+    词二元组重叠分不清确切行与同数值区间行（五百至
+    三千元行靠表头类目词重叠反超，测评 admin-10）；
+    公共子串越长行标签越确切。只做通用字符串比对，
+    不硬编码标签/部门/数值，换领域同法适用。
+    """
+    # 短串作列、长串作行，滚动数组省内存
+    if len(left) > len(right):
+        left, right = right, left
+    # 上一行动态规划值：以右串各位置结尾的公共长度
+    previous = [0] * (len(left) + 1)
+    # 已见最长公共子串长度
+    best = 0
+    for right_char in right:
+        # 当前行动态规划值
+        current = [0] * (len(left) + 1)
+        for index, left_char in enumerate(left, 1):
+            if left_char == right_char:
+                current[index] = previous[index - 1] + 1
+                if current[index] > best:
+                    best = current[index]
+        previous = current
+    return best
+
+
 def _extractive_evidence_answer(
     # 用户问题原文，相关性判定用
     question_text: str,
@@ -3234,7 +3310,8 @@ def _extractive_evidence_answer(
     线行、排除子句行、数值已全被已有回答覆盖的行、
     与所问单位无关的数值行不抽取，防目录与沾边数值
     占满行数挤掉确切行（测评 tech02/13）。相关性只
-    看关键词重叠与实体形态，不硬编码领域主题词；无
+    看关键词重叠、实体形态、中文数词数量与问题整段
+    行标签公共子串，不硬编码领域主题词；无
     高重叠片段时返回空串，整答拒答口径不变，换工业
     /医学/法律资料同法适用。
     """
@@ -3259,6 +3336,9 @@ def _extractive_evidence_answer(
             question_text or "",
         )
     }
+    # 问题压紧形态：行标签公共子串判定用，去标点空白
+    # 后问题整段标签与证据行整段标签可直接比对
+    question_compact = _compact_claim_entity(question_text or "")
     # 已有回答压紧形态与数值声明，已覆盖不重复抽取
     exclude_compact = _compact_claim_entity(exclude_text or "")
     exclude_claims = _claim_numbers(exclude_text or "")
@@ -3375,9 +3455,14 @@ def _extractive_evidence_answer(
                         for unit_word in asked_units
                     ):
                 continue
-            # 无数值无编号的片段只在高重叠时作候选，
-            # 防把流程套话行当结论硬塞
-            if not claims and not has_range and overlap < 4:
+            # 中文数词数量密度：散文时限句无阿拉伯数值
+            # 也是结论行，与带单位数值同作承载信号
+            has_chinese_quantity = _has_chinese_quantity(unit)
+            # 无数值无编号无中文数量的片段只在高重叠时
+            # 作候选，防把流程套话行当结论硬塞
+            if not claims and not has_range \
+                    and not has_chinese_quantity \
+                    and overlap < 4:
                 continue
             # 相关性门槛：中文重叠至少三个，或实体
             # 命中且重叠至少两个；沾边片段不抽取，
@@ -3386,8 +3471,19 @@ def _extractive_evidence_answer(
                 entity_hit and overlap >= 2
             ):
                 continue
+            # 行标签确证长度：问题与行句加上下文的最长
+            # 公共子串。整段标签完整命中（五百元以上行
+            # 政采购）是行归属确证，四字以上每多一字加
+            # 两分封顶十二分，确切行不再被同数值区间行
+            # 靠表头类目词重叠反超（admin-10）；普通四字
+            # 主题词命中不加分，口径不被通用词架空
+            label_len = _longest_common_substring_len(
+                question_compact,
+                _compact_claim_entity(context_text),
+            )
             # 候选分数：重叠为主，实体命中、所问单位
-            # 数值与数值密度加分，编号区间同数值计
+            # 数值、数值/中文数量密度与行标签确证加分，
+            # 编号区间同数值计
             score = (
                 overlap * 2
                 + (3 if entity_hit else 0)
@@ -3397,6 +3493,8 @@ def _extractive_evidence_answer(
                 ) else 0)
                 + min(len(claims), 4)
                 + (2 if has_range else 0)
+                + (2 if has_chinese_quantity else 0)
+                + min(12, max(0, label_len - 4) * 2)
             )
             # 上下文前缀：行句本身不含问题类目词而短
             # 上下文含时带回，读者能判数值归属；长表
@@ -3450,6 +3548,84 @@ def _should_skip_optional_regeneration(
     性补齐/抽取兜底或交付已有合格回答，领域无关。
     """
     return elapsed_seconds > limit_seconds
+
+
+# 超时降级说明：整条生成达到总时限、可选重生成被跳过或
+# 重生成调用超时时附在回答文末明示降级，不静默交付残缺
+# 回答冒充完整结论；措辞不含未找到/不知道等整答拒答词，
+# 与部分回答说明、整答拒答三者可区分，领域无关
+_GENERATION_TIMEOUT_NOTE = (
+    "（注：本次生成已达到总时限，后续可选重生成已跳过，"
+    "以上为超时降级交付；可重新生成获取更完整回答。）"
+)
+
+
+def _generation_call_budget(
+    # 本次生成已耗时秒数，自生成开始时刻起算
+    elapsed_seconds: float,
+    # 单条消息生成链路总时限秒数，配置默认 270 秒
+    total_seconds: float = 270.0,
+    # 本次调用自身上限秒数，None 表示只受总时限约束
+    call_cap_seconds: float | None = None,
+) -> float:
+    """算本次模型调用在整条生成总时限内还可用的秒数。
+
+    入参：elapsed_seconds 已耗时、total_seconds 总时限、
+    call_cap_seconds 本次调用上限或 None。返回值：可用
+    秒数，总时限已耗尽时为 0.0，调用方据此跳过可选调用
+    并明示超时降级，绝不以极小超时硬发请求。检索、摘
+    要、首答与全部重生成共享同一总预算，逐轮调用叠加
+    不突破总时限，防单题等待逼近客户端上限整题无回答
+    （测评 refuse-04 等待超过 300 秒），领域无关。
+    """
+    # 总时限剩余秒数：已耗时为负按 0 处理防时钟回拨放大
+    remaining_seconds = max(
+        0.0, total_seconds - max(0.0, elapsed_seconds)
+    )
+    # 本次调用有自身上限时取剩余与上限的较小值
+    if call_cap_seconds is not None:
+        remaining_seconds = min(
+            remaining_seconds, max(0.0, call_cap_seconds)
+        )
+    return remaining_seconds
+
+
+def _regeneration_call_budget(
+    # 本次生成已耗时秒数，自生成开始时刻起算
+    elapsed_seconds: float,
+    # 单条消息生成链路总时限秒数，配置默认 270 秒
+    total_seconds: float = 270.0,
+    # 单次可选重生成调用上限秒数，配置默认 90 秒
+    regeneration_cap_seconds: float = 90.0,
+    # 本次生成已用可选重生成调用次数
+    calls_used: int = 0,
+    # 单条消息可选重生成调用次数上限，配置默认 3 次
+    max_calls: int = 3,
+) -> float:
+    """算一次可选重生成还可用的秒数，0 表示跳过并降级。
+
+    入参：elapsed_seconds 已耗时、total_seconds 总时限、
+    regeneration_cap_seconds 单次重生成上限、calls_used
+    已用次数、max_calls 次数上限。返回值：可用秒数，为
+    总时限剩余与单次上限的较小值；次数已封顶、总时限
+    已耗尽或剩余不足 5 秒（发请求也来不及拿到可用重
+    答）时返回 0.0，调用方改走确定性补齐、抽取兜底
+    或交付已有回答并附超时降级说明。强证据纠正、校验
+    重答、骨架重生成、完整性重答四类共用同一计数封
+    顶，领域无关。
+    """
+    # 次数封顶：四类可选重生成合计超限不再叠加模型调用
+    if calls_used >= max(0, max_calls):
+        return 0.0
+    # 可用秒数：总时限剩余与单次重生成上限取较小值
+    budget_seconds = _generation_call_budget(
+        elapsed_seconds, total_seconds,
+        call_cap_seconds=regeneration_cap_seconds,
+    )
+    # 剩余不足 5 秒跳过：硬发请求只会超时且挤占终态落库
+    if budget_seconds < 5.0:
+        return 0.0
+    return budget_seconds
 
 
 def _filter_extractive_lines(
@@ -7450,12 +7626,16 @@ async def _correct_strong_knowledge_refusal(
     content: str,
     # 证据等级 strong/weak/none，由检索分数裁决
     evidence_level: str,
+    # 可选重生成共享状态：生成开始时刻、已用次数与超时
+    # 降级标记，None 时不查预算（旧调用兼容）
+    regeneration_state: dict | None = None,
 ) -> tuple[str, bool, bool, dict | None]:
     """强证据与模型拒答矛盾时带证据纠正重生成一次。
 
     入参：context 生成上下文、model 模型行、validated_url
     地址、api_key 密钥、model_messages 含证据的首答消息、
-    content 首答正文、evidence_level 证据等级。返回值：
+    content 首答正文、evidence_level 证据等级、
+    regeneration_state 可选重生成共享状态或 None。返回值：
     (最终正文, 是否纠正成功, 是否仍拒答, 纠正调用用量或
     None)。仅 strong 且有命中且首答显式拒答才重生成；
     weak/none 原样返回不调用模型。重生成失败按仍拒答明示
@@ -7479,6 +7659,39 @@ async def _correct_strong_knowledge_refusal(
     )
     # 纠正调用用量，回调内回填供调用方并入本次用量
     retry_usage: dict | None = None
+    # 本次纠正重生成可用秒数，None 表示不查预算旧口径
+    regeneration_budget: float | None = None
+    if regeneration_state is not None:
+        # 按整条生成总时限与次数封顶算本次可用秒数
+        regeneration_budget = _regeneration_call_budget(
+            asyncio.get_event_loop().time()
+            - regeneration_state["started_at"],
+            settings.chat_generation_total_timeout_seconds,
+            settings.chat_model_regeneration_timeout_seconds,
+            regeneration_state["calls_used"],
+            settings.chat_regeneration_max_calls,
+        )
+        if regeneration_budget <= 0:
+            # 预算耗尽：不发请求，走仍拒答明示并标记超时
+            # 降级，文末附说明不静默交付原拒答冒充结论
+            regeneration_state["timeout_degraded"] = True
+            logger.warning(
+                "knowledge refusal correction skipped "
+                "generation budget exhausted"
+            )
+            final_text, corrected, still_refused = (
+                await correct_knowledge_refusal(
+                    content, evidence_level, len(hits),
+                    # 空重答回调：直接走仍拒答明示分支
+                    lambda _refusal: _empty_retry_text(),
+                )
+            )
+            return (
+                final_text + "\n" + _GENERATION_TIMEOUT_NOTE,
+                corrected, still_refused, None,
+            )
+        # 占用一次可选重生成名额，四类重生成合计封顶
+        regeneration_state["calls_used"] += 1
 
     async def _regenerate(
         # 首答拒答正文，作为 assistant 轮次带回供模型对照
@@ -7509,6 +7722,9 @@ async def _correct_strong_knowledge_refusal(
                     "时限、审批人或流程步骤。"
                 )},
             ],
+            # 本次纠正调用可用秒数，总预算剩余与单次上限
+            # 取较小值，超时由生成层归类 MODEL_TIMEOUT
+            timeout_seconds=regeneration_budget,
         )
         # 记录纠正调用用量
         retry_usage = usage
@@ -7594,6 +7810,43 @@ async def _run_generation(
     # 叠加逼近客户端等待上限时跳过可选调用走确定性
     # 补齐/抽取兜底，防整题超时无回答
     generation_started_at = asyncio.get_event_loop().time()
+    # 可选重生成共享状态：开始时刻、已用次数、超时降级
+    # 标记，强证据纠正与三处重答共用同一计数与总预算
+    regeneration_state: dict = {
+        "started_at": generation_started_at,
+        "calls_used": 0,
+        "timeout_degraded": False,
+    }
+
+    def _claim_regeneration_budget() -> float:
+        """领取一次可选重生成预算，入参无，返回可用秒数。
+
+        返回 0 表示总时限耗尽、剩余不足或次数封顶，调用
+        方跳过本次模型调用改走确定性补齐/抽取兜底/交付
+        已有回答；领取成功即占用一次名额，终态交付时按
+        timeout_degraded 标记附超时降级说明。
+        """
+        # 本次可用秒数：总剩余与单次上限较小值并查封顶
+        budget_seconds = _regeneration_call_budget(
+            asyncio.get_event_loop().time()
+            - generation_started_at,
+            settings.chat_generation_total_timeout_seconds,
+            settings.chat_model_regeneration_timeout_seconds,
+            regeneration_state["calls_used"],
+            settings.chat_regeneration_max_calls,
+        )
+        if budget_seconds > 0:
+            # 占用一次名额，四类可选重生成合计封顶
+            regeneration_state["calls_used"] += 1
+        else:
+            # 预算耗尽标记降级，只记标识不记问题与正文
+            regeneration_state["timeout_degraded"] = True
+            logger.warning(
+                "optional regeneration skipped generation "
+                "budget exhausted message_id=%s", assistant_id,
+            )
+        return budget_seconds
+
     try:
         # 开始事件
         event_id += 1
@@ -8157,12 +8410,31 @@ async def _run_generation(
                         await session.commit()
                         # 调用模型生成结构化摘要
                         model_called = True
+                        # 摘要可用秒数：总预算剩余与单次上限
+                        # 取较小值，摘要不吃光首答与重答时间
+                        summary_budget = _generation_call_budget(
+                            asyncio.get_event_loop().time()
+                            - generation_started_at,
+                            settings.chat_generation_total_timeout_seconds,
+                            call_cap_seconds=(
+                                settings.chat_model_regeneration_timeout_seconds
+                            ),
+                        )
+                        if summary_budget <= 0:
+                            # 总时限已耗尽：抛超时走下方降级，
+                            # 只带最近轮次并披露，不硬发请求
+                            raise ModelCallError(
+                                "MODEL_TIMEOUT",
+                                "生成已达到总时限，上下文整理已跳过。",
+                                retryable=True,
+                            )
                         summary_raw, summary_usage = await collect_model_text(
                             model, validated_url, api_key,
                             build_summary_messages(
                                 summary_text, plan.older_rounds,
                                 settings.chat_context_summary_max_tokens,
                             ),
+                            timeout_seconds=summary_budget,
                         )
                         # 解析并截断到摘要上限
                         structured, rendered = truncate_summary(
@@ -8390,6 +8662,7 @@ async def _run_generation(
                     context, model, validated_url, api_key,
                     model_messages, tool_text,
                     knowledge_evidence_level,
+                    regeneration_state=regeneration_state,
                 )
                 if tool_still_refused:
                     # 仍拒答明示已检索到依据，出处不落库
@@ -8405,6 +8678,14 @@ async def _run_generation(
                     context["knowledgeHits"] = cited_source_hits(
                         tool_text, context["knowledgeHits"]
                     )
+            # 超时降级明示：纠正预算耗尽时说明已随正文，
+            # 此处兜底补附防编排正文覆盖降级标记
+            if regeneration_state["timeout_degraded"] and \
+                    _GENERATION_TIMEOUT_NOTE not in tool_text:
+                tool_text = (
+                    tool_text.rstrip() + "\n"
+                    + _GENERATION_TIMEOUT_NOTE
+                )
             # 用量口径：编排用量加纠正调用用量
             tool_usage = outcome.usage or {}
             input_tokens = int(
@@ -8456,9 +8737,25 @@ async def _run_generation(
         last_saved_length = 0
         # 是否已发首个正文增量
         sent_first_delta = False
+        # 首答可用秒数：整条生成总时限剩余，检索与摘要
+        # 已耗时一并扣除，首答与后续重答叠加不突破总限
+        first_answer_budget = _generation_call_budget(
+            asyncio.get_event_loop().time()
+            - generation_started_at,
+            settings.chat_generation_total_timeout_seconds,
+        )
+        if first_answer_budget <= 0:
+            # 总时限已耗尽：明确超时失败落终态并附降级
+            # 说明，不发请求不让 SSE 无限等待
+            raise ModelCallError(
+                "MODEL_TIMEOUT",
+                "生成已达到总时限，请重新生成或切换模型。",
+                retryable=True,
+            )
         async for chunk in stream_model(
             model, validated_url, api_key, model_messages,
             deep_thinking=bool(context["deepThinking"]),
+            timeout_seconds=first_answer_budget,
         ):
             # 停止信号检查，Redis 与数据库双兜底
             if await is_stop_requested(assistant_id):
@@ -8565,6 +8862,7 @@ async def _run_generation(
                 context, model, validated_url, api_key,
                 model_messages, final_content,
                 knowledge_evidence_level,
+                regeneration_state=regeneration_state,
             )
             # 纠正用量并入本次用量估算口径
             if _correction_usage:
@@ -8660,80 +8958,95 @@ async def _run_generation(
                     "count=%s claims=%s",
                     len(invalid_claims), invalid_claims,
                 )
-                # 拦截后重答一次：明确指出无依据声明，要求只用
-                # 证据作答、证据没有就明说不知道
-                try:
-                    retry_text, retry_usage = await collect_model_text(
-                        model, validated_url, api_key,
-                        model_messages + [
-                            {"role": "assistant", "content": final_content},
-                            {"role": "user", "content": (
-                                "上一回答中的以下数字或型号在企业资料证据中"
-                                "没有依据：" + "、".join(invalid_claims)
-                                + "。请重新回答：只能使用证据原文中出现的"
-                                "数字与型号；证据中相关型号、版本、"
-                                "类别逐行列全，不得只取一行代表全部；"
-                                "每个数值须写明对应型号，数值必须"
-                                "取自该型号同行或同列的表格行，"
-                                "不得用其他型号行、其他指标行或"
-                                "其他片段的数值；单位只写在表头"
-                                "时回答中也要写出单位；"
-                                "每一句每一行末尾标注引用编号如[1]；"
-                                "只回答证据能支撑的部分；严禁使用"
-                                "【待确认】等占位符；某个子项证据"
-                                "没有写明时，只写明该子项在当前"
-                                "证据中暂无对应数值或条目，其余"
-                                "子项照常回答，不要在已答出其余"
-                                "子项时使用整答拒答措辞；全部子项"
-                                "都无证据时才明示未找到依据、不"
-                                "知道。不要推测或补全。"
-                                + _completeness_instruction(
-                                    context["content"]
-                                )
-                            )},
-                        ],
-                    )
-                    # 重答用量并入本次用量估算口径
-                    if retry_usage:
-                        usage = {
-                            "prompt_tokens": int((usage or {}).get("prompt_tokens") or 0)
-                            + int(retry_usage.get("prompt_tokens") or 0),
-                            "completion_tokens": int((usage or {}).get("completion_tokens") or 0)
-                            + int(retry_usage.get("completion_tokens") or 0),
-                        }
-                    retry_text, _retry_invalid = validate_citations(
-                        retry_text, len(context.get("knowledgeHits") or [])
-                    )
-                    # 重答同样补型号限定后再校验，口径一致
-                    retry_text = qualify_numeric_claims(
-                        retry_text, expanded_evidence,
-                        context["content"],
-                    )
-                    # 重答仍含无依据或错配声明、或仍是骨架
-                    # 则不用重答正文，同样记声明便于排查
-                    retry_invalid = _knowledge_claim_invalids(
-                        retry_text, expanded_evidence,
-                        evidence_texts, context["content"],
-                    )
-                    if not retry_invalid and _is_skeleton_answer(
-                        retry_text
-                    ):
-                        retry_invalid = ["骨架回答无数值结论"]
-                    # 重答仍含占位符同样不用，防占位换皮交付
-                    if _placeholder_count(retry_text):
-                        retry_invalid = retry_invalid + ["待确认占位符"]
-                    if retry_invalid:
-                        logger.warning(
-                            "knowledge answer retry claims "
-                            "unsupported count=%s claims=%s",
-                            len(retry_invalid), retry_invalid,
+                # 校验重答领取可选重生成预算：总时限
+                # 耗尽或次数封顶时跳过模型调用，下方挽
+                # 救/抽取兜底照常，终态附超时降级说明
+                retry_budget = _claim_regeneration_budget()
+                if retry_budget > 0:
+                    # 拦截后重答一次：明确指出无依据声明，要求只用
+                    # 证据作答、证据没有就明说不知道
+                    try:
+                        retry_text, retry_usage = await collect_model_text(
+                            model, validated_url, api_key,
+                            model_messages + [
+                                {"role": "assistant", "content": final_content},
+                                {"role": "user", "content": (
+                                    "上一回答中的以下数字或型号在企业资料证据中"
+                                    "没有依据：" + "、".join(invalid_claims)
+                                    + "。请重新回答：只能使用证据原文中出现的"
+                                    "数字与型号；证据中相关型号、版本、"
+                                    "类别逐行列全，不得只取一行代表全部；"
+                                    "每个数值须写明对应型号，数值必须"
+                                    "取自该型号同行或同列的表格行，"
+                                    "不得用其他型号行、其他指标行或"
+                                    "其他片段的数值；单位只写在表头"
+                                    "时回答中也要写出单位；"
+                                    "每一句每一行末尾标注引用编号如[1]；"
+                                    "只回答证据能支撑的部分；严禁使用"
+                                    "【待确认】等占位符；某个子项证据"
+                                    "没有写明时，只写明该子项在当前"
+                                    "证据中暂无对应数值或条目，其余"
+                                    "子项照常回答，不要在已答出其余"
+                                    "子项时使用整答拒答措辞；全部子项"
+                                    "都无证据时才明示未找到依据、不"
+                                    "知道。不要推测或补全。"
+                                    + _completeness_instruction(
+                                        context["content"]
+                                    )
+                                )},
+                            ],
+                            # 本次校验重答可用秒数
+                            timeout_seconds=retry_budget,
                         )
-                    if not retry_invalid:
-                        final_content = retry_text
-                        invalid_claims = []
-                except Exception:
-                    # 重答失败不放行原回答，走下方明示分支
-                    logger.warning("knowledge answer retry failed")
+                        # 重答用量并入本次用量估算口径
+                        if retry_usage:
+                            usage = {
+                                "prompt_tokens": int((usage or {}).get("prompt_tokens") or 0)
+                                + int(retry_usage.get("prompt_tokens") or 0),
+                                "completion_tokens": int((usage or {}).get("completion_tokens") or 0)
+                                + int(retry_usage.get("completion_tokens") or 0),
+                            }
+                        retry_text, _retry_invalid = validate_citations(
+                            retry_text, len(context.get("knowledgeHits") or [])
+                        )
+                        # 重答同样补型号限定后再校验，口径一致
+                        retry_text = qualify_numeric_claims(
+                            retry_text, expanded_evidence,
+                            context["content"],
+                        )
+                        # 重答仍含无依据或错配声明、或仍是骨架
+                        # 则不用重答正文，同样记声明便于排查
+                        retry_invalid = _knowledge_claim_invalids(
+                            retry_text, expanded_evidence,
+                            evidence_texts, context["content"],
+                        )
+                        if not retry_invalid and _is_skeleton_answer(
+                            retry_text
+                        ):
+                            retry_invalid = ["骨架回答无数值结论"]
+                        # 重答仍含占位符同样不用，防占位换皮交付
+                        if _placeholder_count(retry_text):
+                            retry_invalid = retry_invalid + ["待确认占位符"]
+                        if retry_invalid:
+                            logger.warning(
+                                "knowledge answer retry claims "
+                                "unsupported count=%s claims=%s",
+                                len(retry_invalid), retry_invalid,
+                            )
+                        if not retry_invalid:
+                            final_content = retry_text
+                            invalid_claims = []
+                    except ModelCallError as retry_error:
+                        # 重答超时标记降级，终态附说明明示
+                        if retry_error.code == "MODEL_TIMEOUT":
+                            regeneration_state[
+                                "timeout_degraded"
+                            ] = True
+                        # 重答失败不放行原回答，走下方明示分支
+                        logger.warning("knowledge answer retry failed")
+                    except Exception:
+                        # 重答失败不放行原回答，走下方明示分支
+                        logger.warning("knowledge answer retry failed")
                 if invalid_claims:
                     # 先逐句挽救有依据部分：规格表式回答常
                     # 一句合法一句越界，整答全弃会把有资料
@@ -8809,12 +9122,13 @@ async def _run_generation(
                             + "\n" + _PARTIAL_ANSWER_NOTE
                         )
                         invalid_claims = []
-                if invalid_claims and not \
-                        _should_skip_optional_regeneration(
-                            asyncio.get_event_loop().time()
-                            - generation_started_at,
-                            180.0,
-                        ):
+                # 骨架重生成预算：有无依据声明才领取，
+                # 耗尽跳过走下方明示并附超时降级说明
+                regen_budget = (
+                    _claim_regeneration_budget()
+                    if invalid_claims else 0.0
+                )
+                if invalid_claims and regen_budget > 0:
                     # 挽救骨架化或无可挽救句：带证据再重生成
                     # 一次，要求逐行照抄证据表格数值，仍
                     # 不合格才明示不知道，不交付骨架正文
@@ -8846,6 +9160,8 @@ async def _run_generation(
                                         )
                                     )},
                                 ],
+                                # 本次骨架重生成可用秒数
+                                timeout_seconds=regen_budget,
                             )
                         # 重生成用量并入本次用量估算口径
                         if regen_usage:
@@ -8934,6 +9250,16 @@ async def _run_generation(
                                     len(regen_invalid),
                                     regen_invalid,
                                 )
+                    except ModelCallError as regen_error:
+                        # 重生成超时标记降级，终态附说明明示
+                        if regen_error.code == "MODEL_TIMEOUT":
+                            regeneration_state[
+                                "timeout_degraded"
+                            ] = True
+                        # 重生成失败不放行骨架，走下方明示
+                        logger.warning(
+                            "knowledge answer regen failed"
+                        )
                     except Exception:
                         # 重生成失败不放行骨架，走下方明示
                         logger.warning(
@@ -8958,11 +9284,13 @@ async def _run_generation(
                 context["content"], final_content,
                 evidence_texts,
             )
-            if completeness_gaps and not \
-                    _should_skip_optional_regeneration(
-                        asyncio.get_event_loop().time()
-                        - generation_started_at,
-                    ):
+            # 完整性重答预算：有缺口才领取，耗尽跳过
+            # 模型重答，确定性补齐常开段照常补确证漏项
+            completeness_budget = (
+                _claim_regeneration_budget()
+                if completeness_gaps else 0.0
+            )
+            if completeness_gaps and completeness_budget > 0:
                 # 只记缺口个数，不记问题与证据正文
                 logger.warning(
                     "knowledge answer completeness gaps "
@@ -8990,6 +9318,8 @@ async def _run_generation(
                                     "编造证据中没有的内容。"
                                 )},
                             ],
+                            # 本次完整性重答可用秒数
+                            timeout_seconds=completeness_budget,
                         )
                     # 完整性重答用量并入本次用量
                     if complete_usage:
@@ -9062,6 +9392,16 @@ async def _run_generation(
                             len(completeness_gaps),
                             len(complete_gaps),
                         )
+                except ModelCallError as complete_error:
+                    # 完整性重答超时标记降级并保留原回答，
+                    # 终态附超时降级说明不冒充已答全
+                    if complete_error.code == "MODEL_TIMEOUT":
+                        regeneration_state[
+                            "timeout_degraded"
+                        ] = True
+                    logger.warning(
+                        "knowledge completeness regen failed"
+                    )
                 except Exception:
                     # 完整性重答失败保留原回答，不降级
                     logger.warning(
@@ -9200,6 +9540,15 @@ async def _run_generation(
             context["knowledgeHits"] = cited_source_hits(
                 final_content, context["knowledgeHits"]
             )
+        # 超时降级明示：可选重生成被跳过或重答超时时文
+        # 末附说明，读者可辨回答未经完整重答核对；说明
+        # 不含拒答词，不改变整答拒答与部分回答的区分
+        if regeneration_state["timeout_degraded"] and \
+                _GENERATION_TIMEOUT_NOTE not in final_content:
+            final_content = (
+                final_content.rstrip() + "\n"
+                + _GENERATION_TIMEOUT_NOTE
+            )
         # 联网回答来源兜底：模型漏标 W 编号时文末附来源
         # 链接，保证用户能核对；出处表另行落库展示
         if context.get("webHits") and "[W" not in final_content:
@@ -9245,10 +9594,19 @@ async def _run_generation(
             model_called=model_called,
         )
     except ModelCallError as error:
-        # 模型失败终态保留已生成部分并明确错误
+        # 模型失败终态保留已生成部分并明确错误；超时时
+        # 正文文末附超时降级说明，无部分正文以说明交付
+        failed_content = "".join(content_parts)
+        if error.code == "MODEL_TIMEOUT":
+            failed_content = (
+                failed_content.rstrip() + "\n"
+                + _GENERATION_TIMEOUT_NOTE
+                if failed_content.strip()
+                else _GENERATION_TIMEOUT_NOTE
+            )
         event_id += 1
         await _finalize_generation(
-            context, "failed", "".join(content_parts), event_id,
+            context, "failed", failed_content, event_id,
             int((usage or {}).get("prompt_tokens") or estimated_input_tokens),
             int(
                 (usage or {}).get("completion_tokens")

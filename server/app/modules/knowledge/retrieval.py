@@ -2418,7 +2418,8 @@ def _numeric_literal_tokens(
     value 换算后数值、unit_class 量纲类（裸数值为空串）、
     raw 原文、start/end 位置、weight 权重。阿拉伯数字与
     中文数字都抽，单位等价归一（1万元=10000元、三十天
-    =30日、八步=8步、百分之三十=30%）；型号串内数字
+    =30日、八步=8步、百分之三十=30%、半个工作日
+    =0.5个）；型号串内数字
     先遮蔽不冒充数值，ISO 日期与时刻整体遮蔽防拆成
     裸数字误命中；裸数值只认不小于 10 者（区间端点），
     个位裸数字多为序号页码不作信号。只认通用计量形态，
@@ -2523,6 +2524,37 @@ def _numeric_literal_tokens(
                 match.group(), match.start(), match.end(),
                 float(value), "percent",
             )
+    # 半数词加单位：半个工作日、半天、半小时一类中文
+    # 分数时限旧口径不进数值 token，承载判定认不出散文
+    # 条款是答案承载段（测评 admin-05 受理时限句承载分
+    # 为零、邻居扩展距离二散文被排除），字面匹配也无从
+    # 核对。只认半紧跟量词/通用单位的形态，半导体一类
+    # 复合词后无单位不登记；数值记零点五再按单位换算，
+    # 个工作日与阿拉伯写法同以个为量纲类可互比
+    for match in re.finditer(
+        r"半\s*(个)?\s*"
+        r"(工作日|星期|小时|分钟|天|日|周|月|年|元|块"
+        r"|步|次|点|站|项|条|份|台|人)?",
+        masked_text,
+    ):
+        # 量词个与单位原文，至少其一存在才登记
+        measure = match.group(1)
+        unit_alias = match.group(2)
+        if not measure and not unit_alias:
+            continue
+        # 换算口径：个工作日按个计与三个工作日同类，
+        # 半小时/半天按时间单位换算，纯半个按个计
+        if unit_alias == "工作日":
+            resolve_alias = "个" if measure else "天"
+        elif unit_alias:
+            resolve_alias = unit_alias
+        else:
+            resolve_alias = "个"
+        value, unit_class = _resolve_unit(resolve_alias, 0.5)
+        _add_token(
+            match.group(), match.start(), match.end(),
+            value, unit_class,
+        )
     # 阿拉伯数字加可选单位：5000元、1万元、30天、8步、
     # 5000（区间端点裸数值）；千分位写法整体匹配
     for match in re.finditer(
@@ -3169,7 +3201,9 @@ def literal_match_scores(
     料中确证时实体分接近满分；实体完全未命中的片段
     内容合成只计三成防串档。专名/主题词在少数资料标
     题中确证时锚定片段保底、非锚定片段降权（见
-    _title_anchor_document_ids）。问题无字面信号时全
+    _title_anchor_document_ids）；问题数值带以上/以下
+    比较词时确切阈值行加档、同数值区间端点行降权。
+    问题无字面信号时全
     为 0.0
     不改变原有口径。权限已在召回层前置，本判定不放行
     无权资料；不硬编码人名/部门/主题词，换工业/医学/
@@ -3347,6 +3381,71 @@ def literal_match_scores(
     anchor_boost_ids, _anchor_restrict_ids = (
         _title_anchor_document_ids(query, candidates)
     )
+    # 阈值比较词绑定：问题数值紧跟以上/以下/以内一类
+    # 比较词时，所问是阈值行本身（五百元以上行政采购
+    # 行），同数值仅作区间端点出现的行（五百至三千元
+    # 行）是另一档位行。旧口径两行数值 token 同分、内
+    # 容词覆盖接近，财务区间行靠数值密度反超确切行串
+    # 答（测评 admin-10）。此处只认数值加比较词的通用
+    # 形态：候选正文含确切阈值短语者标记确证，只含区
+    # 间端点者标记区间行；合成时确证行加一档、且候选
+    # 集确有确证行时区间行降权，无确证行时不降权（区
+    # 间行可能就是唯一依据），不硬编码金额/部门/主题
+    # 阈值短语表：(数值原文去空白, 比较词, 数值文本)
+    threshold_phrases: list[tuple[str, str, str]] = []
+    for token in numeric_tokens:
+        # 数值 token 后紧跟的比较词，长者优先防及以上
+        # 被以上截走；无比较词的普通数值不作阈值判定
+        tail = query[int(token.get("end") or 0):]
+        comparator = next(
+            (
+                word for word in (
+                    "及以上", "及以下", "以上", "以下",
+                    "以内", "之外", "起",
+                )
+                if tail.startswith(word)
+            ),
+            "",
+        )
+        if comparator:
+            # 数值原文去空白与纯数值文本，候选核对用
+            raw_compact = re.sub(
+                r"\s+", "", str(token.get("raw") or "")
+            )
+            number_text = re.match(
+                r"[\d,]+(?:\.\d+)?", raw_compact
+            )
+            if raw_compact and number_text:
+                threshold_phrases.append((
+                    raw_compact, comparator,
+                    number_text.group(),
+                ))
+    # 逐候选阈值标记：确证标记与区间行标记同序对齐
+    threshold_exact: list[bool] = []
+    threshold_interval: list[bool] = []
+    for body_text in body_texts:
+        # 正文去空白形态，阈值短语跨空格仍可核对
+        body_compact = re.sub(r"\s+", "", body_text)
+        exact = False
+        interval = False
+        for raw_compact, comparator, number_text in (
+            threshold_phrases
+        ):
+            if raw_compact + comparator in body_compact:
+                exact = True
+            # 区间端点形态：数值作区间左端或右端出现
+            if re.search(
+                r"(?<!\d)" + re.escape(number_text)
+                + r"\s*[-—~～至]\s*\d"
+                r"|\d\s*[-—~～至]\s*"
+                + re.escape(number_text) + r"(?!\d)",
+                body_text,
+            ):
+                interval = True
+        threshold_exact.append(exact)
+        threshold_interval.append(interval and not exact)
+    # 候选集是否存在确切阈值行，区间行降权前提
+    any_threshold_exact = any(threshold_exact)
     # 逐候选先算三路分量，标题是否激活需看全部候选
     # 标题命中情况，合成在第二遍统一做；分量含强实
     # 体分、内容补分系数、正文覆盖分与标题重叠分
@@ -3538,6 +3637,16 @@ def literal_match_scores(
                 SPEC_BEARING_LITERAL_FLOOR
                 + min(0.25, float(bearing.get("score") or 0.0) / 40),
             )
+        # 阈值行确证加档、区间端点行降权：确切阈值短
+        # 语整段出现在正文是行标签确证，加零点一二拉
+        # 开与同数值区间行的差距；候选集确有确证行时
+        # 只含区间端点的行打八折，配额/预过滤/精排加
+        # 成都不再与确切行同档竞争（admin-10 财务区间
+        # 行串答）。无确证行时区间行不降权保唯一依据
+        if threshold_exact[index]:
+            score = min(1.0, score + 0.12)
+        elif threshold_interval[index] and any_threshold_exact:
+            score *= 0.8
         # 兄弟系列冲突降权：别家系列同构规格表主题词
         # 全同、字面分与本家同档，降权后配额/预过滤/
         # 精排加成都排在本家之后，防串答别家数值

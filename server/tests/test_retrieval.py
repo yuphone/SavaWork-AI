@@ -2416,3 +2416,94 @@ class SpecBearingRegressionTest(unittest.TestCase):
             concentrated[:5], 20, 8, backfill=True
         )
         self.assertEqual(len(kept), 5)
+
+    def test_threshold_row_and_half_duration_bearing(self):
+        """阈值确切行字面分拉开区间行，半数词承载确证。
+
+        测评 admin-10：五百元以上确切行与五百至三千
+        元区间行数值同分、内容覆盖接近，区间行靠数值
+        密度反超串答；admin-05：半个工作日中文分数时
+        限不进数值 token，散文受理句承载分为零、邻居
+        扩展排除。只认比较词与中文数量形态，领域无关。
+        """
+        from app.modules.knowledge.retrieval import (
+            _numeric_literal_tokens,
+            _spec_bearing_details,
+        )
+
+        # 半数词 token：半个工作日记零点五、量纲类个，
+        # 半导体复合词无单位不登记
+        half_tokens = _numeric_literal_tokens(
+            "行政主管在半个工作日内受理，半导体器件另行说明"
+        )
+        self.assertEqual(len(half_tokens), 1)
+        self.assertEqual(half_tokens[0]["value"], 0.5)
+        self.assertEqual(half_tokens[0]["unit_class"], "个")
+        # 散文受理句承载确证：内容词与中文时限共现
+        prose = {
+            "elementId": "prose", "documentId": "da",
+            "title": "行政部_某管理办法.md",
+            "content": (
+                "1. 申请提交：通过行政工单提出需求，"
+                "说明用途、时间、数量与期望标准；\n"
+                "2. 受理派单：行政主管在半个工作日内"
+                "受理，超额度按权限上报；"
+            ),
+        }
+        self.assertTrue(_spec_bearing_details(
+            "行政工单申请提交时要说明哪些内容，"
+            "行政主管多久内受理？",
+            prose,
+        )["confirmed"])
+        # 阈值确切行对区间行：字面分明显拉开差距
+        question = (
+            "500元以上行政采购的审核、批准和办理时限"
+            "分别是什么？"
+        )
+        candidates = [
+            {
+                "elementId": "interval",
+                "documentId": "df",
+                "title": "财务部_某管理办法.md",
+                "content": (
+                    "| 事项类别 | 经办 | 审核 | 批准权限 "
+                    "| 办理时限 |\n"
+                    "| 单笔报销500元及以下 | 经办人 | "
+                    "报销会计初审、财务经理复核 | "
+                    "部门负责人签字 | 3个工作日内办结 |\n"
+                    "| 500—3000元 | 经办人 | "
+                    "报销会计、财务经理复核 | 分管副总审批 "
+                    "| 3个工作日内办结 |\n"
+                    "| 10000元以上重大支出 | 部门负责人 | "
+                    "财务经理会签、法务把关 | 总经理批准 "
+                    "| 按资金计划 |"
+                ),
+            },
+            {
+                "elementId": "threshold",
+                "documentId": "da",
+                "title": "行政部_某处理办法.md",
+                "content": (
+                    "| 事项类别 | 经办 | 审核 | 批准权限 "
+                    "| 办理时限 |\n"
+                    "| 常规领用、用车、会议室预订 | "
+                    "使用人申请 | 行政主管派单 | "
+                    "行政主管批准 | 半日响应、当日办结 |\n"
+                    "| 500元以上行政采购或对外服务 | "
+                    "使用部门 | 行政经理 | "
+                    "采购部招采、财务付款 | 3个工作日内 |"
+                ),
+            },
+        ]
+        scores = literal_match_scores(question, candidates)
+        self.assertGreater(
+            scores["threshold"], scores["interval"] + 0.15
+        )
+        # 无确切行时区间行不降权：唯一依据不被打折，
+        # 单独候选字面分高于与确切行同池时的降权分
+        alone = literal_match_scores(
+            question, candidates[:1]
+        )
+        self.assertGreater(
+            alone["interval"], scores["interval"]
+        )

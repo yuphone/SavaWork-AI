@@ -975,9 +975,15 @@ class KnowledgeClaimTableTest(unittest.TestCase):
             "_missing_salient_numeric_claims",
             "_deterministic_completion_suffix",
             # 抽取兜底、抽取行过滤与耗时预算助手
+            "_has_chinese_quantity",
+            "_longest_common_substring_len",
             "_extractive_evidence_answer",
             "_filter_extractive_lines",
             "_should_skip_optional_regeneration",
+            # 生成总时限预算与超时降级说明
+            "_generation_call_budget",
+            "_regeneration_call_budget",
+            "_GENERATION_TIMEOUT_NOTE",
             # 检索诊断下发清洗助手
             "_public_retrieval_diagnostics",
             # 完整性/骨架判定依赖的实质行与模式常量
@@ -2145,33 +2151,70 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
         self.assertIn("半个工作日", suffix)
 
     def test_optional_regeneration_time_budget(self) -> None:
-        """可选重生成耗时超预算跳过，防整题超时。
+        """生成总时限预算封顶可选重生成，超时降级明示。
 
-        测评 refuse-04 等待超过 300 秒无回答：校验
-        重答与完整性重答逐轮叠加耗时。已耗时超过预
-        算时跳过可选模型调用，走确定性补齐与抽取兜
-        底；预算内不跳过，正常重答口径不变。
+        测评 refuse-04 等待超过 300 秒无回答：首答、校
+        验重答、完整性重答逐轮叠加无总时限。整条生成
+        总预算默认 270 秒，单次可选重生成上限 90 秒且
+        合计最多 3 次，剩余不足 5 秒跳过改走确定性补
+        齐与抽取兜底，终态附超时降级说明不静默交付。
         """
-        # 耗时判定函数
+        # 总预算剩余：已耗时从总时限扣除，耗尽为 0
+        generation_budget = self.ns["_generation_call_budget"]
+        self.assertEqual(generation_budget(0.0), 270.0)
+        self.assertEqual(generation_budget(70.0), 200.0)
+        self.assertEqual(generation_budget(270.0), 0.0)
+        self.assertEqual(generation_budget(400.0), 0.0)
+        # 本次调用上限与总剩余取较小值
+        self.assertEqual(
+            generation_budget(0.0, call_cap_seconds=90.0), 90.0
+        )
+        self.assertEqual(
+            generation_budget(250.0, call_cap_seconds=90.0), 20.0
+        )
+        # 重生成预算：单次上限 90 秒封顶
+        regeneration_budget = self.ns[
+            "_regeneration_call_budget"
+        ]
+        self.assertEqual(regeneration_budget(0.0), 90.0)
+        self.assertEqual(regeneration_budget(200.0), 70.0)
+        # 剩余不足 5 秒跳过，不硬发注定超时的请求
+        self.assertEqual(regeneration_budget(266.0), 0.0)
+        self.assertEqual(regeneration_budget(270.0), 0.0)
+        # 次数封顶：四类可选重生成合计最多 3 次
+        self.assertEqual(
+            regeneration_budget(0.0, calls_used=2), 90.0
+        )
+        self.assertEqual(
+            regeneration_budget(0.0, calls_used=3), 0.0
+        )
+        # 旧已耗时跳过判定保留兼容
         should_skip = self.ns[
             "_should_skip_optional_regeneration"
         ]
         self.assertTrue(should_skip(121.0))
-        self.assertTrue(should_skip(181.0, 180.0))
-        self.assertFalse(should_skip(60.0))
         self.assertFalse(should_skip(120.0))
-        # 接线：完整性重答与挽救后重生成都查预算
+        # 超时降级说明明示降级且不含整答拒答词
+        note = self.ns["_GENERATION_TIMEOUT_NOTE"]
+        self.assertIn("总时限", note)
+        self.assertIn("超时降级", note)
+        self.assertNotIn("未找到", note)
+        self.assertNotIn("不知道", note)
+        # 接线：纠正、校验、骨架、完整性四处重答查预算，
+        # 摘要、首答与四处重答都把可用秒数传给模型调用
         service_text = (
             Path(__file__).resolve().parents[1]
             / "app/modules/chat/service.py"
         ).read_text(encoding="utf-8")
         self.assertGreaterEqual(
-            service_text.count(
-                "_should_skip_optional_regeneration("
-            ),
-            3,
+            service_text.count("_claim_regeneration_budget()"), 4
         )
-
+        self.assertGreaterEqual(
+            service_text.count("timeout_seconds="), 6
+        )
+        self.assertGreaterEqual(
+            service_text.count("_GENERATION_TIMEOUT_NOTE"), 4
+        )
 
 
     def test_rowspan_suffix_binding_completion(self) -> None:
@@ -2338,6 +2381,92 @@ class TechEvalClaimRegressionTest(unittest.TestCase):
         )
         self.assertIn("30kHz", extracted)
         self.assertNotIn("....114", extracted)
+
+    def test_threshold_label_and_chinese_duration_rows(
+        self,
+    ) -> None:
+        """阈值行标签确证抽取与回答同源中文时限补齐。
+
+        测评 admin-10：同数值区间行靠表头类目词重叠
+        抽取反超确切阈值行，回答串成别档位审核批准；
+        admin-05：散文受理句未进证据、只有表格行与时
+        限段时，回答改写半日响应漏半个工作日，旧补齐
+        双门槛（同短语加高重叠）把时限段挡在外。证据
+        为模板条款真实形态，逻辑只认整段标签公共子串
+        与回答同源短语，领域无关。
+        """
+        # 抽取函数与确定性补齐后缀函数
+        extract = self.ns["_extractive_evidence_answer"]
+        suffix = self.ns["_deterministic_completion_suffix"]
+        # 区间档位表在前、确切阈值表在后，抽取首行须
+        # 是确切阈值行而非区间行
+        interval_table = (
+            "| 事项类别 | 经办 | 审核 | 批准权限 | "
+            "办理时限 |\n"
+            "| 单笔报销500元及以下 | 经办人 | "
+            "报销会计初审、财务经理复核 | 部门负责人签字 "
+            "| 3个工作日内办结 |\n"
+            "| 500—3000元 | 经办人 | "
+            "报销会计、财务经理复核 | 分管副总审批 | "
+            "3个工作日内办结 |\n"
+            "| 10000元以上重大支出 | 部门负责人 | "
+            "财务经理会签、法务把关 | 总经理批准 | "
+            "按资金计划 |"
+        )
+        threshold_table = (
+            "| 事项类别 | 经办 | 审核 | 批准权限 | "
+            "办理时限 |\n"
+            "| 常规领用、用车、会议室预订 | 使用人申请 "
+            "| 行政主管派单 | 行政主管批准 | "
+            "半日响应、当日办结 |\n"
+            "| 500元以上行政采购或对外服务 | 使用部门 "
+            "| 行政经理 | 采购部招采、财务付款 | "
+            "3个工作日内 |"
+        )
+        extracted = extract(
+            "500元以上行政采购的审核、批准和办理时限"
+            "分别是什么？",
+            [interval_table, threshold_table],
+            exclude_text=(
+                "审核由报销会计、财务经理复核，"
+                "批准由部门负责人审批，"
+                "办理时限按资金计划办理。"
+            ),
+            max_lines=2,
+        )
+        # 首行即确切阈值行，审核列值随行照抄进回答
+        first_line = extracted.splitlines()[0]
+        self.assertIn("500元以上行政采购", first_line)
+        self.assertIn("行政经理", first_line)
+        # 中文数量形态与公共子串长度纯逻辑
+        self.assertTrue(self.ns["_has_chinese_quantity"](
+            "行政主管在半个工作日内受理"
+        ))
+        self.assertFalse(self.ns["_has_chinese_quantity"](
+            "半导体器件说明"
+        ))
+        self.assertGreaterEqual(
+            self.ns["_longest_common_substring_len"](
+                "500元以上行政采购的审核",
+                "500元以上行政采购或对外服务使用部门",
+            ),
+            10,
+        )
+        # 只有表格行与时限段证据：回答半日响应、当日
+        # 办结与时限段同源，半个工作日确定性补齐
+        duration_suffix = suffix(
+            "行政工单申请提交时要说明哪些内容，"
+            "行政主管多久内受理？",
+            "要说明用途、时间和数量，行政主管应在"
+            "半日响应、当日办结的时间内受理工单申请。",
+            [
+                threshold_table,
+                "### 第九条 办理时限\n"
+                "- 常规行政需求半个工作日响应、当日办结，"
+                "需采购或外部协调的不超过3个工作日；",
+            ],
+        )
+        self.assertIn("半个工作日", duration_suffix)
 
 
 if __name__ == "__main__":

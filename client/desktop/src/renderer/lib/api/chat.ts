@@ -204,6 +204,24 @@ export interface ToolCallInfo {
   summary?: string
 }
 
+/**
+ * 本地工作区动作（kind 为 local 时下发）：服务端不碰本机文件，
+ * 桌面端点「执行」后经主进程桥接在所选工作区执行。
+ */
+export interface LocalAction {
+  /** 本地工具名：列目录/读文件/写文件/运行命令。 */
+  tool: 'local_list' | 'local_read' | 'local_write' | 'local_run'
+  /** 工具参数：路径相对工作区，content 为写入全文，command 为完整命令。 */
+  arguments: {
+    /** 相对工作区路径，列目录时空串为根目录。 */
+    relativePath?: string
+    /** 写入文件的完整文本，local_write 时有。 */
+    content?: string
+    /** 要运行的完整命令，local_run 时有。 */
+    command?: string
+  }
+}
+
 /** 待确认内容（契约 Confirmation）：模糊问题澄清、未开通路线选择或高风险工具确认。 */
 export interface Confirmation {
   /** 向用户提出的问题或确认说明。 */
@@ -212,12 +230,15 @@ export interface Confirmation {
   options: ConfirmationOption[]
   /**
    * 确认类型（契约扩展）：clarification 普通澄清、
-   * tool 高风险工具确认；未下发时按 toolConfirmation 是否
-   * 存在与选项标识推断（见 isToolConfirmation）。
+   * tool 高风险工具确认、local 本地工作区动作（消息内
+   * 提示点执行/取消，不弹窗）；未下发时按 toolConfirmation
+   * 是否存在与选项标识推断（见 isToolConfirmation）。
    */
-  kind?: 'clarification' | 'tool'
+  kind?: 'clarification' | 'tool' | 'local'
   /** 高风险工具确认明细，kind 为 tool 时有。 */
   toolConfirmation?: ToolConfirmation
+  /** 本地工作区动作明细，kind 为 local 时有。 */
+  localAction?: LocalAction
 }
 
 /**

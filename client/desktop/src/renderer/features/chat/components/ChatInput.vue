@@ -204,6 +204,8 @@ function triggerLabel(kind: MenuKind): string {
       return modelsStore.loading ? t('chat.modelLoading') : t('chat.modelNone')
     return modelsStore.selected?.modelName ?? t('chat.modelNone')
   }
+  if (kind === 'workspace' && workspace.value.includes('/'))
+    return workspace.value.split('/').filter(Boolean).pop() ?? workspace.value
   return optionsOf(kind).find((o) => o.value === selectedOf(kind))?.label ?? ''
 }
 /**
@@ -232,7 +234,14 @@ function pickOption(kind: MenuKind, value: string): void {
   if (kind === 'model') {
     modelsStore.selectedId = value
   } else if (kind === 'workspace') {
-    workspace.value = value
+    if (value === '选择本地文件夹…') {
+      // 调主进程目录选择对话框：选定目录保存为工作区边界，取消则保持原选择
+      void window.savawork.pickWorkspace().then((picked) => {
+        if (picked) workspace.value = picked
+      })
+    } else {
+      workspace.value = value
+    }
   } else if (permission.value !== value) {
     permission.value = value as PermissionMode
     demo.toast(t('chat.permissionSwitchedToast', { permission: permLabel(value) }))

@@ -287,21 +287,35 @@ class ToolCallInfoOut(_CamelModel):
     summary: str | None = None
 
 
+class LocalActionOut(_CamelModel):
+    """本地工作区动作出参，桌面端点执行后经桥接在本机执行。"""
+
+    # 本地工具名 local_list/local_read/local_write/local_run
+    tool: str
+    # 工具参数：relativePath/content/command，路径相对工作区
+    arguments: dict[str, str] = {}
+
+
 class ConfirmationOut(_CamelModel):
     """待确认内容出参，只问一个问题并给可点选项。
 
     kind=clarification 为路线澄清，kind=tool 为高风险
-    工具逐次确认并带 toolConfirmation 明细。
+    工具逐次确认并带 toolConfirmation 明细，kind=local
+    为本地工作区动作并带 localAction 明细、消息内提示
+    点执行/取消不弹窗。
     """
 
     # 向用户提出的问题或确认说明
     prompt: str
-    # 可选项列表，工具确认含 approve_tool/reject_tool
+    # 可选项列表，工具确认含 approve_tool/reject_tool，
+    # 本地动作含 approve_local/reject_local
     options: list[ConfirmationOptionOut]
     # 确认类别，缺省 clarification 兼容旧前端
-    kind: Literal["clarification", "tool"] | None = None
+    kind: Literal["clarification", "tool", "local"] | None = None
     # 高风险工具确认明细，kind=tool 时有
     toolConfirmation: ToolConfirmationOut | None = None
+    # 本地工作区动作明细，kind=local 时有
+    localAction: LocalActionOut | None = None
 
 
 class SourceOut(_CamelModel):

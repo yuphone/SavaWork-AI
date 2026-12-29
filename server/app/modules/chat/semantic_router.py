@@ -42,7 +42,7 @@ from app.modules.models.service import (
 logger = logging.getLogger(__name__)
 
 # 原型样本版本，样本或聚合口径变化时递增使进程缓存失效
-PROTOTYPE_VERSION = "semantic-route-v10"
+PROTOTYPE_VERSION = "semantic-route-v11"
 # 单批 embeddings 最大文本数，兼容常见供应商批量上限
 EMBEDDING_BATCH_SIZE = 10
 # 多语种原型样本：每类覆盖中英日韩西法德等表达与组合语义。
@@ -107,6 +107,10 @@ PROTOTYPES: dict[str, tuple[str, ...]] = {
         "给客户发送这封邮件",
         "创建明天下午的会议日程",
         "把订单状态更新到系统里",
+        "在我的工作区新建一个文件并写入内容",
+        "在本地文件夹里创建文件保存这段文字",
+        "读取我电脑工作区里的文件内容",
+        "在本地运行一条命令查看结果",
         "Send this message to the team channel",
         "Create a calendar event and invite Alice",
         "この通知を社内チャットに送信してください",

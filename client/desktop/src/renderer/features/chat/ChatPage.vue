@@ -68,6 +68,8 @@ const summaryOpen = ref(false)
 const summaryLoading = ref(false)
 /** 上下文摘要详情；未加载或加载失败时为 null。 */
 const summary = ref<ContextSummaryDetail | null>(null)
+/** 分享入口开关：网页端分享页未上线前隐藏，链接为相对地址无法打开；上线后改 true。 */
+const SHARE_ENABLED = false
 /** 分享弹窗是否打开。 */
 const shareOpen = ref(false)
 /** 分享弹窗绑定的会话标识：打开时捕获，异步返回时核对，避免串到已切换的会话。 */
@@ -312,12 +314,91 @@ function editQ(msg: ChatMessage): void {
   demo.toast(t('chat.filledBackToast'))
 }
 /**
- * 点选待确认选项：经输入框当前模型与工具行承接发送。
+ * 点选待确认选项：本地动作（approve_local/reject_local）不弹窗、
+ * 消息内提示点选后经桌面桥接在本机工作区执行；其余选项经
+ * 输入框当前模型与工具行承接发送。
  * @param msg 带待确认内容的回答。
  * @param option 被点选选项。
  */
 async function chooseConfirmation(msg: ChatMessage, option: ConfirmationOption): Promise<void> {
+  // 取消本地动作：只提示，不执行、不发送
+  if (option.id === 'reject_local') {
+    demo.toast('已取消本地操作')
+    return
+  }
+  // 执行本地动作：按 localAction 调桥接，成功回传结果消息
+  if (option.id === 'approve_local') {
+    await runLocalAction(msg)
+    return
+  }
   await inputRef.value?.submitConfirmation(msg.id, option.id, option.label)
+}
+
+/**
+ * 执行本地工作区动作：desktop 即 window.savawork 桥接
+ * （浏览器预览为如实失败的 fallback）。写文件 overwrite=true，
+ * 主进程仍按授权与覆盖规则拦截；运行命令主进程逐次确认。
+ * 成功后发一条结果消息让模型确认完成并可继续下一步，
+ * 失败只 toast 原因、不冒充成功。
+ * @param msg 带 localAction 的待确认回答。
+ */
+async function runLocalAction(msg: ChatMessage): Promise<void> {
+  /** action：服务端下发的本地动作明细。 */
+  const action = msg.confirmation?.localAction
+  if (!action) {
+    demo.toast('本地操作失败：缺少动作明细')
+    return
+  }
+  /** args：动作参数，缺失字段按空串处理。 */
+  const args = action.arguments ?? {}
+  try {
+    /** resultText：回传模型与提示用户的结果摘要。 */
+    let resultText = ''
+    if (action.tool === 'local_list') {
+      /** result：列目录结果。 */
+      const result = await desktop.listWorkspace(args.relativePath ?? '')
+      if (!result.ok) throw new Error(result.error || '列目录失败')
+      resultText =
+        `已列出本地工作区目录「${args.relativePath || '根目录'}」，共 ${result.entries.length} 项：` +
+        result.entries.map((entry) => entry.path).join('、')
+    } else if (action.tool === 'local_read') {
+      /** result：读文件结果。 */
+      const result = await desktop.readWorkspaceFile(args.relativePath ?? '')
+      if (!result.ok) throw new Error(result.error || '读文件失败')
+      resultText =
+        `已读取本地文件「${args.relativePath ?? ''}」，内容如下：\n` +
+        (result.content ?? '').slice(0, 4000)
+    } else if (action.tool === 'local_write') {
+      /** result：写文件结果，overwrite=true 允许覆盖已存在文件。 */
+      const result = await desktop.writeWorkspaceFile(
+        args.relativePath ?? '',
+        args.content ?? '',
+        true,
+      )
+      if (!result.ok) throw new Error(result.error || '写文件失败')
+      resultText = `已在本地工作区写入文件「${result.path}」（${result.bytesWritten ?? 0} 字节）。`
+    } else {
+      /** result：运行命令结果。 */
+      const result = await desktop.runCommand(args.command ?? '')
+      if (!result.approved) throw new Error(result.error || '命令未获批准，未执行')
+      resultText =
+        `已在本地工作区运行命令「${args.command ?? ''}」，退出码 ${result.exitCode ?? '无'}。` +
+        (result.stdout ? `\n输出：\n${result.stdout.slice(0, 4000)}` : '') +
+        (result.stderr ? `\n错误输出：\n${result.stderr.slice(0, 2000)}` : '')
+    }
+    demo.toast('本地操作已执行')
+    /** options：输入框当前模型与工具行选项，结果消息沿用。 */
+    const options = inputRef.value?.currentOptions()
+    if (options?.modelId) {
+      await chat.send(`（本地操作结果）${resultText}请确认完成。`, {
+        ...options,
+        attachmentIds: [],
+        editMessageId: undefined,
+      })
+    }
+  } catch (err) {
+    demo.toast(`本地操作失败：${err instanceof Error ? err.message : '未知错误'}`)
+  }
 }
 
 // dismissedToolConfirmationId：用户点「稍后再说」暂时关掉的工具确认标识；
@@ -676,7 +757,7 @@ async function onExportConversation(): Promise<void> {
     <button v-if="chat.currentConversation" class="headBtn" @click="openSummary">
       {{ t('chat.summaryView') }}
     </button>
-    <button v-if="chat.currentConversation" class="headBtn" @click="openShare">
+    <button v-if="SHARE_ENABLED && chat.currentConversation" class="headBtn" @click="openShare">
       {{ t('chat.shareChat') }}
     </button>
     <button v-if="chat.currentConversation" class="headBtn" @click="openExport">

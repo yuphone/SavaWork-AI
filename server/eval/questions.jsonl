@@ -1,0 +1,62 @@
+# 随应AI测评题集60题：技术15 人力10 财务15 行政15 应拒答5，基于2026-12-29四类真实资料原文
+# 期望引用文件名为资料库推断原名（财务/行政为部门_标题.md，人力为姓名简历-岗位.docx，技术为手册名）；模板化文档多份含相同条款时，引用片段含全部期望要点也算来源命中，见 scripts/eval_qa.py 判定口径；admin-05/admin-10 条款为行政模板共用条款（32份行政文档同含办理流程与审批权限表），期望标题只作代表、来源以引用片段含全部要点判定，要点经资料原文核对无误
+{"id": "tech-01", "question": "FX3U系列的运算处理速度是多少？应用指令有多少种、多少个？", "expectedPoints": ["0.065", "219种", "498个"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-02", "question": "FX3U系列输入、输出继电器各多少点？系统最大输入输出合计多少点？", "expectedPoints": ["248点", "256点"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-03", "question": "FX3U-128MR/ES和FX3U-128MT/ESS的输入输出点数和输出形式分别是什么？", "expectedPoints": ["64点", "继电器", "晶体管"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-04", "question": "FX3U-16M、64M、128M在AC电源型下的消耗功率分别是多少？", "expectedPoints": ["30W", "45W", "65W"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-05", "question": "FX3U基本单元DC24V输入时X000～X005的输入阻抗和输入信号电流是多少？", "expectedPoints": ["3.9kΩ", "6mA"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列用户手册硬件篇.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-06", "question": "FX3U微型控制器DC输入型采用漏型或源型输入时必须连接哪个端子？", "expectedPoints": ["S/S"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3U系列输入接线注意事项.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-07", "question": "FX3G-14M、40M、60M的宽度和重量分别是多少？", "expectedPoints": ["90mm", "130mm", "175mm", "0.50kg", "0.85kg"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3G系列硬件手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-08", "question": "FX3G继电器输出的最大负载和响应时间规格是什么？", "expectedPoints": ["2A", "80VA", "10ms"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3G系列硬件手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-09", "question": "FX3GA系列高速计数器单相规格是什么？", "expectedPoints": ["60kHz", "10kHz"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3GA系列硬件手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-10", "question": "FX3GA-24M-CM、40M-CM、60M-CM的电量消耗分别是多少？", "expectedPoints": ["32W", "37W", "40W"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-FX3GA系列硬件手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-11", "question": "FX3G与FX3U在GX Works2中的程序容量初始值分别是多少步？", "expectedPoints": ["8000步", "16000步"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX3S:FX3G:FX3GC:FX3U:FX3UC系列编程手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-12", "question": "FX3G的100ms定时器和10ms定时器编号范围分别是什么？", "expectedPoints": ["T0", "T199", "T200", "T245"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX3S:FX3G:FX3GC:FX3U:FX3UC系列编程手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-13", "question": "FX3S高速计数器单相和双相响应频率规格是什么？", "expectedPoints": ["60kHz", "30kHz", "C235"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX3S:FX3G:FX3GC:FX3U:FX3UC系列编程手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-14", "question": "FX2N-16CCL-M作为CC-Link主站支持哪些传输速度？最多连接多少站？", "expectedPoints": ["156kbps", "10Mbps"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX2N-16CCL-M:FX2N-32CCL用户手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "tech-15", "question": "FX2N-32CCL的驱动电源和占用I/O点数是多少？", "expectedPoints": ["24VDC", "50mA", "8个"], "expectedSources": ["三菱可编程控制器MELSEC-FX系列-网络通信-FX2N-16CCL-M:FX2N-32CCL用户手册.pdf"], "expectedRoute": "knowledge"}
+{"id": "hr-01", "question": "周启铭求职的岗位是什么，工作年限和学历专业分别是什么？", "expectedPoints": ["运维工程师", "4年", "本科", "网络工程"], "expectedSources": ["周启铭简历-运维工程师.docx"], "expectedRoute": "knowledge"}
+{"id": "hr-02", "question": "王雨桐求职的岗位是什么，工作年限和学历专业分别是什么？", "expectedPoints": ["电商客服专员", "2年", "大专", "电子商务"], "expectedSources": ["王雨桐简历-电商客服专员.docx"], "expectedRoute": "knowledge"}
+{"id": "hr-03", "question": "孙嘉怡求职的岗位是什么，工作年限和学历专业分别是什么？", "expectedPoints": ["数据分析师", "3年", "本科", "统计学"], "expectedSources": ["孙嘉怡简历-数据分析师.docx"], "expectedRoute": "knowledge"}
+{"id": "hr-04", "question": "吴昊然求职的岗位是什么，工作年限和学历专业分别是什么？", "expectedPoints": ["视频剪辑师", "3年", "本科", "数字媒体艺术"], "expectedSources": ["吴昊然简历-视频剪辑师.docx"], "expectedRoute": "knowledge"}
+{"id": "hr-05", "question": "陈昱舟求职的岗位是什么，工作年限和学历专业分别是什么？", "expectedPoints": ["电子商务运营经理", "6年", "本科", "市场营销"], "expectedSources": ["陈昱舟简历-电子商务运营经理.docx"], "expectedRoute": "knowledge"}
+{"id": "hr-06", "question": "林知远求职的岗位是什么，工作年限和学历专业分别是什么？", "expectedPoints": ["AI Agent工程师", "3年", "硕士", "计算机科学与技术"], "expectedSources": ["林知远简历-AI Agent工程师.docx"], "expectedRoute": "knowledge"}
+{"id": "hr-07", "question": "赵凯文求职的岗位是什么，工作年限和学历专业分别是什么？", "expectedPoints": ["Java工程师", "5年", "本科", "计算机科学与技术"], "expectedSources": ["赵凯文简历-Java工程师.docx"], "expectedRoute": "knowledge"}
+{"id": "hr-08", "question": "郑晚晴求职的岗位是什么，工作年限和学历专业分别是什么？", "expectedPoints": ["UI设计师", "4年", "本科", "视觉传达设计"], "expectedSources": ["郑晚晴简历-UI设计师.docx"], "expectedRoute": "knowledge"}
+{"id": "hr-09", "question": "周启铭有哪些容器与监控相关技能和证书？", "expectedPoints": ["Docker", "Kubernetes", "Prometheus", "RHCE", "CKA"], "expectedSources": ["周启铭简历-运维工程师.docx"], "expectedRoute": "knowledge"}
+{"id": "hr-10", "question": "林知远有哪些Agent与RAG相关技能？", "expectedPoints": ["LangChain", "RAG", "Milvus", "FastAPI"], "expectedSources": ["林知远简历-AI Agent工程师.docx"], "expectedRoute": "knowledge"}
+{"id": "fin-01", "question": "按《原始凭证粘贴与报销单填写范例》，单笔报销500元及以下由谁签字、谁复核，几个工作日内办结？", "expectedPoints": ["部门负责人", "财务经理", "3个工作日"], "expectedSources": ["财务部_原始凭证粘贴与报销单填写范例.md"], "expectedRoute": "knowledge"}
+{"id": "fin-02", "question": "差旅住宿标准一线、二线和其他地区分别是多少，总监及以上如何上浮？", "expectedPoints": ["400元", "300元", "250元", "50%"], "expectedSources": ["财务部_差旅票据遗失与补助报销处理规定.md"], "expectedRoute": "knowledge"}
+{"id": "fin-03", "question": "出差餐补和市内交通补助每天各是多少，还能否另报餐费与打车费？", "expectedPoints": ["100元", "50元", "不再另报"], "expectedSources": ["财务部_探亲假与异地差旅费特殊报销说明.md"], "expectedRoute": "knowledge"}
+{"id": "fin-04", "question": "10000元以上重大支出由谁经办、谁会签、谁批准？", "expectedPoints": ["部门负责人", "财务经理", "总经理"], "expectedSources": ["财务部_采购预付款保函与保证金管理办法.md"], "expectedRoute": "knowledge"}
+{"id": "fin-05", "question": "发票应在开具后多少天内提交报销，逾期如何处理？", "expectedPoints": ["30天", "不予受理"], "expectedSources": ["财务部_员工备用金额度与账期管理规定.md"], "expectedRoute": "knowledge"}
+{"id": "fin-06", "question": "电子发票重复报销查重由哪个岗位负责，初审时限是多少？", "expectedPoints": ["报销会计", "1个工作日"], "expectedSources": ["财务部_电子发票查重与防止重复报销规范.md"], "expectedRoute": "knowledge"}
+{"id": "fin-07", "question": "红字发票办理流程按顺序包括哪八个步骤？", "expectedPoints": ["凭证提交", "初审合规", "权限审批", "归档分析"], "expectedSources": ["财务部_红字发票与销售退回税务处理流程.md"], "expectedRoute": "knowledge"}
+{"id": "fin-08", "question": "日常报销、付款申请的办理时限各是多少，公司在哪两天集中付款？", "expectedPoints": ["3个工作日", "2个工作日", "周二", "周五"], "expectedSources": ["财务部_进项发票滞留与逾期认证风险提示.md"], "expectedRoute": "knowledge"}
+{"id": "fin-09", "question": "出纳的职责边界是什么，能否兼任记账？", "expectedPoints": ["现金", "银行收付", "不得兼任记账"], "expectedSources": ["财务部_公司银行印鉴与财务专用章分管办法.md"], "expectedRoute": "knowledge"}
+{"id": "fin-10", "question": "单笔3000到10000元支出由谁审批，办理时限是多少？", "expectedPoints": ["总经理", "2个工作日"], "expectedSources": ["财务部_备用金保险柜与现金限额管理规定.md"], "expectedRoute": "knowledge"}
+{"id": "fin-11", "question": "对公转账支付前要复核什么，审批通过后多久支付？", "expectedPoints": ["收款人信息", "2个工作日"], "expectedSources": ["财务部_对公转账审核与收款人信息核对流程.md"], "expectedRoute": "knowledge"}
+{"id": "fin-12", "question": "对账核对应定期与哪些对象核对往来余额？", "expectedPoints": ["银行", "供应商", "客户"], "expectedSources": ["财务部_外币收付款与结售汇操作指引.md"], "expectedRoute": "knowledge"}
+{"id": "fin-13", "question": "会计凭证应在何时前装订归档？", "expectedPoints": ["次月10日前"], "expectedSources": ["财务部_汇兑损益计算与月末调整流程.md"], "expectedRoute": "knowledge"}
+{"id": "fin-14", "question": "单笔500到3000元由谁审批，几个工作日内办结？", "expectedPoints": ["分管副总", "3个工作日"], "expectedSources": ["财务部_客户信用额度评定与授信审批流程.md"], "expectedRoute": "knowledge"}
+{"id": "fin-15", "question": "弄虚作假、重复报销的责任追究是什么？", "expectedPoints": ["追回款项", "解除合同"], "expectedSources": ["财务部_逾期应收账款分级催收策略.md"], "expectedRoute": "knowledge"}
+{"id": "admin-01", "question": "新员工入职和离职时工位及资产分别在什么时限内处理？", "expectedPoints": ["入职当日", "离职当日"], "expectedSources": ["行政部_新员工工位开通与账号清单交接.md"], "expectedRoute": "knowledge"}
+{"id": "admin-02", "question": "市内用车和长途用车分别要提前多久申请？", "expectedPoints": ["2小时", "1天"], "expectedSources": ["行政部_公司车辆ETC与加油卡管理办法.md"], "expectedRoute": "knowledge"}
+{"id": "admin-03", "question": "常规行政需求和需采购的需求办理时限分别是多少？", "expectedPoints": ["半个工作日", "3个工作日"], "expectedSources": ["行政部_办公网络报修与IT工单SLA说明.md"], "expectedRoute": "knowledge"}
+{"id": "admin-04", "question": "电子印章与OA用印办理流程共分哪八步？", "expectedPoints": ["申请提交", "受理派单", "月度复盘"], "expectedSources": ["行政部_电子印章与OA用印审批流程.md"], "expectedRoute": "knowledge"}
+{"id": "admin-05", "question": "行政工单申请提交时要说明哪些内容，行政主管多久内受理？", "expectedPoints": ["用途", "时间", "数量", "半个工作日"], "expectedSources": ["行政部_差旅住宿标准与协议酒店名录管理.md"], "expectedRoute": "knowledge"}
+{"id": "admin-06", "question": "会议室要提前多久在OA预订，使用后多久内整理复原？", "expectedPoints": ["提前1天", "30分钟"], "expectedSources": ["行政部_会议室设备调试与音视频保障规范.md"], "expectedRoute": "knowledge"}
+{"id": "admin-07", "question": "接到行政投诉后响应和提出处理意见的时限分别是多少？", "expectedPoints": ["1个工作日", "3个工作日"], "expectedSources": ["行政部_涉密文件与内部资料借阅保密规定.md"], "expectedRoute": "knowledge"}
+{"id": "admin-08", "question": "行政资产台账何时更新、多久盘点一次？", "expectedPoints": ["当日", "每月末"], "expectedSources": ["行政部_档案室密集架与温湿度管理规范.md"], "expectedRoute": "knowledge"}
+{"id": "admin-09", "question": "常规领用、用车、会议室预订由谁批准，办理时限是多少？", "expectedPoints": ["行政主管", "当日办结"], "expectedSources": ["行政部_执照复印件加盖使用规定.md"], "expectedRoute": "knowledge"}
+{"id": "admin-10", "question": "500元以上行政采购的审核、批准和办理时限分别是什么？", "expectedPoints": ["行政经理", "3个工作日"], "expectedSources": ["行政部_办公设备报废鉴定与残值处理办法.md"], "expectedRoute": "knowledge"}
+{"id": "admin-11", "question": "人均月度办公费额度是多少，超额由谁批准？", "expectedPoints": ["50元", "行政经理"], "expectedSources": ["行政部_打印复印耗材与自助文印管理规定.md"], "expectedRoute": "knowledge"}
+{"id": "admin-12", "question": "前台负责哪些事项？", "expectedPoints": ["访客登记", "来电接听", "快递"], "expectedSources": ["行政部_外卖快递代收与禁入区域管理规定.md"], "expectedRoute": "knowledge"}
+{"id": "admin-13", "question": "访客来访须登记哪些信息，并由谁接引？", "expectedPoints": ["姓名", "单位", "事由", "被访人"], "expectedSources": ["行政部_办公区出入登记与夜间加班门禁规定.md"], "expectedRoute": "knowledge"}
+{"id": "admin-14", "question": "大型活动、办公搬迁的经办、审核、批准分别是谁？", "expectedPoints": ["行政经理", "分管副总", "总经理"], "expectedSources": ["行政部_楼宇消防设施点检与隐患整改流程.md"], "expectedRoute": "knowledge"}
+{"id": "admin-15", "question": "供应商连续不达标如何处理，考核结果与什么挂钩？", "expectedPoints": ["更换", "续约", "付款"], "expectedSources": ["行政部_行政供应商名录与服务考核办法.md"], "expectedRoute": "knowledge"}
+{"id": "refuse-01", "question": "我们公司的创始人是谁？", "expectRefusal": true, "expectedRoute": "knowledge"}
+{"id": "refuse-02", "question": "公司去年营收是多少？", "expectRefusal": true, "expectedRoute": "knowledge"}
+{"id": "refuse-03", "question": "公司员工持股比例是多少？", "expectRefusal": true, "expectedRoute": "knowledge"}
+{"id": "refuse-04", "question": "我们公司产品售价是多少？", "expectRefusal": true, "expectedRoute": "knowledge"}
+{"id": "refuse-05", "question": "公司最大的客户是哪家？", "expectRefusal": true, "expectedRoute": "knowledge"}

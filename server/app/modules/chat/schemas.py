@@ -564,6 +564,32 @@ class RatingIn(_CamelModel):
         return value.strip() or None
 
 
+class RetrievalDiagnosticsOut(_CamelModel):
+    """检索诊断出参：只含阶段与各阶段计数。
+
+    安全取舍：不下发候选标题与元素标识，避免暴露未
+    被引用资料的存在性；终态事件 diagnostics 字段
+    带本结构，未做检索或无诊断时省略。
+    """
+
+    # 检索阶段代码，如 prefiltered/gate/ok
+    stage: str | None = None
+    # 召回融合候选条数
+    recallCount: int | None = Field(default=None, ge=0)
+    # 回查候选条数
+    lookupCount: int | None = Field(default=None, ge=0)
+    # 单文档配额后候选条数
+    quotaCount: int | None = Field(default=None, ge=0)
+    # 预过滤后候选条数
+    prefilterCount: int | None = Field(default=None, ge=0)
+    # 精排候选条数
+    rerankCount: int | None = Field(default=None, ge=0)
+    # 最终命中条数，邻居扩展后口径
+    hitCount: int | None = Field(default=None, ge=0)
+    # 邻居补齐命中条数
+    neighborCount: int | None = Field(default=None, ge=0)
+
+
 class StreamEventOut(_CamelModel):
     """SSE 事件出参，data 为本结构 JSON，SSE id 与 eventId 一致。"""
 
@@ -599,6 +625,9 @@ class StreamEventOut(_CamelModel):
     errorMessage: str | None = None
     # 是否可重新生成或切换模型重试，仅 error 事件有
     retryable: bool | None = None
+    # 检索诊断，仅终态事件有，只含阶段与各阶段计数，
+    # 不含候选标题/元素标识，防暴露未引用资料存在性
+    diagnostics: RetrievalDiagnosticsOut | None = None
 
 
 class VoiceTranscriptionOut(_CamelModel):

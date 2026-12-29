@@ -21,7 +21,8 @@ export default {
       brand: '随应AI',
       brandShort: '随',
       brandFull: '随应AI SavaWork',
-      slogan: '随叫随应，事事有回应',
+      // 左栏品牌下副标：英文产品名（右侧顶栏已有“随应AI • 事事有回应”）
+      slogan: 'SavaWork',
       // 标题栏：侧栏开关与 Windows/Linux 自绘窗口按钮（关闭走 common.close）
       toggleSidebar: '收起/展开左侧菜单',
       minimize: '最小化',
@@ -96,7 +97,8 @@ export default {
       brand: 'SavaWork',
       brandShort: 'S',
       brandFull: 'SavaWork',
-      slogan: 'Always there when you call, every request answered',
+      // 左栏品牌下副标：英文产品名（中英文一致）
+      slogan: 'SavaWork',
       // Title bar: sidebar toggle and Windows/Linux window buttons (close uses common.close)
       toggleSidebar: 'Collapse/expand sidebar',
       minimize: 'Minimize',

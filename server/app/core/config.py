@@ -113,8 +113,44 @@ class Settings(BaseSettings):
     chat_model_connect_timeout_seconds: float = 10.0
     # 模型流式调用首字超时秒数，超过判定模型超时
     chat_model_first_token_timeout_seconds: float = 60.0
-    # 模型流式调用总时长上限秒数
+    # 模型流式调用总时长上限秒数（单次调用上限；单条
+    # 消息多次调用叠加另受下方整条生成总预算约束）
     chat_model_total_timeout_seconds: float = 300.0
+    # 单条消息生成链路总时限秒数：检索、摘要、首答与
+    # 全部重生成共享同一预算，超时降级明示并落终态，
+    # 不让 SSE 无限等待；默认 270 秒，留出终态落库与
+    # 事件下发时间，附件同步解析等慢路径同受此约束，
+    # 企业确需更长等待时在服务器 .env 调大此项
+    chat_generation_total_timeout_seconds: float = 270.0
+    # 企业资料证据问答单次模型调用上限秒数：带证据段
+    # 的首答与重答实际取本项、整条生成剩余预算、单次
+    # 调用上限三者最小值。沾边证据的应拒答问题不应把
+    # 整条 270 秒预算耗满才落超时失败（测评 refuse-04
+    # 等待 270 秒且正文为证据原文复读）；收紧后要么在
+    # 上限内给出带引用回答或明示未找到依据，要么提前
+    # 超时落终态，并给可选重生成留出剩余预算。普通聊
+    # 天、附件分析与联网回答不带企业证据段，不受本项
+    # 约束；企业模型更慢时在服务器 .env 调大本项
+    chat_knowledge_generation_timeout_seconds: float = 150.0
+    # 企业资料证据问答输出 token 上限：证据回答只需列
+    # 结论与引用编号，不需要长篇生成；无上限时小模型
+    # 面对无关沾边证据会复读证据原文直至总时限。设为
+    # 0 表示不传 max_tokens（恢复供应商默认）；普通聊
+    # 天长文写作不受本项约束
+    chat_knowledge_max_output_tokens: int = 1536
+    # 企业资料证据问答重复惩罚（OpenAI 兼容
+    # frequency_penalty，取值 -2 到 2）：抑制小模型逐
+    # 字复读证据段的循环生成；设为 0 表示不传该参数，
+    # 供应商不支持时在服务器 .env 设 0 关闭
+    chat_knowledge_frequency_penalty: float = 0.3
+    # 单次可选重生成（强证据纠正、校验重答、骨架重
+    # 生成、完整性重答）模型调用上限秒数，实际取本项
+    # 与整条生成剩余预算的较小值
+    chat_model_regeneration_timeout_seconds: float = 90.0
+    # 单条消息可选重生成模型调用次数上限：纠正、校验、
+    # 骨架、完整性四类合计封顶，超限改走确定性补齐、
+    # 抽取兜底或明示拒答，不再叠加模型调用耗时
+    chat_regeneration_max_calls: int = 3
     # SSE 事件短期保留秒数，供断线重连重放
     chat_event_retention_seconds: int = 3600
     # SSE 心跳间隔秒数，注释行不占用业务事件序号

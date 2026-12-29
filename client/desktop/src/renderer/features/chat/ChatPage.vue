@@ -386,16 +386,8 @@ async function runLocalAction(msg: ChatMessage): Promise<void> {
         (result.stdout ? `\n输出：\n${result.stdout.slice(0, 4000)}` : '') +
         (result.stderr ? `\n错误输出：\n${result.stderr.slice(0, 2000)}` : '')
     }
-    demo.toast('本地操作已执行')
-    /** options：输入框当前模型与工具行选项，结果消息沿用。 */
-    const options = inputRef.value?.currentOptions()
-    if (options?.modelId) {
-      await chat.send(`（本地操作结果）${resultText}请确认完成。`, {
-        ...options,
-        attachmentIds: [],
-        editMessageId: undefined,
-      })
-    }
+    // 只提示结果不回传消息：回传会再次触发工具路线重复执行
+    demo.toast(resultText.slice(0, 200))
   } catch (err) {
     demo.toast(`本地操作失败：${err instanceof Error ? err.message : '未知错误'}`)
   }

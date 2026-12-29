@@ -79,6 +79,7 @@ SavaWork AI is an enterprise-level AI Agent engine for private deployment.
 | [Excel 图表技能修复执行说明](docs/serve/run-excel-skill-fix.md) | 弱否定误抑制工具路线修复、SUMIF 公式求值与 018 技能包升级、输入框拖拽添加文件，部署与桌面验证 |
 | [数据清理与新企业重置执行说明](docs/serve/run-clean-data.md) | 清空业务数据保留插件/模型/企业设置与验证码邮箱，脚本删 Milvus 旧向量与 Neo4j 旧图谱，清完从注册管理员重新开始 |
 | [解析状态 500 修复执行说明](docs/serve/run-parse-status-fix.md) | parse-status Out of sort memory 修复：只查三列 LIMIT 1、同类查询延迟加载大字段、038 补版本复合索引，执行与验证步骤 |
+| [批量问答测评执行说明](docs/serve/run-eval-qa.md) | 脚本批量发题集测路由/回答/引用/拒答，生成 Markdown+JSON 报告发回定位问题，凭据走环境变量 |
 
 ## 目录结构
 

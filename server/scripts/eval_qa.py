@@ -18,7 +18,8 @@
 - id：题号（必填，报告里定位用）。
 - question：问题（必填）。
 - expectedPoints：期望要点字符串列表，逐个查是否出现在回答里。
-- expectedSources：期望引用文件名/标题片段列表，查引用标题是否包含。
+- expectedSources：期望引用文件名/标题片段列表，查引用标题是否包含；
+  标题对不上时再看引用片段是否含全部期望要点（见判定口径）。
 - expectRefusal：true 表示应拒答/明示无依据（如问不存在的制度）。
 - kind：chat 或 task，默认 chat；工具/定时类题用 task。
 - smartSearch：true 表示打开智能搜索（联网题），默认 false。
@@ -26,8 +27,17 @@
 
 判定口径（自动判定只作筛查，最终以人工看报告为准）：
 - 要点命中率 = 命中的期望要点数 / 期望要点总数（无要点记为不判定）。
-- 引用判定：期望引用逐个在引用标题里找子串，全中才算通过。
+- 引用判定：标题命中或片段命中任一成立即算来源命中。标题命中指
+  期望引用逐个在引用标题里找到子串；片段命中指某一条引用片段
+  同时含全部期望要点。财务/行政等模板化文档多份含相同条款、
+  期望文件名又是推断时，引用了含相同条款的另一份文档同样有
+  依据，不能只因文件名不符判引用不对。片段只含部分要点不算
+  命中，避免通用词（如单个金额）把无关引用误判为有依据。
+  报告用 sourceHitMode 标明命中方式（title/snippet/none），
+  hitSources/missedSources 仍只记标题命中情况，不冒充。
 - 拒答判定：回答含拒答/无依据/权限拒答措辞记为拒答，
+  含“无法确定”“资料中没有包含……信息”“无法从资料中获取”
+  等语义等价表述（见 REFUSAL_PHRASES 与 REFUSAL_PATTERNS），
   与 expectRefusal 对照；期望附件路线且实际等待上传附件
   是正确分流，不算拒答误判，按通过计。
 - 路线判定：给了 expectedRoute 时与实际主路线对照。
@@ -40,6 +50,8 @@ import argparse
 import json
 # 标准库：os 读环境变量凭据与基址
 import os
+# 标准库：re 拒答语义措辞的正则匹配（如“没有包含……信息”）
+import re
 # 标准库：sys 退出码
 import sys
 # 标准库：time 计时每题耗时
@@ -64,10 +76,42 @@ REFUSAL_PHRASES = [
     "未找到", "没有找到", "未查到", "无足够依据", "没有足够",
     "无法回答", "不知道", "未提及", "没有提及", "未说明",
     "没有说明", "没有相关", "无相关",
+    # 语义等价的无依据表述：模型不说“未找到”时也常这样拒答，
+    # 如“无法确定创始人是谁”“资料中没有包含售价信息”，
+    # 本质都是明示资料里没有答案，须计为拒答（2026-12-29
+    # 测评 refuse-01/refuse-04 实测漏识别后补齐）
+    "无法确定", "不能确定", "无法确认", "无从确定", "无从得知",
+    "无法得知", "查不到", "找不到相关", "没有记载", "未记载",
+    "没有包含", "未包含", "并未包含", "不包含相关",
+    "没有提供相关信息", "未提供相关信息",
+    "无法从资料中获取", "无法从这些资料中获取",
+    "无法从企业资料中获取", "不足以确定", "不足以回答",
+    # 英文等价表述：回答偶用英文拒答时同样识别
+    "cannot determine", "can not determine", "unable to determine",
+    "does not contain", "do not contain", "no information",
+    "not found in the", "insufficient evidence",
     # 权限拒答：越权/无权类问题的正确拦截表述
     "无权查看", "无权访问", "没有查看权限", "无查看权限",
     "没有权限", "权限不足", "不会通过忽略权限",
     "无权查看的内部资料不会提供",
+]
+# 拒答正则清单：固定短语盖不住的语义组合，如否定词与“信息”
+# 之间隔着问题对象（“没有包含关于公司产品售价的信息”）。
+# 只用于测评判定，不参与产品路由与生成。每条都要求明确的
+# 否定/无法表述，正常陈述“资料包含……信息”不会命中
+REFUSAL_PATTERNS = [
+    # “没有/未/并未 + 包含/提及/说明/记载/记录/提供 + 信息/内容/依据”
+    r"(没有|未|并未|不曾)(包含|提及|说明|记载|记录|提供)"
+    r"[^。；;]{0,30}(信息|内容|依据|规定|说明)",
+    # “资料/文档/文件中 + 没有/未/无 + ……信息/内容/依据”
+    r"(资料|文档|文件|手册)中(没有|未|并未|无)"
+    r"[^。；;]{0,30}(信息|内容|依据)",
+    # “无法/不能 + 从……获取/得知/确定/确认”，中间可隔资料对象
+    r"(无法|不能|无从)从[^。；;]{0,20}(获取|得知|确定|确认|查到)",
+    # “无法/不能/未能 + 确定/确认/得知/查到/找到/提供”
+    r"(无法|不能|未能)(确定|确认|得知|查到|找到|提供)",
+    # “没有足够(的)依据/信息/资料”与“依据不足”
+    r"没有足够(的)?(依据|信息|资料)|依据不足|信息不足",
 ]
 # 等待附件措辞清单：回答或待确认提示含这些表述，说明系统
 # 正确识别附件引用并等待上传。期望附件路线时算通过，
@@ -77,6 +121,72 @@ WAITING_ATTACHMENT_PHRASES = [
     "请先上传附件", "尚未收到附件", "等待上传附件",
     "还没有附件", "请上传附件",
 ]
+
+
+def _normalize_for_match(text: str) -> str:
+    """归一化待匹配文本：去全部空白并转小写。
+
+    入参：text 原始文本（期望要点或引用片段）。
+    返回值：归一化后的文本。
+    说明：引用片段常带换行、全角空格与表格排版，要点也可能
+    带空格，只消除空白与大小写差异，不动标点与数字，避免
+    把不同数值/单位误判为相同。
+    """
+    # normalized：去掉半角/全角空白等全部空白字符后的小写文本
+    normalized = re.sub(r"\s+", "", text or "").casefold()
+    return normalized
+
+
+def _snippet_contains_all_points(snippets: list[str],
+                                 points: list[str]) -> bool:
+    """判断是否存在一条引用片段同时含全部期望要点。
+
+    入参：snippets 实际引用片段列表；points 期望要点列表。
+    返回值：任一条片段含全部要点时 True，否则 False；
+    points 为空时 False（无要点可核对，片段不能替代标题）。
+    说明：要求同一条片段含全部要点、而非多条片段拼凑或
+    只含任一要点。模板化文档的相同条款整段出现在片段里，
+    全部要点同现才证明引用确有依据；只含单个通用词
+    （如某个金额）不足以证明来源正确。
+    """
+    if not points:
+        return False
+    # normalized_points：归一化后的期望要点，空要点不参与判定
+    normalized_points = [
+        _normalize_for_match(point) for point in points if point
+    ]
+    if not normalized_points:
+        return False
+    # normalized_snippets：归一化后的引用片段列表
+    normalized_snippets = [
+        _normalize_for_match(snippet) for snippet in snippets
+    ]
+    # 任一条片段同时含全部要点即算片段命中
+    return any(
+        all(point in snippet for point in normalized_points)
+        for snippet in normalized_snippets
+    )
+
+
+def _is_refusal(answer: str) -> bool:
+    """判断回答是否为拒答/明示无依据。
+
+    入参：answer 回答正文。
+    返回值：含拒答固定短语或命中拒答正则时 True，否则 False。
+    说明：固定短语查子串（英文短语不分大小写），正则查
+    “没有包含关于……的信息”这类中间隔着对象的语义组合。
+    等待附件措辞不在清单内，不会被误判为拒答。
+    """
+    # lowered：小写后的回答，英文拒答短语按小写匹配
+    lowered = (answer or "").casefold()
+    # 固定短语命中：中文短语 casefold 后不变，英文不分大小写
+    if any(phrase.casefold() in lowered for phrase in REFUSAL_PHRASES):
+        return True
+    # 正则命中：否定/无法与信息/依据的语义组合
+    return any(
+        re.search(pattern, answer or "")
+        for pattern in REFUSAL_PATTERNS
+    )
 
 
 class ApiClient:
@@ -360,12 +470,43 @@ def judge(question: dict, result: dict) -> dict:
     expected_sources = question.get("expectedSources") or []
     # source_titles：实际引用标题列表
     source_titles = [s.get("title", "") for s in result.get("sources", [])]
-    # hit_sources/missed_sources：期望引用命中与未命中
+    # source_snippets：实际引用片段列表，片段命中判定用；
+    # 兼容 snippet/text/content 三种字段名，缺失记空串
+    source_snippets = [
+        s.get("snippet") or s.get("text") or s.get("content") or ""
+        for s in result.get("sources", [])
+    ]
+    # hit_sources/missed_sources：期望引用按标题的命中与未命中，
+    # 只记标题口径；片段命中不改写这两项，报告另用
+    # sourceSnippetHit/sourceHitMode 标明，避免冒充标题命中
     hit_sources = [
         e for e in expected_sources
         if any(e in title for title in source_titles)
     ]
     missed_sources = [e for e in expected_sources if e not in hit_sources]
+    # title_source_hit：期望引用标题是否全部命中
+    title_source_hit = bool(expected_sources) and not missed_sources
+    # snippet_source_hit：是否存在一条引用片段含全部期望要点。
+    # 模板化文档多份含相同条款时，引用另一份含相同条款的
+    # 文档同样有依据，标题对不上也应算来源命中
+    snippet_source_hit = _snippet_contains_all_points(
+        source_snippets, points
+    )
+    # source_hit：来源是否命中，标题命中或片段命中任一成立
+    source_hit = title_source_hit or snippet_source_hit
+    # source_hit_mode：来源命中方式，报告定位用；
+    # title=标题全中，snippet=仅片段命中，none=都未命中，
+    # 未配置期望引用时为 None（不判定）
+    if not expected_sources:
+        source_hit_mode = None
+    elif title_source_hit and snippet_source_hit:
+        source_hit_mode = "title+snippet"
+    elif title_source_hit:
+        source_hit_mode = "title"
+    elif snippet_source_hit:
+        source_hit_mode = "snippet"
+    else:
+        source_hit_mode = "none"
     # confirmation_prompt：待确认提示文案，等附件判定要看它，
     # 因为等待上传时回答正文可能为空、提示在 confirmation 里
     confirmation_prompt = (
@@ -377,9 +518,10 @@ def judge(question: dict, result: dict) -> dict:
         phrase in answer or phrase in confirmation_prompt
         for phrase in WAITING_ATTACHMENT_PHRASES
     )
-    # refused：回答是否含拒答/无依据/权限拒答措辞；
+    # refused：回答是否含拒答/无依据/权限拒答措辞，含
+    # “无法确定”“没有包含……信息”等语义等价表述；
     # 等待附件不是拒答，措辞清单已不含等待附件表述
-    refused = any(phrase in answer for phrase in REFUSAL_PHRASES)
+    refused = _is_refusal(answer)
     # expect_refusal：本题是否期望拒答
     expect_refusal = bool(question.get("expectRefusal", False))
     # actual_route：实际主路线
@@ -400,7 +542,8 @@ def judge(question: dict, result: dict) -> dict:
     # checks：已配置判定逐项结果，未配置项为 None 不计入通过判定
     checks = {
         "points": (len(missed_points) == 0) if points else None,
-        "sources": (len(missed_sources) == 0) if expected_sources else None,
+        # sources：标题命中或片段含全部期望要点任一成立即通过
+        "sources": source_hit if expected_sources else None,
         "refusal": refusal_ok,
         "route": (actual_route == expected_route) if expected_route else None,
     }
@@ -419,6 +562,11 @@ def judge(question: dict, result: dict) -> dict:
         "sourceTitles": source_titles,
         "hitSources": hit_sources,
         "missedSources": missed_sources,
+        # sourceSnippetHit：引用片段是否含全部期望要点
+        "sourceSnippetHit": snippet_source_hit,
+        # sourceHitMode：来源命中方式 title/title+snippet/
+        # snippet/none，未配置期望引用时为 None
+        "sourceHitMode": source_hit_mode,
         "refused": refused,
         # waitingAttachment：是否等待上传附件，报告定位用
         "waitingAttachment": waiting_attachment,
@@ -483,8 +631,13 @@ def render_markdown(report: dict) -> str:
             f"状态：{item['result'].get('status') or '-'}，"
             f"错误：{item['result'].get('error') or '无'}",
             f"- 要点命中：{verdict['hitPoints']}；未命中：{verdict['missedPoints']}",
+            # 引用行同时标明命中方式：片段命中时标题未命中
+            # 仍如实列出，避免把片段命中误读为文件名对上了
             f"- 引用标题：{verdict['sourceTitles']}；"
-            f"期望未命中：{verdict['missedSources']}",
+            f"标题未命中：{verdict['missedSources']}；"
+            f"来源命中方式：{verdict.get('sourceHitMode') or '未配置'}"
+            f"（片段含全部要点："
+            f"{'是' if verdict.get('sourceSnippetHit') else '否'}）",
             f"- 拒答：实际 {'是' if verdict['refused'] else '否'}，"
             f"期望 {'是' if verdict['expectRefusal'] else '否'}",
         ]

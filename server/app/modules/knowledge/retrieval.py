@@ -68,10 +68,25 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 # BM25 内存索引缓存：键为可见集合指纹，值为 (元素标识列表, BM25 对象, 文本列表)
 _bm25_cache: dict = {}
-# 索引文本组装版本：v2 起表格/图片整表原文入索引（见
-# element_index_text）；版本写入元素 index_model 后缀，
-# worker 据此自动重索引存量表格/图片元素，不需人工清库
-INDEX_TEXT_VERSION = "v2"
+# 索引文本组装版本：v2 起表格/图片整表原文入索引，v3 起
+# 资料标题一并入索引（见 element_index_text）；版本写入
+# 元素 index_model 后缀，worker 据此自动重向量化全部存量
+# 元素（标题对所有元素类型都新增，不只表格/图片），
+# 不需人工清库；BM25 缓存键同样含版本号自动失效重建
+INDEX_TEXT_VERSION = "v3"
+# BM25 标题词元权重：标题词元在 BM25 语料中总计出现
+# 3 次（索引文本本身含 1 次，bm25_index_tokens 再补 2
+# 次）。模板化资料正文高度相似、只靠正文分不清是哪一份，
+# 问题点名资料名/系列名时标题命中应明显强于正文偶然
+# 出现同词；只加权 BM25 词频，不改向量文本与引用原文
+BM25_TITLE_TOKEN_WEIGHT = 3
+# 实体字面命中精排加成上限：问题实体（型号串/引号内
+# 名称）在候选原文中字面确证命中时，精排分最多加 0.15
+# （按 literal_match_scores 命中比例折算、总分封顶 1.0）。
+# 小模型精排对型号行常给弱分，字面确证是确定性信号应
+# 补一档；加成有限不替代精排，沾边片段靠单个实体命中
+# 也过不了使用阈值太多，证据门槛与数字校验继续兜底
+LITERAL_RERANK_BONUS = 0.15
 
 
 def _now() -> datetime:
@@ -253,19 +268,30 @@ def ensure_answer_citations(
 def element_index_text(
     # 解析元素行
     element: DocumentElement,
+    # 资料标题（Document.title），无标题场景传空串兼容旧调用
+    title: str = "",
 ) -> str:
-    """组装元素向量化与 BM25 共用索引文本。
+    """组装元素向量化与 BM25 共用索引文本（v3 含资料标题）。
 
-    入参：element 元素。返回值：章节路径加摘要、图注与
-    原文。表格/图片整表（整图 OCR）原文必须入索引并拆
-    子块：旧口径只索引摘要加图注，规格表数值行（如工作
-    存储器 50KB）不在摘要里就永远召不回，问答只能明示
-    无依据或串别家数字。摘要图注保留作语义路牌，原文
-    作数值与专名精确召回，两者互补。空文本返回空串，
-    调用方跳过不建索引。
+    入参：element 元素、title 资料标题。返回值：资料标题
+    加章节路径、摘要、图注与原文。标题必须入向量与 BM25
+    两路索引：模板化资料（各部门制度、各型号手册）正文
+    高度相似，系列名/资料名常只出现在标题里、正文不重
+    复，问题点名系列或资料时旧口径两路都召不回目标资料
+    或被同模板别家资料挤满候选。表格/图片整表（整图
+    OCR）原文同样必须入索引并拆子块：旧口径只索引摘要
+    加图注，规格表数值行（如工作存储器 50KB）不在摘要
+    里就永远召不回。标题、摘要图注作语义路牌，原文作
+    数值与专名精确召回，互补不替代。空文本返回空串，
+    调用方跳过不建索引；只有标题无正文时返回标题本身，
+    该元素仍可被点名召回。
     """
-    # 章节路径前缀，脱离上下文也能判相关性
+    # 资料标题前缀：向量与 BM25 共用同一组装口径，标题
+    # 只出现一次不堆词频（BM25 加权另见 bm25_index_tokens）
     parts: list[str] = []
+    if (title or "").strip():
+        parts.append(title.strip())
+    # 章节路径前缀，脱离上下文也能判相关性
     if element.section_path:
         parts.append(element.section_path)
     # 表格图片：摘要、图注与整表原文全入索引，超长由
@@ -285,6 +311,34 @@ def element_index_text(
             parts.append(element.caption)
     # 合并去空白
     return "\n".join(part.strip() for part in parts if part and part.strip())
+
+
+def bm25_index_tokens(
+    # 解析元素行
+    element: DocumentElement,
+    # 资料标题，与 element_index_text 同口径传入
+    title: str = "",
+) -> list[str]:
+    """组装元素 BM25 语料词元，标题词元加权重复。
+
+    入参：element 元素、title 资料标题。返回值：词元列表，
+    正文部分与 element_index_text 分词一致（含标题 1 次），
+    再补 (BM25_TITLE_TOKEN_WEIGHT - 1) 份标题词元，使标题
+    词总词频为正文同词的 3 倍。BM25 按词频与文档长度
+    打分，重复标题词元即标题命中加权：问题含资料名/系
+    列名时目标资料片段排前，模板正文偶然含同词的别家
+    片段不靠正文词频反超。向量路不重复标题，避免标题
+    稀释正文语义；引用原文不含重复词，不受影响。
+    """
+    # 基础词元：标题加章节摘要原文，与向量索引文本同源
+    tokens = tokenize(element_index_text(element, title))
+    # 标题词元补份数：总权重减索引文本已含的一份
+    title_tokens = tokenize(title or "")
+    if title_tokens and BM25_TITLE_TOKEN_WEIGHT > 1:
+        tokens = tokens + title_tokens * (
+            BM25_TITLE_TOKEN_WEIGHT - 1
+        )
+    return tokens
 
 
 def split_index_chunks(
@@ -469,6 +523,34 @@ _UNIT_EQUIVALENTS: dict[str, tuple[str, float, float | None]] = {
     "小时": ("time", 3600, None),
     # 百分比，基准为百分点本身
     "%": ("percent", 1, None),
+    # 功率，基准单位瓦：规格表消耗功率常只在表头标 W、
+    # 单元格写裸数值，单位继承见 _inherited_table_unit
+    "w": ("power", 1, None), "kw": ("power", 1000, None),
+    "瓦": ("power", 1, None), "千瓦": ("power", 1000, None),
+    # 视在功率，基准单位伏安，与功率不同量纲不互冒充
+    "va": ("apparent_power", 1, None),
+    "kva": ("apparent_power", 1000, None),
+    # 电压，基准单位伏；24VDC 这类后缀写法数值抽取只
+    # 认裸数值 24，回答 24V 靠基准值相等放行不误拦
+    "v": ("voltage", 1, None), "mv": ("voltage", 0.001, None),
+    "kv": ("voltage", 1000, None), "伏": ("voltage", 1, None),
+    # 电流，基准单位安
+    "a": ("current", 1, None), "ma": ("current", 0.001, None),
+    "安": ("current", 1, None), "毫安": ("current", 0.001, None),
+    # 频率，基准单位赫兹
+    "hz": ("frequency", 1, None),
+    "khz": ("frequency", 1000, None),
+    "mhz": ("frequency", 1000000, None),
+    "赫兹": ("frequency", 1, None),
+    # 电阻，基准单位欧姆，Ω 与千欧写法同量纲换算
+    "Ω": ("resistance", 1, None), "欧姆": ("resistance", 1, None),
+    "kΩ": ("resistance", 1000, None),
+    "千欧": ("resistance", 1000, None),
+    "mΩ": ("resistance", 1000000, None),
+    # 微秒/纳秒并入时间量纲，运算速度类规格表常用
+    "μs": ("time", 0.000001, None), "us": ("time", 0.000001, None),
+    "ns": ("time", 0.000000001, None),
+    "微秒": ("time", 0.000001, None),
 }
 
 # 单位别名正则：长别名优先，防 MB 被 M 先截走；英文别名
@@ -476,9 +558,10 @@ _UNIT_EQUIVALENTS: dict[str, tuple[str, float, float | None]] = {
 _UNIT_PATTERN = (
     r"(?:千字节|兆字节|吉字节|太字节|K\s*字节|M\s*字节|G\s*字节|字节"
     r"|毫米|厘米|千米|公里|毫克|千克|公斤|毫秒|分钟|小时"
-    r"|米|克|吨|秒|%"
+    r"|千瓦|千欧|欧姆|赫兹|微秒|毫安|瓦|伏|安|米|克|吨|秒|%"
     r"|KiB|MiB|GiB|TiB|Kbytes|Kbyte|Mbytes|Mbyte|Gbytes|Gbyte|KB|MB|GB|TB|bytes|byte|mm|cm|km"
-    r"|mg|kg|ms|min|sec|hr|[KMG]|[Bbtshgm])(?![A-Za-z])"
+    r"|kHz|MHz|Hz|kVA|VA|kW|mV|kV|mA|kΩ|MΩ|Ω|μs|us|ns"
+    r"|mg|kg|ms|min|sec|hr|[KMG]|[BbtshgmWVA])(?![A-Za-z])"
 )
 
 
@@ -756,11 +839,13 @@ def _table_models_for_claim(
     fragment: str,
     # 数值声明在片段中的起始位置
     claim_start: int,
-) -> tuple[list[str], str]:
+) -> tuple[list[str], str, str, str]:
     """从表格结构找数值所属型号，只认同列/同行确证。
 
     入参：fragment 证据片段、claim_start 数值位置。返回值：
-    (型号原文列表, 数值所在行与表头的上下文文本)。只认两种
+    (型号原文列表, 行与表头上下文, 同列上表头格, 行首格)，
+    后两项供表格单位继承（表头或行标签标单位、单元格
+    写裸数值时补单位），结构不确定时四项皆空。只认两种
     确证表形：型号在表头同列、数值在该列数据行；型号在
     数据行首列、数值在同行后列。Markdown 表必须有分隔行
     且表头、分隔行、数据行列数一致；HTML 表（MinerU 常见
@@ -844,7 +929,7 @@ def _table_models_for_claim(
                 # 数值在表头行或列数不一致（疑似合并单元格）
                 # 都无法确证归属，不补
                 if row_index == 0 or len(cells) != len(html_rows[0]):
-                    return [], ""
+                    return [], "", "", ""
                 header_cell = html_rows[0][column][2]
                 first_cell = cells[0][2] if column > 0 else ""
                 row_context = " ".join(
@@ -856,8 +941,8 @@ def _table_models_for_claim(
                     text for _s, _e, text in html_rows[0]
                 )
                 return _merge_models(header_cell, first_cell), \
-                    row_context
-        return [], ""
+                    row_context, header_cell, first_cell
+        return [], "", "", ""
 
     # Markdown 表格：逐行计算偏移，定位数值所在行
     lines = fragment.splitlines(keepends=True)
@@ -870,7 +955,7 @@ def _table_models_for_claim(
             break
         offset += len(line)
     if row_index < 0 or "|" not in lines[row_index]:
-        return [], ""
+        return [], "", "", ""
     # 表格块：数值行上下连续含竖线的行，块外文本不算表内
     block_start = row_index
     while block_start > 0 and "|" in lines[block_start - 1]:
@@ -901,19 +986,19 @@ def _table_models_for_claim(
         if _is_separator(lines[index])
     ]
     if not separators:
-        return [], ""
+        return [], "", "", ""
     separator_index = separators[-1]
     # 表头须紧贴分隔行上方且本身不是分隔行
     if separator_index - 1 < block_start \
             or _is_separator(lines[separator_index - 1]):
-        return [], ""
+        return [], "", "", ""
     header_cells = lines[separator_index - 1].split("|")
     row_cells = lines[row_index].split("|")
     separator_cells = lines[separator_index].split("|")
     # 列数不一致说明表格结构已损坏或合并单元格，不补
     if not len(header_cells) == len(row_cells) \
             == len(separator_cells):
-        return [], ""
+        return [], "", "", ""
     # 数值所在单元格序号：按竖线切分后逐格累加长度定位
     column = -1
     cursor = row_offset
@@ -923,7 +1008,7 @@ def _table_models_for_claim(
             break
         cursor += len(cell) + 1
     if column < 0:
-        return [], ""
+        return [], "", "", ""
     # 首列序号：行首竖线切出的空串不算首列
     first_column = 1 if row_cells and not row_cells[0].strip() else 0
     header_cell = header_cells[column]
@@ -936,7 +1021,87 @@ def _table_models_for_claim(
         # 表头数值列本身常是指标名，一并作行上下文核对
         cell for cell in header_cells
     )
-    return _merge_models(header_cell, first_cell), row_context
+    return _merge_models(header_cell, first_cell), row_context, \
+        header_cell, first_cell
+
+def _inherited_table_unit(
+    # 证据片段原文，可能含表格
+    fragment: str,
+    # 裸数值声明在片段中的起始位置
+    claim_start: int,
+) -> str | None:
+    """取表格裸数值继承的单位：同列表头或行标签所标单位。
+
+    入参：fragment 证据片段、claim_start 数值位置。返回值：
+    单位别名原文，无确证单位返回 None。规格表常把单位
+    只写在表头或行标签（如宽度(mm)、消耗功率(W)），
+    单元格只写裸数值 90、30；回答写 90mm、30W 时旧
+    校验按裸数值与带单位声明比基准值（0.09 对 90）
+    误判无依据，整行数字被剥只剩骨架（2026-12-29
+    测评 tech 多题）。只认同列表头格与行首标签格中
+    括号内或紧随指标名的单位，两处单位量纲冲突时不
+    继承；非表格文本不继承，防正文裸数字借远处单位
+    放行量级错误。领域无关，只认通用单位表。
+    """
+    # 表格结构定位：同列表头格与行首标签格
+    _models, _context, header_cell, first_cell = \
+        _table_models_for_claim(fragment, claim_start)
+    # 两处候选单位：括号内优先，其次格内独立单位词
+    candidates: list[str] = []
+    for cell in (header_cell, first_cell):
+        if not cell:
+            continue
+        # 括号内单位最确证，如宽度(mm)、重量(kg)
+        bracketed = re.findall(
+            r"[（(]\s*(" + _UNIT_PATTERN + r")\s*[）)]", cell
+        )
+        found = bracketed or re.findall(
+            r"(?<![A-Za-z0-9])(" + _UNIT_PATTERN + r")(?![A-Za-z])",
+            cell,
+        )
+        candidates.extend(found)
+    if not candidates:
+        return None
+    # 量纲冲突不继承：表头与行标签标不同量纲属结构
+    # 异常，宁可不补走重答，不猜单位放行
+    dimensions = {
+        entry[0] for entry in
+        (_unit_entry(item) for item in candidates) if entry
+    }
+    if len(dimensions) != 1:
+        return None
+    return candidates[0]
+
+
+def _allowed_claims_with_table_units(
+    # 证据片段原文
+    fragment: str,
+) -> list[dict]:
+    """抽取片段数值声明，表格裸数值补继承单位。
+
+    入参：fragment 证据片段。返回值：声明字典列表，
+    与 _extract_numeric_claims 同构；裸数值位于表格
+    且表头/行标签标了单位时，按该单位组装声明，使
+    回答的带单位写法能与证据裸数值同量纲核对。
+    """
+    # 型号串等长遮蔽后抽数值，位置与原文对齐供表格定位
+    masked = _mask_model_tokens(
+        fragment, _MODEL_TOKEN_PATTERN, keep_length=True
+    )
+    claims: list[dict] = []
+    for claim in _extract_numeric_claims(masked):
+        if claim["unit"] is None:
+            inherited = _inherited_table_unit(
+                fragment, claim["start"]
+            )
+            if inherited:
+                claim = _make_numeric_claim(
+                    claim["raw"], claim["start"],
+                    claim["number"], inherited,
+                )
+        claims.append(claim)
+    return claims
+
 
 def qualify_numeric_claims(
     # 模型回答正文，可能数值未写明对应型号
@@ -1004,7 +1169,7 @@ def qualify_numeric_claims(
             masked = _mask_model_tokens(
                 fragment, _MODEL_TOKEN_PATTERN, keep_length=True
             )
-            for allowed in _extract_numeric_claims(masked):
+            for allowed in _allowed_claims_with_table_units(fragment):
                 if not _numeric_claim_grounded(claim, [allowed]):
                     continue
                 # 上下文同窗与校验同口径：数值附近窗口须
@@ -1022,7 +1187,8 @@ def qualify_numeric_claims(
                 # 只认表格同列/同行确证：非表格文本的就近
                 # 共现不作归属依据（摘要「分别为」列举曾把
                 # 1214C 串到 25KB 上），不确定不补
-                models, row_context = _table_models_for_claim(
+                models, row_context, _header, _first = \
+                    _table_models_for_claim(
                     fragment, allowed["start"]
                 )
                 if not models:
@@ -1143,10 +1309,24 @@ def salvage_grounded_answer(
     # 按句末标点切分并保留标点，逐句校验
     # 列表式回答常一行一条无句末标点，换行也切分挽救
     parts = re.split(r"(?<=[。；;\n])", content)
-    # 保留句收集
+    # 骨架行不保留：纯标题行、只剩标签加冒号的行本身
+    # 无结论，数字行被剥后只剩骨架比明示不知道更误导
+    # （测评 tech 多题只剩型号标签与省略说明）
+    def _is_skeleton(
+        # 待判保留片段
+        part: str,
+    ) -> bool:
+        """判片段是否为无结论骨架行。入参片段，出参布尔。"""
+        text = part.strip().strip("#-*• ").strip()
+        return (
+            not text
+            or text.endswith((":", "："))
+            or part.strip().startswith("#")
+        )
+    # 保留句收集：校验通过且不是骨架行
     kept = [
         part.strip() for part in parts
-        if part.strip()
+        if part.strip() and not _is_skeleton(part)
         and not validate_answer_claims(
             part, evidence_texts, question_text
         )
@@ -1209,6 +1389,14 @@ def validate_answer_claims(
                 for entity in question_entities
             )
         ]
+        # 作用域为空时回落全部证据：表格表头常只写系列
+        # 名或缩略型号，问题点名的完整型号不在任一片段
+        # 原文里，旧口径依据只剩问题本身，回答数字全被
+        # 剥只剩骨架。检索已判强证据才进校验，回落全池
+        # 仍有数值连单位与上下文同窗校验兜底；作用域
+        # 非空时不回落，跨文档串答防线不变
+        if not scoped_evidence:
+            scoped_evidence = list(evidence_texts)
     else:
         scoped_evidence = list(evidence_texts)
     # 允许来源：问题加作用域内证据原文
@@ -1267,10 +1455,9 @@ def validate_answer_claims(
     # 身作为一个片段，问题已给数字允许复述
     allowed_entries: list[tuple[dict, str]] = []
     for fragment in [question_text] + scoped_evidence:
-        masked_fragment = _mask_model_tokens(
-            fragment, model_pattern, keep_length=True
-        )
-        for allowed in _extract_numeric_claims(masked_fragment):
+        # 表格裸数值补表头/行标签继承单位后再核对，
+        # 回答带单位写法不因证据单元格省略单位误剥
+        for allowed in _allowed_claims_with_table_units(fragment):
             allowed_entries.append((allowed, fragment))
     allowed_claims = [item[0] for item in allowed_entries]
     # 回答句子区间表：(起始, 结束, 句子原文)，供声明
@@ -1409,13 +1596,19 @@ def validate_answer_claims(
                     [
                         item
                         for text in group
-                        for item in _extract_numeric_claims(
-                            _mask_model_tokens(text, model_pattern)
-                        )
+                        for item in
+                        _allowed_claims_with_table_units(text)
                     ],
                 )
                 for group in groups.values()
             )
+            # 问题已点名的型号不要求再与数值同片段共现：
+            # 表格列头常缩略型号，数值行与完整型号分属
+            # 片段，数值本身已过连单位与上下文同窗校验，
+            # 再要求共现只会把合法规格行整行剥掉。非问题
+            # 型号（模型自行引入）仍须同资料共现防串答
+            if compact in question_entities:
+                grounded = True
             claim = token + "+" + number
             if not grounded and claim not in invalid:
                 invalid.append(claim)
@@ -1475,25 +1668,244 @@ def milvus_search_ef(
     return max(128, limit * 2)
 
 
+def _title_matches_query(
+    # 候选命中字典，含 title 资料名
+    candidate: dict,
+    # 用户问题原文
+    query: str,
+) -> bool:
+    """判问题是否精确点名候选资料标题（确定性字面确证）。
+
+    入参：candidate 候选、query 问题。返回值：标题核心
+    名（去扩展名、去部门前缀段）长度至少 6 且完整出现
+    在问题中时 True。用户按《某资料》点名提问时，资料
+    相关性已由字面确证，不应再被向量预过滤或精排弱分
+    判弱证据拒答（测评 fin-01 点名范例资料仍弱拒答）；
+    只认完整核心名子串，不做主题猜测，换任意资料领域
+    同法适用。权限仍在召回层前置，本判定不放行无权资料。
+    """
+    # 标题核心名：去扩展名后取下划线最后一段
+    title = str(candidate.get("title") or "")
+    core = re.sub(r"\.[A-Za-z0-9]+$", "", title).split("_")[-1]
+    core = re.sub(r"[\s\-/_ ,，、:：]", "", core.lower())
+    normalized_query = re.sub(
+        r"[\s\-/_ ,，、:：《》]", "", (query or "").lower()
+    )
+    return len(core) >= 6 and core in normalized_query
+
+
+def literal_match_scores(
+    # 用户问题原文，实体从问题自动抽取不靠领域词表
+    query: str,
+    # 候选命中字典列表，含 elementId 与 title/text/content
+    candidates: list[dict],
+) -> dict[str, float]:
+    """算候选对问题实体的字面命中分（确定性确证信号）。
+
+    入参：query 问题、candidates 候选。返回值：元素标识
+    到命中分的字典，每条候选都有键（无 elementId 时用
+    下标字符串兜底），分值 0.0 到 1.0。实体只从问题自
+    动抽取两类确定性形态：具体型号串（字母数字组合，
+    如 FX3G-14M、1211C，复用 _specific_model_tokens 口
+    径排除 50KB 这类数值加单位）与引号/书名号内名称
+    （用户显式点名的资料名或专名）；不抽普通中文词、不
+    猜主题，语义相关性仍由向量/BM25/精排裁决，本分只
+    作字面确证的排序、预过滤放行与精排加成信号。每实
+    体计分：压紧形态（小写去分隔符，S7-1200 与 S71200
+    视为同串）在候选标题/章节/索引文本/原文中完整出现
+    得 1 分；只出现含字母与数字的系列段（如问 FX3G-14M、
+    候选只写 FX3G 系列）得 0.5 分；未出现 0 分。总分取
+    各实体均值，问题无实体时全为 0.0 不改变原有口径。
+    权限已在召回层前置，本判定不放行无权资料；换工业/
+    医学/法律资料实体形态同法适用，不改代码。
+    """
+    # 问题实体表：(压紧全串, 系列段压紧串或空)，保序去重。
+    # 系列段取分隔符切分后含字母与数字且长度至少 3 的
+    # 最长段，纯数字段（如 1200）太泛不作部分命中依据
+    entities: list[tuple[str, str]] = []
+    seen_entities: set[str] = set()
+
+    def _add_entity(raw: str) -> None:
+        """登记一个问题实体：压紧全串与系列段，重复跳过。"""
+        compact = _compact_entity(raw)
+        if len(compact) < 3 or compact in seen_entities:
+            return
+        seen_entities.add(compact)
+        # 系列段候选：分隔段中字母数字混合的最长一段
+        segments = [
+            _compact_entity(part)
+            for part in re.split(r"[-/\s]", raw)
+        ]
+        series = max(
+            (
+                part for part in segments
+                if len(part) >= 3
+                and any(char.isdigit() for char in part)
+                and any(char.isalpha() for char in part)
+                and part != compact
+            ),
+            key=len, default="",
+        )
+        entities.append((compact, series))
+
+    # 型号串实体：问题点名的具体型号/编号
+    for _start, _end, token in _specific_model_tokens(query or ""):
+        _add_entity(token)
+    # 引号/书名号内名称：用户显式点名的资料名或专名，
+    # 长度至少 2 字（压紧后至少 3 字符由 _add_entity 把关，
+    # 两字中文名压紧仍 2 字符会被滤掉，故此处先放宽登记）
+    for quoted in re.findall(
+        r"《([^》]{2,60})》|“([^”]{2,60})”|「([^」]{2,60})」",
+        query or "",
+    ):
+        name = next(part for part in quoted if part)
+        compact_name = re.sub(
+            r"[\s\-/_ ,，、:：]", "", name.lower()
+        )
+        if len(compact_name) >= 2 \
+                and compact_name not in seen_entities:
+            seen_entities.add(compact_name)
+            entities.append((compact_name, ""))
+    # 无实体：全候选 0 分，调用方排序/放行/加成均无变化
+    scores: dict[str, float] = {}
+    for index, item in enumerate(candidates):
+        element_id = str(item.get("elementId") or index)
+        if not entities:
+            scores[element_id] = 0.0
+            continue
+        # 候选可核对文本：标题、章节、索引文本、原文与
+        # 摘要合并压紧，实体在任一处字面出现即确证；
+        # 索引文本 v3 已含标题，标题字段再并一次防旧候选
+        haystack = _compact_entity(" ".join(
+            str(item.get(field) or "")
+            for field in (
+                "title", "sectionPath", "text", "content",
+                "summary",
+            )
+        ))
+        # 逐实体计分：完整命中 1、系列段命中 0.5、未中 0
+        total = 0.0
+        for compact, series in entities:
+            if compact in haystack:
+                total += 1.0
+            elif series and series in haystack:
+                total += 0.5
+        scores[element_id] = total / len(entities)
+    return scores
+
+
+def sort_candidates_for_quota(
+    # 融合序候选列表，含 score 融合分与 elementId
+    candidates: list[dict],
+    # 用户问题原文，实体字面命中参与配额前排序
+    query: str,
+) -> list[dict]:
+    """配额前排序：实体字面命中优先，其余保持融合序。
+
+    入参：candidates 融合序候选、query 问题。返回值：新
+    列表，每条带 literalScore 字面命中分，按命中分降序、
+    融合分降序排列。单文档配额按列表顺序截取，目标资
+    料的型号行若融合名次靠后，会在配额截取时被模板相
+    似资料的片段挤出候选池、根本进不了精排；字面命中
+    是确定性确证，命中片段先于未命中片段过配额，未命
+    中片段之间仍按融合序不打乱原召回质量。无实体问题
+    命中分全 0，排序退化为原融合序，口径不变。
+    """
+    # 逐条算字面命中分并回填候选，预过滤与精排加成复用
+    literal_scores = literal_match_scores(query, candidates)
+    ranked: list[dict] = []
+    for index, item in enumerate(candidates):
+        copied = dict(item)
+        copied["literalScore"] = literal_scores.get(
+            str(item.get("elementId") or index), 0.0
+        )
+        ranked.append(copied)
+    # 字面命中降序优先，同分按融合分降序（稳定排序保原序）
+    ranked.sort(
+        key=lambda item: (
+            float(item.get("literalScore") or 0.0),
+            float(item.get("score") or 0.0),
+        ),
+        reverse=True,
+    )
+    return ranked
+
+
+def apply_literal_rerank_bonus(
+    # 精排后候选列表，含 score 精排分与 elementId
+    candidates: list[dict],
+    # 用户问题原文，实体字面命中折算加成
+    query: str,
+) -> list[dict]:
+    """精排分加实体字面命中加成后重排，封顶 1.0。
+
+    入参：candidates 精排候选、query 问题。返回值：新列
+    表，score 为原精排分加 LITERAL_RERANK_BONUS 乘字面
+    命中分（封顶 1.0），rerankScore 保留加成前原分供
+    日志与阈值校准，literalScore 回填命中分；按加成后
+    分数降序。小精排模型对型号数值行常给弱分，实体在
+    原文中字面确证出现不应被弱分判弱证据拒答；加成上
+    限 0.15 只补一档，精排判明显无关（近 0 分）的沾边
+    片段加满仍过不了使用阈值，门槛不被字面命中架空。
+    无实体问题命中分全 0，分数与顺序不变。
+    """
+    # 字面命中分：优先用候选已带值，缺失时现算补齐
+    literal_scores = literal_match_scores(query, candidates)
+    bonused: list[dict] = []
+    for index, item in enumerate(candidates):
+        copied = dict(item)
+        literal_score = float(
+            copied.get("literalScore")
+            if copied.get("literalScore") is not None
+            else literal_scores.get(
+                str(item.get("elementId") or index), 0.0
+            )
+        )
+        copied["literalScore"] = literal_score
+        # 原精排分留档，加成后分封顶 1.0 与阈值同量纲
+        raw_score = float(copied.get("score") or 0.0)
+        copied["rerankScore"] = raw_score
+        copied["score"] = min(
+            1.0, raw_score + LITERAL_RERANK_BONUS * literal_score
+        )
+        bonused.append(copied)
+    # 按加成后分数降序，证据门槛逐条过滤口径不变
+    bonused.sort(
+        key=lambda item: float(item.get("score") or 0.0),
+        reverse=True,
+    )
+    return bonused
+
+
 def prefilter_candidates(
     # 候选命中字典列表，含 vectorScore 与 bm25Norm
     candidates: list[dict],
     # 向量余弦预过滤下限
     vector_min_score: float,
+    # 用户问题原文，点名资料标题时字面确证放行送精排
+    query: str = "",
 ) -> list[dict]:
     """精排前预过滤：无关候选不送重排序模型。
 
-    入参：candidates 候选、vector_min_score 向量下限。
-    返回值：保留候选。规则：向量余弦达到下限保留；向量略
-    低但 BM25 强命中（归一化不低于 0.5 且向量不低于 0.35）
-    也保留，照顾型号、条款号等字面精确查询；BM25 原始分
-    极强（专名加指标词精确命中）即使未进向量召回也保留
-    送精排裁决，防规格表行被预过滤挡在门外。默认检索
-    探测下普通问题大多在此被滤掉，不产生精排调用成本。
+    入参：candidates 候选、vector_min_score 向量下限、
+    query 问题。返回值：保留候选。规则：向量余弦达到下限
+    保留；向量略低但 BM25 强命中（归一化不低于 0.5 且
+    向量不低于 0.35）也保留，照顾型号、条款号等字面精
+    确查询；BM25 原始分极强（专名加指标词精确命中）即
+    使未进向量召回也保留送精排裁决，防规格表行被预过
+    滤挡在门外；问题实体在候选原文中字面命中（literal_
+    match_scores 大于 0，含系列段部分命中）同样放行送
+    精排，型号行向量分常偏低、字面确证不应被向量下限
+    挡住，是否作证据仍由精排加成后分数与门槛裁决，放
+    行不等于放证据。默认检索探测下普通问题大多在此被
+    滤掉，不产生精排调用成本。
     """
-    # 逐条按向量与 BM25 强度保留
+    # 字面命中分：候选已带 literalScore 时直接用，缺失
+    # （纯逻辑调用/旧候选）按问题现算，口径一致
+    literal_scores = literal_match_scores(query, candidates)
+    # 逐条按向量、BM25、图路、点名标题与字面命中保留
     return [
-        item for item in candidates
+        item for index, item in enumerate(candidates)
         if float(item.get("vectorScore") or 0.0) >= vector_min_score
         or (
             float(item.get("bm25Norm") or 0.0) >= 0.5
@@ -1505,6 +1917,18 @@ def prefilter_candidates(
         )
         # 图路命中：实体链接加可见边遍历确证，送精排裁决
         or float(item.get("graphScore") or 0.0) > 0.0
+        # 问题精确点名资料标题：字面确证送精排，不被
+        # 向量下限挡在门外判弱证据
+        or _title_matches_query(item, query)
+        # 问题实体字面命中候选原文：确定性确证送精排，
+        # 向量/BM25 双低也不挡型号数值行
+        or float(
+            item.get("literalScore")
+            if item.get("literalScore") is not None
+            else literal_scores.get(
+                str(item.get("elementId") or index), 0.0
+            )
+        ) > 0.0
     ]
 
 
@@ -1769,6 +2193,8 @@ def evidence_gate(
     final_top_k: int,
     # 同一资料进上下文条数上限，防单文档挤满最终命中
     per_document_limit: int = FINAL_PER_DOCUMENT_LIMIT,
+    # 用户问题原文，点名资料标题时弱分片段按强证据用
+    query: str = "",
 ) -> tuple[str, list[dict], str, float]:
     """证据门槛裁决：相关性分数决定用不用企业资料。
 
@@ -1814,6 +2240,20 @@ def evidence_gate(
                 strong, support, final_top_k, per_document_limit
             )
             return "ok", hits, "strong", top_score
+        # 点名资料弱分确证：问题精确点名资料标题且该
+        # 资料片段精排分达到弱阈值时，相关性已由字面
+        # 确证，按强证据用该资料片段（只取点名资料，
+        # 防别家弱片段串答）；未点名时弱分仍不用
+        titled = [
+            item for item in candidates
+            if _title_matches_query(item, query)
+            and float(item.get("score") or 0.0) >= weak_threshold
+        ]
+        if titled:
+            hits = _select_hits_with_quota(
+                titled, [], final_top_k, per_document_limit
+            )
+            return "ok", hits, "strong", top_score
         # 弱相关：有点关系但不足以作答依据，明示不用
         if top_score >= weak_threshold:
             return "no_evidence", [], "weak", top_score
@@ -1845,6 +2285,19 @@ def evidence_gate(
         ]
         hits = _select_hits_with_quota(
             strong, support, final_top_k, per_document_limit
+        )
+        return "ok", hits, "strong", top_score
+    # 精排降级同样认点名确证：点名资料片段向量分达到
+    # 弱区间（下限减 0.15）即按强证据用，只取点名资料
+    titled = [
+        item for item in candidates
+        if _title_matches_query(item, query)
+        and float(item.get("vectorScore") or 0.0)
+        >= degraded_vector_min_score - 0.15
+    ]
+    if titled:
+        hits = _select_hits_with_quota(
+            titled, [], final_top_k, per_document_limit
         )
         return "ok", hits, "strong", top_score
     if top_score >= degraded_vector_min_score - 0.15:
@@ -2144,27 +2597,22 @@ async def process_index_batch(
     if model is None:
         return {"done": 0, "failed": 0, "skipped": 1}
     # 本轮待索引元素：当前版本、资料 ready 未删除；含
-    # 索引文本版本过期（index_model 后缀非当前版）的存量
-    # 表格/图片元素，整表原文入索引后自动重向量化，
-    # 正文元素组装口径未变不全库重跑
+    # 索引文本版本过期（index_model 后缀非当前版）的全部
+    # 存量元素。v2 整表原文只影响表格/图片曾限定类型，
+    # v3 标题入索引影响所有元素类型，故版本过期不再限
+    # 类型，存量全元素自动重向量化一轮后后缀记 v3 不再
+    # 重复捞起；同时带出资料标题组装索引文本
     result = await session.execute(
-        select(DocumentElement)
+        select(DocumentElement, Document.title)
         .join(Document, Document.id == DocumentElement.document_id)
         .where(
             or_(
                 DocumentElement.index_status.in_(
                     ("pending", "failed")
                 ),
-                (
-                    DocumentElement.element_type.in_(
-                        ("table", "image")
-                    )
-                    & (
-                        DocumentElement.index_model.is_(None)
-                        | ~DocumentElement.index_model.endswith(
-                            ":" + INDEX_TEXT_VERSION
-                        )
-                    )
+                DocumentElement.index_model.is_(None),
+                ~DocumentElement.index_model.endswith(
+                    ":" + INDEX_TEXT_VERSION
                 ),
             ),
             DocumentElement.deleted_at.is_(None),
@@ -2175,13 +2623,22 @@ async def process_index_batch(
         .order_by(DocumentElement.document_id, DocumentElement.sort_order)
         .limit(max(1, settings.retrieval_index_batch_size))
     )
-    elements = list(result.scalars().all())
+    # 元素行与资料标题成对取出，标题随元素入向量索引
+    element_rows = list(result.all())
+    elements = [row[0] for row in element_rows]
+    # 元素标识到资料标题，组装索引文本时按元素取用
+    title_by_element_id = {
+        row[0].id: row[1] or "" for row in element_rows
+    }
     if not elements:
         return {"done": 0, "failed": 0, "skipped": 0}
     # 组装子块：元素标识到子块文本列表
     chunk_rows: list[tuple[DocumentElement, int, str]] = []
     for element in elements:
-        text = element_index_text(element)
+        # v3 索引文本含资料标题，向量路可按资料名/系列名召回
+        text = element_index_text(
+            element, title_by_element_id.get(element.id, "")
+        )
         if not text:
             # 空文本直接 done 并记索引版本，不建向量也不
             # 被版本过期条件反复捞起重跑
@@ -2336,9 +2793,10 @@ async def _bm25_search(
     cache_key = hash((INDEX_TEXT_VERSION, tuple(visible_ids)))
     cached = _bm25_cache.get(cache_key)
     if cached is None:
-        # 查可见资料当前版本全部元素
+        # 查可见资料当前版本全部元素并带资料标题，标题
+        # 词元加权入 BM25 语料（bm25_index_tokens）
         result = await session.execute(
-            select(DocumentElement)
+            select(DocumentElement, Document.title)
             .join(Document, Document.id == DocumentElement.document_id)
             .where(
                 DocumentElement.document_id.in_(visible_ids),
@@ -2349,10 +2807,15 @@ async def _bm25_search(
             )
             .order_by(DocumentElement.document_id, DocumentElement.sort_order)
         )
-        elements = list(result.scalars().all())
-        # 元素标识与分词文本
-        element_ids = [item.id for item in elements]
-        corpus = [tokenize(element_index_text(item)) for item in elements]
+        # 元素与标题成对取出，顺序与元素标识列表对齐
+        element_rows = list(result.all())
+        # 元素标识与 BM25 语料：标题入索引且标题词元
+        # 3 倍加权，点名资料名/系列名时目标片段排前
+        element_ids = [row[0].id for row in element_rows]
+        corpus = [
+            bm25_index_tokens(row[0], row[1] or "")
+            for row in element_rows
+        ]
         # 建 BM25 索引，空语料不建
         bm25 = None
         if corpus and any(corpus):
@@ -2658,8 +3121,12 @@ async def _rerank(
             len(candidates),
         )
         return candidates, False
-    # 跨批相关性分同口径，合并后统一降序
+    # 跨批相关性分同口径，合并后统一降序；再加实体
+    # 字面命中加成（上限 0.15、封顶 1.0，原分留
+    # rerankScore），型号行弱精排分不被判弱证据，
+    # 加成后重排供证据门槛逐条过滤
     ranked.sort(key=lambda item: item["score"], reverse=True)
+    ranked = apply_literal_rerank_bonus(ranked, query)
     return ranked, True
 
 async def _expand_neighbor_hits(
@@ -2728,7 +3195,8 @@ async def _expand_neighbor_hits(
             "sortOrder": element.sort_order,
             "content": element.content or element.summary or "",
             "summary": element.summary,
-            "text": element_index_text(element),
+            # 索引文本含资料标题，与候选组装同口径
+            "text": element_index_text(element, document.title),
             # 邻居无独立相关性分，记 0 只作上下文补齐
             "score": 0.0,
             "vectorScore": 0.0,
@@ -2865,7 +3333,8 @@ async def search_knowledge(
             # 原件供引用：表格整表、图片摘要加图注、正文原文
             "content": element.content or element.summary or "",
             "summary": element.summary,
-            "text": element_index_text(element),
+            # 索引文本含资料标题，字面命中与精排同口径核对
+            "text": element_index_text(element, document.title),
             "score": score,
             # 向量余弦分与 BM25 归一化分，预过滤与降级门槛用
             "vectorScore": vector_scores.get(element_id, 0.0),
@@ -2879,6 +3348,10 @@ async def search_knowledge(
             "graphScore": graph_scores.get(element_id, 0.0),
             "summaryComplete": document.summary_status == "done",
         })
+    # 配额前排序：问题实体字面命中片段优先过配额，防
+    # 型号行融合名次靠后被模板相似资料挤出候选池；
+    # 无实体时退化为原融合序，literalScore 随候选下传
+    candidates = sort_candidates_for_quota(candidates, query)
     # 单文档候选配额：同一资料最多 8 条进预过滤/精排，
     # 总数收回候选上限，保证多份资料都有机会被精排裁决
     candidates = apply_document_quota(
@@ -2888,7 +3361,7 @@ async def search_knowledge(
     )
     # 预过滤：无关候选不送精排，普通问题在此判无证据
     filtered = prefilter_candidates(
-        candidates, settings.retrieval_vector_min_score
+        candidates, settings.retrieval_vector_min_score, query
     )
     if not filtered:
         # 分数日志供阈值校准：记分数与 top 候选文档名/
@@ -2931,6 +3404,7 @@ async def search_knowledge(
         settings.retrieval_weak_threshold,
         settings.retrieval_degraded_vector_min_score,
         settings.retrieval_final_top_k,
+        query=query,
     )
     # 分数日志供阈值校准：等级、最高分、命中分数与 top
     # 命中文档名/元素标识，定位召回是否命中目标资料；

@@ -5,15 +5,19 @@ import unittest
 
 # 被测纯逻辑，导入路径在服务器项目内
 from app.modules.knowledge.retrieval import (
+    INDEX_TEXT_VERSION,
     STRONG_EVIDENCE_GENERATION_FAILED_ANSWER,
     WEAK_EVIDENCE_ANSWER,
     apply_document_quota,
+    apply_literal_rerank_bonus,
+    bm25_index_tokens,
     cited_source_hits,
     correct_knowledge_refusal,
     ensure_answer_citations,
     element_index_text,
     evidence_gate,
     fuse_rankings,
+    literal_match_scores,
     milvus_search_ef,
     prefilter_candidates,
     qualify_numeric_claims,
@@ -21,6 +25,7 @@ from app.modules.knowledge.retrieval import (
     rerank_batches,
     rerank_document_text,
     salvage_grounded_answer,
+    sort_candidates_for_quota,
     split_index_chunks,
     top_hit_log_items,
     tokenize,
@@ -692,6 +697,222 @@ class RetrievalPureTest(unittest.TestCase):
             question,
         )
         self.assertIn("25KB（1212C）", row_first)
+
+    def test_table_unit_inheritance_and_scope_fallback(self):
+        """表格裸数值继承表头/行标签单位，不整行误剥。
+
+        测评 tech 多题：宽度(mm)/重量(kg)/消耗功率(W)
+        只标在表头或行标签，单元格写裸数值，回答带
+        单位写法旧校验误判无依据只剩骨架。问题点名
+        完整型号不在证据片段原文时作用域回落全池，
+        问题型号与数值不再要求同片段共现。
+        """
+        # Markdown 表：行标签标单位，单元格裸数值
+        evidence = [
+            "硬件手册第1页| 型号 | FX3G-14M | FX3G-40M |\n"
+            "|---|---|---|\n"
+            "| 宽度(mm) | 90 | 130 |\n"
+            "| 重量(kg) | 0.50 | 0.85 |",
+        ]
+        question = "FX3G-14M、40M的宽度和重量分别是多少？"
+        self.assertEqual(validate_answer_claims(
+            "FX3G-14M宽度90mm，重量0.50kg[1]。\n"
+            "FX3G-40M宽度130mm，重量0.85kg[1]。",
+            evidence, question,
+        ), [])
+        # HTML 表：同列表头标单位，数据行裸数值
+        html_evidence = [
+            "手册<table><tr><th>型号</th><th>消耗功率(W)</th></tr>"
+            "<tr><td>FX3U-16M</td><td>30</td></tr>"
+            "<tr><td>FX3U-64M</td><td>45</td></tr></table>",
+        ]
+        self.assertEqual(validate_answer_claims(
+            "FX3U-16M消耗功率30W，FX3U-64M消耗功率45W。",
+            html_evidence, "FX3U-16M、64M消耗功率是多少？",
+        ), [])
+        # 单位量级写错仍拦：90mm 不认 90cm 冒充
+        self.assertTrue(validate_answer_claims(
+            "FX3G-14M宽度90cm。", evidence, question,
+        ))
+        # 作用域为空回落：证据只写系列名，问题点名完整
+        # 型号，数值仍按证据池核对不全剥
+        scoped = validate_answer_claims(
+            "FX3G-14M宽度90mm。",
+            ["FX3G系列手册| 指标 | 数值 |\n|---|---|\n| 宽度(mm) | 90 |"],
+            question,
+        )
+        self.assertEqual(scoped, [])
+        # 挽救不保留骨架：只剩标签行时返回空走明示
+        self.assertEqual(salvage_grounded_answer(
+            "- FX3G-14M：\n- FX3G-40M：\n"
+            "FX3G-14M宽度999mm。",
+            evidence, question,
+        ), "")
+
+    def test_titled_document_weak_score_still_used(self):
+        """点名资料标题时弱分片段按强证据用（fin-01）。
+
+        问题按《某范例》点名提问，相关性已由字面确证，
+        预过滤不挡、精排弱分不判弱证据拒答；未点名时
+        弱分口径不变，只取点名资料片段防串答。
+        """
+        # 候选：点名资料弱分与别家资料弱分各一条
+        candidates = [
+            {"title": "财务部_原始凭证粘贴与报销单填写范例.md",
+             "score": 0.18, "vectorScore": 0.40,
+             "documentId": "doc_a", "elementId": "elm_a"},
+            {"title": "其他资料.md", "score": 0.20,
+             "vectorScore": 0.41, "documentId": "doc_b",
+             "elementId": "elm_b"},
+        ]
+        question = "按《原始凭证粘贴与报销单填写范例》，谁签字？"
+        # 预过滤：向量低于下限也因点名确证保留送精排
+        kept = prefilter_candidates(candidates, 0.45, question)
+        self.assertIn(candidates[0], kept)
+        # 证据门槛：弱分但点名确证，按强证据只用该资料
+        status, hits, level, _top = evidence_gate(
+            candidates, True, 0.30, 0.10, 0.60, 12,
+            query=question,
+        )
+        self.assertEqual(status, "ok")
+        self.assertEqual(level, "strong")
+        self.assertEqual(
+            [hit["documentId"] for hit in hits], ["doc_a"]
+        )
+        # 未点名时弱分仍判 weak，不放松通用门槛
+        status, hits, level, _top = evidence_gate(
+            candidates, True, 0.30, 0.10, 0.60, 12,
+            query="谁签字？",
+        )
+        self.assertEqual(status, "no_evidence")
+        self.assertEqual(level, "weak")
+        self.assertEqual(hits, [])
+
+    def test_title_enters_index_text_bm25_weighted_v3(self):
+        """标题入向量/BM25 索引、BM25 标题词元加权、版本 v3。
+
+        模板化资料正文高度相似、系列名只在标题里时，标题
+        不入索引两路都召不回目标资料；v3 版本后缀触发存量
+        全元素重向量化，BM25 标题词元 3 倍词频防正文偶然
+        同词反超点名命中。
+        """
+        # 假元素：正文不含资料名，标题含系列名
+        from types import SimpleNamespace
+
+        element = SimpleNamespace(
+            section_path="第一章", element_type="text",
+            summary=None, caption=None,
+            content="宽度与重量见规格表",
+        )
+        # 向量/BM25 共用索引文本含标题在前、正文随后
+        text = element_index_text(element, "AlphaGuide手册.pdf")
+        self.assertIn("AlphaGuide手册.pdf", text)
+        self.assertIn("宽度与重量见规格表", text)
+        self.assertLess(
+            text.index("AlphaGuide"), text.index("宽度")
+        )
+        # 无标题旧调用兼容：不拼空标题、正文照常
+        self.assertNotIn(
+            "AlphaGuide", element_index_text(element)
+        )
+        # 版本升 v3：worker 据后缀对存量全元素重向量化
+        self.assertEqual(INDEX_TEXT_VERSION, "v3")
+        # BM25 标题词元加权：标题词总词频为 3 份，
+        # 正文词只出现 1 份量级（分词口径内比较）
+        tokens = bm25_index_tokens(element, "AlphaGuide")
+        self.assertEqual(tokens.count("alphaguide"), 3)
+        # 无标题时不补词元，与索引文本分词一致
+        self.assertEqual(
+            bm25_index_tokens(element),
+            bm25_index_tokens(element, ""),
+        )
+
+    def test_literal_match_scores_quota_prefilter_rerank(self):
+        """实体字面命中参与配额前排序、预过滤放行、精排加成。
+
+        问题点名型号时，含型号原文的片段融合名次靠后也
+        应先过单文档配额进精排；向量双低不被预过滤挡；
+        精排弱分加字面加成补一档，沾边片段加满仍有限。
+        系列段部分命中半分，无实体问题全零不改原口径。
+        """
+        question = "FX3G-14M 的宽度是多少？"
+        # 字面分：完整型号 1.0、只含系列段 0.5、无关 0.0
+        probe = [
+            {"elementId": "full", "title": "手册.pdf",
+             "text": "FX3G-14M 宽度 90"},
+            {"elementId": "series", "title": "FX3G系列手册.pdf",
+             "text": "宽度见规格表"},
+            {"elementId": "none", "title": "其他资料.pdf",
+             "text": "报销流程说明"},
+        ]
+        scores = literal_match_scores(question, probe)
+        self.assertEqual(scores["full"], 1.0)
+        self.assertEqual(scores["series"], 0.5)
+        self.assertEqual(scores["none"], 0.0)
+        # 无实体问题全零，不冒充语义相关性
+        self.assertTrue(all(
+            value == 0.0
+            for value in literal_match_scores(
+                "报销流程是什么？", probe
+            ).values()
+        ))
+        # 配额前排序：20 条模板资料融合分更高排在前，
+        # 目标型号行在末尾；字面排序后目标行居首，
+        # 配额截 8 条时目标行保留、模板资料补其余
+        candidates = (
+            [{"documentId": "doc-a", "elementId": f"a{i}",
+              "title": "模板制度.pdf", "text": "通用条款",
+              "score": 0.03 - i * 0.0001}
+             for i in range(20)]
+            + [{"documentId": "doc-b", "elementId": "target",
+                "title": "硬件手册.pdf",
+                "text": "FX3G-14M 宽度 90", "score": 0.001}]
+        )
+        ranked = sort_candidates_for_quota(candidates, question)
+        self.assertEqual(ranked[0]["elementId"], "target")
+        self.assertEqual(ranked[0]["literalScore"], 1.0)
+        kept = apply_document_quota(ranked, 8, 8)
+        self.assertIn(
+            "target", [item["elementId"] for item in kept]
+        )
+        # 预过滤放行：向量/BM25 双低但实体字面命中保留
+        # 送精排，无命中同分候选仍被滤掉
+        low = [
+            {"elementId": "hit", "vectorScore": 0.10,
+             "bm25Norm": 0.0, "text": "FX3G-14M 宽度 90"},
+            {"elementId": "miss", "vectorScore": 0.10,
+             "bm25Norm": 0.0, "text": "通用条款说明"},
+        ]
+        kept_ids = [
+            item["elementId"]
+            for item in prefilter_candidates(low, 0.45, question)
+        ]
+        self.assertEqual(kept_ids, ["hit"])
+        # 精排加成：型号行弱分 0.20 加满 0.15 补到 0.35
+        # 反超沾边片段 0.28；原分留 rerankScore，总分封顶
+        bonused = apply_literal_rerank_bonus(
+            [
+                {"elementId": "hit", "score": 0.20,
+                 "text": "FX3G-14M 宽度 90"},
+                {"elementId": "miss", "score": 0.28,
+                 "text": "通用条款说明"},
+                {"elementId": "cap", "score": 0.95,
+                 "text": "FX3G-14M 规格"},
+            ],
+            question,
+        )
+        self.assertEqual(bonused[0]["elementId"], "cap")
+        self.assertEqual(bonused[0]["score"], 1.0)
+        hit = next(
+            item for item in bonused
+            if item["elementId"] == "hit"
+        )
+        self.assertAlmostEqual(hit["score"], 0.35)
+        self.assertAlmostEqual(hit["rerankScore"], 0.20)
+        self.assertLess(
+            [item["elementId"] for item in bonused].index("hit"),
+            [item["elementId"] for item in bonused].index("miss"),
+        )
 
     def test_knowledge_prompt_lists_all_and_cites(self):
         """提示词要求分型号列全、逐行标注引用。"""

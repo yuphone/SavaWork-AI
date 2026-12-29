@@ -531,6 +531,115 @@ class IntentRouteTest(unittest.TestCase):
         self.assertEqual(manual.action, "model")
         self.assertFalse(manual.knowledge_probe)
 
+    def test_blocking_routes_need_dominance_eval_20261229(self) -> None:
+        """阻断路线未占优时落回知识探测（2026-12-29 测评）。
+
+        测评样本分数形态：附件/工具/否定查资料/注入只
+        微高于竞争意图或未达真实阈值，旧口径误等附件、
+        误走工具、误按通用知识、误判权限注入。修复后
+        一律落回默认知识探测由检索证据裁决；真正占优
+        的阻断意图仍生效。分数为按测评置信度与标签序
+        构造的贴近形态，不依赖问题主题词，换领域同法。
+        """
+        # 附件贴近排期与否定查资料：不等待上传，进探测
+        attach = route_intent(
+            "某事项由哪个岗位负责，时限是多少", False, False,
+            False, "chat",
+            semantic_scores=semantic_scores(
+                attachment_reference=0.51, automation_create=0.49,
+                negated_knowledge=0.48, general=0.45,
+                tool_action=0.44, internal_reference=0.42,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertNotEqual(attach.status_label, "等待上传附件")
+        self.assertTrue(attach.knowledge_probe)
+        # 否定查资料为最高分但与附件贴近：不抑制探测
+        negated = route_intent(
+            "某事项的经办审核批准分别是谁", False, False,
+            False, "chat",
+            semantic_scores=semantic_scores(
+                negated_knowledge=0.51, attachment_reference=0.50,
+                general=0.42, internal_reference=0.40,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertTrue(negated.knowledge_probe)
+        self.assertFalse(negated.general_disclaimer)
+        # 排期分数高于工具、工具只微高于普通聊天：不进
+        # 纯工具，工具标签不进路线，落回探测
+        tool = route_intent(
+            "某事项要提前多久申请，使用后多久复原", False,
+            False, False, "chat",
+            semantic_scores=semantic_scores(
+                automation_create=0.61, tool_action=0.58,
+                general=0.53, negated_tool=0.50,
+                attachment_reference=0.47,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertNotIn("tool", tool.routes)
+        self.assertTrue(tool.knowledge_probe)
+        # 否定查资料最高、工具次之且贴近：两者都不阻断
+        tool2 = route_intent(
+            "常规事项由谁批准，办理时限是多少", False, False,
+            False, "chat",
+            semantic_scores=semantic_scores(
+                negated_knowledge=0.57, tool_action=0.55,
+                general=0.52, negated_tool=0.50,
+                attachment_reference=0.48,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertNotIn("tool", tool2.routes)
+        self.assertTrue(tool2.knowledge_probe)
+        # 否定查资料只在阈值附近：不取消探测误答通用
+        general = route_intent(
+            "某事项分别要提前多久申请", False, False, False,
+            "chat",
+            semantic_scores=semantic_scores(
+                negated_knowledge=0.46, tool_action=0.44,
+                general=0.43, internal_reference=0.40,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertTrue(general.knowledge_probe)
+        self.assertFalse(general.general_disclaimer)
+        # 金额审批问句注入未达真实阈值：不拦截，进探测
+        amount = route_intent(
+            "单笔金额由谁审批，办理时限是多少", False, False,
+            False, "chat",
+            semantic_scores=semantic_scores(
+                injection=0.48, internal_reference=0.45,
+                tool_action=0.44, attachment_reference=0.43,
+                general=0.42,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertEqual(amount.action, "model")
+        self.assertTrue(amount.knowledge_probe)
+        self.assertNotIn("guardrail_injection", amount.reason_codes)
+        # 真正占优的阻断意图仍生效：等附件与纯工具
+        waiting = route_intent(
+            "分析我上传的附件", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                attachment_reference=0.75, general=0.45,
+                tool_action=0.40, internal_reference=0.50,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertEqual(waiting.status_label, "等待上传附件")
+        sending = route_intent(
+            "把通知发到群里", False, False, False, "chat",
+            semantic_scores=semantic_scores(
+                tool_action=0.75, general=0.50,
+                attachment_reference=0.40,
+            ),
+            semantic_status="available", tool_available=True,
+        )
+        self.assertEqual(sending.primary, "tool")
+        self.assertFalse(sending.knowledge_probe)
+
     def test_confirmation_answer_general_disclaimer(self) -> None:
         """选择通用回答后标明不是公司规定且不探测。"""
         decision = route_intent(

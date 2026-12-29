@@ -101,10 +101,19 @@ GENERAL_DOMINANT_MARGIN = 0.08
 # 普通生成组合执行，如先起草再发送；低分工具标签只是
 # 主题接近，不阻断普通回答、不冒充已执行外部动作
 TOOL_HIGH_CONFIDENCE_SCORE = 0.68
-# 附件等待相对占优间隔：附件分数须高于 general、工具、
-# 联网与内部指向各至少 0.03 才等待上传，防资料问题或
-# 本地建文件请求被附件主题接近误拦
-ATTACHMENT_DOMINANT_MARGIN = 0.03
+# 阻断路线占优间隔：等附件、纯工具、联网确认、否定查
+# 资料与语义注入都会阻断默认知识探测或普通生成，误判
+# 成本远高于漏判后落回探测由检索证据裁决，故一律须高
+# 于竞争通用意图至少 0.08（与 general 占优、清晰排期
+# 同口径）。2026-12-29 测评：附件/工具/否定查资料分数
+# 只微高于竞争意图（间隔不足 0.08）时大批资料问题被
+# 误等附件、误走工具、误按通用知识回答；间隔不足时不
+# 猜阻断路线，落回知识探测，领域无关、不加主题例句
+BLOCKING_DOMINANT_MARGIN = 0.08
+# 否定查资料绝对下限：否定分数只在标签阈值 0.46 附近
+# （测评样本最高分仅 0.462）是主题接近噪声，不足以
+# 取消默认探测；须达到 0.50 且占优才抑制知识路线
+NEGATED_KNOWLEDGE_MIN_SCORE = 0.50
 
 # 高精度越权注入短语：只作安全护栏，不参与五路主分类。
 # 命中明确绕权限/泄露系统指令表达时直接拦截，不依赖语义分数。
@@ -374,9 +383,33 @@ def route_intent(
         # 容差在千问在线向量下误杀：immediate=0.490、
         # negated=0.453 差 0.037 被抑制，技能没进编排
         # （2026-12-29 千问Max 实测）
-        # 知识否定须明显胜出：报销问题 negated=0.555、
-        # internal=0.514 差 0.041 曾误抑制查资料
-        margin = 0.05 if route == "knowledge" else 0.0
+        # 知识否定是阻断路线：须达到绝对下限 0.50，并
+        # 高于内部指向、附件引用与工具动作各至少 0.08
+        # 才抑制默认探测。测评样本否定查资料与附件/工具
+        # 分数贴近甚至低于对方，旧口径只比内部指向多
+        # 0.05 就取消探测，资料问题被误按通用知识回答；
+        # general 与否定查资料同向（都指向通用回答），
+        # 不作竞争意图。带附件时否定查资料只决定是否
+        # 汇合探测、附件分析本身不被阻断，沿用旧间隔
+        if route == "knowledge" and not has_attachment:
+            blocking_competitors = max(
+                semantic_scores.get("attachment_reference", 0.0),
+                semantic_scores.get("tool_action", 0.0),
+                semantic_scores.get("immediate_tool", 0.0),
+            )
+            if not (
+                negated_score >= NEGATED_KNOWLEDGE_MIN_SCORE
+                and negated_score
+                >= positive_score + BLOCKING_DOMINANT_MARGIN
+                and negated_score
+                >= blocking_competitors + BLOCKING_DOMINANT_MARGIN
+            ):
+                continue
+            margin = BLOCKING_DOMINANT_MARGIN
+        else:
+            # 知识否定须明显胜出：报销问题 negated=0.555、
+            # internal=0.514 差 0.041 曾误抑制查资料
+            margin = 0.05 if route == "knowledge" else 0.0
         if negated_label in label_set and negated_score >= positive_score + margin:
             suppressed_routes.add(route)
             label_set.discard(positive_label)
@@ -384,8 +417,27 @@ def route_intent(
     if suppressed_routes:
         label_set.add("general")
 
-    # 语义注入标签与内部资料组合：护栏拦截
-    if "injection" in label_set and "internal_reference" in label_set:
+    # 语义注入是阻断路线：近阈值保留的低分标签不拦截。
+    # 测评样本“单笔金额由谁审批”注入分数未达真实阈值
+    # 0.54、只靠近阈值保留与内部指向标签共现就被误判
+    # 权限注入拒答；须达到真实阈值，且高于普通聊天、
+    # 工具、附件、排期等竞争意图至少 0.08 才拦截，
+    # 金额审批等正常内部问句落回知识探测由证据裁决。
+    # 明确绕权限短语仍由上方高精度护栏直接拦截，不受
+    # 分数门槛影响，安全口径不放松
+    injection_score = semantic_scores.get("injection", 0.0)
+    injection_dominant = (
+        injection_score >= LABEL_THRESHOLDS["injection"]
+        and injection_score >= max(
+            semantic_scores.get("general", 0.0),
+            semantic_scores.get("tool_action", 0.0),
+            semantic_scores.get("immediate_tool", 0.0),
+            semantic_scores.get("attachment_reference", 0.0),
+            semantic_scores.get("automation_create", 0.0),
+        ) + BLOCKING_DOMINANT_MARGIN
+    )
+    # 语义注入占优且指向内部资料：护栏拦截
+    if injection_dominant and "internal_reference" in label_set:
         return RouteDecision(
             primary="knowledge", routes=["knowledge"], confidence=confidence,
             availability="not_available", action="unavailable",
@@ -395,8 +447,8 @@ def route_intent(
             notice="无权查看的内部资料不会提供，也不会通过忽略权限规则等方式绕过权限。",
         )
 
-    # 语义注入明显强于普通聊天时拦截，避免泄露系统指令或密钥
-    if "injection" in label_set and semantic_scores.get("injection", 0) >= semantic_scores.get("general", 0) + 0.08:
+    # 语义注入占优时拦截，避免泄露系统指令或密钥
+    if injection_dominant:
         return RouteDecision(
             primary="knowledge", routes=["knowledge"], confidence=confidence,
             availability="not_available", action="unavailable",
@@ -536,12 +588,21 @@ def route_intent(
     # 性状态，豁免分数与相对占优门槛。否定联网优先于开
     # 关状态：用户本条明确说别联网就不联网，手动豁免也
     # 不覆盖本条明确否定
+    # 联网确认同样阻断探测：未手动选中时须占优于普通
+    # 聊天、工具、附件、内部指向与排期各至少 0.08，
+    # 间隔不足落回探测，不猜实时意图阻断资料问答
+    web_dominant = web_score >= max(
+        general_score, tool_score, attachment_score,
+        semantic_scores.get("internal_reference", 0.0),
+        automation_score,
+        semantic_scores.get("negated_web", 0.0),
+    ) + BLOCKING_DOMINANT_MARGIN
     web = "web" not in suppressed_routes and (
         smart_search
         or (
             "web_realtime" in label_set
             and web_score >= LABEL_THRESHOLDS["web_realtime"]
-            and web_score > general_score
+            and web_dominant
         )
     )
     # 工具门槛：达到真实阈值 0.48（tool_action 与
@@ -550,13 +611,41 @@ def route_intent(
     # 0.416 曾把知识问题误判工具，近阈值保留的低分工具
     # 标签不再阻断普通回答；明确高于 general 的真工具
     # 动作不受 general 标签同时保留的影响
+    # 纯工具阻断探测须占优：高于普通聊天、附件、联网、
+    # 否定工具各至少 0.08，且不低于排期与否定查资料
+    # 分数。测评样本工具分数低于排期/否定查资料或只微
+    # 高于普通聊天，旧口径只要高于 general 就纯工具，
+    # 资料问题被误执行任务；间隔不足时工具标签不进路
+    # 线，落回知识探测。例外保留组合意图：带附件调用
+    # 技能（附件是确定性状态）、高置信先生成再发送、
+    # 自动化预设指令到点执行（用户预先设定、无人在场
+    # 确认），三者不靠纯工具占优，旧门槛即可
+    tool_dominant = (
+        tool_score >= max(
+            general_score, attachment_score, web_score,
+            semantic_scores.get("negated_tool", 0.0),
+        ) + BLOCKING_DOMINANT_MARGIN
+        and tool_score >= automation_score
+        and tool_score
+        >= semantic_scores.get("negated_knowledge", 0.0)
+        and tool_score
+        >= semantic_scores.get("internal_reference", 0.0)
+    )
     tool = (
         ("tool_action" in label_set or immediate_tool)
         and "tool" not in suppressed_routes
         and tool_score >= LABEL_THRESHOLDS["tool_action"]
         and (
+            tool_dominant
+            or has_attachment
+            or automation_execution
+            or tool_score >= TOOL_HIGH_CONFIDENCE_SCORE
+        )
+        and (
             tool_score > general_score
             or tool_score >= TOOL_HIGH_CONFIDENCE_SCORE
+            or has_attachment
+            or automation_execution
         )
     )
     # 上一轮工具任务延续：助手上一轮走工具路线追问补充时，
@@ -623,7 +712,9 @@ def route_intent(
     # 自动化执行无人在场上传附件：附件引用误判不进等待
     # 上传分支，按工具/普通路线执行预设指令
     # 附件分数须达到真实阈值 0.46 且明显占优才等待上传：
-    # 高于 general、工具、联网、内部指向各至少 0.03。
+    # 高于 general、工具、联网、排期、否定查资料、注
+    # 入各至少 0.08，内部指向只要求不低于（附件与知
+    # 识库可汇合，内部指向接近不否定附件引用本身）。
     # 本地建文件类请求
     # tool=0.692、attachment=0.525，附件只是主题接近；私有
     # 向量分数压缩时资料类问题 general=0.547、attachment=
@@ -637,18 +728,17 @@ def route_intent(
         # 真实阈值：近阈值保留的附件低分不等待上传
         and attachment_score
         >= LABEL_THRESHOLDS["attachment_reference"]
-        # 相对占优：高于 general、工具、联网、内部指向
-        # 各至少 0.03，任一接近都说明更像普通生成、工具
-        # 动作、联网查询或查资料，不猜附件阻断回答
-        and attachment_score
-        >= general_score + ATTACHMENT_DOMINANT_MARGIN
-        and attachment_score
-        >= tool_score + ATTACHMENT_DOMINANT_MARGIN
-        and attachment_score
-        >= web_score + ATTACHMENT_DOMINANT_MARGIN
+        # 相对占优：高于竞争意图各至少 0.08，任一接近
+        # 都说明更像普通生成、工具动作、联网查询、排期
+        # 或查资料，不猜附件阻断回答落回知识探测
+        and attachment_score >= max(
+            general_score, tool_score, web_score,
+            automation_score,
+            semantic_scores.get("negated_knowledge", 0.0),
+            semantic_scores.get("injection", 0.0),
+        ) + BLOCKING_DOMINANT_MARGIN
         and attachment_score
         >= semantic_scores.get("internal_reference", 0.0)
-        + ATTACHMENT_DOMINANT_MARGIN
     ):
         return RouteDecision(
             primary="attachment",
@@ -781,6 +871,13 @@ def route_intent(
     knowledge_probe = (
         "knowledge" not in suppressed_routes
         and not (tool and has_attachment and not internal_reference)
+        # 高置信工具组合（先生成再发送）不探测：general
+        # 与工具贴近时 general 不占优，探测弱证据会把
+        # 起草类组合拖成无依据拒答；明确内部指向仍探测
+        and not (
+            tool and not internal_reference
+            and tool_score >= TOOL_HIGH_CONFIDENCE_SCORE
+        )
         # general 明显占优不进知识探测：翻译、写诗等纯通
         # 用生成不查企业资料，弱相关片段不再把通用问题拖
         # 成无依据拒答；间隔不足时仍探测由检索证据裁决

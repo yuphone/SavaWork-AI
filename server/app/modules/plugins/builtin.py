@@ -190,32 +190,27 @@ if categories and str(params.get("chartType") or "bar") != "pie":
 chart_path = None
 if categories and values:
     chart_type = str(params.get("chartType") or "bar")
-    # 中文字体：主动注册系统字体文件，避免沙箱字体缓存
-    # 没有中文字体时标题与分类变方框（2026-12-29 实测）
-    import glob as _glob
-    from matplotlib import font_manager as _fm
-    for _pattern in ("/usr/share/fonts/**/NotoSansCJK*.ttc",
-                     "/usr/share/fonts/**/NotoSansSC*.otf",
-                     "/usr/share/fonts/**/wqy*.ttc",
-                     "/usr/share/fonts/**/WenQuanYi*.ttc"):
-        for _font_path in _glob.glob(_pattern, recursive=True):
-            try:
-                _fm.fontManager.addfont(_font_path)
-            except Exception:
-                pass
-    plt.rcParams["font.family"] = ["Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Micro Hei", "DejaVu Sans"]
-    plt.rcParams["font.sans-serif"] = ["Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Micro Hei", "DejaVu Sans"]
-    plt.rcParams["axes.unicode_minus"] = False
+    # 中文字体：直接指定系统字体文件，字体名匹配在
+    # TTC 集合上不可靠（2026-12-29 实测方框）
+    from matplotlib.font_manager import FontProperties
+    _font = None
+    for _candidate in ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                       "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"):
+        try:
+            _font = FontProperties(fname=_candidate)
+            break
+        except Exception:
+            continue
     plt.figure(figsize=(10, 6))
     if chart_type == "line":
         plt.plot(categories, values, marker="o")
     elif chart_type == "pie":
-        plt.pie(values, labels=categories, autopct="%1.1f%%")
+        plt.pie(values, labels=categories, autopct="%1.1f%%", textprops={"fontproperties": _font})
     else:
         plt.bar(categories, values)
-    plt.title(str(params.get("title") or "数据图表"))
+    plt.title(str(params.get("title") or "数据图表"), fontproperties=_font)
     if chart_type != "pie":
-        plt.xticks(rotation=30, ha="right")
+        plt.xticks(rotation=30, ha="right", fontproperties=_font)
     plt.tight_layout()
     chart_path = output_dir / "chart.png"
     plt.savefig(chart_path, dpi=150)
@@ -262,7 +257,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.0.4",
+        "skillVersion": "1.0.5",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -283,7 +278,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.0.4",
+        "skillVersion": "1.0.5",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

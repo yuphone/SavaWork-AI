@@ -132,6 +132,8 @@ for transform in params.get("transforms") or []:
                 changed += 1
 # 保存修改后工作簿
 output_name = Path(str(params.get("outputName") or "result.xlsx")).name
+if not output_name.lower().endswith(".xlsx"):
+    output_name = Path(output_name).stem + ".xlsx"
 workbook.save(output_dir / output_name)
 # 生成图表：分类列与数值列齐全才画
 categories = []
@@ -341,7 +343,7 @@ BUILTIN_SKILLS = [
         "description": "按本周完成、风险、下周计划模板生成可直接发送的周报",
         # 技能说明与版本
         "skillContent": WEEKLY_REPORT_CONTENT,
-        "skillVersion": "1.1.1",
+        "skillVersion": "1.1.2",
         # 纯说明技能包：触发例句供语义触发
         "skillPackage": {
             "triggerExamples": [
@@ -362,7 +364,7 @@ BUILTIN_SKILLS = [
         "description": "沙箱批量修改 Excel 数值并生成图表图片与汇总",
         # 技能说明与版本
         "skillContent": EXCEL_CHART_CONTENT,
-        "skillVersion": "1.1.1",
+        "skillVersion": "1.1.2",
         # 带脚本技能包：入口脚本与文件清单
         "skillPackage": {
             "entryScript": "scripts/excel_chart.py",

@@ -1,0 +1,33 @@
+<Slide style={{ width: '1280px', height: '720px', background: '#F7F5F2', padding: 60, fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  
+      <Box style={{ width: '100%', height: 88, justifyContent: 'flex-start' }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, fontWeight: 'bold', color: '#B9430D', letterSpacing: 1 }}>下一步 / GET STARTED</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 36, fontWeight: 'bold', color: '#171717', marginTop: 8 }}>行动号召：从一个部门开始试点</Text>
+        <Box style={{ width: '100%', height: 1, background: '#E7E1D9', marginTop: 16 }} />
+      </Box>
+    
+  <Box style={{ width: '100%', height: 440, marginTop: 24 }}>
+    <Box style={{ width: '100%', height: '100%', background: '#F36B21', borderRadius: 8, padding: 32, flexDirection: 'column', justifyContent: 'center' }}>
+  <Text style={{ fontSize: 40, fontWeight: 'bold', color: '#FFFFFF', lineHeight: 1.2 }}>从一份资料、一个部门开始试点</Text>
+  <Text style={{ fontSize: 18, color: '#FFFFFF', marginTop: 12 }}>低门槛开始，用真实业务问题验收，再逐步扩大。</Text>
+  <Box style={{ flexDirection: 'row', alignItems: 'center', marginTop: 24 }}><Box style={{ width: 336, height: 240, background: '#FFFFFF', borderRadius: 8, padding: 24, justifyContent: 'space-between' }}>
+      <Box style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}><Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 56, fontWeight: 'bold', color: '#F36B21', lineHeight: 1 }}>1</Text><FAIcon name="folder" style={{ fill: '#B9430D', width: 34, height: 34 }} /></Box>
+      <Box><Text style={{ fontSize: 26, fontWeight: 'bold', color: '#171717' }}>选一个部门</Text><Text style={{ fontSize: 18, color: '#6B6660', marginTop: 12, lineHeight: 1.5 }}>导入一批常用资料</Text></Box>
+    </Box><Box style={{ width: 40, alignItems: 'center', justifyContent: 'center' }}><FAIcon name="arrow-right" style={{ fill: '#FFFFFF', width: 26, height: 26 }} /></Box><Box style={{ width: 336, height: 240, background: '#FFFFFF', borderRadius: 8, padding: 24, justifyContent: 'space-between' }}>
+      <Box style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}><Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 56, fontWeight: 'bold', color: '#F36B21', lineHeight: 1 }}>2</Text><FAIcon name="search" style={{ fill: '#B9430D', width: 34, height: 34 }} /></Box>
+      <Box><Text style={{ fontSize: 26, fontWeight: 'bold', color: '#171717' }}>用真实问题验收</Text><Text style={{ fontSize: 18, color: '#6B6660', marginTop: 12, lineHeight: 1.5 }}>引用准确率与权限</Text></Box>
+    </Box><Box style={{ width: 40, alignItems: 'center', justifyContent: 'center' }}><FAIcon name="arrow-right" style={{ fill: '#FFFFFF', width: 26, height: 26 }} /></Box><Box style={{ width: 336, height: 240, background: '#FFFFFF', borderRadius: 8, padding: 24, justifyContent: 'space-between' }}>
+      <Box style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}><Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 56, fontWeight: 'bold', color: '#F36B21', lineHeight: 1 }}>3</Text><FAIcon name="arrow-right" style={{ fill: '#B9430D', width: 34, height: 34 }} /></Box>
+      <Box><Text style={{ fontSize: 26, fontWeight: 'bold', color: '#171717' }}>逐步推广</Text><Text style={{ fontSize: 18, color: '#6B6660', marginTop: 12, lineHeight: 1.5 }}>扩展全公司与更多技能</Text></Box>
+    </Box></Box>
+</Box>
+  </Box>
+  <Box style={{ width: '100%', height: 32, marginTop: 12 }}>
+    
+      <Box style={{ width: '100%', height: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #E7E1D9', paddingTop: 12 }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>随应AI SavaWork · 产品发布</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>21</Text>
+      </Box>
+    
+  </Box>
+</Slide>

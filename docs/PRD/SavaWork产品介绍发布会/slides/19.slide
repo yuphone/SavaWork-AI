@@ -1,0 +1,44 @@
+<Slide style={{ width: '1280px', height: '720px', background: '#F7F5F2', padding: 60, fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  
+      <Box style={{ width: '100%', height: 88, justifyContent: 'flex-start' }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, fontWeight: 'bold', color: '#B9430D', letterSpacing: 1 }}>产品路线 / ROADMAP</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 36, fontWeight: 'bold', color: '#171717', marginTop: 8 }}>路线图：先把核心能力做扎实</Text>
+        <Box style={{ width: '100%', height: 1, background: '#E7E1D9', marginTop: 16 }} />
+      </Box>
+    
+  <Box style={{ width: '100%', height: 440, marginTop: 24 }}>
+    
+<Box style={{ width: '100%', height: '100%', flexDirection: 'column', justifyContent: 'center' }}>
+  <Box style={{ width: '100%', height: 2, background: '#E7E1D9', position: 'relative' }} />
+  <Box style={{ width: '100%', flexDirection: 'row', gap: 32, marginTop: 24 }}>
+    <Box style={{ width: 360, height: 330, flexDirection: 'column' }}>
+      <Box style={{ width: 28, height: 28, borderRadius: 14, background: '#F36B21', border: '4px solid #F7F5F2' }} />
+      <Text style={{ fontSize: 16, color: '#B9430D', fontWeight: 'bold', marginTop: 28 }}>现在</Text>
+      <Text style={{ fontSize: 28, fontWeight: 'bold', marginTop: 10 }}>把核心能力做扎实</Text>
+      <Text style={{ fontSize: 18, color: '#6B6660', marginTop: 18, lineHeight: 1.65 }}>桌面端<br/>知识问答与文件解析<br/>技能、连接器、自动化<br/>管理审计</Text>
+    </Box>
+    <Box style={{ width: 360, height: 330, flexDirection: 'column' }}>
+      <Box style={{ width: 28, height: 28, borderRadius: 14, background: '#B9430D', border: '4px solid #F7F5F2' }} />
+      <Text style={{ fontSize: 16, color: '#B9430D', fontWeight: 'bold', marginTop: 28 }}>下一步</Text>
+      <Text style={{ fontSize: 28, fontWeight: 'bold', marginTop: 10 }}>完善多端与协作</Text>
+      <Text style={{ fontSize: 18, color: '#6B6660', marginTop: 18, lineHeight: 1.65 }}>浏览器网页端<br/>手机 App 端<br/>分享与协作能力</Text>
+    </Box>
+    <Box style={{ width: 376, height: 330, border: '1px dashed #C9B8AA', borderRadius: 8, padding: 24, flexDirection: 'column' }}>
+      <Box style={{ width: 28, height: 28, borderRadius: 14, background: '#F7F5F2', border: '2px solid #C9B8AA' }} />
+      <Text style={{ fontSize: 16, color: '#6B6660', fontWeight: 'bold', marginTop: 28 }}>后期探索</Text>
+      <Text style={{ fontSize: 28, fontWeight: 'bold', marginTop: 10 }}>数据问答与跨系统聚合</Text>
+      <Text style={{ fontSize: 18, color: '#6B6660', marginTop: 18, lineHeight: 1.65 }}>ChatBI<br/>跨系统数据聚合<br/><span style={{ fontSize: 14, color: '#6B6660' }}>需语义目录与对账，不承诺接上就准</span></Text>
+    </Box>
+  </Box>
+</Box>
+
+  </Box>
+  <Box style={{ width: '100%', height: 32, marginTop: 12 }}>
+    
+      <Box style={{ width: '100%', height: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #E7E1D9', paddingTop: 12 }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>随应AI SavaWork · 产品发布</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>19</Text>
+      </Box>
+    
+  </Box>
+</Slide>

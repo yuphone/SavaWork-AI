@@ -1,0 +1,10 @@
+<Slide style={{ width: '1280px', height: '720px', padding: 0, background: '#171412', fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  <Box style={{ position: 'absolute', top: 0, left: 0, width: 1280, height: 720, background: 'linear-gradient(135deg, #171412 0%, #24201D 62%, #B9430D 130%)' }} />
+  <Box style={{ width: '100%', height: '100%', alignItems: 'center', justifyContent: 'center', position: 'relative' }}>
+    <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 116, fontWeight: 'bold', color: '#F36B21', letterSpacing: -6, lineHeight: 1 }}>SW</Text>
+    <Text style={{ fontSize: 58, fontWeight: 'bold', color: '#FFFFFF', marginTop: 28 }}>随叫随应，事事有回应</Text>
+    <Text style={{ fontSize: 22, color: '#D8D0C8', marginTop: 20 }}>随应AI SavaWork</Text>
+    <Box style={{ width: 72, height: 4, background: '#F36B21', marginTop: 36, borderRadius: 2 }} />
+    <Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 28, fontWeight: 'bold', color: '#FFFFFF', marginTop: 32, letterSpacing: 2 }}>Q&amp;A</Text>
+  </Box>
+</Slide>

@@ -1,0 +1,23 @@
+<Slide style={{ width: '1280px', height: '720px', background: '#171412', padding: 60, fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  
+      <Box style={{ width: '100%', height: 88, justifyContent: 'flex-start' }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, fontWeight: 'bold', color: '#F36B21', letterSpacing: 1 }}>价值收束 / WHY SAVAWORK</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 36, fontWeight: 'bold', color: '#FFFFFF', marginTop: 8 }}>为什么选随应AI</Text>
+        <Box style={{ width: '100%', height: 1, background: '#3A342F', marginTop: 16 }} />
+      </Box>
+    
+  <Box style={{ width: '100%', height: 440, marginTop: 24 }}>
+    <Box style={{ width: '100%', height: '100%', flexDirection: 'row', gap: 56, alignItems: 'center' }}>
+  <Box style={{ width: 300 }}><Text style={{ fontSize: 58, fontWeight: 'bold', color: '#FFFFFF', lineHeight: 1.18 }}>四个<br/>记忆点</Text><Box style={{ width: 64, height: 5, background: '#F36B21', marginTop: 28, borderRadius: 2 }} /></Box>
+  <Box style={{ width: 804 }}><Box style={{ width: '100%', flexDirection: 'row', alignItems: 'center', borderBottom: '1px solid #3A342F', padding: '18px 0' }}><Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 20, color: '#F36B21', width: 64 }}>01</Text><Text style={{ fontSize: 34, fontWeight: 'bold', color: '#FFFFFF', width: 360 }}>数据不出企业</Text><Text style={{ fontSize: 18, color: '#C8BFB6' }}>资料与模型都在企业内</Text></Box><Box style={{ width: '100%', flexDirection: 'row', alignItems: 'center', borderBottom: '1px solid #3A342F', padding: '18px 0' }}><Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 20, color: '#F36B21', width: 64 }}>02</Text><Text style={{ fontSize: 34, fontWeight: 'bold', color: '#FFFFFF', width: 360 }}>回答带出处</Text><Text style={{ fontSize: 18, color: '#C8BFB6' }}>没依据不编造</Text></Box><Box style={{ width: '100%', flexDirection: 'row', alignItems: 'center', borderBottom: '1px solid #3A342F', padding: '18px 0' }}><Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 20, color: '#F36B21', width: 64 }}>03</Text><Text style={{ fontSize: 34, fontWeight: 'bold', color: '#FFFFFF', width: 360 }}>权限管得住</Text><Text style={{ fontSize: 18, color: '#C8BFB6' }}>前置过滤 + 全程审计</Text></Box><Box style={{ width: '100%', flexDirection: 'row', alignItems: 'center', borderBottom: '1px solid #3A342F', padding: '18px 0' }}><Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 20, color: '#F36B21', width: 64 }}>04</Text><Text style={{ fontSize: 34, fontWeight: 'bold', color: '#FFFFFF', width: 360 }}>代码看得见</Text><Text style={{ fontSize: 18, color: '#C8BFB6' }}>可审查、可二次开发</Text></Box></Box>
+</Box>
+  </Box>
+  <Box style={{ width: '100%', height: 32, marginTop: 12 }}>
+    
+      <Box style={{ width: '100%', height: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #3A342F', paddingTop: 12 }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#B9B1A9' }}>随应AI SavaWork · 产品发布</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#B9B1A9' }}>20</Text>
+      </Box>
+    
+  </Box>
+</Slide>

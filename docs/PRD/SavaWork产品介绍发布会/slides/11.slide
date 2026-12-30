@@ -1,0 +1,30 @@
+<Slide style={{ width: '1280px', height: '720px', background: '#F7F5F2', padding: 60, fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  
+      <Box style={{ width: '100%', height: 88, justifyContent: 'flex-start' }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, fontWeight: 'bold', color: '#B9430D', letterSpacing: 1 }}>自动化 / SCHEDULE</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 36, fontWeight: 'bold', color: '#171717', marginTop: 8 }}>定时任务：到点自动干活</Text>
+        <Box style={{ width: '100%', height: 1, background: '#E7E1D9', marginTop: 16 }} />
+      </Box>
+    
+  <Box style={{ width: '100%', height: 440, marginTop: 24 }}>
+    
+<Box style={{ width: '100%', height: '100%', flexDirection: 'row', gap: 40 }}>
+  <Box style={{ width: 360, justifyContent: 'space-between', padding: '8px 0' }}>
+    <Box><Text style={{ fontSize: 16, color: '#B9430D', fontWeight: 'bold' }}>一句话创建</Text><Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 92, fontWeight: 'bold', color: '#171717', lineHeight: 1, marginTop: 12 }}>17:00</Text><Text style={{ fontSize: 22, color: '#6B6660', marginTop: 12 }}>到点自动执行并通知</Text></Box>
+    <Box style={{ background: '#FDEBDD', borderRadius: 8, padding: 20 }}><Text style={{ fontSize: 18, lineHeight: 1.55 }}>“每周一下午五点生成上周周报。”</Text></Box>
+    <Box style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }}><FAIcon name="clock" style={{ fill: '#F36B21', width: 22, height: 22 }} /><Text style={{ fontSize: 18 }}>每日提醒、周期报表都能排</Text></Box>
+    <Box style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }}><FAIcon name="check-circle" style={{ fill: '#F36B21', width: 22, height: 22 }} /><Text style={{ fontSize: 18 }}>结果进聊天，推送系统通知</Text></Box>
+  </Box>
+  <Box style={{ width: 760, height: 440 }}><Image src="assets/scheduled_tasks.png" style={{ width: 760, height: 440, objectFit: 'cover', borderRadius: 8, border: '1px solid #E7E1D9',  }} /></Box>
+</Box>
+
+  </Box>
+  <Box style={{ width: '100%', height: 32, marginTop: 12 }}>
+    
+      <Box style={{ width: '100%', height: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #E7E1D9', paddingTop: 12 }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>随应AI SavaWork · 产品发布</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>11</Text>
+      </Box>
+    
+  </Box>
+</Slide>

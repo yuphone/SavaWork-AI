@@ -1,0 +1,38 @@
+<Slide style={{ width: '1280px', height: '720px', background: '#F7F5F2', padding: 60, fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  
+      <Box style={{ width: '100%', height: 88, justifyContent: 'flex-start' }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, fontWeight: 'bold', color: '#B9430D', letterSpacing: 1 }}>问题 / PROBLEM</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 36, fontWeight: 'bold', color: '#171717', marginTop: 8 }}>企业用 AI 的三道坎</Text>
+        <Box style={{ width: '100%', height: 1, background: '#E7E1D9', marginTop: 16 }} />
+      </Box>
+    
+  <Box style={{ width: '100%', height: 440, marginTop: 24 }}>
+    
+<Box style={{ width: '100%', height: '100%', flexDirection: 'row', gap: 24 }}>
+  <Box style={{ width: 352, height: '100%', background: '#FFFFFF', borderRadius: 8, padding: 32, border: '1px solid #E7E1D9', justifyContent: 'space-between' }}>
+    <Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 88, fontWeight: 'bold', color: '#F36B21', lineHeight: 1 }}>01</Text>
+    <Box><Text style={{ fontSize: 30, fontWeight: 'bold', color: '#171717' }}>不敢用</Text><Text style={{ fontSize: 20, color: '#6B6660', marginTop: 16, lineHeight: 1.55 }}>制度、图纸、客户资料往公有云发，心里没底。</Text></Box>
+    <Box style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}><FAIcon name="shield" style={{ fill: '#F36B21', width: 30, height: 30 }} /><Text style={{ fontSize: 16, color: '#6B6660' }}>数据安全</Text></Box>
+  </Box>
+  <Box style={{ width: 408, height: '100%', background: '#FDEBDD', borderRadius: 8, padding: 32, justifyContent: 'space-between' }}>
+    <Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 88, fontWeight: 'bold', color: '#B9430D', lineHeight: 1 }}>02</Text>
+    <Box><Text style={{ fontSize: 30, fontWeight: 'bold', color: '#171717' }}>用不好</Text><Text style={{ fontSize: 20, color: '#6B6660', marginTop: 16, lineHeight: 1.55 }}>通用大模型不懂公司自己的资料，答得似是而非。</Text></Box>
+    <Box style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}><FAIcon name="search" style={{ fill: '#B9430D', width: 30, height: 30 }} /><Text style={{ fontSize: 16, color: '#6B6660' }}>知识贴合</Text></Box>
+  </Box>
+  <Box style={{ width: 352, height: '100%', background: '#FFFFFF', borderRadius: 8, padding: 32, border: '1px solid #E7E1D9', justifyContent: 'space-between' }}>
+    <Text style={{ fontFamily: 'Microsoft YaHei', fontSize: 88, fontWeight: 'bold', color: '#F36B21', lineHeight: 1 }}>03</Text>
+    <Box><Text style={{ fontSize: 30, fontWeight: 'bold', color: '#171717' }}>管不住</Text><Text style={{ fontSize: 20, color: '#6B6660', marginTop: 16, lineHeight: 1.55 }}>谁问了什么、看了哪份资料，事后无从查起。</Text></Box>
+    <Box style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}><FAIcon name="lock" style={{ fill: '#F36B21', width: 30, height: 30 }} /><Text style={{ fontSize: 16, color: '#6B6660' }}>权限与审计</Text></Box>
+  </Box>
+</Box>
+
+  </Box>
+  <Box style={{ width: '100%', height: 32, marginTop: 12 }}>
+    
+      <Box style={{ width: '100%', height: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #E7E1D9', paddingTop: 12 }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>随应AI SavaWork · 产品发布</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>02</Text>
+      </Box>
+    
+  </Box>
+</Slide>

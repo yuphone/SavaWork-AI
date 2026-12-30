@@ -1,0 +1,32 @@
+<Slide style={{ width: '1280px', height: '720px', background: '#F7F5F2', padding: 60, fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  
+      <Box style={{ width: '100%', height: 88, justifyContent: 'flex-start' }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, fontWeight: 'bold', color: '#B9430D', letterSpacing: 1 }}>核心能力 / AGENT</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 36, fontWeight: 'bold', color: '#171717', marginTop: 8 }}>聊天与任务：随叫随应</Text>
+        <Box style={{ width: '100%', height: 1, background: '#E7E1D9', marginTop: 16 }} />
+      </Box>
+    
+  <Box style={{ width: '100%', height: 440, marginTop: 24 }}>
+    
+<Box style={{ width: '100%', height: '100%', flexDirection: 'row', gap: 32 }}>
+  <Box style={{ width: 760, height: 440 }}><Image src="assets/task_exec.png" style={{ width: 760, height: 440, objectFit: 'cover', borderRadius: 8, border: '1px solid #E7E1D9',  }} /></Box>
+  <Box style={{ width: 368, height: 440, justifyContent: 'space-between' }}>
+    <Box style={{ height: 208 }}><Image src="assets/attachment_analysis.png" style={{ width: 368, height: 208, objectFit: 'cover', borderRadius: 8, border: '1px solid #E7E1D9',  }} /></Box>
+    <Box style={{ background: '#FDEBDD', borderRadius: 8, padding: 24 }}>
+      <Text style={{ fontSize: 22, fontWeight: 'bold' }}>一个输入框，自动分流</Text>
+      <Text style={{ fontSize: 18, color: '#6B6660', marginTop: 12, lineHeight: 1.55 }}>普通聊天、附件分析、企业知识、联网搜索、任务工具，不用先选模式。</Text>
+    </Box>
+    <Box style={{ flexDirection: 'row', gap: 10, alignItems: 'center' }}><FAIcon name="check-circle" style={{ fill: '#F36B21', width: 20, height: 20 }} /><Text style={{ fontSize: 16, color: '#6B6660' }}>每条消息有状态，任务有进度</Text></Box>
+  </Box>
+</Box>
+
+  </Box>
+  <Box style={{ width: '100%', height: 32, marginTop: 12 }}>
+    
+      <Box style={{ width: '100%', height: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #E7E1D9', paddingTop: 12 }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>随应AI SavaWork · 产品发布</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>08</Text>
+      </Box>
+    
+  </Box>
+</Slide>

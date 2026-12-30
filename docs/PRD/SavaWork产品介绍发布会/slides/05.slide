@@ -1,0 +1,30 @@
+<Slide style={{ width: '1280px', height: '720px', background: '#F7F5F2', padding: 60, fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  
+      <Box style={{ width: '100%', height: 88, justifyContent: 'flex-start' }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, fontWeight: 'bold', color: '#B9430D', letterSpacing: 1 }}>核心能力 / KNOWLEDGE</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 36, fontWeight: 'bold', color: '#171717', marginTop: 8 }}>内部知识问答：答得准，还带出处</Text>
+        <Box style={{ width: '100%', height: 1, background: '#E7E1D9', marginTop: 16 }} />
+      </Box>
+    
+  <Box style={{ width: '100%', height: 440, marginTop: 24 }}>
+    
+<Box style={{ width: '100%', height: '100%', flexDirection: 'row', gap: 40 }}>
+  <Box style={{ width: 760, height: 440 }}><Image src="assets/chat_qa.png" style={{ width: 760, height: 440, objectFit: 'cover', borderRadius: 8, border: '1px solid #E7E1D9',  }} /></Box>
+  <Box style={{ width: 360, justifyContent: 'space-between', padding: '16px 0' }}>
+    <Box><Text style={{ fontSize: 54, fontWeight: 'bold', color: '#F36B21', lineHeight: 1.1 }}>有据<br/>可查</Text><Text style={{ fontSize: 20, color: '#6B6660', marginTop: 16 }}>问公司自己的资料，回答逐条标注来源。</Text></Box>
+    <Box style={{ flexDirection: 'row', gap: 12, alignItems: 'flex-start' }}><FAIcon name="check-circle" style={{ fill: '#F36B21', width: 24, height: 24 }} /><Text style={{ fontSize: 18, color: '#171717', lineHeight: 1.5 }}>引用编号对应文件与页码，可点开核对</Text></Box>
+    <Box style={{ flexDirection: 'row', gap: 12, alignItems: 'flex-start' }}><FAIcon name="check-circle" style={{ fill: '#F36B21', width: 24, height: 24 }} /><Text style={{ fontSize: 18, color: '#171717', lineHeight: 1.5 }}>资料里没有的，明确说没找到</Text></Box>
+    <Box style={{ flexDirection: 'row', gap: 12, alignItems: 'flex-start' }}><FAIcon name="check-circle" style={{ fill: '#F36B21', width: 24, height: 24 }} /><Text style={{ fontSize: 18, color: '#171717', lineHeight: 1.5 }}>表格、图片内容也能检索引用</Text></Box>
+  </Box>
+</Box>
+
+  </Box>
+  <Box style={{ width: '100%', height: 32, marginTop: 12 }}>
+    
+      <Box style={{ width: '100%', height: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #E7E1D9', paddingTop: 12 }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>随应AI SavaWork · 产品发布</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>05</Text>
+      </Box>
+    
+  </Box>
+</Slide>

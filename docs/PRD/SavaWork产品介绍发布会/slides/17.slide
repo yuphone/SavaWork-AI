@@ -1,0 +1,45 @@
+<Slide style={{ width: '1280px', height: '720px', background: '#F7F5F2', padding: 60, fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  
+      <Box style={{ width: '100%', height: 88, justifyContent: 'flex-start' }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, fontWeight: 'bold', color: '#B9430D', letterSpacing: 1 }}>技术底座 / DEPLOYMENT</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 36, fontWeight: 'bold', color: '#171717', marginTop: 8 }}>部署方式：模型与数据都在企业边界内</Text>
+        <Box style={{ width: '100%', height: 1, background: '#E7E1D9', marginTop: 16 }} />
+      </Box>
+    
+  <Box style={{ width: '100%', height: 440, marginTop: 24 }}>
+    
+<Box style={{ width: '100%', height: '100%', border: '1px dashed #C9B8AA', borderRadius: 8, padding: 32, position: 'relative' }}>
+  <Box style={{ position: 'absolute', top: 8, left: 32, background: '#F7F5F2', padding: '0 12px', flexDirection: 'row', alignItems: 'center', gap: 8 }}><FAIcon name="server" style={{ fill: '#F36B21', width: 18, height: 18 }} /><Text style={{ fontSize: 16, color: '#B9430D', fontWeight: 'bold' }}>企业内网 / 自有服务器</Text></Box>
+  <Box style={{ width: '100%', height: '100%', flexDirection: 'column', justifyContent: 'space-between' }}>
+    <Box style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+      <Box style={{ width: 220, height: 92, background: '#FFFFFF', border: '1px solid #E7E1D9', borderRadius: 8, padding: 18 }}><FAIcon name="desktop" style={{ fill: '#F36B21', width: 24, height: 24 }} /><Text style={{ fontSize: 20, fontWeight: 'bold', marginTop: 10 }}>桌面客户端</Text></Box>
+      <Box style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}><FAIcon name="arrow-right" style={{ fill: '#F36B21', width: 24, height: 24 }} /></Box>
+      <Box style={{ width: 260, height: 92, background: '#FDEBDD', borderRadius: 8, padding: 18 }}><FAIcon name="server" style={{ fill: '#F36B21', width: 24, height: 24 }} /><Text style={{ fontSize: 20, fontWeight: 'bold', marginTop: 10 }}>主服务</Text></Box>
+      <Box style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}><FAIcon name="arrow-right" style={{ fill: '#F36B21', width: 24, height: 24 }} /></Box>
+      <Box style={{ width: 260, height: 92, background: '#FFFFFF', border: '1px solid #E7E1D9', borderRadius: 8, padding: 18 }}><FAIcon name="database" style={{ fill: '#F36B21', width: 24, height: 24 }} /><Text style={{ fontSize: 20, fontWeight: 'bold', marginTop: 10 }}>模型服务</Text></Box>
+    </Box>
+    <Box style={{ height: 1, background: '#E7E1D9', width: '100%' }} />
+    <Box style={{ flexDirection: 'row', gap: 20 }}>
+      <Box style={{ flex: 1, height: 118, background: '#FFFFFF', border: '1px solid #E7E1D9', borderRadius: 8, padding: 20 }}><FAIcon name="folder" style={{ fill: '#F36B21', width: 26, height: 26 }} /><Text style={{ fontSize: 20, fontWeight: 'bold', marginTop: 12 }}>资料库</Text><Text style={{ fontSize: 16, color: '#6B6660', marginTop: 6 }}>原始文件与解析结果</Text></Box>
+      <Box style={{ flex: 1, height: 118, background: '#FFFFFF', border: '1px solid #E7E1D9', borderRadius: 8, padding: 20 }}><FAIcon name="file" style={{ fill: '#F36B21', width: 26, height: 26 }} /><Text style={{ fontSize: 20, fontWeight: 'bold', marginTop: 12 }}>独立解析服务</Text><Text style={{ fontSize: 16, color: '#6B6660', marginTop: 6 }}>文档、表格、图片</Text></Box>
+      <Box style={{ flex: 1, height: 118, background: '#FFFFFF', border: '1px solid #E7E1D9', borderRadius: 8, padding: 20 }}><FAIcon name="search" style={{ fill: '#F36B21', width: 26, height: 26 }} /><Text style={{ fontSize: 20, fontWeight: 'bold', marginTop: 12 }}>向量与图谱检索</Text><Text style={{ fontSize: 16, color: '#6B6660', marginTop: 6 }}>权限过滤后进入模型</Text></Box>
+      <Box style={{ flex: 1, height: 118, background: '#FFFFFF', border: '1px solid #E7E1D9', borderRadius: 8, padding: 20 }}><FAIcon name="database" style={{ fill: '#F36B21', width: 26, height: 26 }} /><Text style={{ fontSize: 20, fontWeight: 'bold', marginTop: 12 }}>数据存储</Text><Text style={{ fontSize: 16, color: '#6B6660', marginTop: 6 }}>业务数据与审计日志</Text></Box>
+    </Box>
+    <Box style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+      <Text style={{ fontSize: 16, color: '#6B6660' }}>无 GPU：小文件解析 + 在线模型降级运行</Text>
+      <Text style={{ fontSize: 16, color: '#6B6660' }}>有 GPU：私有化全栈跑通</Text>
+      <Box style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}><FAIcon name="check-circle" style={{ fill: '#F36B21', width: 18, height: 18 }} /><Text style={{ fontSize: 16, color: '#171717' }}>版本锁定 · 升级可控 · 代码可审计</Text></Box>
+    </Box>
+  </Box>
+</Box>
+
+  </Box>
+  <Box style={{ width: '100%', height: 32, marginTop: 12 }}>
+    
+      <Box style={{ width: '100%', height: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #E7E1D9', paddingTop: 12 }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>随应AI SavaWork · 产品发布</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>17</Text>
+      </Box>
+    
+  </Box>
+</Slide>

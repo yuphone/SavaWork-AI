@@ -1,0 +1,40 @@
+<Slide style={{ width: '1280px', height: '720px', background: '#F7F5F2', padding: 60, fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  
+      <Box style={{ width: '100%', height: 88, justifyContent: 'flex-start' }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, fontWeight: 'bold', color: '#B9430D', letterSpacing: 1 }}>安全边界 / LOCAL</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 36, fontWeight: 'bold', color: '#171717', marginTop: 8 }}>本地能力：经授权才操作员工电脑</Text>
+        <Box style={{ width: '100%', height: 1, background: '#E7E1D9', marginTop: 16 }} />
+      </Box>
+    
+  <Box style={{ width: '100%', height: 440, marginTop: 24 }}>
+    
+<Box style={{ width: '100%', height: '100%', flexDirection: 'row', gap: 48, alignItems: 'center' }}>
+  <Box style={{ width: 600, height: 400, background: '#FFFFFF', borderRadius: 8, border: '1px solid #E7E1D9', padding: 32, position: 'relative' }}>
+    <Box style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}><FAIcon name="desktop" style={{ fill: '#F36B21', width: 30, height: 30 }} /><Text style={{ fontSize: 22, fontWeight: 'bold' }}>员工自己的电脑</Text></Box>
+    <Box style={{ height: 1, background: '#E7E1D9', marginTop: 24 }} />
+    <Box style={{ flexDirection: 'row', gap: 20, marginTop: 28 }}>
+      <Box style={{ width: 160, height: 130, background: '#FDEBDD', borderRadius: 8, padding: 20, alignItems: 'center', justifyContent: 'center' }}><FAIcon name="folder" style={{ fill: '#F36B21', width: 36, height: 36 }} /><Text style={{ fontSize: 18, marginTop: 14, fontWeight: 'bold' }}>工作区文件</Text></Box>
+      <Box style={{ width: 160, height: 130, background: '#F7F5F2', borderRadius: 8, padding: 20, alignItems: 'center', justifyContent: 'center' }}><FAIcon name="cog" style={{ fill: '#F36B21', width: 36, height: 36 }} /><Text style={{ fontSize: 18, marginTop: 14, fontWeight: 'bold' }}>系统命令</Text></Box>
+      <Box style={{ width: 160, height: 130, background: '#F7F5F2', borderRadius: 8, padding: 20, alignItems: 'center', justifyContent: 'center' }}><FAIcon name="file" style={{ fill: '#F36B21', width: 36, height: 36 }} /><Text style={{ fontSize: 18, marginTop: 14, fontWeight: 'bold' }}>附件解读</Text></Box>
+    </Box>
+    <Box style={{ marginTop: 28, background: '#171412', borderRadius: 8, padding: 18, flexDirection: 'row', alignItems: 'center', gap: 12 }}><FAIcon name="shield" style={{ fill: '#F36B21', width: 22, height: 22 }} /><Text style={{ fontSize: 18, color: '#FFFFFF' }}>写文件、执行命令前，必须先确认</Text></Box>
+  </Box>
+  <Box style={{ width: 512, height: 400, justifyContent: 'space-between' }}>
+    <Box><Text style={{ fontSize: 48, fontWeight: 'bold', lineHeight: 1.15 }}>经授权，<br/>才操作你的电脑</Text><Text style={{ fontSize: 20, color: '#6B6660', marginTop: 16 }}>本地能力逐项授权，员工自己决定开什么。</Text></Box>
+    <Box style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #E7E1D9', paddingBottom: 18 }}><Text style={{ fontSize: 20 }}>读写工作区文件</Text><Box style={{ width: 46, height: 26, borderRadius: 13, background: '#F36B21', flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', padding: 3 }}><Box style={{ width: 20, height: 20, borderRadius: 10, background: '#FFFFFF' }} /></Box></Box>
+    <Box style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #E7E1D9', paddingBottom: 18 }}><Text style={{ fontSize: 20 }}>执行系统命令</Text><Box style={{ width: 46, height: 26, borderRadius: 13, background: '#D8D1C9', flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start', padding: 3 }}><Box style={{ width: 20, height: 20, borderRadius: 10, background: '#FFFFFF' }} /></Box></Box>
+    <Box style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #E7E1D9', paddingBottom: 18 }}><Text style={{ fontSize: 20 }}>访问工作区范围</Text><Box style={{ width: 46, height: 26, borderRadius: 13, background: '#F36B21', flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', padding: 3 }}><Box style={{ width: 20, height: 20, borderRadius: 10, background: '#FFFFFF' }} /></Box></Box>
+    <Text style={{ fontSize: 14, color: '#6B6660' }}>不要求安装开发环境，不乱翻整台电脑。</Text>
+  </Box>
+</Box>
+
+  </Box>
+  <Box style={{ width: '100%', height: 32, marginTop: 12 }}>
+    
+      <Box style={{ width: '100%', height: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #E7E1D9', paddingTop: 12 }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>随应AI SavaWork · 产品发布</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>12</Text>
+      </Box>
+    
+  </Box>
+</Slide>

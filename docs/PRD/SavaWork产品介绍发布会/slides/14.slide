@@ -1,0 +1,32 @@
+<Slide style={{ width: '1280px', height: '720px', background: '#F7F5F2', padding: 60, fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei' }}>
+  
+      <Box style={{ width: '100%', height: 88, justifyContent: 'flex-start' }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, fontWeight: 'bold', color: '#B9430D', letterSpacing: 1 }}>企业级能力 / GOVERNANCE</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 36, fontWeight: 'bold', color: '#171717', marginTop: 8 }}>管理与审计：管得住，查得清</Text>
+        <Box style={{ width: '100%', height: 1, background: '#E7E1D9', marginTop: 16 }} />
+      </Box>
+    
+  <Box style={{ width: '100%', height: 440, marginTop: 24 }}>
+    
+<Box style={{ width: '100%', height: '100%', flexDirection: 'row', gap: 32 }}>
+  <Box style={{ width: 740, height: 440 }}><Image src="assets/audit.png" style={{ width: 740, height: 440, objectFit: 'cover', borderRadius: 8, border: '1px solid #E7E1D9',  }} /></Box>
+  <Box style={{ width: 388, height: 440, justifyContent: 'space-between' }}>
+    <Box style={{ height: 220 }}><Image src="assets/usage.png" style={{ width: 388, height: 220, objectFit: 'cover', borderRadius: 8, border: '1px solid #E7E1D9',  }} /></Box>
+    <Box style={{ background: '#FDEBDD', borderRadius: 8, padding: 24 }}>
+      <Text style={{ fontSize: 22, fontWeight: 'bold' }}>AI 不是黑箱</Text>
+      <Text style={{ fontSize: 18, color: '#6B6660', marginTop: 12, lineHeight: 1.55 }}>问答可审计，操作有日志，用量可统计，低分回答可复盘。</Text>
+    </Box>
+    <Box style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }}><FAIcon name="eye" style={{ fill: '#F36B21', width: 22, height: 22 }} /><Text style={{ fontSize: 16, color: '#6B6660' }}>管理员查看审计本身也留痕</Text></Box>
+  </Box>
+</Box>
+
+  </Box>
+  <Box style={{ width: '100%', height: 32, marginTop: 12 }}>
+    
+      <Box style={{ width: '100%', height: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #E7E1D9', paddingTop: 12 }}>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>随应AI SavaWork · 产品发布</Text>
+        <Text style={{ fontFamily: 'Microsoft YaHei', eaFontFamily: 'Microsoft YaHei', fontSize: 14, color: '#6B6660' }}>14</Text>
+      </Box>
+    
+  </Box>
+</Slide>
